@@ -19,3 +19,7 @@
 - **Public TTFT**: time from sending a request to its first streamed public text; it includes prefill and any private reasoning
 - **Baseline and candidate**: the reference commit and the commit being judged against it by `tests/benchmark.py compare`
 - **Optimization ledger**: `docs/optimization-ledger.md`, the record of every attempted optimization and its verdict
+- **DFlash2 draft**: the Muse Glimmer assistant checkpoint that proposes a block of 15 tokens after an anchor token from target hidden taps
+- **Taps**: post-residual outputs of target decoder layers 1, 13, 25, 37 and 49 for each row of the last batched forward pass, laid out `[rows, 5, hidden]`
+- **Verify**: one batched target pass over the anchor and drafted tokens that returns the target's greedy next token after each
+- **Rollback**: keeping the accepted prefix of a verify pass and restoring the sliding-window KV slots its rejected rows overwrote

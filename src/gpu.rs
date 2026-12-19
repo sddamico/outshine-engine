@@ -178,6 +178,36 @@ unsafe extern "C" {
         kvheads: i32,
         dim: i32,
     ) -> i32;
+    fn gl_greedy_rows(
+        w: *const c_void,
+        scales: *const c_void,
+        global: f32,
+        x: *const c_void,
+        logits: *mut c_void,
+        ids: *mut c_void,
+        rows: i32,
+        width: i32,
+        n: i32,
+    ) -> i32;
+    fn gl_ring_backup(
+        kc: *mut c_void,
+        vc: *mut c_void,
+        backup: *mut c_void,
+        pos: i32,
+        first: i32,
+        rows: i32,
+        capacity: i32,
+        width: i32,
+        restore: i32,
+    ) -> i32;
+    fn gl_copy_strided(
+        dst: *mut c_void,
+        dst_pitch: usize,
+        src: *const c_void,
+        src_pitch: usize,
+        bytes: usize,
+        rows: usize,
+    ) -> i32;
     fn gl_matmul16(
         ctx: *mut c_void,
         w: *const c_void,
@@ -740,6 +770,103 @@ impl Gpu {
                 qh as _,
                 kvh as _,
                 dim as _,
+            )
+        })
+    }
+    /// Greedy next id for each of `n` activation rows through a W4A16 head of
+    /// `m` rows, using `logits` as `[n, m]` scratch. `ids` receives `n` i32.
+    pub fn greedy_rows(
+        &self,
+        w: &Buffer,
+        s: &Buffer,
+        g: f32,
+        x: &Buffer,
+        logits: &Buffer,
+        ids: &Buffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        x.fits(n * k)?;
+        logits.fits(n * m)?;
+        ensure!(ids.bytes >= n * 4, "id buffer too small");
+        ensure!(
+            w.bytes >= m * k / 2 && s.bytes >= m * k / 16,
+            "invalid NVFP4 matrix"
+        );
+        check(unsafe {
+            gl_greedy_rows(
+                w.p(),
+                s.p(),
+                g,
+                x.p(),
+                logits.p(),
+                ids.p(),
+                m as _,
+                k as _,
+                n as _,
+            )
+        })
+    }
+    /// Saves (`restore == false`) or restores ring slots of chunk rows
+    /// `first..rows` at `pos` to or from `backup`, laid out `[2, rows, width]`.
+    pub fn ring_backup(
+        &self,
+        kc: &Buffer,
+        vc: &Buffer,
+        backup: &Buffer,
+        pos: usize,
+        first: usize,
+        rows: usize,
+        cap: usize,
+        width: usize,
+        restore: bool,
+    ) -> Result<()> {
+        ensure!(rows <= cap, "chunk exceeds KV ring");
+        kc.fits(cap * width)?;
+        vc.fits(cap * width)?;
+        backup.fits(2 * rows * width)?;
+        check(unsafe {
+            gl_ring_backup(
+                kc.p(),
+                vc.p(),
+                backup.p(),
+                pos as _,
+                first as _,
+                rows as _,
+                cap as _,
+                width as _,
+                restore as _,
+            )
+        })
+    }
+    /// Copies `rows` runs of `n` elements between buffers whose rows are
+    /// `src_stride` and `dst_stride` elements apart.
+    pub fn copy_strided(
+        &self,
+        src: &Buffer,
+        src_offset: usize,
+        src_stride: usize,
+        dst: &Buffer,
+        dst_offset: usize,
+        dst_stride: usize,
+        n: usize,
+        rows: usize,
+    ) -> Result<()> {
+        ensure!(
+            rows > 0 && n <= src_stride && n <= dst_stride,
+            "invalid strided copy"
+        );
+        src.fits(src_offset + (rows - 1) * src_stride + n)?;
+        dst.fits(dst_offset + (rows - 1) * dst_stride + n)?;
+        check(unsafe {
+            gl_copy_strided(
+                dst.p().byte_add(dst_offset * 2),
+                dst_stride * 2,
+                src.p().byte_add(src_offset * 2),
+                src_stride * 2,
+                n * 2,
+                rows,
             )
         })
     }

@@ -809,3 +809,140 @@ extern "C" int gl_prefill_attention(const void *q, const void *k,
   CU(cudaGetLastError());
   return 0;
 }
+
+// DFlash target verification.
+constexpr int verify_rows = 16;
+// One output-head row per block for up to 16 activation rows, so the NVFP4
+// head is read once per verify pass instead of once per row. Each row keeps
+// gemv4's per-thread accumulation order and sum_block's reduction tree, so
+// its logits match the single-row decode head bit for bit.
+__global__ void __launch_bounds__(256)
+    gemv4_rows(const uint8_t *w, const uint8_t *scales, float global,
+               const bf16 *x, bf16 *out, int rows, int width, int n) {
+  __shared__ float scratch[verify_rows][8];
+  int row = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  float acc[verify_rows] = {};
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    size_t idx = size_t(row) * width + j;
+    float a = float(bf16(fp4((w[idx / 2] >> (4 * (idx % 2))) & 15) *
+                         fp8(scales[idx / 16]) * global));
+#pragma unroll
+    for (int r = 0; r < verify_rows; r++)
+      if (r < n)
+        acc[r] += a * float(x[size_t(r) * width + j]);
+  }
+#pragma unroll
+  for (int r = 0; r < verify_rows; r++) {
+    for (int delta = 16; delta; delta /= 2)
+      acc[r] += __shfl_down_sync(0xffffffff, acc[r], delta);
+    if (lane == 0)
+      scratch[r][warp] = acc[r];
+  }
+  __syncthreads();
+  if (warp == 0)
+    for (int r = 0; r < n; r++) {
+      float v = lane < 8 ? scratch[r][lane] : 0;
+      for (int delta = 16; delta; delta /= 2)
+        v += __shfl_down_sync(0xffffffff, v, delta);
+      if (lane == 0)
+        out[size_t(r) * rows + row] = bf16(v);
+    }
+}
+// Greedy id per logits row. Softcapping is monotonic, so the maximum raw
+// logit is the maximum capped one. Ties go to the highest id, as in the
+// host-side greedy sampler.
+__global__ void argmax_rows(const bf16 *logits, int *ids, int width) {
+  __shared__ float best_v[32];
+  __shared__ int best_i[32];
+  const bf16 *x = logits + size_t(blockIdx.x) * width;
+  float v = -INFINITY;
+  int i = -1;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    float c = float(x[j]);
+    if (c >= v) {
+      v = c;
+      i = j;
+    }
+  }
+  for (int delta = 16; delta; delta /= 2) {
+    float ov = __shfl_down_sync(0xffffffff, v, delta);
+    int oi = __shfl_down_sync(0xffffffff, i, delta);
+    if (ov > v || (ov == v && oi > i)) {
+      v = ov;
+      i = oi;
+    }
+  }
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  if (lane == 0) {
+    best_v[warp] = v;
+    best_i[warp] = i;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    v = lane < blockDim.x / 32 ? best_v[lane] : -INFINITY;
+    i = lane < blockDim.x / 32 ? best_i[lane] : -1;
+    for (int delta = 16; delta; delta /= 2) {
+      float ov = __shfl_down_sync(0xffffffff, v, delta);
+      int oi = __shfl_down_sync(0xffffffff, i, delta);
+      if (ov > v || (ov == v && oi > i)) {
+        v = ov;
+        i = oi;
+      }
+    }
+    if (lane == 0)
+      ids[blockIdx.x] = i;
+  }
+}
+extern "C" int gl_greedy_rows(const void *w, const void *scales, float global,
+                              const void *x, void *logits, void *ids, int rows,
+                              int width, int n) {
+  if (n < 1 || n > verify_rows) {
+    snprintf(error_text, sizeof(error_text),
+             "greedy head takes 1 to %d rows, got %d", verify_rows, n);
+    return -1;
+  }
+  gemv4_rows<<<rows, 256>>>((const uint8_t *)w, (const uint8_t *)scales,
+                            global, (const bf16 *)x, (bf16 *)logits, rows,
+                            width, n);
+  CU(cudaGetLastError());
+  argmax_rows<<<n, 1024>>>((const bf16 *)logits, (int *)ids, rows);
+  CU(cudaGetLastError());
+  return 0;
+}
+// Copies rows first..rows-1 of a chunk at pos between the KV ring and a
+// backup laid out [rows][width] for k then v. Saving before a verify pass and
+// restoring the rejected rows afterwards brings back the sliding-window keys
+// that the rejected rows evicted.
+__global__ void ring_backup(bf16 *kc, bf16 *vc, bf16 *backup, int pos,
+                            int first, int rows, int capacity, int width,
+                            int restore) {
+  int row = first + blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= width)
+    return;
+  size_t slot = size_t((pos + row) % capacity) * width + j;
+  size_t k = size_t(row) * width + j, v = size_t(rows + row) * width + j;
+  if (restore) {
+    kc[slot] = backup[k];
+    vc[slot] = backup[v];
+  } else {
+    backup[k] = kc[slot];
+    backup[v] = vc[slot];
+  }
+}
+extern "C" int gl_ring_backup(void *kc, void *vc, void *backup, int pos,
+                              int first, int rows, int capacity, int width,
+                              int restore) {
+  if (first >= rows)
+    return 0;
+  ring_backup<<<dim3((width + 255) / 256, rows - first), 256>>>(
+      (bf16 *)kc, (bf16 *)vc, (bf16 *)backup, pos, first, rows, capacity,
+      width, restore);
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
+                               size_t src_pitch, size_t bytes, size_t rows) {
+  CU(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, bytes, rows,
+                       cudaMemcpyDeviceToDevice));
+  return 0;
+}

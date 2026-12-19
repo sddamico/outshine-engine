@@ -1,0 +1,303 @@
+//! Target side of DFlash speculative decoding: tap capture for the draft and
+//! batched greedy verification with KV rollback.
+
+use super::{Model, TextConfig};
+use crate::gpu::{Buffer, Gpu};
+use anyhow::{Context, Result, ensure};
+
+/// Decoder layers whose post-residual output feeds the DFlash2 draft, from the
+/// assistant checkpoint's `dflash_config.target_layer_ids`.
+const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
+/// Draft block size: the anchor token plus 15 drafted tokens.
+const VERIFY_ROWS: usize = 16;
+
+pub(super) struct Target {
+    /// `[chunk rows, TAPS, hidden]` from the last batched forward pass.
+    features: Buffer,
+    /// Rows of the last batched forward pass.
+    pub(super) rows: usize,
+    /// Per ring layer, its sliding-window slots overwritten by the pending
+    /// verify pass, `[2, VERIFY_ROWS, kv width]`.
+    backups: Vec<Option<Buffer>>,
+    logits: Buffer,
+    ids: Buffer,
+    pending: Option<Pending>,
+}
+struct Pending {
+    start: usize,
+    rows: usize,
+}
+
+impl Target {
+    pub(super) fn capture(
+        &self,
+        gpu: &Gpu,
+        layer: usize,
+        x: &Buffer,
+        n: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let Some(tap) = TAPS.iter().position(|&l| l == layer) else {
+            return Ok(());
+        };
+        gpu.copy_strided(
+            x,
+            0,
+            hidden,
+            &self.features,
+            tap * hidden,
+            TAPS.len() * hidden,
+            hidden,
+            n,
+        )
+    }
+}
+
+/// Ring layers are those whose cache holds fewer slots than the context, so a
+/// verify pass can evict keys that are still inside the window.
+fn is_ring(capacity: usize, max_context: usize) -> bool {
+    capacity < max_context
+}
+
+fn check_layers(c: &TextConfig) -> Result<()> {
+    ensure!(
+        TAPS.iter().all(|&l| l < c.num_hidden_layers),
+        "DFlash tap layer outside target"
+    );
+    Ok(())
+}
+
+impl Model {
+    pub fn enable_dflash(&mut self) -> Result<()> {
+        if self.dflash.is_some() {
+            return Ok(());
+        }
+        check_layers(&self.config)?;
+        let rows = self
+            .chunk
+            .as_ref()
+            .map(|c| c.rows)
+            .context("DFlash requires batched prefill")?;
+        ensure!(
+            rows >= VERIFY_ROWS,
+            "DFlash requires a prefill chunk of at least {VERIFY_ROWS} rows"
+        );
+        ensure!(
+            self.head.format == super::Format::Nvfp4 && self.head.input_scale.is_none(),
+            "DFlash verification requires a W4A16 output head"
+        );
+        let c = &self.config;
+        let kv = c.num_key_value_heads * c.head_dim;
+        let backups = self
+            .layers
+            .iter()
+            .map(|l| {
+                is_ring(l.capacity, self.max_context)
+                    .then(|| Buffer::zeros(2 * VERIFY_ROWS * kv))
+                    .transpose()
+            })
+            .collect::<Result<_>>()?;
+        self.dflash = Some(Target {
+            features: Buffer::zeros(rows * TAPS.len() * c.hidden_size)?,
+            rows: 0,
+            backups,
+            logits: Buffer::zeros(VERIFY_ROWS * c.vocab_size)?,
+            ids: Buffer::new(VERIFY_ROWS * 4)?,
+            pending: None,
+        });
+        Ok(())
+    }
+
+    /// Target hidden taps `[rows, TAPS, hidden]` from the last batched forward
+    /// pass, with the number of rows that pass processed.
+    pub fn draft_features(&self) -> (&Buffer, usize) {
+        let d = self.dflash.as_ref().expect("DFlash not enabled");
+        (&d.features, d.rows)
+    }
+
+    /// Runs `tokens` from the current position in one batched pass and returns
+    /// the target's greedy next id after each of them. The position advances
+    /// past all of them until `rollback` keeps the accepted prefix.
+    pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        let n = tokens.len();
+        ensure!(
+            (1..=VERIFY_ROWS).contains(&n),
+            "verify takes 1 to {VERIFY_ROWS} tokens"
+        );
+        ensure!(
+            self.position + n <= self.max_context,
+            "context limit reached"
+        );
+        let start = self.position;
+        let c = &self.config;
+        let kv = c.num_key_value_heads * c.head_dim;
+        let d = self.dflash.as_mut().context("DFlash not enabled")?;
+        for (l, backup) in self.layers.iter().zip(&d.backups) {
+            if let Some(backup) = backup {
+                self.gpu
+                    .ring_backup(&l.kc, &l.vc, backup, start, 0, n, l.capacity, kv, false)?;
+            }
+        }
+        d.pending = None;
+        self.forward_chunk(tokens, &vec![None; n])?;
+        let c = &self.config;
+        let chunk = self.chunk.as_ref().unwrap();
+        let d = self.dflash.as_mut().unwrap();
+        d.pending = Some(Pending { start, rows: n });
+        self.gpu.norm(
+            &chunk.x,
+            Some(&self.final_norm),
+            None,
+            &chunk.normalized,
+            n,
+            c.hidden_size,
+            c.rms_norm_eps,
+            0,
+        )?;
+        self.gpu.greedy_rows(
+            &self.head.weight,
+            self.head.scales.as_ref().unwrap(),
+            self.head.global,
+            &chunk.normalized,
+            &d.logits,
+            &d.ids,
+            c.vocab_size,
+            c.hidden_size,
+            n,
+        )?;
+        let ids = d.ids.read(n * 4)?;
+        let ids: Vec<u32> = ids
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        ensure!(
+            ids.iter().all(|&id| (id as usize) < c.vocab_size),
+            "non-finite verify logits"
+        );
+        Ok(ids)
+    }
+
+    /// Keeps the first `accepted` rows of the last `verify`, restoring the
+    /// sliding-window slots the rest overwrote.
+    pub fn rollback(&mut self, accepted: usize) -> Result<()> {
+        let c = &self.config;
+        let kv = c.num_key_value_heads * c.head_dim;
+        let d = self.dflash.as_mut().context("DFlash not enabled")?;
+        let p = d.pending.take().context("rollback without verify")?;
+        ensure!(accepted <= p.rows, "accepted more rows than verified");
+        for (l, backup) in self.layers.iter().zip(&d.backups) {
+            if let Some(backup) = backup {
+                self.gpu.ring_backup(
+                    &l.kc, &l.vc, backup, p.start, accepted, p.rows, l.capacity, kv, true,
+                )?;
+            }
+        }
+        self.position = p.start + accepted;
+        Ok(())
+    }
+}
+
+/// GPU tests: `cargo test --release dflash -- --ignored`, with `GLIMMER_MODEL`
+/// pointing at the target checkpoint.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::sample;
+
+    fn model() -> Model {
+        let root = std::env::var("GLIMMER_MODEL")
+            .unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4".into());
+        let mut m = Model::load(std::path::Path::new(&root), 4096, 512).unwrap();
+        m.enable_dflash().unwrap();
+        m
+    }
+    /// Long enough that verify rows wrap the 2,048-slot sliding ring.
+    fn prompt() -> Vec<u32> {
+        (0..2100u32).map(|i| 1000 + i * 7919 % 50000).collect()
+    }
+    fn features(m: &Model) -> Vec<f32> {
+        let (buffer, rows) = m.draft_features();
+        buffer
+            .to_floats(rows * TAPS.len() * m.config.hidden_size)
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs GPU and checkpoint"]
+    fn observed_prefill_reports_each_chunk_with_its_taps() {
+        let mut m = model();
+        let ids = prompt();
+        let mut seen = Vec::new();
+        m.prefill_observed(
+            &ids,
+            &vec![None; ids.len()],
+            || false,
+            |m, rows| {
+                assert_eq!(m.draft_features().1, rows);
+                let f = features(m);
+                let hidden = m.config.hidden_size;
+                assert!(f.iter().all(|v| v.is_finite()));
+                // Each tap is a distinct layer's output, not one copy repeated.
+                assert_ne!(
+                    f[..hidden],
+                    f[(TAPS.len() - 1) * hidden..TAPS.len() * hidden]
+                );
+                seen.push((m.position, rows));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                (512, 512),
+                (1024, 512),
+                (1536, 512),
+                (2048, 512),
+                (2100, 52)
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "needs GPU and checkpoint"]
+    fn verify_head_matches_decode_head() {
+        let mut m = model();
+        let ids = prompt();
+        let logits = m.prefill(&ids, &vec![None; ids.len()], || false).unwrap();
+        let first = sample(&logits, 0., 1., 1, &mut 0).unwrap();
+        let tokens: Vec<u32> = std::iter::once(first).chain(2000..2015).collect();
+        let greedy = m.verify(&tokens).unwrap();
+        assert_eq!(m.position, ids.len() + tokens.len());
+        let hidden = m.config.hidden_size;
+        for (row, &id) in greedy.iter().enumerate() {
+            let chunk = m.chunk.as_ref().unwrap();
+            m.gpu
+                .copy(&chunk.x, row * hidden, &m.a.x, 0, hidden)
+                .unwrap();
+            let expected = sample(&m.logits().unwrap(), 0., 1., 1, &mut 0).unwrap();
+            assert_eq!(id, expected, "row {row}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs GPU and checkpoint"]
+    fn rollback_restores_sliding_ring() {
+        let mut m = model();
+        let ids = prompt();
+        m.prefill(&ids, &vec![None; ids.len()], || false).unwrap();
+        let tokens: Vec<u32> = (3000..3016).collect();
+        let greedy = m.verify(&tokens).unwrap();
+        let taps = features(&m);
+        m.rollback(0).unwrap();
+        assert_eq!(m.position, ids.len());
+        // Bitwise equal only if every evicted window key came back.
+        assert_eq!(m.verify(&tokens).unwrap(), greedy);
+        assert_eq!(features(&m), taps);
+        m.rollback(5).unwrap();
+        assert_eq!(m.position, ids.len() + 5);
+        assert!(m.rollback(0).is_err());
+    }
+}

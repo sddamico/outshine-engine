@@ -6,6 +6,8 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{fs::File, path::Path};
 
+mod dflash;
+
 #[derive(Clone, Deserialize, Debug)]
 pub struct TextConfig {
     pub hidden_size: usize,
@@ -286,12 +288,13 @@ impl Chunk {
 pub struct Model {
     pub gpu: Gpu,
     pub config: TextConfig,
-    embed: Matrix,
-    head: Matrix,
+    pub(crate) embed: Matrix,
+    pub(crate) head: Matrix,
     final_norm: Buffer,
     layers: Vec<Layer>,
     a: Activations,
     chunk: Option<Chunk>,
+    dflash: Option<dflash::Target>,
     pub position: usize,
     pub max_context: usize,
 }
@@ -414,6 +417,7 @@ impl Model {
             layers,
             a,
             chunk,
+            dflash: None,
             position: 0,
             max_context,
         })
@@ -622,19 +626,42 @@ impl Model {
             self.position + ids.len() <= self.max_context,
             "prompt exceeds context"
         );
+        if self.chunk.is_some() {
+            return self.prefill_observed(ids, media, cancelled, |_, _| Ok(()));
+        }
+        let mut result = None;
+        for (i, (&id, feature)) in ids.iter().zip(media).enumerate() {
+            ensure!(!cancelled(), "client disconnected");
+            result = self.step(id, *feature, i + 1 == ids.len())?;
+        }
+        result.context("missing prefill logits")
+    }
+    /// Batched prefill that calls `observe` with the row count after each
+    /// chunk, while `draft_features` holds that chunk's taps.
+    pub fn prefill_observed(
+        &mut self,
+        ids: &[u32],
+        media: &[Option<&[f32]>],
+        cancelled: impl Fn() -> bool,
+        mut observe: impl FnMut(&Model, usize) -> Result<()>,
+    ) -> Result<Vec<f32>> {
+        ensure!(!ids.is_empty(), "empty prompt");
+        ensure!(media.len() == ids.len(), "media does not match prompt");
+        ensure!(
+            self.position + ids.len() <= self.max_context,
+            "prompt exceeds context"
+        );
+        let rows = self
+            .chunk
+            .as_ref()
+            .map(|c| c.rows)
+            .context("observed prefill requires batched prefill")?;
         let started = std::time::Instant::now();
-        let Some(rows) = self.chunk.as_ref().map(|c| c.rows) else {
-            let mut result = None;
-            for (i, (&id, feature)) in ids.iter().zip(media).enumerate() {
-                ensure!(!cancelled(), "client disconnected");
-                result = self.step(id, *feature, i + 1 == ids.len())?;
-            }
-            return result.context("missing prefill logits");
-        };
         let mut done = 0;
         for (tokens, features) in ids.chunks(rows).zip(media.chunks(rows)) {
             ensure!(!cancelled(), "client disconnected");
             self.forward_chunk(tokens, features)?;
+            observe(self, tokens.len())?;
             done += tokens.len();
             tracing::debug!(tokens = done, total = ids.len(), "prefill");
         }
@@ -758,8 +785,14 @@ impl Model {
                 1,
             )?;
             g.element(&a.x, Some(&a.projected), &a.x, n * hidden, 0, 1.)?;
+            if let Some(d) = &self.dflash {
+                d.capture(g, i, &a.x, n, hidden)?;
+            }
         }
         self.position += n;
+        if let Some(d) = &mut self.dflash {
+            d.rows = n;
+        }
         Ok(())
     }
 }
