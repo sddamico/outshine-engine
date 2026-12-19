@@ -796,3 +796,6 @@ impl Model {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod rollback_test;
