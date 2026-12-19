@@ -16,7 +16,7 @@ fn prefill_chunk() -> anyhow::Result<usize> {
         .ok()
         .map(|v| v.parse())
         .transpose()?
-        .unwrap_or(512))
+        .unwrap_or(1024))
 }
 
 fn main() -> anyhow::Result<()> {

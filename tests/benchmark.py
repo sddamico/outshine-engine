@@ -5,7 +5,7 @@
 
 Every request streams over SSE at temperature 0 with a fixed max_tokens. Prompts are
 generated from a seed, so two runs send byte-identical requests in the same order and
-greedy outputs can be compared token for token.
+public responses and token counts can be compared.
 
 The server never streams private reasoning, so the first public text delta arrives after
 prefill and after any private decode. Client-side TTFT is therefore reported as
@@ -356,9 +356,13 @@ def compare(baseline, candidate, tolerance, primary):
         for record in result["requests"]:
             if record["errors"]:
                 reasons.append(f"{name} {group_key(record)} trial {record['trial']}: server error")
-    base_requests = {(group_key(r), r.get("role"), r["trial"]): r for r in baseline["requests"]}
+    def key_for(r):
+        return group_key(r), r.get("role"), r["trial"]
+    base_requests = {key_for(r): r for r in baseline["requests"]}
+    if list(map(key_for, baseline["requests"])) != list(map(key_for, candidate["requests"])):
+        reasons.append("trial sets differ")
     for record in candidate["requests"]:
-        key = (group_key(record), record.get("role"), record["trial"])
+        key = key_for(record)
         other = base_requests.get(key)
         label = f"{key[0]}{':' + key[1] if key[1] else ''} trial {key[2]}"
         if other is None:

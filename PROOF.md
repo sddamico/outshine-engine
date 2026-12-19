@@ -2,7 +2,31 @@
 
 Validated on December 19, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
-## Live Messages API
+## Optimization results
+
+The combined build `e12a241` passed the same six live checks as the initial
+implementation. Both measurements below used a fresh server, low effort,
+temperature zero and the same sequence of requests.
+
+| Request | Baseline (s) | Split-KV and 512-row prefill (s) |
+| --- | ---: | ---: |
+| Arithmetic | 6.022 | 1.212 |
+| Streaming | 1.364 | 0.899 |
+| Tool call | 33.029 | 2.879 |
+| Tool result | 7.507 | 0.822 |
+| Image | 9.845 | 2.515 |
+| Video | 11.497 | 2.349 |
+
+The tool request reused 30 of 662 input tokens. Prefill fell from 27.44 s
+to 0.13 s. These are individual timings. See the [optimization ledger](docs/optimization-ledger.md)
+for repeated measurements and the trial setup.
+
+`tests/greedy.py` checks output limits around a 16-token block boundary,
+retrieval before and after sliding-window wrap, fresh requests after long
+contexts, and stopping inside an answer. The baseline for speculative
+decoding returned amber, teal, indigo, violet and stopped at `alpha beta`.
+
+## Initial live Messages API baseline (5974ff0)
 
 `python3 tests/http_smoke.py` passed against the native server on port 8001 with an 8,192-token context. The script saves complete responses and timings to `artifacts/http-smoke.json` (ignored by Git).
 

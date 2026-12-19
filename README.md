@@ -6,7 +6,7 @@ The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use nativ
 
 This is an initial implementation, not a speed-optimized replacement for established engines. Generation is single-request and the default context is 8,192 tokens. There is no DFlash, quantized KV cache, or concurrent batching.
 
-Prefill runs in chunks of 512 prompt tokens: each chunk does one batched pass per layer, with the W4A16 attention projections expanded to BF16 per matrix for a cuBLAS GEMM and causal sliding/global attention computed by a dedicated kernel. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
+Prefill runs in chunks of 1,024 prompt tokens: each chunk does one batched pass per layer, with the W4A16 attention projections expanded to BF16 per matrix for a cuBLAS GEMM and causal sliding/global attention computed by a dedicated kernel. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
 
 ## Build and run
 
