@@ -258,27 +258,29 @@ impl Engine {
             self.model.position = reuse;
             self.cached_tokens.truncate(reuse);
             let mut embeddings = features.iter().flat_map(|f| f.embeddings.iter());
-            let mut logits = None;
-            for (i, &token) in ids.iter().enumerate().skip(reuse) {
-                ensure!(!events.is_closed(), "client disconnected");
-                let feature = if token == 200092 || token == 200091 {
-                    Some(
-                        embeddings
-                            .next()
-                            .context("missing media embedding")?
-                            .as_slice(),
-                    )
-                } else {
-                    None
-                };
-                logits = self.model.step(token, feature, i + 1 == ids.len())?;
-                if features.is_empty() {
-                    self.cached_tokens.push(token);
-                }
-            }
+            let media = ids[reuse..]
+                .iter()
+                .map(|&token| {
+                    Ok(if token == 200092 || token == 200091 {
+                        Some(
+                            embeddings
+                                .next()
+                                .context("missing media embedding")?
+                                .as_slice(),
+                        )
+                    } else {
+                        None
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             ensure!(embeddings.next().is_none(), "unused media embeddings");
+            let mut logits = self
+                .model
+                .prefill(&ids[reuse..], &media, || events.is_closed())?;
+            if features.is_empty() {
+                self.cached_tokens.extend_from_slice(&ids[reuse..]);
+            }
             let prefill_seconds = started.elapsed().as_secs_f64();
-            let mut logits = logits.context("empty prompt")?;
             let mut state = u64::from_le_bytes({
                 use std::io::Read;
                 let mut bytes = [0; 8];
@@ -357,13 +359,13 @@ impl Engine {
         Ok(())
     }
 }
-pub async fn serve(root: PathBuf, context: usize, port: u16) -> Result<()> {
+pub async fn serve(root: PathBuf, context: usize, port: u16, prefill_chunk: usize) -> Result<()> {
     let (jobs, rx) = mpsc::sync_channel::<Job>(1);
     let (startup_tx, startup_rx) = oneshot::channel();
     std::thread::spawn(move || {
         let init = (|| -> Result<_> {
             Ok(Engine {
-                model: Model::load(&root, context)?,
+                model: Model::load(&root, context, prefill_chunk)?,
                 prompt: Prompt::load(&root)?,
                 vision: None,
                 root,

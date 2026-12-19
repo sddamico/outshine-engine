@@ -8,6 +8,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 using bf16 = __nv_bfloat16;
 static thread_local char error_text[512];
@@ -602,6 +603,209 @@ extern "C" int gl_vision_attention(Context *c, const void *q, const void *k,
                     CUDA_R_16BF, width, CUBLAS_COMPUTE_32F,
                     CUBLAS_GEMM_DEFAULT));
   }
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_copy(void *dst, const void *src, size_t bytes) {
+  CU(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice));
+  return 0;
+}
+__global__ void embed_rows(const uint8_t *w, const uint8_t *scales,
+                           float global, bf16 *out, const int *tokens,
+                           int width) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+  if (j >= width)
+    return;
+  size_t idx = size_t(tokens[row]) * width + j;
+  out[size_t(row) * width + j] = bf16(fp4((w[idx / 2] >> (4 * (idx % 2))) & 15) *
+                                      fp8(scales[idx / 16]) * global);
+}
+extern "C" int gl_embed_rows(const void *w, const void *scales, float global,
+                             void *out, const void *tokens, int rows,
+                             int width) {
+  embed_rows<<<dim3((width + 255) / 256, rows), 256>>>(
+      (const uint8_t *)w, (const uint8_t *)scales, global, (bf16 *)out,
+      (const int *)tokens, width);
+  CU(cudaGetLastError());
+  return 0;
+}
+// Row i of x is the token at position pos + i; the arithmetic matches rope.
+__global__ void rope_rows(bf16 *x, int heads, int dim, int pos, float theta,
+                          float multiplier) {
+  int head = blockIdx.x, row = blockIdx.y, j = threadIdx.x;
+  if (j >= dim / 2)
+    return;
+  float angle =
+      theta > 0 ? (pos + row) * powf(theta, -float(2 * j) / dim) : 0;
+  float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
+  size_t base = (size_t(row) * heads + head) * dim;
+  float a = float(bf16(float(x[base + j]) * multiplier)),
+        b = float(bf16(float(x[base + j + dim / 2]) * multiplier));
+  x[base + j] = bf16(a * co - b * si);
+  x[base + j + dim / 2] = bf16(b * co + a * si);
+}
+extern "C" int gl_rope_rows(void *x, int rows, int heads, int dim, int pos,
+                            float theta, float multiplier) {
+  rope_rows<<<dim3(heads, rows), dim / 2>>>((bf16 *)x, heads, dim, pos, theta,
+                                            multiplier);
+  CU(cudaGetLastError());
+  return 0;
+}
+// Rows that a later row of the same chunk would overwrite in a sliding ring
+// are skipped, so no two threads race for one slot.
+__global__ void cache_rows(const bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
+                           int pos, int rows, int capacity, int width) {
+  int row = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= width || row < rows - capacity)
+    return;
+  size_t slot = size_t((pos + row) % capacity) * width + j;
+  kc[slot] = k[size_t(row) * width + j];
+  vc[slot] = v[size_t(row) * width + j];
+}
+extern "C" int gl_cache_rows(const void *k, const void *v, void *kc, void *vc,
+                             int pos, int rows, int capacity, int width) {
+  cache_rows<<<dim3((width + 255) / 256, rows), 256>>>(
+      (const bf16 *)k, (const bf16 *)v, (bf16 *)kc, (bf16 *)vc, pos, rows,
+      capacity, width);
+  CU(cudaGetLastError());
+  return 0;
+}
+// Causal prefill attention for a chunk of `rows` query tokens at positions
+// pos..pos+rows-1. Keys before the chunk come from the KV cache ring; keys in
+// the chunk come from k/v directly, because writing a sliding chunk into the
+// ring first would evict keys that its earliest queries still need. Each
+// block holds one KV head and the 64 query rows (tokens x grouped heads) that
+// share it. Scores use BF16 Tensor Cores with FP32 accumulation; softmax
+// weights and the value product stay in FP32, matching the decode kernel.
+constexpr int PA_DIM = 128, PA_ROWS = 64, PA_KEYS = 32, PA_THREADS = 256;
+constexpr int PA_PAD = PA_DIM + 8, PA_SPAD = PA_KEYS + 4;
+__global__ void __launch_bounds__(PA_THREADS)
+    prefill_attention(const bf16 *q, const bf16 *k, const bf16 *v,
+                      const bf16 *kc, const bf16 *vc, bf16 *out, int pos,
+                      int rows, int capacity, int qheads, int kvheads) {
+  using namespace nvcuda;
+  __shared__ __align__(32) bf16 qs[PA_ROWS * PA_PAD];
+  __shared__ __align__(32) bf16 ks[PA_KEYS * PA_PAD];
+  __shared__ __align__(32) bf16 vs[PA_KEYS * PA_PAD];
+  __shared__ __align__(32) float ss[PA_ROWS * PA_SPAD];
+  int group = qheads / kvheads, tokens = PA_ROWS / group;
+  int kh = blockIdx.y, first = blockIdx.x * tokens, tid = threadIdx.x;
+  int width = kvheads * PA_DIM, warp = tid / 32;
+  for (int e = tid; e < PA_ROWS * PA_DIM / 8; e += PA_THREADS) {
+    int r = e / (PA_DIM / 8), c = e % (PA_DIM / 8) * 8;
+    int token = first + r / group, head = kh * group + r % group;
+    uint4 value = make_uint4(0, 0, 0, 0);
+    if (token < rows)
+      value = *(const uint4 *)(q + (size_t(token) * qheads + head) * PA_DIM + c);
+    *(uint4 *)(qs + r * PA_PAD + c) = value;
+  }
+  int r = tid / 4, part = tid % 4, token = first + r / group;
+  int head = kh * group + r % group, query = pos + token;
+  bool active = token < rows;
+  float maximum = -INFINITY, denom = 0, acc[32];
+  for (int i = 0; i < 32; i++)
+    acc[i] = 0;
+  int last = pos + min(first + tokens, rows) - 1;
+  int begin = max(0, pos + first - capacity + 1);
+  float scale = rsqrtf(float(PA_DIM));
+  for (int base = begin; base <= last; base += PA_KEYS) {
+    __syncthreads();
+    for (int e = tid; e < PA_KEYS * PA_DIM / 8; e += PA_THREADS) {
+      int j = e / (PA_DIM / 8), c = e % (PA_DIM / 8) * 8, t = base + j;
+      uint4 kv = make_uint4(0, 0, 0, 0), vv = kv;
+      if (t <= last) {
+        size_t offset = kh * PA_DIM + c;
+        if (t >= pos) {
+          offset += size_t(t - pos) * width;
+          kv = *(const uint4 *)(k + offset);
+          vv = *(const uint4 *)(v + offset);
+        } else {
+          offset += size_t(t % capacity) * width;
+          kv = *(const uint4 *)(kc + offset);
+          vv = *(const uint4 *)(vc + offset);
+        }
+      }
+      *(uint4 *)(ks + j * PA_PAD + c) = kv;
+      *(uint4 *)(vs + j * PA_PAD + c) = vv;
+    }
+    __syncthreads();
+    {
+      int row_tile = warp / 2, key_tile = warp % 2;
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> b;
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> s;
+      wmma::fill_fragment(s, 0.f);
+      for (int d = 0; d < PA_DIM; d += 16) {
+        wmma::load_matrix_sync(a, qs + row_tile * 16 * PA_PAD + d, PA_PAD);
+        wmma::load_matrix_sync(b, ks + key_tile * 16 * PA_PAD + d, PA_PAD);
+        wmma::mma_sync(s, a, b, s);
+      }
+      wmma::store_matrix_sync(ss + row_tile * 16 * PA_SPAD + key_tile * 16, s,
+                              PA_SPAD, wmma::mem_row_major);
+    }
+    __syncthreads();
+    float score[PA_KEYS / 4], tile_max = -INFINITY;
+    for (int i = 0; i < PA_KEYS / 4; i++) {
+      int t = base + part * (PA_KEYS / 4) + i;
+      bool valid = active && t <= query && t > query - capacity;
+      score[i] = valid ? ss[r * PA_SPAD + part * (PA_KEYS / 4) + i] * scale
+                       : -INFINITY;
+      tile_max = fmaxf(tile_max, score[i]);
+    }
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffff, tile_max, 1));
+    tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffff, tile_max, 2));
+    float next = fmaxf(maximum, tile_max);
+    float old = next == -INFINITY ? 1.f : expf(maximum - next), sum = 0;
+    for (int i = 0; i < PA_KEYS / 4; i++) {
+      float weight = score[i] == -INFINITY ? 0.f : expf(score[i] - next);
+      ss[r * PA_SPAD + part * (PA_KEYS / 4) + i] = weight;
+      sum += weight;
+    }
+    sum += __shfl_xor_sync(0xffffffff, sum, 1);
+    sum += __shfl_xor_sync(0xffffffff, sum, 2);
+    denom = denom * old + sum;
+    maximum = next;
+    for (int i = 0; i < 32; i++)
+      acc[i] *= old;
+    __syncwarp();
+    for (int j = 0; j < PA_KEYS; j++) {
+      float weight = ss[r * PA_SPAD + j];
+      const __nv_bfloat162 *value =
+          (const __nv_bfloat162 *)(vs + j * PA_PAD);
+      for (int i = 0; i < 16; i++) {
+        float2 pair = __bfloat1622float2(value[part + 4 * i]);
+        acc[2 * i] += weight * pair.x;
+        acc[2 * i + 1] += weight * pair.y;
+      }
+    }
+  }
+  if (active) {
+    __nv_bfloat162 *o =
+        (__nv_bfloat162 *)(out + (size_t(token) * qheads + head) * PA_DIM);
+    for (int i = 0; i < 16; i++)
+      o[part + 4 * i] =
+          __floats2bfloat162_rn(acc[2 * i] / denom, acc[2 * i + 1] / denom);
+  }
+}
+extern "C" int gl_prefill_attention(const void *q, const void *k,
+                                    const void *v, const void *kc,
+                                    const void *vc, void *out, int pos,
+                                    int rows, int capacity, int qheads,
+                                    int kvheads, int dim) {
+  int group = qheads / kvheads;
+  if (dim != PA_DIM || qheads % kvheads || PA_ROWS % group) {
+    snprintf(error_text, sizeof(error_text),
+             "prefill attention requires head dim %d and grouped heads "
+             "dividing %d",
+             PA_DIM, PA_ROWS);
+    return -1;
+  }
+  int tokens = PA_ROWS / group;
+  prefill_attention<<<dim3((rows + tokens - 1) / tokens, kvheads),
+                      PA_THREADS>>>((const bf16 *)q, (const bf16 *)k,
+                                    (const bf16 *)v, (const bf16 *)kc,
+                                    (const bf16 *)vc, (bf16 *)out, pos, rows,
+                                    capacity, qheads, kvheads);
   CU(cudaGetLastError());
   return 0;
 }

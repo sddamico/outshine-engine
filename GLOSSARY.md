@@ -8,6 +8,7 @@
 - **SWA**: causal sliding-window attention over 2,048 tokens, with rotary positions
 - **Global attention**: causal attention over the full request, without rotary positions
 - **Prefill**: processing prompt tokens to populate the KV cache
+- **Prefill chunk**: a run of consecutive prompt tokens processed in one batched pass through every layer
 - **Decode**: generating one new token from the populated KV cache
 - **Messages**: the Anthropic-compatible HTTP request and streaming response contract
 - **Media features**: normalized vision encoder output replacing image/video placeholder embeddings

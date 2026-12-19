@@ -83,6 +83,57 @@ for capacity, positions in [(2048, [0, 127, 128, 129, 1000, 2047, 2048, 3001, 81
             call("gl_attention", ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
             torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, capacity), atol=0.015625, rtol=0.015625)
 
+# Chunked prefill must agree with token-by-token decode: RoPE bit-for-bit,
+# and attention across sliding-ring wraparound, including chunks longer than
+# the ring and the first chunk after a populated cache.
+heads, dim, theta = 32, 128, 500000.0
+x = torch.randn(9, heads, dim, device=device, dtype=dtype)
+rows = x.clone()
+call("gl_rope_rows", ptr(rows), 9, heads, dim, 37, C.c_float(theta), C.c_float(3.87))
+for i in range(9):
+    single = x[i].clone()
+    call("gl_rope", ptr(single), heads, dim, 37 + i, C.c_float(theta), C.c_float(3.87))
+    assert torch.equal(single, rows[i]), "rope_rows differs from rope"
+
+vocab, width = 11, 6656
+weights = torch.randint(0, 256, (vocab, width // 2), device=device, dtype=torch.uint8)
+scales = torch.randint(0x20, 0x40, (vocab, width // 16), device=device, dtype=torch.uint8)
+tokens = torch.tensor([3, 0, 10, 3, 7], device=device, dtype=torch.int32)
+embedded = torch.empty(5, width, device=device, dtype=dtype)
+call("gl_embed_rows", ptr(weights), ptr(scales), C.c_float(0.5), ptr(embedded), ptr(tokens), 5, width)
+for i, t in enumerate(tokens.tolist()):
+    single = torch.empty(width, device=device, dtype=dtype)
+    call("gl_embed", ptr(weights), ptr(scales), C.c_float(0.5), ptr(single), t, width)
+    assert torch.equal(single, embedded[i]), "embed_rows differs from embed"
+
+for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100])]:
+    total = sum(chunks)
+    q_all = torch.randn(total, qh, dim, device=device, dtype=dtype)
+    k_all = torch.randn(total, kvh, dim, device=device, dtype=dtype)
+    v_all = torch.randn_like(k_all)
+    kc = torch.zeros(capacity, kvh, dim, device=device, dtype=dtype)
+    vc = torch.zeros_like(kc)
+    out = torch.empty_like(q_all)
+    pos = 0
+    for n in chunks:
+        q, k, v = (t[pos:pos + n].contiguous() for t in (q_all, k_all, v_all))
+        chunk_out = torch.empty_like(q)
+        call("gl_prefill_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(chunk_out), pos, n, capacity, qh, kvh, dim)
+        call("gl_cache_rows", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, n, capacity, kvh * dim)
+        out[pos:pos + n] = chunk_out
+        pos += n
+    ks = k_all.float().repeat_interleave(qh // kvh, dim=1)
+    vs = v_all.float().repeat_interleave(qh // kvh, dim=1)
+    scores = torch.einsum("qhd,khd->hqk", q_all.float(), ks) / dim**0.5
+    position = torch.arange(total, device=device)
+    distance = position[:, None] - position[None, :]
+    scores.masked_fill_((distance < 0) | (distance >= capacity), -torch.inf)
+    expected = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vs).to(dtype)
+    torch.testing.assert_close(out, expected, atol=0.015625, rtol=0.015625)
+    slots = torch.arange(max(0, total - capacity), total, device=device) % capacity
+    assert torch.equal(kc[slots], k_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
+    assert torch.equal(vc[slots], v_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
+
 ctx = C.c_void_p()
 call("gl_init", C.byref(ctx))
 for window in [0, 1]:
@@ -104,4 +155,4 @@ for window in [0, 1]:
     expected = torch.einsum("hqk,khd->qhd", probs_ref.float(), v.float()).to(dtype)
     torch.testing.assert_close(out, expected, atol=0.0078125, rtol=0.015625)
 lib.gl_destroy(ctx)
-print("PASS: centered RMSNorm, RMSNorm, LayerNorm, sliding-cache wraparound, long-context split-KV decode attention, full/window vision attention")
+print("PASS: norms, sliding cache, split-KV decode, chunked prefill, full/window vision attention")

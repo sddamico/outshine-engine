@@ -9,6 +9,16 @@ mod tests;
 mod video;
 mod vision;
 
+/// Prompt tokens per batched prefill pass. `GLIMMER_PREFILL_CHUNK=1` restores
+/// token-by-token prefill for A/B comparison.
+fn prefill_chunk() -> anyhow::Result<usize> {
+    Ok(std::env::var("GLIMMER_PREFILL_CHUNK")
+        .ok()
+        .map(|v| v.parse())
+        .transpose()?
+        .unwrap_or(512))
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
     let args: Vec<String> = std::env::args().collect();
@@ -49,7 +59,12 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4");
             let port = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(8001);
             let context = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(8192);
-            tokio::runtime::Runtime::new()?.block_on(server::serve(root.into(), context, port))
+            tokio::runtime::Runtime::new()?.block_on(server::serve(
+                root.into(),
+                context,
+                port,
+                prefill_chunk()?,
+            ))
         }
         Some("generate") => {
             let root = std::path::Path::new(
@@ -69,9 +84,9 @@ fn main() -> anyhow::Result<()> {
             )?;
             let ids = prompt.encode(&rendered)?;
             tracing::info!(prompt_tokens = ids.len(), "loading model");
-            let mut model = model::Model::load(root, 2048)?;
+            let mut model = model::Model::load(root, 2048, prefill_chunk()?)?;
             let start = std::time::Instant::now();
-            let mut logits = model.prefill(&ids)?;
+            let mut logits = model.prefill(&ids, &vec![None; ids.len()], || false)?;
             let mut output = Vec::new();
             for _ in 0..128 {
                 let id = logits

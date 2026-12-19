@@ -129,19 +129,66 @@ impl Matrix {
             }
         }
     }
+    /// Multiplies `n` activation rows. W4A16 matrices are expanded into `dense`
+    /// with the same BF16 rounding as the decode GEMV, then multiplied in one
+    /// BF16 GEMM.
+    fn forward_rows(
+        &self,
+        gpu: &Gpu,
+        x: &Buffer,
+        out: &Buffer,
+        n: usize,
+        scratch: &Scratch,
+        dense: &Buffer,
+    ) -> Result<()> {
+        if let Some(input) = self.input_scale {
+            let padded = n.next_multiple_of(16);
+            gpu.quant4(
+                x,
+                &scratch.packed,
+                &scratch.scales,
+                padded,
+                self.cols,
+                input,
+            )?;
+            return gpu.matmul4(
+                &self.weight,
+                self.swizzled.as_ref().unwrap(),
+                &scratch.packed,
+                &scratch.scales,
+                out,
+                self.rows,
+                padded,
+                self.cols,
+                self.global * input,
+            );
+        }
+        let weight = match self.format {
+            Format::Bf16 => &self.weight,
+            Format::Nvfp4 => {
+                self.dense_into(gpu, dense)?;
+                dense
+            }
+            Format::Mxfp8 => anyhow::bail!("MXFP8 linear requires vision execution"),
+        };
+        gpu.matmul16(weight, x, out, self.rows, n, self.cols)
+    }
     pub fn dense(&self, gpu: &Gpu) -> Result<Buffer> {
-        ensure!(self.format != Format::Bf16, "matrix is already dense");
         let out = Buffer::zeros(self.rows * self.cols)?;
+        self.dense_into(gpu, &out)?;
+        Ok(out)
+    }
+    fn dense_into(&self, gpu: &Gpu, out: &Buffer) -> Result<()> {
+        ensure!(self.format != Format::Bf16, "matrix is already dense");
         gpu.dequant(
             &self.weight,
             self.scales.as_ref().unwrap(),
-            &out,
+            out,
             self.rows * self.cols,
             self.cols,
             if self.format == Format::Nvfp4 { 0 } else { 1 },
             self.global,
-        )?;
-        Ok(out)
+        )
     }
 }
 fn vector(ck: &mut Checkpoint, name: &str) -> Result<Buffer> {
@@ -188,6 +235,54 @@ struct Activations {
     logits: Buffer,
     scratch: Scratch,
 }
+/// Activations for a chunk of prompt rows processed together.
+struct Chunk {
+    rows: usize,
+    tokens: Buffer,
+    x: Buffer,
+    normalized: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    gate: Buffer,
+    attn: Buffer,
+    projected: Buffer,
+    up: Buffer,
+    mlp_gate: Buffer,
+    product: Buffer,
+    dense: Buffer,
+    scratch: Scratch,
+}
+impl Chunk {
+    fn new(c: &TextConfig, rows: usize, dense: usize) -> Result<Self> {
+        let padded = rows.next_multiple_of(16);
+        let attn = c.num_attention_heads * c.head_dim;
+        let kv = c.num_key_value_heads * c.head_dim;
+        let widest = c.hidden_size.max(c.intermediate_size);
+        Ok(Self {
+            rows,
+            tokens: Buffer::new(rows * 4)?,
+            x: Buffer::zeros(padded * c.hidden_size)?,
+            normalized: Buffer::zeros(padded * c.hidden_size)?,
+            q: Buffer::zeros(rows * attn)?,
+            k: Buffer::zeros(rows * kv)?,
+            v: Buffer::zeros(rows * kv)?,
+            gate: Buffer::zeros(rows * attn)?,
+            attn: Buffer::zeros(rows * attn)?,
+            projected: Buffer::zeros(padded * c.hidden_size)?,
+            up: Buffer::zeros(padded * c.intermediate_size)?,
+            mlp_gate: Buffer::zeros(padded * c.intermediate_size)?,
+            product: Buffer::zeros(padded * c.intermediate_size)?,
+            dense: Buffer::zeros(dense)?,
+            scratch: Scratch {
+                packed: Buffer::new(padded * widest / 2)?,
+                scales: Buffer::new(
+                    padded.div_ceil(128) * 128 * (widest / 16).next_multiple_of(4),
+                )?,
+            },
+        })
+    }
+}
 pub struct Model {
     pub gpu: Gpu,
     pub config: TextConfig,
@@ -196,11 +291,14 @@ pub struct Model {
     final_norm: Buffer,
     layers: Vec<Layer>,
     a: Activations,
+    chunk: Option<Chunk>,
     pub position: usize,
     pub max_context: usize,
 }
 impl Model {
-    pub fn load(root: &Path, max_context: usize) -> Result<Self> {
+    /// `prefill_chunk` is the number of prompt tokens processed per batched
+    /// pass; 1 selects token-by-token prefill through the decode path.
+    pub fn load(root: &Path, max_context: usize, prefill_chunk: usize) -> Result<Self> {
         let config: Config = serde_json::from_reader(File::open(root.join("config.json"))?)?;
         let c = config.text_config;
         ensure!(
@@ -293,6 +391,19 @@ impl Model {
                 scales: Buffer::new(128 * (inter / 16))?,
             },
         };
+        ensure!(prefill_chunk > 0, "prefill chunk must be positive");
+        let chunk = if prefill_chunk > 1 {
+            let dense = layers
+                .iter()
+                .flat_map(|l| [&l.q, &l.k, &l.v, &l.gate, &l.o])
+                .filter(|m| m.input_scale.is_none() && m.format == Format::Nvfp4)
+                .map(|m| m.rows * m.cols)
+                .max()
+                .unwrap_or(1);
+            Some(Chunk::new(&c, prefill_chunk.min(max_context), dense)?)
+        } else {
+            None
+        };
         gpu.sync()?;
         Ok(Self {
             gpu,
@@ -302,6 +413,7 @@ impl Model {
             final_norm,
             layers,
             a,
+            chunk,
             position: 0,
             max_context,
         })
@@ -467,6 +579,12 @@ impl Model {
         if !logits {
             return Ok(None);
         }
+        self.logits().map(Some)
+    }
+    fn logits(&self) -> Result<Vec<f32>> {
+        let c = &self.config;
+        let a = &self.a;
+        let g = &self.gpu;
         g.norm(
             &a.x,
             Some(&self.final_norm),
@@ -487,18 +605,161 @@ impl Model {
             values.iter().all(|v| v.is_finite()),
             "non-finite model logits"
         );
-        Ok(Some(values))
+        Ok(values)
     }
-    pub fn prefill(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+    /// Processes prompt tokens from the current position and returns the logits
+    /// after the last one. `media` holds a vision embedding for each placeholder
+    /// token and `None` elsewhere. `cancelled` is checked between chunks.
+    pub fn prefill(
+        &mut self,
+        ids: &[u32],
+        media: &[Option<&[f32]>],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<f32>> {
         ensure!(!ids.is_empty(), "empty prompt");
-        ensure!(ids.len() < self.max_context, "prompt exceeds context");
-        let mut result = None;
-        for (i, &id) in ids.iter().enumerate() {
-            result = self.step(id, None, i + 1 == ids.len())?;
-            if (i + 1) % 32 == 0 {
-                tracing::info!(tokens = i + 1, total = ids.len(), "prefill");
+        ensure!(media.len() == ids.len(), "media does not match prompt");
+        ensure!(
+            self.position + ids.len() <= self.max_context,
+            "prompt exceeds context"
+        );
+        let started = std::time::Instant::now();
+        let Some(rows) = self.chunk.as_ref().map(|c| c.rows) else {
+            let mut result = None;
+            for (i, (&id, feature)) in ids.iter().zip(media).enumerate() {
+                ensure!(!cancelled(), "client disconnected");
+                result = self.step(id, *feature, i + 1 == ids.len())?;
+            }
+            return result.context("missing prefill logits");
+        };
+        let mut done = 0;
+        for (tokens, features) in ids.chunks(rows).zip(media.chunks(rows)) {
+            ensure!(!cancelled(), "client disconnected");
+            self.forward_chunk(tokens, features)?;
+            done += tokens.len();
+            tracing::debug!(tokens = done, total = ids.len(), "prefill");
+        }
+        let c = self.chunk.as_ref().unwrap();
+        let last = (ids.len() - 1) % rows;
+        let hidden = self.config.hidden_size;
+        self.gpu.copy(&c.x, last * hidden, &self.a.x, 0, hidden)?;
+        let logits = self.logits()?;
+        tracing::info!(
+            tokens = ids.len(),
+            chunk = rows,
+            seconds = started.elapsed().as_secs_f64(),
+            "prefill"
+        );
+        Ok(logits)
+    }
+    fn forward_chunk(&mut self, ids: &[u32], media: &[Option<&[f32]>]) -> Result<()> {
+        let c = &self.config;
+        let a = self.chunk.as_ref().unwrap();
+        let g = &self.gpu;
+        let n = ids.len();
+        let pos = self.position;
+        let hidden = c.hidden_size;
+        let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        ensure!(n > 0 && n <= a.rows, "invalid prefill chunk");
+        ensure!(
+            ids.iter().all(|&t| (t as usize) < c.vocab_size),
+            "token out of range"
+        );
+        a.tokens
+            .write(&ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<_>>())?;
+        g.embed_rows(
+            &self.embed.weight,
+            self.embed.scales.as_ref().unwrap(),
+            self.embed.global,
+            &a.x,
+            &a.tokens,
+            n,
+            hidden,
+        )?;
+        g.norm(&a.x, None, None, &a.x, n, hidden, c.rms_norm_eps, 0)?;
+        for (row, feature) in media.iter().enumerate() {
+            if let Some(feature) = feature {
+                ensure!(feature.len() == hidden, "invalid media embedding");
+                a.x.write_at(
+                    row * hidden * 2,
+                    &feature
+                        .iter()
+                        .flat_map(|x| crate::gpu::bf16(*x).to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?;
             }
         }
-        result.context("missing prefill logits")
+        for (i, l) in self.layers.iter().enumerate() {
+            g.norm(
+                &a.x,
+                Some(&l.input_norm),
+                None,
+                &a.normalized,
+                n,
+                hidden,
+                c.rms_norm_eps,
+                1,
+            )?;
+            for (m, out) in [(&l.q, &a.q), (&l.k, &a.k), (&l.v, &a.v), (&l.gate, &a.gate)] {
+                m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
+            }
+            g.norm(&a.q, None, None, &a.q, n * qh, dim, c.rms_norm_eps, 0)?;
+            g.norm(&a.k, None, None, &a.k, n * kvh, dim, c.rms_norm_eps, 0)?;
+            let theta = c.layer_rope_theta[i];
+            g.rope_rows(&a.q, n, qh, dim, pos, theta, c.qk_scale_factor)?;
+            g.rope_rows(&a.k, n, kvh, dim, pos, theta, 1.)?;
+            g.prefill_attention(
+                &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.capacity, qh, kvh, dim,
+            )?;
+            g.cache_rows(&a.k, &a.v, &l.kc, &l.vc, pos, n, l.capacity, kvh * dim)?;
+            g.element(&a.attn, Some(&a.gate), &a.attn, n * qh * dim, 2, 1.)?;
+            l.o.forward_rows(g, &a.attn, &a.projected, n, &a.scratch, &a.dense)?;
+            g.norm(
+                &a.projected,
+                Some(&l.post_attn_norm),
+                None,
+                &a.projected,
+                n,
+                hidden,
+                c.post_norm_eps,
+                1,
+            )?;
+            g.element(&a.x, Some(&a.projected), &a.x, n * hidden, 0, 1.)?;
+            g.norm(
+                &a.x,
+                Some(&l.pre_ffn_norm),
+                None,
+                &a.normalized,
+                n,
+                hidden,
+                c.rms_norm_eps,
+                1,
+            )?;
+            l.up.forward_rows(g, &a.normalized, &a.up, n, &a.scratch, &a.dense)?;
+            l.mlp_gate
+                .forward_rows(g, &a.normalized, &a.mlp_gate, n, &a.scratch, &a.dense)?;
+            g.element(
+                &a.mlp_gate,
+                Some(&a.up),
+                &a.product,
+                n * c.intermediate_size,
+                1,
+                1.,
+            )?;
+            l.down
+                .forward_rows(g, &a.product, &a.projected, n, &a.scratch, &a.dense)?;
+            g.norm(
+                &a.projected,
+                Some(&l.post_ffn_norm),
+                None,
+                &a.projected,
+                n,
+                hidden,
+                c.post_norm_eps,
+                1,
+            )?;
+            g.element(&a.x, Some(&a.projected), &a.x, n * hidden, 0, 1.)?;
+        }
+        self.position += n;
+        Ok(())
     }
 }

@@ -135,6 +135,49 @@ unsafe extern "C" {
         mode: i32,
         global: f32,
     ) -> i32;
+    fn gl_copy(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn gl_embed_rows(
+        w: *const c_void,
+        scales: *const c_void,
+        global: f32,
+        out: *mut c_void,
+        tokens: *const c_void,
+        rows: i32,
+        width: i32,
+    ) -> i32;
+    fn gl_rope_rows(
+        x: *mut c_void,
+        rows: i32,
+        heads: i32,
+        dim: i32,
+        pos: i32,
+        theta: f32,
+        multiplier: f32,
+    ) -> i32;
+    fn gl_cache_rows(
+        k: *const c_void,
+        v: *const c_void,
+        kc: *mut c_void,
+        vc: *mut c_void,
+        pos: i32,
+        rows: i32,
+        capacity: i32,
+        width: i32,
+    ) -> i32;
+    fn gl_prefill_attention(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        kc: *const c_void,
+        vc: *const c_void,
+        out: *mut c_void,
+        pos: i32,
+        rows: i32,
+        capacity: i32,
+        qheads: i32,
+        kvheads: i32,
+        dim: i32,
+    ) -> i32;
     fn gl_matmul16(
         ctx: *mut c_void,
         w: *const c_void,
@@ -195,8 +238,14 @@ impl Buffer {
         )
     }
     pub fn write(&self, data: &[u8]) -> Result<()> {
-        ensure!(data.len() <= self.bytes, "GPU upload exceeds buffer");
-        check(unsafe { gl_upload(self.p(), data.as_ptr().cast(), data.len()) })
+        self.write_at(0, data)
+    }
+    pub fn write_at(&self, offset: usize, data: &[u8]) -> Result<()> {
+        ensure!(
+            offset + data.len() <= self.bytes,
+            "GPU upload exceeds buffer"
+        );
+        check(unsafe { gl_upload(self.p().byte_add(offset), data.as_ptr().cast(), data.len()) })
     }
     pub fn read(&self, bytes: usize) -> Result<Vec<u8>> {
         ensure!(bytes <= self.bytes, "GPU read exceeds buffer");
@@ -570,6 +619,129 @@ impl Gpu {
             "invalid quantized matrix buffers"
         );
         check(unsafe { gl_dequant(w.p(), s.p(), out.p(), n, k as _, mode, g) })
+    }
+    pub fn copy(
+        &self,
+        src: &Buffer,
+        src_offset: usize,
+        dst: &Buffer,
+        dst_offset: usize,
+        n: usize,
+    ) -> Result<()> {
+        src.fits(src_offset + n)?;
+        dst.fits(dst_offset + n)?;
+        check(unsafe {
+            gl_copy(
+                dst.p().byte_add(dst_offset * 2),
+                src.p().byte_add(src_offset * 2),
+                n * 2,
+            )
+        })
+    }
+    pub fn embed_rows(
+        &self,
+        w: &Buffer,
+        s: &Buffer,
+        g: f32,
+        out: &Buffer,
+        tokens: &Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        out.fits(rows * k)?;
+        ensure!(tokens.bytes >= rows * 4, "token buffer too small");
+        check(unsafe { gl_embed_rows(w.p(), s.p(), g, out.p(), tokens.p(), rows as _, k as _) })
+    }
+    pub fn rope_rows(
+        &self,
+        x: &Buffer,
+        rows: usize,
+        heads: usize,
+        dim: usize,
+        pos: usize,
+        theta: f32,
+        mult: f32,
+    ) -> Result<()> {
+        x.fits(rows * heads * dim)?;
+        check(unsafe {
+            gl_rope_rows(
+                x.p(),
+                rows as _,
+                heads as _,
+                dim as _,
+                pos as _,
+                theta,
+                mult,
+            )
+        })
+    }
+    pub fn cache_rows(
+        &self,
+        k: &Buffer,
+        v: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        pos: usize,
+        rows: usize,
+        cap: usize,
+        width: usize,
+    ) -> Result<()> {
+        k.fits(rows * width)?;
+        v.fits(rows * width)?;
+        kc.fits(cap * width)?;
+        vc.fits(cap * width)?;
+        ensure!(cap > 0, "empty cache");
+        check(unsafe {
+            gl_cache_rows(
+                k.p(),
+                v.p(),
+                kc.p(),
+                vc.p(),
+                pos as _,
+                rows as _,
+                cap as _,
+                width as _,
+            )
+        })
+    }
+    pub fn prefill_attention(
+        &self,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        out: &Buffer,
+        pos: usize,
+        rows: usize,
+        cap: usize,
+        qh: usize,
+        kvh: usize,
+        dim: usize,
+    ) -> Result<()> {
+        ensure!(cap > 0, "empty cache");
+        q.fits(rows * qh * dim)?;
+        out.fits(rows * qh * dim)?;
+        k.fits(rows * kvh * dim)?;
+        v.fits(rows * kvh * dim)?;
+        kc.fits(cap * kvh * dim)?;
+        vc.fits(cap * kvh * dim)?;
+        check(unsafe {
+            gl_prefill_attention(
+                q.p(),
+                k.p(),
+                v.p(),
+                kc.p(),
+                vc.p(),
+                out.p(),
+                pos as _,
+                rows as _,
+                cap as _,
+                qh as _,
+                kvh as _,
+                dim as _,
+            )
+        })
     }
     pub fn matmul16(
         &self,

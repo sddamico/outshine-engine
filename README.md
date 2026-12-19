@@ -4,7 +4,9 @@ A Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5
 
 The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use native NVFP4 Tensor Core multiplication through cuBLASLt; attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
 
-This is an initial implementation, not a speed-optimized replacement for established engines. Prefill is sequential, generation is single-request, and the default context is 8,192 tokens. There is no DFlash, batched prefill, quantized KV cache, or concurrent batching. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
+This is an initial implementation, not a speed-optimized replacement for established engines. Generation is single-request and the default context is 8,192 tokens. There is no DFlash, quantized KV cache, or concurrent batching.
+
+Prefill runs in chunks of 512 prompt tokens: each chunk does one batched pass per layer, with the W4A16 attention projections expanded to BF16 per matrix for a cuBLAS GEMM and causal sliding/global attention computed by a dedicated kernel. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
 
 ## Build and run
 
