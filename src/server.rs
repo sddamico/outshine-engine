@@ -1,7 +1,9 @@
 use crate::{
+    draft::Draft,
     messages::{self, Output, Request},
     model::Model,
     prompt::Prompt,
+    speculative,
     vision::{MediaFeatures, Vision},
 };
 use anyhow::{Context, Result, ensure};
@@ -154,6 +156,8 @@ struct Engine {
     vision: Option<Vision>,
     root: PathBuf,
     cached_tokens: Vec<u32>,
+    draft: Option<Draft>,
+    speculative_totals: speculative::Stats,
 }
 pub fn reusable_prefix(previous: &[u32], incoming: &[u32], cache_capacity: usize) -> usize {
     if previous.len() > cache_capacity {
@@ -245,8 +249,14 @@ impl Engine {
         emit(
             json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","content":[],"model":messages::MODEL,"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":ids.len(),"output_tokens":0}}}),
         )?;
+        // Speculative decode is exact only for greedy sampling, and the draft
+        // needs every prompt row observed, so it never reuses a cached prefix.
+        let speculative = self.draft.is_some() && request.temperature == Some(0.);
         let run = (|| -> Result<_> {
-            let reuse = if features.is_empty() && self.model.position == self.cached_tokens.len() {
+            let reuse = if !speculative
+                && features.is_empty()
+                && self.model.position == self.cached_tokens.len()
+            {
                 reusable_prefix(
                     &self.cached_tokens,
                     &ids,
@@ -274,10 +284,23 @@ impl Engine {
                 })
                 .collect::<Result<Vec<_>>>()?;
             ensure!(embeddings.next().is_none(), "unused media embeddings");
-            let mut logits = self
-                .model
-                .prefill(&ids[reuse..], &media, || events.is_closed())?;
-            if features.is_empty() {
+            let mut draft = if speculative {
+                self.draft.as_mut()
+            } else {
+                None
+            };
+            let mut logits = match draft.as_deref_mut() {
+                Some(draft) => self.model.prefill_observed(
+                    &ids[reuse..],
+                    &media,
+                    || events.is_closed(),
+                    |model, rows| draft.observe(model, rows),
+                )?,
+                None => self
+                    .model
+                    .prefill(&ids[reuse..], &media, || events.is_closed())?,
+            };
+            if !speculative && features.is_empty() {
                 self.cached_tokens.extend_from_slice(&ids[reuse..]);
             }
             let prefill_seconds = started.elapsed().as_secs_f64();
@@ -287,38 +310,58 @@ impl Engine {
                 std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
                 bytes
             }) | 1;
+            let temperature = request.temperature.unwrap_or(1.);
+            let top_p = request.top_p.unwrap_or(0.95);
+            let top_k = request.top_k.unwrap_or(64);
+            let tools = if request.tool_choice["type"] == "none" {
+                &[]
+            } else {
+                &request.tools[..]
+            };
             let mut output = Output::new();
-            let mut count = 0;
-            let mut done = false;
-            for i in 0..request.max_tokens {
-                ensure!(!events.is_closed(), "client disconnected");
-                let token = messages::sample(
-                    &logits,
-                    request.temperature.unwrap_or(1.),
-                    request.top_p.unwrap_or(0.95),
-                    request.top_k.unwrap_or(64),
-                    &mut state,
-                )?;
-                count += 1;
-                done = output.feed(
+            let mut feed = |token| {
+                output.feed(
                     token,
                     &self.prompt,
-                    if request.tool_choice["type"] == "none" {
-                        &[]
-                    } else {
-                        &request.tools
-                    },
+                    tools,
                     &request.stop_sequences,
                     &mut emit,
-                )?;
-                if done || i + 1 == request.max_tokens {
-                    break;
+                )
+            };
+            let mut token = messages::sample(&logits, temperature, top_p, top_k, &mut state)?;
+            let mut stats = speculative::Stats::default();
+            let (count, done) = match draft {
+                Some(draft) => {
+                    let decoded = speculative::decode(
+                        &mut self.model,
+                        draft,
+                        token,
+                        request.max_tokens,
+                        &mut stats,
+                        || events.is_closed(),
+                        feed,
+                    )?;
+                    (decoded.tokens, decoded.done)
                 }
-                logits = self.model.step(token, None, true)?.unwrap();
-                if features.is_empty() {
-                    self.cached_tokens.push(token);
+                None => {
+                    let mut count = 0;
+                    loop {
+                        ensure!(!events.is_closed(), "client disconnected");
+                        count += 1;
+                        if feed(token)? {
+                            break (count, true);
+                        }
+                        if count == request.max_tokens {
+                            break (count, false);
+                        }
+                        logits = self.model.step(token, None, true)?.unwrap();
+                        if features.is_empty() {
+                            self.cached_tokens.push(token);
+                        }
+                        token = messages::sample(&logits, temperature, top_p, top_k, &mut state)?;
+                    }
                 }
-            }
+            };
             output.finish(&self.prompt, &mut emit)?;
             let reason = if output.stop.is_some() {
                 "stop_sequence"
@@ -338,7 +381,25 @@ impl Engine {
                     json!({"type":"result","message":{"id":id,"type":"message","role":"assistant","model":messages::MODEL,"content":output.blocks,"stop_reason":reason,"stop_sequence":output.stop,"usage":{"input_tokens":ids.len(),"output_tokens":count}}}),
                 )?;
             }
+            if speculative {
+                self.speculative_totals.add(&stats);
+                let totals = &self.speculative_totals;
+                tracing::info!(
+                    verifies = stats.verifies,
+                    drafted = stats.drafted,
+                    accepted = stats.accepted,
+                    acceptance_rate = stats.acceptance_rate(),
+                    tokens_per_verify = stats.tokens_per_verify(),
+                    draft_seconds = stats.draft_seconds,
+                    verify_seconds = stats.verify_seconds,
+                    total_verifies = totals.verifies,
+                    total_acceptance_rate = totals.acceptance_rate(),
+                    total_tokens_per_verify = totals.tokens_per_verify(),
+                    "speculative decode"
+                );
+            }
             tracing::info!(
+                speculative,
                 input_tokens = ids.len(),
                 output_tokens = count,
                 prefill_seconds,
@@ -359,17 +420,35 @@ impl Engine {
         Ok(())
     }
 }
-pub async fn serve(root: PathBuf, context: usize, port: u16, prefill_chunk: usize) -> Result<()> {
+pub async fn serve(
+    root: PathBuf,
+    context: usize,
+    port: u16,
+    prefill_chunk: usize,
+    draft_root: Option<PathBuf>,
+) -> Result<()> {
     let (jobs, rx) = mpsc::sync_channel::<Job>(1);
     let (startup_tx, startup_rx) = oneshot::channel();
     std::thread::spawn(move || {
         let init = (|| -> Result<_> {
+            let mut model = Model::load(&root, context, prefill_chunk)?;
+            let draft = match draft_root {
+                Some(draft_root) => {
+                    model.enable_dflash()?;
+                    let draft = Draft::load(&draft_root, &model)?;
+                    tracing::info!(path = %draft_root.display(), "DFlash2 draft loaded");
+                    Some(draft)
+                }
+                None => None,
+            };
             Ok(Engine {
-                model: Model::load(&root, context, prefill_chunk)?,
+                model,
                 prompt: Prompt::load(&root)?,
                 vision: None,
                 root,
                 cached_tokens: Vec::new(),
+                draft,
+                speculative_totals: speculative::Stats::default(),
             })
         })();
         match init {

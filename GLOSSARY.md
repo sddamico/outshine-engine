@@ -23,3 +23,7 @@
 - **Taps**: post-residual outputs of target decoder layers 1, 13, 25, 37 and 49 for each row of the last batched forward pass, laid out `[rows, 5, hidden]`
 - **Verify**: one batched target pass over the anchor and drafted tokens that returns the target's greedy next token after each
 - **Rollback**: keeping the accepted prefix of a verify pass and restoring the sliding-window KV slots its rejected rows overwrote
+- **Speculative decode**: greedy (`temperature: 0`) decoding where the target verifies a drafted block in one pass; the server starts each speculative request with a fresh cache
+- **Anchor**: the last emitted token, not yet in the KV cache, that a drafted block continues from
+- **Accepted drafts**: the leading drafts that match the target's greedy choices; the target's prediction after the last of them is the bonus token, which becomes the next anchor
+- **Observe**: feeding the draft the target's hidden features for rows kept in the KV cache

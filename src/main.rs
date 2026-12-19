@@ -4,6 +4,7 @@ mod messages;
 mod model;
 mod prompt;
 mod server;
+mod speculative;
 #[cfg(test)]
 mod tests;
 mod video;
@@ -17,6 +18,12 @@ fn prefill_chunk() -> anyhow::Result<usize> {
         .map(|v| v.parse())
         .transpose()?
         .unwrap_or(1024))
+}
+
+/// Directory of the DFlash2 assistant checkpoint. When set, greedy
+/// (`temperature: 0`) requests decode speculatively against it.
+fn dflash_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("GLIMMER_DFLASH_DIR").map(Into::into)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -64,6 +71,7 @@ fn main() -> anyhow::Result<()> {
                 context,
                 port,
                 prefill_chunk()?,
+                dflash_dir(),
             ))
         }
         Some("generate") => {
