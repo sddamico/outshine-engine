@@ -946,3 +946,9 @@ extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
                        cudaMemcpyDeviceToDevice));
   return 0;
 }
+
+extern "C" int gl_argmax(const void *logits, void *ids, int width) {
+  argmax_rows<<<1, 1024>>>((const bf16 *)logits, (int *)ids, width);
+  CU(cudaGetLastError());
+  return 0;
+}

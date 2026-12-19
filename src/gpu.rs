@@ -178,6 +178,7 @@ unsafe extern "C" {
         kvheads: i32,
         dim: i32,
     ) -> i32;
+    fn gl_argmax(logits: *const std::ffi::c_void, id: *mut std::ffi::c_void, width: i32) -> i32;
     fn gl_greedy_rows(
         w: *const c_void,
         scales: *const c_void,
@@ -775,6 +776,14 @@ impl Gpu {
     }
     /// Greedy next id for each of `n` activation rows through a W4A16 head of
     /// `m` rows, using `logits` as `[n, m]` scratch. `ids` receives `n` i32.
+    pub fn argmax(&self, logits: &Buffer, id: &Buffer, width: usize) -> Result<u32> {
+        logits.fits(width)?;
+        ensure!(id.bytes >= 4, "token buffer too small");
+        check(unsafe { gl_argmax(logits.p(), id.p(), width as _) })?;
+        let token = u32::from_le_bytes(id.read(4)?.try_into().unwrap());
+        ensure!((token as usize) < width, "invalid greedy token");
+        Ok(token)
+    }
     pub fn greedy_rows(
         &self,
         w: &Buffer,

@@ -235,6 +235,7 @@ struct Activations {
     mlp_gate: Buffer,
     product: Buffer,
     logits: Buffer,
+    greedy_id: Buffer,
     scratch: Scratch,
 }
 /// Activations for a chunk of prompt rows processed together.
@@ -389,6 +390,7 @@ impl Model {
             mlp_gate: Buffer::zeros(inter * 16)?,
             product: Buffer::zeros(inter * 16)?,
             logits: Buffer::zeros(c.vocab_size)?,
+            greedy_id: Buffer::new(4)?,
             scratch: Scratch {
                 packed: Buffer::new(16 * inter / 2)?,
                 scales: Buffer::new(128 * (inter / 16))?,
@@ -585,7 +587,7 @@ impl Model {
         }
         self.logits().map(Some)
     }
-    fn logits(&self) -> Result<Vec<f32>> {
+    fn project_logits(&self) -> Result<()> {
         let c = &self.config;
         let a = &self.a;
         let g = &self.gpu;
@@ -600,7 +602,18 @@ impl Model {
             0,
         )?;
         self.head.forward(g, &a.normalized, &a.logits, &a.scratch)?;
-        let mut values = a.logits.to_floats(c.vocab_size)?;
+        Ok(())
+    }
+    pub fn greedy_step(&mut self, token: u32) -> Result<u32> {
+        self.step(token, None, false)?;
+        self.project_logits()?;
+        self.gpu
+            .argmax(&self.a.logits, &self.a.greedy_id, self.config.vocab_size)
+    }
+    fn logits(&self) -> Result<Vec<f32>> {
+        self.project_logits()?;
+        let c = &self.config;
+        let mut values = self.a.logits.to_floats(c.vocab_size)?;
         for value in &mut values {
             *value = c.final_logit_softcapping
                 * (*value * c.output_multiplier / c.final_logit_softcapping).tanh();
