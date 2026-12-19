@@ -12,3 +12,9 @@
 - **Messages**: the Anthropic-compatible HTTP request and streaming response contract
 - **Media features**: normalized vision encoder output replacing image/video placeholder embeddings
 
+- **Prefix reuse**: skipping prefill for leading prompt tokens that match the previous text request still held in the KV cache
+- **Cold request**: a benchmark request whose prompt shares only the chat template header with the previous request
+- **Warm request**: a benchmark request that repeats a primed document, so most of its prompt is reused
+- **Public TTFT**: time from sending a request to its first streamed public text; it includes prefill and any private reasoning
+- **Baseline and candidate**: the reference commit and the commit being judged against it by `tests/benchmark.py compare`
+- **Optimization ledger**: `docs/optimization-ledger.md`, the record of every attempted optimization and its verdict

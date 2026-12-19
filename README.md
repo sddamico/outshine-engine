@@ -69,6 +69,8 @@ python3 tests/prepare_media.py
 python3 tests/http_smoke.py
 ```
 
+Performance is measured with `tests/benchmark.py` against a running server and compared between commits; see [docs/benchmarking.md](docs/benchmarking.md) and the [optimization ledger](docs/optimization-ledger.md).
+
 The numerical reference tests require PyTorch, NumPy, Pillow, and safetensors. They compare CUDA outputs against independent eager calculations, including sliding-cache wraparound and full/window vision attention. `tests/vision_reference.py` compares the entire image encoder on `artifacts/shapes.png` against the native `vision` command output.
 
 ```sh

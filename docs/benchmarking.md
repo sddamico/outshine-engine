@@ -1,0 +1,52 @@
+# Benchmarking
+
+`tests/benchmark.py` measures a running server over HTTP and judges a candidate commit against a baseline. Results go to `artifacts/bench/` (ignored by Git): `<label>.json` holds every request, `<label>.md` the summary table.
+
+## Procedure
+
+The GPU runs one server at a time, so baseline and candidate are measured one after the other with the same options.
+
+1. Build the commit: `cargo build --release --locked`
+2. Start the server with its log in a file: `./target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8001 8192 > artifacts/server-<label>.log 2>&1 &`
+3. Wait for `Messages API ready`, then run the functional checks: `python3 tests/prepare_media.py && python3 tests/http_smoke.py`. A candidate that fails them is rejected without benchmarking
+4. Benchmark: `python3 tests/benchmark.py run --label <label> --commit <sha> --server-log artifacts/server-<label>.log`
+5. Stop the server and repeat steps 1–4 for the other commit
+6. Compare: `python3 tests/benchmark.py compare artifacts/bench/<baseline>.json artifacts/bench/<candidate>.json --out artifacts/bench/<candidate>-vs-<baseline>.md`
+7. Record the verdict in [optimization-ledger.md](optimization-ledger.md)
+
+Each run restarts the server, so both runs start from an empty prefix cache. Options default to cold lengths 128, 512 and 2,048 tokens, a 1,024-token warm prefix, 3 trials, `max_tokens` 128, temperature 0 and effort `low`. The defaults take roughly ten minutes at the baseline's prefill rate. Run the offline harness checks with `python3 tests/test_benchmark.py`; they use a stub server and say nothing about the engine.
+
+## Workload
+
+- **Warmup**: one short untimed request, so first-use costs stay out of the trials
+- **Cold**: a unique prompt per length and trial, generated from a seed and calibrated with `count_tokens` to within 1% of the target. Only the chat template header before the user content can match the previous request; the server log reports the reused count, and prefill rate is computed over the remaining tokens
+- **Warm**: a prime request with a unique document and one question, then the same document with a different question. The warm request is the one timed; the prime is stored but not summarized. Prompt plus output must stay inside the 2,048-token sliding window, or the server drops the cache and the run warns that the prefix was evicted
+
+Prompts depend only on the seed, length and trial, so two runs send byte-identical requests in the same order. Every request asks for a long list so that it uses the whole output budget; a run warns when a request stops early.
+
+## Metrics
+
+| Metric | Source | Meaning |
+| --- | --- | --- |
+| `prefill_tokens_per_second` | server log | `(input_tokens - reused_prompt_tokens) / prefill_seconds` |
+| `decode_tokens_per_second` | server log | all generated tokens, including private reasoning, over the time after prefill |
+| `ttft_public_s` | client | request sent to the first public `content_block_delta` |
+| `total_s` | client | request sent to `message_stop` |
+| `public_intertoken_median_s` | client | gap between public deltas; a gap can span tokens that produce no delta |
+| `private_tokens_estimate` | both | `output_tokens` minus public deltas |
+
+The server buffers the private reasoning channel and never streams it, so `ttft_public_s` covers prefill and all private decode before the answer. It is the delay a user sees, not prefill time. `message_start` is sent before prefill and is recorded but not judged. Prefill and decode are taken from the server's `request completed` log line, which the harness matches to each request by its input token count. Server `prefill_seconds` starts when the engine thread takes the request, so it includes template rendering and tokenization. Without `--server-log` only client timings are available and the run says so.
+
+Raw JSON stores the public response text and its hash for the correctness check. Markdown reports contain numbers only.
+
+## Verdict
+
+`compare` returns ACCEPT (exit 0), REJECT (exit 1) or NO-GAIN (exit 2). The rules, in order:
+
+1. Both runs used the same options (lengths, warm prefix, trials, `max_tokens`, effort, seed, log on/off)
+2. No request returned an error
+3. Every request matches its baseline counterpart in prompt hash, input tokens, output tokens, stop reason and public text hash. Greedy decoding is deterministic, so any difference means the candidate changed numerics. Numerical changes are evaluated with the reference tests, not this benchmark
+4. For each case and metric, the change in the median is compared with a noise band: the larger of `--tolerance` (default 3%) and each run's (max − min) / median across trials. Worse by more than the band in any metric rejects the candidate
+5. Better by more than the band in a primary metric (`--primary`, default prefill rate, decode rate and public TTFT) accepts it; otherwise the result is NO-GAIN
+
+To check the noise band on its own, benchmark the baseline twice and compare the runs; the result should be NO-GAIN.
