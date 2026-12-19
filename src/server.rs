@@ -289,7 +289,7 @@ impl Engine {
             } else {
                 None
             };
-            let mut logits = match draft.as_deref_mut() {
+            let logits = match draft.as_deref_mut() {
                 Some(draft) => self.model.prefill_observed(
                     &ids[reuse..],
                     &media,
@@ -354,11 +354,16 @@ impl Engine {
                         if count == request.max_tokens {
                             break (count, false);
                         }
-                        logits = self.model.step(token, None, true)?.unwrap();
+                        let next = if temperature == 0. {
+                            self.model.greedy_step(token)?
+                        } else {
+                            let logits = self.model.step(token, None, true)?.unwrap();
+                            messages::sample(&logits, temperature, top_p, top_k, &mut state)?
+                        };
                         if features.is_empty() {
                             self.cached_tokens.push(token);
                         }
-                        token = messages::sample(&logits, temperature, top_p, top_k, &mut state)?;
+                        token = next;
                     }
                 }
             };
