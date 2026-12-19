@@ -952,3 +952,4 @@ extern "C" int gl_argmax(const void *logits, void *ids, int width) {
   CU(cudaGetLastError());
   return 0;
 }
+#include "draft.cuh"

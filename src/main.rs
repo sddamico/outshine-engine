@@ -1,4 +1,5 @@
 mod checkpoint;
+mod draft;
 mod gpu;
 mod messages;
 mod model;

@@ -293,7 +293,10 @@ impl Buffer {
             .map(|c| f32_bf16(u16::from_le_bytes([c[0], c[1]])))
             .collect())
     }
-    fn p(&self) -> *mut c_void {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes
+    }
+    pub(crate) fn p(&self) -> *mut c_void {
         self.ptr.as_ptr()
     }
     fn fits(&self, n: usize) -> Result<()> {

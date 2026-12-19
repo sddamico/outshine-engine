@@ -155,4 +155,48 @@ for window in [0, 1]:
     expected = torch.einsum("hqk,khd->qhd", probs_ref.float(), v.float()).to(dtype)
     torch.testing.assert_close(out, expected, atol=0.0078125, rtol=0.015625)
 lib.gl_destroy(ctx)
-print("PASS: norms, sliding cache, split-KV decode, chunked prefill, full/window vision attention")
+
+# Draft queries see future mask rows, but the left edge of the window moves
+# with each query. Fill the ring with unrelated values to expose stale reads.
+lib.dr_attention_workspace.restype = C.c_size_t
+rows, qh, kh, dim, window = 16, 32, 8, 128, 2048
+work = torch.empty(lib.dr_attention_workspace(kh, window, rows), device=device, dtype=torch.uint8)
+for pos in [0, 2045, 4123]:
+    q = torch.randn(rows, qh, dim, device=device, dtype=dtype)
+    k = torch.randn(rows, kh, dim, device=device, dtype=dtype)
+    v = torch.randn_like(k)
+    kc = torch.randn(window, kh, dim, device=device, dtype=dtype)
+    vc = torch.randn_like(kc)
+    out = torch.empty_like(q)
+    call("dr_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), ptr(work),
+         pos, rows, window, window, qh, kh, dim)
+    times = torch.arange(max(0, pos-window+1), pos+rows, device=device)
+    slots = times[:-rows] % window
+    keys = torch.cat([kc[slots], k]).float().repeat_interleave(qh // kh, dim=1)
+    vals = torch.cat([vc[slots], v]).float().repeat_interleave(qh // kh, dim=1)
+    scores = torch.einsum("rhd,thd->rht", q.float(), keys) / dim**0.5
+    scores.masked_fill_(times <= times[-rows:, None, None] - window, -torch.inf)
+    expected = torch.einsum("rht,thd->rhd", scores.softmax(-1), vals).to(dtype)
+    torch.testing.assert_close(out, expected, atol=0.001, rtol=0.015625)
+
+lib.dr_topk_workspace.restype = C.c_size_t
+steps, vocab, rank, top = 15, 8192, 256, 16
+logits = torch.randn(steps, vocab, device=device)
+values = torch.empty(steps, top, device=device)
+ids = torch.empty_like(values, dtype=torch.int32)
+work = torch.empty(lib.dr_topk_workspace(steps, top), device=device, dtype=torch.uint8)
+call("dr_topk", ptr(logits), C.c_size_t(vocab), steps, vocab, top, ptr(work), ptr(values), ptr(ids))
+torch.testing.assert_close(values, logits.topk(top).values)
+torch.testing.assert_close(values, logits.gather(1, ids.long()))
+hidden = torch.randn(steps, rank, device=device, dtype=dtype)
+pred = torch.randn(vocab, rank, device=device, dtype=dtype)
+succ = torch.randn_like(pred)
+tokens = torch.empty(steps, device=device, dtype=torch.int32)
+previous = 42
+call("dr_select", ptr(hidden), ptr(ids), ptr(values), ptr(pred), ptr(succ),
+     previous, steps, top, rank, ptr(tokens))
+for i in range(steps):
+    scores = values[i] + succ[ids[i]].float() @ (hidden[i] * pred[previous]).float()
+    previous = ids[i, scores.argmax()].item()
+    assert tokens[i].item() == previous
+print("PASS: norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and selection")

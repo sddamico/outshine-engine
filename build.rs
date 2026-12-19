@@ -36,5 +36,6 @@ fn main() {
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
     println!("cargo:rerun-if-changed=kernels/engine.cu");
+    println!("cargo:rerun-if-changed=kernels/draft.cuh");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
 }
