@@ -1,0 +1,519 @@
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub const MODEL: &str = "muse-glimmer-1.5";
+#[derive(Clone, Deserialize)]
+pub struct Request {
+    pub model: String,
+    pub messages: Vec<Message>,
+    pub max_tokens: usize,
+    #[serde(default)]
+    pub system: Value,
+    #[serde(default)]
+    pub tools: Vec<Tool>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub stop_sequences: Vec<String>,
+    #[serde(default)]
+    pub tool_choice: Value,
+    #[serde(default)]
+    pub thinking: Value,
+    #[serde(default)]
+    pub output_config: Value,
+}
+#[derive(Clone, Deserialize)]
+pub struct Message {
+    pub role: String,
+    pub content: Content,
+}
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Content {
+    Text(String),
+    Blocks(Vec<Block>),
+}
+#[derive(Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    Text {
+        text: String,
+    },
+    Image {
+        source: Source,
+    },
+    Video {
+        source: Source,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        #[serde(default)]
+        content: Value,
+        #[serde(default)]
+        is_error: bool,
+    },
+    Thinking {
+        thinking: String,
+    },
+}
+#[derive(Clone, Deserialize)]
+pub struct Source {
+    pub r#type: String,
+    pub media_type: String,
+    pub data: String,
+}
+#[derive(Clone, Deserialize)]
+pub struct Tool {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub input_schema: Value,
+}
+pub struct Prepared {
+    pub messages: Value,
+    pub tools: Value,
+    pub media: Vec<(bool, Source)>,
+    pub effort: String,
+}
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+fn text_content(v: &Value) -> Result<String> {
+    if v.is_null() {
+        return Ok(String::new());
+    }
+    if let Some(s) = v.as_str() {
+        return Ok(s.to_owned());
+    }
+    let blocks = v
+        .as_array()
+        .context("content must be text or text blocks")?;
+    let mut out = String::new();
+    for b in blocks {
+        ensure!(
+            b["type"] == "text",
+            "only text is supported in system/tool-result content"
+        );
+        out.push_str(b["text"].as_str().context("missing text")?);
+    }
+    Ok(out)
+}
+impl Request {
+    pub fn prepare(&self) -> Result<Prepared> {
+        ensure!(self.model == MODEL, "unknown model; use {MODEL}");
+        ensure!(!self.messages.is_empty(), "messages cannot be empty");
+        ensure!(self.max_tokens > 0, "max_tokens must be positive");
+        ensure!(
+            self.temperature
+                .is_none_or(|t| t.is_finite() && (0.0..=1.0).contains(&t)),
+            "temperature must be between 0 and 1"
+        );
+        ensure!(
+            self.top_p
+                .is_none_or(|p| p.is_finite() && p > 0. && p <= 1.),
+            "top_p must be in (0,1]"
+        );
+        ensure!(self.top_k.is_none_or(|k| k > 0), "top_k must be positive");
+        ensure!(
+            self.stop_sequences.iter().all(|s| !s.is_empty()),
+            "stop sequences cannot be empty"
+        );
+        let choice = self.tool_choice["type"].as_str().unwrap_or("auto");
+        ensure!(
+            ["auto", "none"].contains(&choice),
+            "tool_choice currently supports auto and none"
+        );
+        let effort = self.output_config["effort"].as_str().unwrap_or(
+            if self.thinking["type"] == "disabled" {
+                "low"
+            } else {
+                "xhigh"
+            },
+        );
+        ensure!(
+            ["low", "medium", "high", "xhigh"].contains(&effort),
+            "effort must be low, medium, high, or xhigh"
+        );
+        let mut names = std::collections::BTreeSet::new();
+        for t in &self.tools {
+            ensure!(
+                valid_name(&t.name) && names.insert(&t.name),
+                "invalid or duplicate tool name"
+            );
+            ensure!(
+                t.input_schema["type"] == "object",
+                "tool input schema must be an object"
+            );
+        }
+        let tools = if choice == "none" || self.tools.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(self.tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.input_schema}})).collect())
+        };
+        let mut messages = Vec::new();
+        let system = text_content(&self.system)?;
+        if !system.is_empty() {
+            messages.push(json!({"role":"system","content":system}));
+        }
+        let mut media = Vec::new();
+        let mut calls = BTreeMap::<String, String>::new();
+        for message in &self.messages {
+            ensure!(
+                ["user", "assistant"].contains(&message.role.as_str()),
+                "role must be user or assistant"
+            );
+            let blocks = match &message.content {
+                Content::Text(t) => vec![Block::Text { text: t.clone() }],
+                Content::Blocks(b) => b.clone(),
+            };
+            let mut content = Vec::new();
+            let mut tool_calls = Vec::new();
+            let mut reasoning = String::new();
+            for block in blocks {
+                let video = matches!(&block, Block::Video { .. });
+                match block {
+                    Block::Text { text } => content.push(json!({"type":"text","text":text})),
+                    Block::Image { source } | Block::Video { source } => {
+                        ensure!(message.role == "user", "media requires a user message");
+                        ensure!(source.r#type == "base64", "media source must use base64");
+                        ensure!(
+                            if video {
+                                source.media_type == "video/mp4"
+                            } else {
+                                ["image/png", "image/jpeg", "image/webp", "image/gif"]
+                                    .contains(&source.media_type.as_str())
+                            },
+                            "unsupported media type"
+                        );
+                        content.push(json!({"type":if video{"video"}else{"image"}}));
+                        media.push((video, source));
+                    }
+                    Block::ToolUse { id, name, input } => {
+                        ensure!(
+                            message.role == "assistant" && valid_name(&name) && input.is_object(),
+                            "invalid tool_use"
+                        );
+                        ensure!(
+                            calls.insert(id.clone(), name.clone()).is_none(),
+                            "duplicate tool_use id"
+                        );
+                        tool_calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":input}}));
+                    }
+                    Block::ToolResult {
+                        tool_use_id,
+                        content: result,
+                        is_error,
+                    } => {
+                        ensure!(message.role == "user", "tool_result requires user role");
+                        let name = calls
+                            .remove(&tool_use_id)
+                            .context("tool_result has no preceding tool_use")?;
+                        if !content.is_empty() {
+                            messages.push(
+                                json!({"role":"user","content":std::mem::take(&mut content)}),
+                            );
+                        }
+                        let body = text_content(&result)?;
+                        messages.push(json!({"role":"tool","tool_call_id":tool_use_id,"name":name,"content":if is_error{format!("Tool error: {body}")}else{body}}));
+                    }
+                    Block::Thinking { thinking } => {
+                        ensure!(
+                            message.role == "assistant",
+                            "thinking requires assistant role"
+                        );
+                        reasoning.push_str(&thinking);
+                    }
+                }
+            }
+            if !content.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
+                messages.push(json!({"role":message.role,"content":content,"tool_calls":tool_calls,"reasoning_content":reasoning}));
+            }
+        }
+        Ok(Prepared {
+            messages: Value::Array(messages),
+            tools,
+            media,
+            effort: effort.into(),
+        })
+    }
+}
+
+pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: String) -> Result<Value> {
+    let tool = tools
+        .iter()
+        .find(|t| t.name == recipient)
+        .context("model requested an undeclared tool")?;
+    let tag = format!("<atem:invoke name=\"{recipient}\">");
+    let body = body
+        .split_once(&tag)
+        .context("invalid tool call envelope")?
+        .1;
+    let body = body
+        .split_once("</atem:invoke>")
+        .context("incomplete tool call")?
+        .0;
+    let mut rest = body;
+    let mut input = serde_json::Map::new();
+    while let Some((_, tail)) = rest.split_once("<atem:parameter name=\"") {
+        let (name, tail) = tail.split_once("\">").context("invalid tool parameter")?;
+        let (value, tail) = tail
+            .split_once("</atem:parameter>")
+            .context("incomplete tool parameter")?;
+        rest = tail;
+        ensure!(!input.contains_key(name), "duplicate tool parameter");
+        let schema = &tool.input_schema["properties"][name];
+        let parsed = if schema["type"] == "string" {
+            Value::String(value.into())
+        } else {
+            serde_json::from_str(value).with_context(|| format!("invalid JSON parameter {name}"))?
+        };
+        input.insert(name.into(), parsed);
+    }
+    if let Some(required) = tool.input_schema["required"].as_array() {
+        for field in required {
+            ensure!(
+                input.contains_key(field.as_str().context("invalid schema required")?),
+                "missing required tool parameter"
+            );
+        }
+    }
+    Ok(json!({"type":"tool_use","id":id,"name":recipient,"input":input}))
+}
+
+pub struct Output {
+    pub blocks: Vec<Value>,
+    pub stop: Option<String>,
+    header: String,
+    recipient: Option<String>,
+    body: Vec<u32>,
+    sent: usize,
+    opened: bool,
+}
+impl Output {
+    pub fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            stop: None,
+            header: String::new(),
+            recipient: None,
+            body: Vec::new(),
+            sent: 0,
+            opened: false,
+        }
+    }
+    pub fn feed(
+        &mut self,
+        id: u32,
+        p: &crate::prompt::Prompt,
+        tools: &[Tool],
+        stops: &[String],
+        emit: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<bool> {
+        if id == p.token("<|start|>")? {
+            self.header.clear();
+            return Ok(false);
+        }
+        if id == p.token("<|message|>")? {
+            self.recipient = Some(
+                self.header
+                    .split("to=")
+                    .nth(1)
+                    .unwrap_or("user")
+                    .trim()
+                    .to_owned(),
+            );
+            self.body.clear();
+            self.sent = 0;
+            self.opened = false;
+            return Ok(false);
+        }
+        let end = id == p.token("<|eom|>")? || id == p.token("<|eot|>")? || id == 200001;
+        if self.recipient.is_none() {
+            if end {
+                return Ok(id != p.token("<|eom|>")?);
+            }
+            self.header.push_str(&p.decode(&[id])?);
+            return Ok(false);
+        }
+        if !end {
+            self.body.push(id);
+        }
+        let recipient = self.recipient.as_deref().unwrap();
+        if recipient == "user" || recipient == "commentary" {
+            let decoded = p.decode(&self.body)?;
+            let mut end_at = decoded.trim_end_matches('\u{fffd}').len();
+            let matched = stops
+                .iter()
+                .filter_map(|s| decoded.find(s).map(|i| (i, s)))
+                .min_by_key(|(i, _)| *i);
+            if let Some((i, s)) = matched {
+                end_at = i;
+                self.stop = Some(s.clone());
+            } else if !end {
+                for s in stops {
+                    for (i, _) in decoded.char_indices() {
+                        if s.starts_with(&decoded[i..]) {
+                            end_at = end_at.min(i);
+                        }
+                    }
+                }
+            }
+            if end_at > self.sent {
+                let index = if self.opened {
+                    self.blocks.len() - 1
+                } else {
+                    let index = self.blocks.len();
+                    self.blocks.push(json!({"type":"text","text":""}));
+                    emit(
+                        json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}),
+                    )?;
+                    self.opened = true;
+                    index
+                };
+                let delta = &decoded[self.sent..end_at];
+                let text = self.blocks[index]["text"].as_str().unwrap().to_owned() + delta;
+                self.blocks[index]["text"] = json!(text);
+                emit(
+                    json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":delta}}),
+                )?;
+                self.sent = end_at;
+            }
+        } else if recipient != "self" && end {
+            let index = self.blocks.len();
+            let block = tool_block(
+                &p.decode(&self.body)?,
+                recipient,
+                tools,
+                format!("toolu_{}", crate::server::next_id()),
+            )?;
+            emit(
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}}),
+            )?;
+            emit(
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":block["input"].to_string()}}),
+            )?;
+            self.blocks.push(block);
+            self.opened = true;
+        }
+        if end || self.stop.is_some() {
+            if self.opened {
+                emit(json!({"type":"content_block_stop","index":self.blocks.len()-1}))?;
+                self.opened = false;
+            }
+            self.recipient = None;
+            self.header.clear();
+        }
+        Ok(self.stop.is_some() || id == p.token("<|eot|>")? || id == 200001)
+    }
+    pub fn finish(
+        &mut self,
+        p: &crate::prompt::Prompt,
+        emit: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        if self.stop.is_none() && matches!(self.recipient.as_deref(), Some("user" | "commentary")) {
+            let text = p.decode(&self.body)?;
+            let text = text.trim_end_matches('\u{fffd}');
+            if text.len() > self.sent {
+                let index = if self.opened {
+                    self.blocks.len() - 1
+                } else {
+                    let i = self.blocks.len();
+                    self.blocks.push(json!({"type":"text","text":""}));
+                    emit(
+                        json!({"type":"content_block_start","index":i,"content_block":{"type":"text","text":""}}),
+                    )?;
+                    self.opened = true;
+                    i
+                };
+                let delta = &text[self.sent..];
+                self.blocks[index]["text"] =
+                    json!(self.blocks[index]["text"].as_str().unwrap().to_owned() + delta);
+                emit(
+                    json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":delta}}),
+                )?;
+            }
+        }
+        if self.opened {
+            emit(json!({"type":"content_block_stop","index":self.blocks.len()-1}))?;
+            self.opened = false;
+        }
+        Ok(())
+    }
+}
+
+pub fn sample(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    state: &mut u64,
+) -> Result<u32> {
+    ensure!(
+        !logits.is_empty() && logits.iter().all(|x| x.is_finite()),
+        "invalid logits"
+    );
+    if temperature == 0. {
+        return Ok(logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32);
+    }
+    ensure!(
+        temperature > 0. && top_k > 0 && top_p > 0. && top_p <= 1.,
+        "invalid sampling settings"
+    );
+    let mut ranked: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+    let k = top_k.min(ranked.len());
+    ranked.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(k);
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let max = ranked[0].1;
+    let mut sum = 0.;
+    for (_, v) in &mut ranked {
+        *v = ((*v - max) / temperature).exp();
+        sum += *v;
+    }
+    let mut cutoff = 0.;
+    let mut len = 0;
+    for (_, v) in &ranked {
+        cutoff += *v;
+        len += 1;
+        if cutoff / sum >= top_p {
+            break;
+        }
+    }
+    ranked.truncate(len);
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    let mut draw = (*state as f64 / u64::MAX as f64) as f32 * cutoff;
+    for (id, v) in &ranked {
+        draw -= v;
+        if draw <= 0. {
+            return Ok(*id as u32);
+        }
+    }
+    ranked
+        .last()
+        .map(|p| p.0 as u32)
+        .context("empty sampling distribution")
+}

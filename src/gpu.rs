@@ -1,0 +1,674 @@
+use anyhow::{Result, bail, ensure};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    marker::PhantomData,
+    ptr::NonNull,
+    rc::Rc,
+};
+
+unsafe extern "C" {
+    fn gl_matmul16_bias(
+        ctx: *mut c_void,
+        w: *const c_void,
+        x: *const c_void,
+        bias: *const c_void,
+        out: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> i32;
+    fn gl_vision_rope(
+        x: *mut c_void,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        grid_w: i32,
+        theta: f32,
+    ) -> i32;
+    fn gl_vision_attention(
+        ctx: *mut c_void,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        scores: *mut c_void,
+        prob: *mut c_void,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        grid_w: i32,
+        window: i32,
+    ) -> i32;
+    fn gl_error() -> *const c_char;
+    fn gl_init(ctx: *mut *mut c_void) -> i32;
+    fn gl_destroy(ctx: *mut c_void);
+    fn gl_alloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
+    fn gl_free(ptr: *mut c_void);
+    fn gl_upload(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn gl_download(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn gl_sync() -> i32;
+    fn gl_swizzle(src: *const c_void, dst: *mut c_void, rows: i32, blocks: i32) -> i32;
+    fn gl_embed(
+        w: *const c_void,
+        scales: *const c_void,
+        global: f32,
+        out: *mut c_void,
+        token: i32,
+        width: i32,
+    ) -> i32;
+    fn gl_gemv4(
+        w: *const c_void,
+        scales: *const c_void,
+        global: f32,
+        x: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        width: i32,
+    ) -> i32;
+    fn gl_quant4(
+        x: *const c_void,
+        packed: *mut c_void,
+        scales: *mut c_void,
+        rows: i32,
+        width: i32,
+        global: f32,
+    ) -> i32;
+    fn gl_matmul4(
+        ctx: *mut c_void,
+        w: *const c_void,
+        ws: *const c_void,
+        x: *const c_void,
+        xs: *const c_void,
+        out: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+    ) -> i32;
+    fn gl_norm(
+        x: *const c_void,
+        w: *const c_void,
+        bias: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        width: i32,
+        eps: f32,
+        mode: i32,
+    ) -> i32;
+    fn gl_element(
+        a: *const c_void,
+        b: *const c_void,
+        out: *mut c_void,
+        count: i32,
+        mode: i32,
+        scale: f32,
+    ) -> i32;
+    fn gl_rope(x: *mut c_void, heads: i32, dim: i32, pos: i32, theta: f32, multiplier: f32) -> i32;
+    fn gl_cache(
+        k: *const c_void,
+        v: *const c_void,
+        kc: *mut c_void,
+        vc: *mut c_void,
+        pos: i32,
+        capacity: i32,
+        width: i32,
+    ) -> i32;
+    fn gl_attention(
+        q: *const c_void,
+        kc: *const c_void,
+        vc: *const c_void,
+        out: *mut c_void,
+        pos: i32,
+        capacity: i32,
+        qheads: i32,
+        kvheads: i32,
+        dim: i32,
+    ) -> i32;
+    fn gl_dequant(
+        w: *const c_void,
+        scales: *const c_void,
+        out: *mut c_void,
+        count: usize,
+        width: i32,
+        mode: i32,
+        global: f32,
+    ) -> i32;
+    fn gl_matmul16(
+        ctx: *mut c_void,
+        w: *const c_void,
+        x: *const c_void,
+        out: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> i32;
+}
+fn check(code: i32) -> Result<()> {
+    if code != 0 {
+        bail!(
+            "{}",
+            unsafe { CStr::from_ptr(gl_error()) }.to_string_lossy()
+        );
+    }
+    Ok(())
+}
+pub fn bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16
+}
+pub fn f32_bf16(x: u16) -> f32 {
+    f32::from_bits((x as u32) << 16)
+}
+
+pub struct Buffer {
+    ptr: NonNull<c_void>,
+    bytes: usize,
+    _thread: PhantomData<Rc<()>>,
+}
+impl Buffer {
+    pub fn new(bytes: usize) -> Result<Self> {
+        ensure!(bytes > 0, "empty GPU allocation");
+        let mut p = std::ptr::null_mut();
+        check(unsafe { gl_alloc(&mut p, bytes) })?;
+        Ok(Self {
+            ptr: NonNull::new(p).unwrap(),
+            bytes,
+            _thread: PhantomData,
+        })
+    }
+    pub fn zeros(elements: usize) -> Result<Self> {
+        Self::new(elements * 2)
+    }
+    pub fn upload(data: &[u8]) -> Result<Self> {
+        let out = Self::new(data.len())?;
+        out.write(data)?;
+        Ok(out)
+    }
+    pub fn floats(data: &[f32]) -> Result<Self> {
+        Self::upload(
+            &data
+                .iter()
+                .flat_map(|x| bf16(*x).to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    }
+    pub fn write(&self, data: &[u8]) -> Result<()> {
+        ensure!(data.len() <= self.bytes, "GPU upload exceeds buffer");
+        check(unsafe { gl_upload(self.p(), data.as_ptr().cast(), data.len()) })
+    }
+    pub fn read(&self, bytes: usize) -> Result<Vec<u8>> {
+        ensure!(bytes <= self.bytes, "GPU read exceeds buffer");
+        let mut data = vec![0; bytes];
+        check(unsafe { gl_download(data.as_mut_ptr().cast(), self.p(), bytes) })?;
+        Ok(data)
+    }
+    pub fn to_floats(&self, n: usize) -> Result<Vec<f32>> {
+        Ok(self
+            .read(n * 2)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32_bf16(u16::from_le_bytes([c[0], c[1]])))
+            .collect())
+    }
+    fn p(&self) -> *mut c_void {
+        self.ptr.as_ptr()
+    }
+    fn fits(&self, n: usize) -> Result<()> {
+        ensure!(n * 2 <= self.bytes, "GPU operation exceeds buffer");
+        Ok(())
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe { gl_free(self.p()) }
+    }
+}
+fn ptr(x: Option<&Buffer>) -> *const c_void {
+    x.map_or(std::ptr::null(), |b| b.p())
+}
+
+pub struct Gpu {
+    ctx: NonNull<c_void>,
+    _thread: PhantomData<Rc<()>>,
+}
+#[allow(clippy::too_many_arguments)]
+impl Gpu {
+    pub fn matmul16_bias(
+        &self,
+        w: &Buffer,
+        x: &Buffer,
+        b: &Buffer,
+        out: &Buffer,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        w.fits(m * k)?;
+        x.fits(n * k)?;
+        b.fits(m)?;
+        out.fits(m * n)?;
+        check(unsafe {
+            gl_matmul16_bias(
+                self.ctx.as_ptr(),
+                w.p(),
+                x.p(),
+                b.p(),
+                out.p(),
+                m as _,
+                n as _,
+                k as _,
+            )
+        })
+    }
+    pub fn vision_rope(
+        &self,
+        x: &Buffer,
+        tokens: usize,
+        heads: usize,
+        dim: usize,
+        grid_w: usize,
+    ) -> Result<()> {
+        x.fits(tokens * heads * dim)?;
+        check(unsafe {
+            gl_vision_rope(
+                x.p(),
+                tokens as _,
+                heads as _,
+                dim as _,
+                grid_w as _,
+                10000.,
+            )
+        })
+    }
+    pub fn vision_attention(
+        &self,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        out: &Buffer,
+        scores: &Buffer,
+        prob: &Buffer,
+        tokens: usize,
+        heads: usize,
+        dim: usize,
+        grid_w: usize,
+        window: bool,
+    ) -> Result<()> {
+        for b in [q, k, v, out] {
+            b.fits(tokens * heads * dim)?;
+        }
+        ensure!(
+            scores.bytes >= tokens * tokens * 4,
+            "score buffer too small"
+        );
+        prob.fits(tokens * tokens)?;
+        check(unsafe {
+            gl_vision_attention(
+                self.ctx.as_ptr(),
+                q.p(),
+                k.p(),
+                v.p(),
+                out.p(),
+                scores.p(),
+                prob.p(),
+                tokens as _,
+                heads as _,
+                dim as _,
+                grid_w as _,
+                window as _,
+            )
+        })
+    }
+    pub fn new() -> Result<Self> {
+        let mut p = std::ptr::null_mut();
+        check(unsafe { gl_init(&mut p) })?;
+        Ok(Self {
+            ctx: NonNull::new(p).unwrap(),
+            _thread: PhantomData,
+        })
+    }
+    pub fn sync(&self) -> Result<()> {
+        check(unsafe { gl_sync() })
+    }
+    pub fn swizzle(&self, src: &Buffer, rows: usize, k: usize) -> Result<Buffer> {
+        ensure!(k.is_multiple_of(64), "NVFP4 K must be multiple of 64");
+        ensure!(src.bytes >= rows * k / 16, "NVFP4 scales exceed buffer");
+        let dst = Buffer::new(rows.div_ceil(128) * 128 * (k / 16))?;
+        check(unsafe { gl_swizzle(src.p(), dst.p(), rows as _, (k / 16) as _) })?;
+        Ok(dst)
+    }
+    pub fn embed(
+        &self,
+        w: &Buffer,
+        s: &Buffer,
+        g: f32,
+        out: &Buffer,
+        token: usize,
+        k: usize,
+    ) -> Result<()> {
+        ensure!(
+            (token + 1) * k / 2 <= w.bytes && (token + 1) * k / 16 <= s.bytes,
+            "embedding token out of bounds"
+        );
+        out.fits(k)?;
+        check(unsafe { gl_embed(w.p(), s.p(), g, out.p(), token as _, k as _) })
+    }
+    pub fn gemv4(
+        &self,
+        w: &Buffer,
+        s: &Buffer,
+        g: f32,
+        x: &Buffer,
+        out: &Buffer,
+        m: usize,
+        k: usize,
+    ) -> Result<()> {
+        x.fits(k)?;
+        out.fits(m)?;
+        ensure!(
+            w.bytes >= m * k / 2 && s.bytes >= m * k / 16,
+            "invalid NVFP4 matrix"
+        );
+        check(unsafe { gl_gemv4(w.p(), s.p(), g, x.p(), out.p(), m as _, k as _) })
+    }
+    pub fn quant4(
+        &self,
+        x: &Buffer,
+        packed: &Buffer,
+        s: &Buffer,
+        n: usize,
+        k: usize,
+        g: f32,
+    ) -> Result<()> {
+        x.fits(n * k)?;
+        ensure!(
+            g > 0.0 && g.is_finite() && k.is_multiple_of(16),
+            "invalid activation quantization"
+        );
+        ensure!(
+            packed.bytes >= n * k / 2
+                && s.bytes >= n.div_ceil(128) * 128 * (k / 16).div_ceil(4) * 4,
+            "activation buffers too small"
+        );
+        check(unsafe { gl_quant4(x.p(), packed.p(), s.p(), n as _, k as _, g) })
+    }
+    pub fn matmul4(
+        &self,
+        w: &Buffer,
+        ws: &Buffer,
+        x: &Buffer,
+        xs: &Buffer,
+        out: &Buffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+    ) -> Result<()> {
+        out.fits(m * n)?;
+        ensure!(
+            w.bytes >= m * k / 2 && x.bytes >= n * k / 2,
+            "invalid FP4 matmul buffers"
+        );
+        let stride = (k / 16).div_ceil(4) * 4;
+        ensure!(
+            ws.bytes >= m.div_ceil(128) * 128 * stride
+                && xs.bytes >= n.div_ceil(128) * 128 * stride,
+            "invalid FP4 scale buffers"
+        );
+        check(unsafe {
+            gl_matmul4(
+                self.ctx.as_ptr(),
+                w.p(),
+                ws.p(),
+                x.p(),
+                xs.p(),
+                out.p(),
+                m as _,
+                n as _,
+                k as _,
+                alpha,
+            )
+        })
+    }
+    pub fn norm(
+        &self,
+        x: &Buffer,
+        w: Option<&Buffer>,
+        bias: Option<&Buffer>,
+        out: &Buffer,
+        rows: usize,
+        width: usize,
+        eps: f32,
+        mode: i32,
+    ) -> Result<()> {
+        x.fits(rows * width)?;
+        out.fits(rows * width)?;
+        if let Some(w) = w {
+            w.fits(width)?;
+        }
+        if let Some(bias) = bias {
+            bias.fits(width)?;
+        }
+        check(unsafe {
+            gl_norm(
+                x.p(),
+                ptr(w),
+                ptr(bias),
+                out.p(),
+                rows as _,
+                width as _,
+                eps,
+                mode,
+            )
+        })
+    }
+    pub fn element(
+        &self,
+        a: &Buffer,
+        b: Option<&Buffer>,
+        out: &Buffer,
+        n: usize,
+        mode: i32,
+        scale: f32,
+    ) -> Result<()> {
+        a.fits(n)?;
+        out.fits(n)?;
+        if let Some(b) = b {
+            b.fits(n)?;
+        }
+        check(unsafe { gl_element(a.p(), ptr(b), out.p(), n as _, mode, scale) })
+    }
+    pub fn rope(
+        &self,
+        x: &Buffer,
+        heads: usize,
+        dim: usize,
+        pos: usize,
+        theta: f32,
+        mult: f32,
+    ) -> Result<()> {
+        x.fits(heads * dim)?;
+        check(unsafe { gl_rope(x.p(), heads as _, dim as _, pos as _, theta, mult) })
+    }
+    pub fn cache(
+        &self,
+        k: &Buffer,
+        v: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        pos: usize,
+        cap: usize,
+        width: usize,
+    ) -> Result<()> {
+        k.fits(width)?;
+        v.fits(width)?;
+        kc.fits(cap * width)?;
+        vc.fits(cap * width)?;
+        ensure!(cap > 0, "empty cache");
+        check(unsafe { gl_cache(k.p(), v.p(), kc.p(), vc.p(), pos as _, cap as _, width as _) })
+    }
+    pub fn attention(
+        &self,
+        q: &Buffer,
+        kc: &Buffer,
+        vc: &Buffer,
+        out: &Buffer,
+        pos: usize,
+        cap: usize,
+        qh: usize,
+        kvh: usize,
+        dim: usize,
+    ) -> Result<()> {
+        ensure!(
+            dim <= 128 && cap > 0 && kvh > 0 && qh.is_multiple_of(kvh),
+            "unsupported attention dimensions"
+        );
+        q.fits(qh * dim)?;
+        out.fits(qh * dim)?;
+        kc.fits(cap * kvh * dim)?;
+        vc.fits(cap * kvh * dim)?;
+        check(unsafe {
+            gl_attention(
+                q.p(),
+                kc.p(),
+                vc.p(),
+                out.p(),
+                pos as _,
+                cap as _,
+                qh as _,
+                kvh as _,
+                dim as _,
+            )
+        })
+    }
+    pub fn dequant(
+        &self,
+        w: &Buffer,
+        s: &Buffer,
+        out: &Buffer,
+        n: usize,
+        k: usize,
+        mode: i32,
+        g: f32,
+    ) -> Result<()> {
+        out.fits(n)?;
+        ensure!(
+            (mode == 0 && w.bytes >= n / 2 && s.bytes >= n / 16)
+                || (mode == 1 && w.bytes >= n && s.bytes >= n / 32),
+            "invalid quantized matrix buffers"
+        );
+        check(unsafe { gl_dequant(w.p(), s.p(), out.p(), n, k as _, mode, g) })
+    }
+    pub fn matmul16(
+        &self,
+        w: &Buffer,
+        x: &Buffer,
+        out: &Buffer,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        w.fits(m * k)?;
+        x.fits(n * k)?;
+        out.fits(m * n)?;
+        check(unsafe {
+            gl_matmul16(
+                self.ctx.as_ptr(),
+                w.p(),
+                x.p(),
+                out.p(),
+                m as _,
+                n as _,
+                k as _,
+            )
+        })
+    }
+}
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe { gl_destroy(self.ctx.as_ptr()) }
+    }
+}
+
+pub fn self_test() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let (m, n, k) = (256, 16, 128);
+    let weights: Vec<u8> = (0..m * k / 2)
+        .map(|i| ((i % 16) | ((i / 13 % 16) << 4)) as u8)
+        .collect();
+    let scales: Vec<u8> = (0..m * k / 16).map(|i| 0x28 + (i % 24) as u8).collect();
+    let w = Buffer::upload(&weights)?;
+    let s = Buffer::upload(&scales)?;
+    let sw = gpu.swizzle(&s, m, k)?;
+    let xvalues: Vec<f32> = (0..n * k)
+        .map(|i| ((i * 17 % 43) as f32 - 21.) / 8.)
+        .collect();
+    let x = Buffer::floats(&xvalues)?;
+    let xp = Buffer::new(n * k / 2)?;
+    let xs = Buffer::new(128 * k / 16)?;
+    gpu.quant4(&x, &xp, &xs, n, k, 1.)?;
+    let out = Buffer::zeros(m * n)?;
+    gpu.matmul4(&w, &sw, &xp, &xs, &out, m, n, k, 1.)?;
+    let result = out.to_floats(m * n)?;
+    let codes = xp.read(n * k / 2)?;
+    let xscales = xs.read(128 * k / 16)?;
+    let f4 = |v: u8| {
+        let a = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][(v & 7) as usize];
+        if v & 8 != 0 { -a } else { a }
+    };
+    let f8 = |v: u8| {
+        let exp = (v >> 3) & 15;
+        let mant = (v & 7) as f32;
+        if exp == 0 {
+            mant * 2f32.powi(-9)
+        } else {
+            (1. + mant / 8.) * 2f32.powi(exp as i32 - 7)
+        }
+    };
+    let mut worst = 0f32;
+    for row in 0..n {
+        for col in 0..m {
+            let mut expected = 0f32;
+            for j in 0..k {
+                let wi = col * k + j;
+                let xi = row * k + j;
+                let block = j / 16;
+                let si = (block / 4) * 512 + (row % 32) * 16 + (row / 32) * 4 + block % 4;
+                expected += f4((weights[wi / 2] >> (4 * (wi % 2))) & 15)
+                    * f8(scales[wi / 16])
+                    * f4((codes[xi / 2] >> (4 * (xi % 2))) & 15)
+                    * f8(xscales[si]);
+            }
+            let rounded = f32_bf16(bf16(expected));
+            let error = (result[row * m + col] - rounded).abs();
+            worst = worst.max(error);
+            ensure!(
+                error <= 0.02 + rounded.abs() * 0.008,
+                "NVFP4 tensor-core mismatch row {row} col {col}: {} vs {rounded}",
+                result[row * m + col]
+            );
+        }
+    }
+    let gv = Buffer::zeros(m)?;
+    gpu.gemv4(&w, &s, 1., &x, &gv, m, k)?;
+    let actual = gv.to_floats(m)?;
+    for (row, actual) in actual.iter().enumerate() {
+        let expected = (0..k)
+            .map(|j| {
+                let i = row * k + j;
+                f4((weights[i / 2] >> (4 * (i % 2))) & 15) * f8(scales[i / 16]) * xvalues[j]
+            })
+            .sum::<f32>();
+        ensure!(
+            (*actual - expected).abs() <= 0.03 + expected.abs() * 0.008,
+            "GEMV mismatch at {row}"
+        );
+    }
+    gpu.sync()?;
+    tracing::info!(
+        worst_absolute_error = worst,
+        "NVFP4 Tensor Core and W4A16 GEMV match independent CPU reference"
+    );
+    Ok(())
+}

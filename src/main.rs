@@ -1,0 +1,113 @@
+mod checkpoint;
+mod gpu;
+mod messages;
+mod model;
+mod prompt;
+mod server;
+#[cfg(test)]
+mod tests;
+mod video;
+mod vision;
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().with_env_filter("info").init();
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("vision" | "video") => {
+            let root = std::path::Path::new(
+                args.get(2)
+                    .map(String::as_str)
+                    .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4"),
+            );
+            let image = args.get(3).ok_or_else(|| {
+                anyhow::anyhow!("vision/video requires checkpoint and media path")
+            })?;
+            let gpu = gpu::Gpu::new()?;
+            let vision = vision::Vision::load(root, &gpu)?;
+            let result = if args[1] == "video" {
+                video::encode(&vision, &gpu, &std::fs::read(image)?, 8192)?
+            } else {
+                vision.image(&gpu, &std::fs::read(image)?)?
+            };
+            std::fs::create_dir_all("artifacts")?;
+            std::fs::write(
+                "artifacts/vision.f32",
+                result
+                    .embeddings
+                    .iter()
+                    .flatten()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            tracing::info!(tokens = result.embeddings.len(), "vision features saved");
+            Ok(())
+        }
+        Some("serve") => {
+            let root = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4");
+            let port = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(8001);
+            let context = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(8192);
+            tokio::runtime::Runtime::new()?.block_on(server::serve(root.into(), context, port))
+        }
+        Some("generate") => {
+            let root = std::path::Path::new(
+                args.get(2)
+                    .map(String::as_str)
+                    .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4"),
+            );
+            let text = args
+                .get(3)
+                .map(String::as_str)
+                .unwrap_or("Reply with just the word hello.");
+            let prompt = prompt::Prompt::load(root)?;
+            let rendered = prompt.render(
+                &serde_json::json!([{"role":"user","content":text}]),
+                &serde_json::Value::Null,
+                "low",
+            )?;
+            let ids = prompt.encode(&rendered)?;
+            tracing::info!(prompt_tokens = ids.len(), "loading model");
+            let mut model = model::Model::load(root, 2048)?;
+            let start = std::time::Instant::now();
+            let mut logits = model.prefill(&ids)?;
+            let mut output = Vec::new();
+            for _ in 0..128 {
+                let id = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32;
+                output.push(id);
+                if id == prompt.token("<|eot|>")? || id == 200001 {
+                    break;
+                }
+                logits = model.step(id, None, true)?.unwrap();
+            }
+            let decoded = prompt.decode(&output)?;
+            std::fs::create_dir_all("artifacts")?;
+            std::fs::write("artifacts/generation.txt", decoded)?;
+            tracing::info!(
+                tokens = output.len(),
+                seconds = start.elapsed().as_secs_f32(),
+                "generation saved to artifacts/generation.txt"
+            );
+            Ok(())
+        }
+        Some("self-test") => gpu::self_test(),
+        Some("inspect") => {
+            let root = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4");
+            let ckpt = checkpoint::Checkpoint::open(std::path::Path::new(root))?;
+            tracing::info!(tensors = ckpt.tensor_count(), "checkpoint validated");
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "usage: glimmer-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
+        ),
+    }
+}

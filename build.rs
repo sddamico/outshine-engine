@@ -1,0 +1,40 @@
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    let cuda = env::var("CUDA_HOME").unwrap_or_else(|_| "/opt/cuda".into());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let object = out.join("kernels.o");
+    let status = Command::new(format!("{cuda}/bin/nvcc"))
+        .args([
+            "-std=c++17",
+            "-O3",
+            "-arch=sm_120",
+            "-Xcompiler",
+            "-fPIC",
+            "-c",
+            "kernels/engine.cu",
+            "-o",
+        ])
+        .arg(&object)
+        .status()
+        .expect("CUDA compiler unavailable");
+    assert!(status.success(), "CUDA compilation failed");
+    assert!(
+        Command::new("ar")
+            .arg("crs")
+            .arg(out.join("libglimmer_cuda.a"))
+            .arg(object)
+            .status()
+            .unwrap()
+            .success()
+    );
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-search=native={cuda}/lib64");
+    println!("cargo:rustc-link-lib=static=glimmer_cuda");
+    for lib in ["cudart", "cublasLt", "cublas", "stdc++"] {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
+    println!("cargo:rerun-if-changed=kernels/engine.cu");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+}

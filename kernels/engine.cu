@@ -1,0 +1,502 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cublasLt.h>
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+using bf16 = __nv_bfloat16;
+static thread_local char error_text[512];
+#define CU(call)                                                               \
+  do {                                                                         \
+    auto e = (call);                                                           \
+    if (e != cudaSuccess) {                                                    \
+      snprintf(error_text, sizeof(error_text), "%s: %s", #call,                \
+               cudaGetErrorString(e));                                         \
+      return -1;                                                               \
+    }                                                                          \
+  } while (0)
+#define BL(call)                                                               \
+  do {                                                                         \
+    auto e = (call);                                                           \
+    if (e != CUBLAS_STATUS_SUCCESS) {                                          \
+      snprintf(error_text, sizeof(error_text), "%s: cuBLAS status %d", #call,  \
+               int(e));                                                        \
+      return -1;                                                               \
+    }                                                                          \
+  } while (0)
+struct Context {
+  cublasLtHandle_t lt;
+  cublasHandle_t blas;
+  void *workspace;
+  size_t workspace_bytes = 32 << 20;
+};
+
+extern "C" const char *gl_error() { return error_text; }
+extern "C" int gl_init(Context **result) {
+  cudaDeviceProp prop;
+  CU(cudaGetDeviceProperties(&prop, 0));
+  if (prop.major != 12) {
+    snprintf(error_text, sizeof(error_text), "Requires SM12x, found SM%d%d",
+             prop.major, prop.minor);
+    return -1;
+  }
+  auto c = new Context{};
+  BL(cublasLtCreate(&c->lt));
+  BL(cublasCreate(&c->blas));
+  CU(cudaMalloc(&c->workspace, c->workspace_bytes));
+  *result = c;
+  return 0;
+}
+extern "C" void gl_destroy(Context *c) {
+  if (c) {
+    cudaFree(c->workspace);
+    cublasDestroy(c->blas);
+    cublasLtDestroy(c->lt);
+    delete c;
+  }
+}
+extern "C" int gl_alloc(void **p, size_t bytes) {
+  CU(cudaMalloc(p, bytes));
+  CU(cudaMemset(*p, 0, bytes));
+  return 0;
+}
+extern "C" void gl_free(void *p) { cudaFree(p); }
+extern "C" int gl_upload(void *dst, const void *src, size_t bytes) {
+  CU(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+  return 0;
+}
+extern "C" int gl_download(void *dst, const void *src, size_t bytes) {
+  CU(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
+  return 0;
+}
+extern "C" int gl_sync() {
+  CU(cudaDeviceSynchronize());
+  return 0;
+}
+
+__device__ float fp4(uint8_t n) {
+  const float lut[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+  return (n & 8) ? -lut[n & 7] : lut[n & 7];
+}
+__device__ float fp8(uint8_t b) {
+  __nv_fp8_e4m3 x;
+  x.__x = b;
+  return float(x);
+}
+__device__ size_t scale_idx(int row, int block, int blocks) {
+  int padded = (blocks + 3) / 4 * 4;
+  return size_t(row / 128) * 128 * padded + size_t(block / 4) * 512 +
+         (row % 32) * 16 + (row % 128 / 32) * 4 + block % 4;
+}
+__global__ void swizzle(const uint8_t *src, uint8_t *dst, int rows,
+                        int blocks) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < rows * blocks)
+    dst[scale_idx(i / blocks, i % blocks, blocks)] = src[i];
+}
+extern "C" int gl_swizzle(const void *src, void *dst, int rows, int blocks) {
+  swizzle<<<(rows * blocks + 255) / 256, 256>>>((const uint8_t *)src,
+                                                (uint8_t *)dst, rows, blocks);
+  CU(cudaGetLastError());
+  return 0;
+}
+__device__ float sum_block(float x) {
+  __shared__ float scratch[32];
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  for (int delta = 16; delta; delta /= 2)
+    x += __shfl_down_sync(0xffffffff, x, delta);
+  if (lane == 0)
+    scratch[warp] = x;
+  __syncthreads();
+  x = threadIdx.x < blockDim.x / 32 ? scratch[lane] : 0;
+  if (warp == 0)
+    for (int delta = 16; delta; delta /= 2)
+      x += __shfl_down_sync(0xffffffff, x, delta);
+  if (threadIdx.x == 0)
+    scratch[0] = x;
+  __syncthreads();
+  return scratch[0];
+}
+__global__ void norm(const bf16 *x, const bf16 *w, const bf16 *bias, bf16 *y,
+                     int width, float eps, int mode) {
+  int row = blockIdx.x;
+  float sum = 0, sq = 0;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    float v = float(x[row * width + j]);
+    sum += v;
+    sq += v * v;
+  }
+  float mean = mode == 3 ? sum_block(sum) / width : 0;
+  float r = rsqrtf(fmaxf(sum_block(sq) / width - mean * mean, 0.f) + eps);
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    float weight = w ? float(w[j]) : 1.f;
+    if (mode == 1)
+      weight += 1;
+    y[row * width + j] = bf16((float(x[row * width + j]) - mean) * r * weight +
+                              (bias ? float(bias[j]) : 0.f));
+  }
+}
+extern "C" int gl_norm(const void *x, const void *w, const void *bias, void *y,
+                       int rows, int width, float eps, int mode) {
+  norm<<<rows, 256>>>((const bf16 *)x, (const bf16 *)w, (const bf16 *)bias,
+                      (bf16 *)y, width, eps, mode);
+  CU(cudaGetLastError());
+  return 0;
+}
+__global__ void embed(const uint8_t *w, const uint8_t *scales, float global,
+                      bf16 *out, int token, int width) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= width)
+    return;
+  size_t idx = size_t(token) * width + j;
+  out[j] = bf16(fp4((w[idx / 2] >> (4 * (idx % 2))) & 15) *
+                fp8(scales[idx / 16]) * global);
+}
+extern "C" int gl_embed(const void *w, const void *scales, float global,
+                        void *out, int token, int width) {
+  embed<<<(width + 255) / 256, 256>>>((const uint8_t *)w,
+                                      (const uint8_t *)scales, global,
+                                      (bf16 *)out, token, width);
+  CU(cudaGetLastError());
+  return 0;
+}
+__global__ void gemv4(const uint8_t *w, const uint8_t *scales, float global,
+                      const bf16 *x, bf16 *out, int rows, int width) {
+  int row = blockIdx.x;
+  float acc = 0;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    size_t idx = size_t(row) * width + j;
+    float a = float(bf16(fp4((w[idx / 2] >> (4 * (idx % 2))) & 15) *
+                         fp8(scales[idx / 16]) * global));
+    acc += a * float(x[j]);
+  }
+  acc = sum_block(acc);
+  if (threadIdx.x == 0)
+    out[row] = bf16(acc);
+}
+extern "C" int gl_gemv4(const void *w, const void *scales, float global,
+                        const void *x, void *out, int rows, int width) {
+  gemv4<<<rows, 256>>>((const uint8_t *)w, (const uint8_t *)scales, global,
+                       (const bf16 *)x, (bf16 *)out, rows, width);
+  CU(cudaGetLastError());
+  return 0;
+}
+__global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
+                       int rows, int width, float global) {
+  int b = blockIdx.x * blockDim.x + threadIdx.x, blocks = width / 16;
+  if (b >= rows * blocks)
+    return;
+  float amax = 0;
+  for (int i = 0; i < 16; i++)
+    amax = fmaxf(amax, fabsf(float(x[b * 16 + i])));
+  __nv_fp8_e4m3 scale(fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+  float s = float(scale) * global;
+  scales[scale_idx(b / blocks, b % blocks, blocks)] = scale.__x;
+  for (int i = 0; i < 8; i++) {
+    auto low = __nv_cvt_float_to_fp4(float(x[b * 16 + i * 2]) / s, __NV_E2M1,
+                                     cudaRoundNearest);
+    auto high = __nv_cvt_float_to_fp4(float(x[b * 16 + i * 2 + 1]) / s,
+                                      __NV_E2M1, cudaRoundNearest);
+    packed[b * 8 + i] = low | (high << 4);
+  }
+}
+extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
+                         int width, float global) {
+  quant4<<<(rows * (width / 16) + 255) / 256, 256>>>(
+      (const bf16 *)x, (uint8_t *)packed, (uint8_t *)scales, rows, width,
+      global);
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_matmul4(Context *c, const void *w, const void *ws,
+                          const void *x, const void *xs, void *out, int m,
+                          int n, int k, float alpha) {
+  cublasLtMatmulDesc_t op;
+  cublasLtMatrixLayout_t a, b, d;
+  BL(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+  cublasOperation_t trans = CUBLAS_OP_T;
+  BL(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &trans,
+                                    sizeof(trans)));
+  cublasLtMatmulMatrixScale_t scale = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+  BL(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                                    &scale, sizeof(scale)));
+  BL(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                                    &scale, sizeof(scale)));
+  BL(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                    &ws, sizeof(ws)));
+  BL(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                    &xs, sizeof(xs)));
+  BL(cublasLtMatrixLayoutCreate(&a, CUDA_R_4F_E2M1, k, m, k));
+  BL(cublasLtMatrixLayoutCreate(&b, CUDA_R_4F_E2M1, k, n, k));
+  BL(cublasLtMatrixLayoutCreate(&d, CUDA_R_16BF, m, n, m));
+  cublasLtMatmulPreference_t pref;
+  BL(cublasLtMatmulPreferenceCreate(&pref));
+  BL(cublasLtMatmulPreferenceSetAttribute(
+      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &c->workspace_bytes,
+      sizeof(size_t)));
+  cublasLtMatmulHeuristicResult_t result{};
+  int found = 0;
+  auto status = cublasLtMatmulAlgoGetHeuristic(c->lt, op, a, b, d, d, pref, 1,
+                                               &result, &found);
+  float beta = 0;
+  if (status == CUBLAS_STATUS_SUCCESS && found)
+    status =
+        cublasLtMatmul(c->lt, op, &alpha, w, a, x, b, &beta, out, d, out, d,
+                       &result.algo, c->workspace, c->workspace_bytes, 0);
+  cublasLtMatmulPreferenceDestroy(pref);
+  cublasLtMatrixLayoutDestroy(a);
+  cublasLtMatrixLayoutDestroy(b);
+  cublasLtMatrixLayoutDestroy(d);
+  cublasLtMatmulDescDestroy(op);
+  if (status != CUBLAS_STATUS_SUCCESS || !found) {
+    snprintf(error_text, sizeof(error_text),
+             "NVFP4 matmul %dx%dx%d: status %d, algorithms %d", m, n, k,
+             int(status), found);
+    return -1;
+  }
+  return 0;
+}
+__global__ void element(const bf16 *a, const bf16 *b, bf16 *out, int count,
+                        int mode, float scale) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  float x = float(a[i]), y = b ? float(b[i]) : 0, z;
+  if (mode == 0)
+    z = x + y;
+  else if (mode == 1)
+    z = float(bf16(x / (1 + expf(-x)))) * y;
+  else if (mode == 2)
+    z = x * float(bf16(1 / (1 + expf(-y))));
+  else if (mode == 3)
+    z = x * .5f * (1 + erff(x * .7071067811865475f));
+  else if (mode == 4)
+    z = scale * tanhf(x / scale);
+  else
+    z = x * scale;
+  out[i] = bf16(z);
+}
+extern "C" int gl_element(const void *a, const void *b, void *out, int count,
+                          int mode, float scale) {
+  element<<<(count + 255) / 256, 256>>>((const bf16 *)a, (const bf16 *)b,
+                                        (bf16 *)out, count, mode, scale);
+  CU(cudaGetLastError());
+  return 0;
+}
+__global__ void rope(bf16 *x, int heads, int dim, int pos, float theta,
+                     float multiplier) {
+  int head = blockIdx.x;
+  int j = threadIdx.x;
+  if (j >= dim / 2)
+    return;
+  float angle = theta > 0 ? pos * powf(theta, -float(2 * j) / dim) : 0;
+  float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
+  float a = float(bf16(float(x[head * dim + j]) * multiplier)),
+        b = float(bf16(float(x[head * dim + j + dim / 2]) * multiplier));
+  x[head * dim + j] = bf16(a * co - b * si);
+  x[head * dim + j + dim / 2] = bf16(b * co + a * si);
+}
+extern "C" int gl_rope(void *x, int heads, int dim, int pos, float theta,
+                       float multiplier) {
+  rope<<<heads, dim / 2>>>((bf16 *)x, heads, dim, pos, theta, multiplier);
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_cache(const void *k, const void *v, void *kc, void *vc,
+                        int pos, int capacity, int width) {
+  size_t offset = size_t(pos % capacity) * width * sizeof(bf16),
+         bytes = width * sizeof(bf16);
+  CU(cudaMemcpyAsync((char *)kc + offset, k, bytes, cudaMemcpyDeviceToDevice));
+  CU(cudaMemcpyAsync((char *)vc + offset, v, bytes, cudaMemcpyDeviceToDevice));
+  return 0;
+}
+__global__ void attention(const bf16 *q, const bf16 *kc, const bf16 *vc,
+                          bf16 *out, int pos, int capacity, int qheads,
+                          int kvheads, int dim) {
+  int head = blockIdx.x, j = threadIdx.x, kh = head / (qheads / kvheads),
+      start = max(0, pos - capacity + 1);
+  float acc = 0, denom = 0, maximum = -INFINITY,
+        query = j < dim ? float(q[head * dim + j]) : 0;
+  for (int t = start; t <= pos; t++) {
+    size_t idx = size_t(t % capacity) * kvheads * dim + kh * dim;
+    float dot = j < dim ? query * float(kc[idx + j]) : 0;
+    dot = sum_block(dot) * rsqrtf(float(dim));
+    float next = fmaxf(maximum, dot), old = expf(maximum - next),
+          weight = expf(dot - next);
+    if (j < dim)
+      acc = acc * old + weight * float(vc[idx + j]);
+    denom = denom * old + weight;
+    maximum = next;
+  }
+  if (j < dim)
+    out[head * dim + j] = bf16(acc / denom);
+}
+extern "C" int gl_attention(const void *q, const void *kc, const void *vc,
+                            void *out, int pos, int capacity, int qheads,
+                            int kvheads, int dim) {
+  attention<<<qheads, 128>>>((const bf16 *)q, (const bf16 *)kc,
+                             (const bf16 *)vc, (bf16 *)out, pos, capacity,
+                             qheads, kvheads, dim);
+  CU(cudaGetLastError());
+  return 0;
+}
+__global__ void dequant(const uint8_t *w, const uint8_t *scales, bf16 *out,
+                        size_t n, int width, int mode, float global) {
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  float v;
+  if (mode == 0)
+    v = fp4((w[i / 2] >> (4 * (i % 2))) & 15) * fp8(scales[i / 16]) * global;
+  else
+    v = fp8(w[i]) * exp2f(float(scales[i / 32]) - 127);
+  out[i] = bf16(v);
+}
+extern "C" int gl_dequant(const void *w, const void *scales, void *out,
+                          size_t count, int width, int mode, float global) {
+  dequant<<<(count + 255) / 256, 256>>>((const uint8_t *)w,
+                                        (const uint8_t *)scales, (bf16 *)out,
+                                        count, width, mode, global);
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_matmul16(Context *c, const void *w, const void *x, void *out,
+                           int m, int n, int k) {
+  float alpha = 1, beta = 0;
+  BL(cublasGemmEx(c->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
+                  CUDA_R_16BF, k, x, CUDA_R_16BF, k, &beta, out, CUDA_R_16BF, m,
+                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+  return 0;
+}
+extern "C" int gl_matmul16_bias(Context *c, const void *w, const void *x,
+                                const void *bias, void *out, int m, int n,
+                                int k) {
+  cublasLtMatmulDesc_t op;
+  cublasLtMatrixLayout_t a, b, d;
+  BL(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+  cublasOperation_t trans = CUBLAS_OP_T;
+  BL(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &trans,
+                                    sizeof(trans)));
+  cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+  BL(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                    &epilogue, sizeof(epilogue)));
+  BL(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                    &bias, sizeof(bias)));
+  BL(cublasLtMatrixLayoutCreate(&a, CUDA_R_16BF, k, m, k));
+  BL(cublasLtMatrixLayoutCreate(&b, CUDA_R_16BF, k, n, k));
+  BL(cublasLtMatrixLayoutCreate(&d, CUDA_R_16BF, m, n, m));
+  float alpha = 1, beta = 0;
+  auto status =
+      cublasLtMatmul(c->lt, op, &alpha, w, a, x, b, &beta, out, d, out, d,
+                     nullptr, c->workspace, c->workspace_bytes, 0);
+  cublasLtMatrixLayoutDestroy(a);
+  cublasLtMatrixLayoutDestroy(b);
+  cublasLtMatrixLayoutDestroy(d);
+  cublasLtMatmulDescDestroy(op);
+  BL(status);
+  return 0;
+}
+__global__ void bias_add(bf16 *x, const bf16 *bias, int rows, int cols) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < rows * cols)
+    x[i] = bf16(float(x[i]) + float(bias[i % cols]));
+}
+extern "C" int gl_bias(void *x, const void *bias, int rows, int cols) {
+  bias_add<<<(rows * cols + 255) / 256, 256>>>((bf16 *)x, (const bf16 *)bias,
+                                               rows, cols);
+  CU(cudaGetLastError());
+  return 0;
+}
+__global__ void vision_rope(bf16 *x, int tokens, int heads, int dim, int grid_w,
+                            float theta) {
+  int token = blockIdx.x, head = blockIdx.y, j = threadIdx.x;
+  if (j >= dim / 2)
+    return;
+  int axis = j / (dim / 4), freq = j % (dim / 4);
+  float pos = axis == 0 ? token % grid_w + 1 : token / grid_w + 1;
+  float angle = pos * powf(theta, -float(freq * 2) / (dim / 2));
+  float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
+  int i = token * heads * dim + head * dim + j;
+  float a = float(x[i]), b = float(x[i + dim / 2]);
+  x[i] = bf16(a * co - b * si);
+  x[i + dim / 2] = bf16(b * co + a * si);
+}
+extern "C" int gl_vision_rope(void *x, int tokens, int heads, int dim,
+                              int grid_w, float theta) {
+  vision_rope<<<dim3(tokens, heads), dim / 2>>>((bf16 *)x, tokens, heads, dim,
+                                                grid_w, theta);
+  CU(cudaGetLastError());
+  return 0;
+}
+__device__ float max_block(float x) {
+  __shared__ float scratch[32];
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  for (int d = 16; d; d /= 2)
+    x = fmaxf(x, __shfl_down_sync(0xffffffff, x, d));
+  if (lane == 0)
+    scratch[warp] = x;
+  __syncthreads();
+  x = threadIdx.x < blockDim.x / 32 ? scratch[lane] : -INFINITY;
+  if (warp == 0)
+    for (int d = 16; d; d /= 2)
+      x = fmaxf(x, __shfl_down_sync(0xffffffff, x, d));
+  if (threadIdx.x == 0)
+    scratch[0] = x;
+  __syncthreads();
+  return scratch[0];
+}
+__global__ void vision_softmax(const float *scores, bf16 *prob, int tokens,
+                               int grid_w, bool window) {
+  int q = blockIdx.x;
+  float maximum = -INFINITY;
+  for (int k = threadIdx.x; k < tokens; k += blockDim.x) {
+    bool valid = !window || (q / grid_w / 32 == k / grid_w / 32 &&
+                             q % grid_w / 32 == k % grid_w / 32);
+    if (valid)
+      maximum = fmaxf(maximum, scores[size_t(q) * tokens + k]);
+  }
+  maximum = max_block(maximum);
+  float denominator = 0;
+  for (int k = threadIdx.x; k < tokens; k += blockDim.x) {
+    bool valid = !window || (q / grid_w / 32 == k / grid_w / 32 &&
+                             q % grid_w / 32 == k % grid_w / 32);
+    if (valid)
+      denominator += expf(scores[size_t(q) * tokens + k] - maximum);
+  }
+  denominator = sum_block(denominator);
+  for (int k = threadIdx.x; k < tokens; k += blockDim.x) {
+    bool valid = !window || (q / grid_w / 32 == k / grid_w / 32 &&
+                             q % grid_w / 32 == k % grid_w / 32);
+    prob[size_t(q) * tokens + k] = bf16(
+        valid ? expf(scores[size_t(q) * tokens + k] - maximum) / denominator
+              : 0.f);
+  }
+}
+extern "C" int gl_vision_attention(Context *c, const void *q, const void *k,
+                                   const void *v, void *out, void *scores,
+                                   void *prob, int tokens, int heads, int dim,
+                                   int grid_w, int window) {
+  int width = heads * dim;
+  float alpha = 1 / sqrtf(float(dim)), one = 1, zero = 0;
+  for (int h = 0; h < heads; h++) {
+    BL(cublasGemmEx(c->blas, CUBLAS_OP_T, CUBLAS_OP_N, tokens, tokens, dim,
+                    &alpha, (const bf16 *)k + h * dim, CUDA_R_16BF, width,
+                    (const bf16 *)q + h * dim, CUDA_R_16BF, width, &zero,
+                    scores, CUDA_R_32F, tokens, CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT));
+    vision_softmax<<<tokens, 256>>>((const float *)scores, (bf16 *)prob, tokens,
+                                    grid_w, window != 0);
+    BL(cublasGemmEx(c->blas, CUBLAS_OP_N, CUBLAS_OP_N, dim, tokens, tokens,
+                    &one, (const bf16 *)v + h * dim, CUDA_R_16BF, width, prob,
+                    CUDA_R_16BF, tokens, &zero, (bf16 *)out + h * dim,
+                    CUDA_R_16BF, width, CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT));
+  }
+  CU(cudaGetLastError());
+  return 0;
+}

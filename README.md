@@ -1,0 +1,90 @@
+# Glimmer Engine
+
+A Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5090. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
+
+The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use native NVFP4 Tensor Core multiplication through cuBLASLt; attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
+
+This is an initial implementation, not a speed-optimized replacement for established engines. Prefill is sequential, generation is single-request, and the default context is 8,192 tokens. There is no DFlash, batched prefill, quantized KV cache, or concurrent batching. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
+
+## Build and run
+
+Requirements: Rust 1.100+, CUDA 13.5 at `/opt/cuda` (override with `CUDA_HOME`), an SM120 GPU, and FFmpeg/ffprobe for videos. The GPU must have room for the checkpoint; stop other model servers first.
+
+```sh
+python3 tools/download.py ../Muse-Glimmer-1.5-30B-NVFP4
+cargo build --release --locked
+./target/release/glimmer-engine self-test
+./target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8001 8192
+```
+
+The positional arguments to `serve` are checkpoint directory, port, and context limit. It binds to `127.0.0.1`. The model ID is `muse-glimmer-1.5`.
+
+```sh
+curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{"model":"muse-glimmer-1.5","max_tokens":256,"temperature":0,"output_config":{"effort":"low"},"messages":[{"role":"user","content":"What is 19 + 23? Reply with only the number."}]}'
+```
+
+Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high`, and `xhigh`; the official template defaults to `xhigh`. Generated private reasoning counts toward `max_tokens` but is not included in public content. Use a sufficient token budget for reasoning-heavy requests.
+
+For this machine, the existing endpoint is managed by `local-llm.service`. Switching for a test is `systemctl stop local-llm.service`; after exiting Glimmer Engine, restore it with `systemctl start local-llm.service`. This project does not change that service or its selected model.
+
+## Messages contract
+
+- `POST /v1/messages`: text, image input, tool declarations, tool-use/result history, temperature/top-p/top-k, stop sequences, and streaming
+- `POST /v1/messages/count_tokens`: the same input format without required `max_tokens`
+- `GET /v1/models`: the served model
+- `GET /health`: startup readiness
+
+Images use the standard content block:
+
+```json
+{"type":"image","source":{"type":"base64","media_type":"image/png","data":"<base64>"}}
+```
+
+Video is an explicit Glimmer extension, because the Anthropic Messages schema has no native video block:
+
+```json
+{"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"<base64>"}}
+```
+
+Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. Image preprocessing allows up to 4,096 merged tokens; video uses at most 256 per frame group. Inputs are bounded by the 64 MiB HTTP body limit and the context budget.
+
+Tool choice currently supports `auto` and `none`; forced tool choice returns an error. Tool calls produce `tool_use` content and `stop_reason: tool_use`. Tool argument deltas are emitted after the complete tool message has been parsed. The server does not execute tools. URL media, hosted tools, Files API references, documents, signed thinking, cache-control billing semantics, and JSON-schema-constrained decoding are not implemented. This is a compatible subset of Messages, not the complete hosted Anthropic API.
+
+## Validation
+
+See [PROOF.md](PROOF.md) for measurements and transcripts. Core checks:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --release
+./target/release/glimmer-engine inspect ../Muse-Glimmer-1.5-30B-NVFP4
+./target/release/glimmer-engine self-test
+```
+
+With the server running, prepare the fixtures using Python with Pillow installed, then exercise the API:
+
+```sh
+python3 tests/prepare_media.py
+python3 tests/http_smoke.py
+```
+
+The numerical reference tests require PyTorch, NumPy, Pillow, and safetensors. They compare CUDA outputs against independent eager calculations, including sliding-cache wraparound and full/window vision attention. `tests/vision_reference.py` compares the entire image encoder on `artifacts/shapes.png` against the native `vision` command output.
+
+```sh
+mkdir -p artifacts
+/opt/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_120 -Xcompiler -fPIC -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/libglimmer_cuda.so
+python3 tests/kernels.py
+./target/release/glimmer-engine vision ../Muse-Glimmer-1.5-30B-NVFP4 artifacts/shapes.png
+python3 tests/vision_reference.py
+```
+
+## Sources
+
+- [Official checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), pinned to `10be8b0abc62ea899ac715f7d9ad29517b203604`
+- [Quantization specification](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/10be8b0abc62ea899ac715f7d9ad29517b203604/qat_quantization_spec.json)
+- [Transformers reference architecture](https://github.com/huggingface/transformers/blob/be298fb8854d068d0f0eeeba29bbeedafb02b909/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py)
+- [cuBLASLt scale layout](https://docs.nvidia.com/cuda/cublas/index.html#d-block-scaling-factors-layout)
+- [Messages streaming protocol](https://platform.claude.com/docs/en/build-with-claude/streaming)
+
+Model weights and downloaded reference code are stored outside version control. The engine follows the architecture and preprocessing behavior in the Apache-2.0 Transformers reference. Model licensing remains with the checkpoint distribution.
