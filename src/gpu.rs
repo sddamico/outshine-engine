@@ -113,11 +113,13 @@ unsafe extern "C" {
         capacity: i32,
         width: i32,
     ) -> i32;
+    fn gl_attention_workspace(qheads: i32) -> usize;
     fn gl_attention(
         q: *const c_void,
         kc: *const c_void,
         vc: *const c_void,
         out: *mut c_void,
+        workspace: *mut c_void,
         pos: i32,
         capacity: i32,
         qheads: i32,
@@ -508,12 +510,16 @@ impl Gpu {
         ensure!(cap > 0, "empty cache");
         check(unsafe { gl_cache(k.p(), v.p(), kc.p(), vc.p(), pos as _, cap as _, width as _) })
     }
+    pub fn attention_workspace(qh: usize) -> usize {
+        unsafe { gl_attention_workspace(qh as _) }
+    }
     pub fn attention(
         &self,
         q: &Buffer,
         kc: &Buffer,
         vc: &Buffer,
         out: &Buffer,
+        workspace: &Buffer,
         pos: usize,
         cap: usize,
         qh: usize,
@@ -521,8 +527,12 @@ impl Gpu {
         dim: usize,
     ) -> Result<()> {
         ensure!(
-            dim <= 128 && cap > 0 && kvh > 0 && qh.is_multiple_of(kvh),
+            dim == 128 && cap > 0 && kvh > 0 && qh.is_multiple_of(kvh),
             "unsupported attention dimensions"
+        );
+        ensure!(
+            workspace.bytes >= Self::attention_workspace(qh),
+            "attention workspace too small"
         );
         q.fits(qh * dim)?;
         out.fits(qh * dim)?;
@@ -534,6 +544,7 @@ impl Gpu {
                 kc.p(),
                 vc.p(),
                 out.p(),
+                workspace.p(),
                 pos as _,
                 cap as _,
                 qh as _,

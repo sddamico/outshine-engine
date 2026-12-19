@@ -6,6 +6,7 @@ import torch
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 lib = C.CDLL(str(ROOT / "artifacts/libglimmer_cuda.so"))
 lib.gl_error.restype = C.c_char_p
+lib.gl_attention_workspace.restype = C.c_size_t
 
 def call(name, *args):
     status = getattr(lib, name)(*args)
@@ -35,23 +36,52 @@ for mode in [0, 1, 3]:
         expected = expected * (w.float() + (1 if mode == 1 else 0))
     torch.testing.assert_close(out, expected.to(dtype), atol=0.03125, rtol=0.008)
 
+def attention_workspace(qh):
+    return torch.empty(lib.gl_attention_workspace(qh), device=device, dtype=torch.uint8)
+
+def reference_attention(q, kc, vc, pos, capacity):
+    qh, kvh, dim = q.shape[0], kc.shape[1], kc.shape[2]
+    slots = torch.arange(max(0, pos - capacity + 1), pos + 1, device=device) % capacity
+    ks = kc[slots].float().repeat_interleave(qh // kvh, dim=1)
+    vs = vc[slots].float().repeat_interleave(qh // kvh, dim=1)
+    scores = torch.einsum("hd,thd->ht", q.float(), ks) / dim**0.5
+    return torch.einsum("ht,thd->hd", scores.softmax(-1), vs).to(dtype)
+
 capacity, qh, kvh, dim = 5, 32, 2, 128
 kc = torch.zeros(capacity, kvh, dim, device=device, dtype=dtype)
 vc = torch.zeros_like(kc)
-keys, values = [], []
+workspace = attention_workspace(qh)
 for pos in range(12):
     k = torch.randn(kvh, dim, device=device, dtype=dtype)
     v = torch.randn_like(k)
     q = torch.randn(qh, dim, device=device, dtype=dtype)
     out = torch.empty_like(q)
-    keys.append(k); values.append(v)
     call("gl_cache", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, capacity, kvh * dim)
-    call("gl_attention", ptr(q), ptr(kc), ptr(vc), ptr(out), pos, capacity, qh, kvh, dim)
-    ks = torch.stack(keys[-capacity:]).float().repeat_interleave(qh // kvh, dim=1)
-    vs = torch.stack(values[-capacity:]).float().repeat_interleave(qh // kvh, dim=1)
-    scores = torch.einsum("hd,thd->ht", q.float(), ks) / dim**0.5
-    expected = torch.einsum("ht,thd->hd", scores.softmax(-1), vs).to(dtype)
-    torch.testing.assert_close(out, expected, atol=0.015625, rtol=0.015625)
+    call("gl_attention", ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
+    torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, capacity), atol=0.015625, rtol=0.015625)
+
+# Long contexts cross split-KV chunk boundaries, the 64-split cap, and the
+# sliding ring wrap. Unwritten slots hold NaN so reading one fails the check.
+# The query scale makes softmax peaky, exercising max-subtraction across splits.
+qh, kvh = 16, 2
+workspace = attention_workspace(qh)
+for capacity, positions in [(2048, [0, 127, 128, 129, 1000, 2047, 2048, 3001, 8191]),
+                            (32768, [4095, 20000, 32767, 40000])]:
+    kc = torch.full((capacity, kvh, dim), float("nan"), device=device, dtype=dtype)
+    vc = torch.full_like(kc, float("nan"))
+    written = 0
+    for pos in positions:
+        for t in range(written, pos + 1, capacity):
+            n = min(capacity, pos + 1 - t)
+            slots = torch.arange(t, t + n, device=device) % capacity
+            kc[slots] = torch.randn(n, kvh, dim, device=device, dtype=dtype)
+            vc[slots] = torch.randn(n, kvh, dim, device=device, dtype=dtype)
+        written = pos + 1
+        for q_scale in [1, 8]:
+            q = (torch.randn(qh, dim, device=device) * q_scale).to(dtype)
+            out = torch.empty_like(q)
+            call("gl_attention", ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
+            torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, capacity), atol=0.015625, rtol=0.015625)
 
 ctx = C.c_void_p()
 call("gl_init", C.byref(ctx))
@@ -74,4 +104,4 @@ for window in [0, 1]:
     expected = torch.einsum("hqk,khd->qhd", probs_ref.float(), v.float()).to(dtype)
     torch.testing.assert_close(out, expected, atol=0.0078125, rtol=0.015625)
 lib.gl_destroy(ctx)
-print("PASS: centered RMSNorm, RMSNorm, LayerNorm, sliding-cache wraparound, full/window vision attention")
+print("PASS: centered RMSNorm, RMSNorm, LayerNorm, sliding-cache wraparound, long-context split-KV decode attention, full/window vision attention")

@@ -315,34 +315,139 @@ extern "C" int gl_cache(const void *k, const void *v, void *kc, void *vc,
   CU(cudaMemcpyAsync((char *)vc + offset, v, bytes, cudaMemcpyDeviceToDevice));
   return 0;
 }
-__global__ void attention(const bf16 *q, const bf16 *kc, const bf16 *vc,
-                          bf16 *out, int pos, int capacity, int qheads,
-                          int kvheads, int dim) {
-  int head = blockIdx.x, j = threadIdx.x, kh = head / (qheads / kvheads),
-      start = max(0, pos - capacity + 1);
-  float acc = 0, denom = 0, maximum = -INFINITY,
-        query = j < dim ? float(q[head * dim + j]) : 0;
-  for (int t = start; t <= pos; t++) {
-    size_t idx = size_t(t % capacity) * kvheads * dim + kh * dim;
-    float dot = j < dim ? query * float(kc[idx + j]) : 0;
-    dot = sum_block(dot) * rsqrtf(float(dim));
-    float next = fmaxf(maximum, dot), old = expf(maximum - next),
-          weight = expf(dot - next);
-    if (j < dim)
-      acc = acc * old + weight * float(vc[idx + j]);
-    denom = denom * old + weight;
-    maximum = next;
+constexpr int attention_dim = 128, attention_streams = 16,
+              attention_max_splits = 64, attention_min_chunk = 128;
+struct AttentionPlan {
+  int start, tokens, splits, chunk;
+};
+static AttentionPlan attention_plan(int pos, int capacity) {
+  AttentionPlan p;
+  p.start = std::max(0, pos - capacity + 1);
+  p.tokens = pos - p.start + 1;
+  p.splits = std::min(attention_max_splits,
+                      (p.tokens + attention_min_chunk - 1) / attention_min_chunk);
+  p.chunk = (p.tokens + p.splits - 1) / p.splits;
+  p.splits = (p.tokens + p.chunk - 1) / p.chunk;
+  return p;
+}
+__device__ void load16(const bf16 *p, float *out) {
+  uint4 raw[2] = {reinterpret_cast<const uint4 *>(p)[0],
+                  reinterpret_cast<const uint4 *>(p)[1]};
+  const bf16 *h = reinterpret_cast<const bf16 *>(raw);
+#pragma unroll
+  for (int i = 0; i < 16; i++)
+    out[i] = float(h[i]);
+}
+__global__ void __launch_bounds__(128)
+    attention_split(const bf16 *q, const bf16 *kc, const bf16 *vc, bf16 *out,
+                    float *partial_ml, float *partial_acc, AttentionPlan plan,
+                    int capacity, int qheads, int kvheads) {
+  constexpr int dim = attention_dim;
+  __shared__ float stream_m[attention_streams], stream_l[attention_streams],
+      stream_acc[attention_streams][dim];
+  int head = blockIdx.x, split = blockIdx.y, kh = head / (qheads / kvheads);
+  int lane = threadIdx.x % 32, slot = lane / 8, part = lane % 8,
+      stream = threadIdx.x / 32 * 4 + slot;
+  unsigned mask = 0xffu << (slot * 8);
+  float query[16], acc[16] = {}, m = -INFINITY, l = 0;
+  load16(q + head * dim + part * 16, query);
+  float scale = rsqrtf(float(dim)) * 1.4426950408889634f;
+#pragma unroll
+  for (int i = 0; i < 16; i++)
+    query[i] *= scale;
+  int first = split * plan.chunk,
+      last = min(plan.tokens, first + plan.chunk);
+  for (int i = first + stream; i < last; i += attention_streams) {
+    size_t row = size_t((plan.start + i) % capacity) * kvheads * dim +
+                 kh * dim + part * 16;
+    float key[16], value[16];
+    load16(kc + row, key);
+    load16(vc + row, value);
+    float dot = 0;
+#pragma unroll
+    for (int d = 0; d < 16; d++)
+      dot += query[d] * key[d];
+    for (int delta = 4; delta; delta /= 2)
+      dot += __shfl_xor_sync(mask, dot, delta);
+    float next = fmaxf(m, dot), old = exp2f(m - next), p = exp2f(dot - next);
+    l = l * old + p;
+#pragma unroll
+    for (int d = 0; d < 16; d++)
+      acc[d] = acc[d] * old + p * value[d];
+    m = next;
   }
-  if (j < dim)
-    out[head * dim + j] = bf16(acc / denom);
+  if (part == 0) {
+    stream_m[stream] = m;
+    stream_l[stream] = l;
+  }
+#pragma unroll
+  for (int d = 0; d < 16; d++)
+    stream_acc[stream][part * 16 + d] = acc[d];
+  __syncthreads();
+  int d = threadIdx.x;
+  float block_m = -INFINITY;
+  for (int s = 0; s < attention_streams; s++)
+    block_m = fmaxf(block_m, stream_m[s]);
+  float block_l = 0, block_acc = 0;
+  for (int s = 0; s < attention_streams; s++) {
+    // Streams past the end of a short range saw no tokens.
+    float w = stream_m[s] == -INFINITY ? 0.f : exp2f(stream_m[s] - block_m);
+    block_l += stream_l[s] * w;
+    block_acc += stream_acc[s][d] * w;
+  }
+  if (gridDim.y == 1) {
+    out[head * dim + d] = bf16(block_acc / block_l);
+    return;
+  }
+  size_t index = size_t(head) * gridDim.y + split;
+  partial_acc[index * dim + d] = block_acc;
+  if (d == 0) {
+    partial_ml[index * 2] = block_m;
+    partial_ml[index * 2 + 1] = block_l;
+  }
+}
+__global__ void attention_combine(const float *partial_ml,
+                                  const float *partial_acc, bf16 *out,
+                                  int splits) {
+  constexpr int dim = attention_dim;
+  int head = blockIdx.x, d = threadIdx.x;
+  const float *ml = partial_ml + size_t(head) * splits * 2;
+  const float *acc = partial_acc + size_t(head) * splits * dim;
+  float m = -INFINITY;
+  for (int s = 0; s < splits; s++)
+    m = fmaxf(m, ml[s * 2]);
+  float l = 0, a = 0;
+  for (int s = 0; s < splits; s++) {
+    float w = exp2f(ml[s * 2] - m);
+    l += ml[s * 2 + 1] * w;
+    a += acc[s * dim + d] * w;
+  }
+  out[head * dim + d] = bf16(a / l);
+}
+extern "C" size_t gl_attention_workspace(int qheads) {
+  return size_t(qheads) * attention_max_splits * (attention_dim + 2) *
+         sizeof(float);
 }
 extern "C" int gl_attention(const void *q, const void *kc, const void *vc,
-                            void *out, int pos, int capacity, int qheads,
-                            int kvheads, int dim) {
-  attention<<<qheads, 128>>>((const bf16 *)q, (const bf16 *)kc,
-                             (const bf16 *)vc, (bf16 *)out, pos, capacity,
-                             qheads, kvheads, dim);
+                            void *out, void *workspace, int pos, int capacity,
+                            int qheads, int kvheads, int dim) {
+  if (dim != attention_dim) {
+    snprintf(error_text, sizeof(error_text),
+             "attention head dimension %d unsupported", dim);
+    return -1;
+  }
+  AttentionPlan plan = attention_plan(pos, capacity);
+  float *partial_ml = (float *)workspace,
+        *partial_acc = partial_ml + size_t(qheads) * plan.splits * 2;
+  attention_split<<<dim3(qheads, plan.splits), 128>>>(
+      (const bf16 *)q, (const bf16 *)kc, (const bf16 *)vc, (bf16 *)out,
+      partial_ml, partial_acc, plan, capacity, qheads, kvheads);
   CU(cudaGetLastError());
+  if (plan.splits > 1) {
+    attention_combine<<<qheads, attention_dim>>>(partial_ml, partial_acc,
+                                                 (bf16 *)out, plan.splits);
+    CU(cudaGetLastError());
+  }
   return 0;
 }
 __global__ void dequant(const uint8_t *w, const uint8_t *scales, bf16 *out,
