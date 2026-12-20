@@ -459,13 +459,13 @@ pub async fn serve(
     port: u16,
     prefill_chunk: usize,
     draft_root: Option<PathBuf>,
-    storage: crate::gpu::Storage,
+    memory_mode: crate::model::MemoryMode,
 ) -> Result<()> {
     let (jobs, rx) = mpsc::sync_channel::<Job>(1);
     let (startup_tx, startup_rx) = oneshot::channel();
     std::thread::spawn(move || {
         let init = (|| -> Result<_> {
-            let mut model = Model::load_with_storage(&root, context, prefill_chunk, storage)?;
+            let mut model = Model::load_with_storage(&root, context, prefill_chunk, memory_mode)?;
             let draft = match draft_root {
                 Some(draft_root) => {
                     model.enable_dflash()?;
@@ -511,7 +511,7 @@ pub async fn serve(
         port,
         context,
         prefill_chunk,
-        low_vram = storage == crate::gpu::Storage::Mapped,
+        ?memory_mode,
         "Messages API ready"
     );
     axum::serve(listener, router)

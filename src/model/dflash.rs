@@ -216,14 +216,14 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::Storage;
     use crate::messages::sample;
+    use crate::model::MemoryMode;
 
     fn model() -> Model {
-        model_in(Storage::Device)
+        model_in(MemoryMode::Device)
     }
 
-    fn model_in(storage: Storage) -> Model {
+    fn model_in(storage: MemoryMode) -> Model {
         let root = std::env::var("GLIMMER_MODEL")
             .unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4".into());
         let mut m =
@@ -235,16 +235,18 @@ mod tests {
     #[test]
     #[ignore = "needs GPU and target and assistant checkpoints"]
     fn draft_prefix_restores_both_rings_for_a_changed_suffix() {
-        let reference = changed_suffix(Storage::Device);
-        let mapped = changed_suffix(Storage::Mapped);
-        assert_eq!(reference.1, mapped.1);
-        assert_eq!(reference.0.len(), mapped.0.len());
-        for (i, (a, b)) in reference.0.iter().zip(mapped.0).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "logit {i}");
+        let reference = changed_suffix(MemoryMode::Device);
+        for mode in [MemoryMode::MappedEmbeddings, MemoryMode::LowVram] {
+            let mapped = changed_suffix(mode);
+            assert_eq!(reference.1, mapped.1);
+            assert_eq!(reference.0.len(), mapped.0.len());
+            for (i, (a, b)) in reference.0.iter().zip(mapped.0).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{mode:?} logit {i}");
+            }
         }
     }
 
-    fn changed_suffix(storage: Storage) -> (Vec<f32>, Vec<u32>) {
+    fn changed_suffix(storage: MemoryMode) -> (Vec<f32>, Vec<u32>) {
         use crate::draft::{Draft, DraftPrefix};
         let mut m = model_in(storage);
         let root = std::env::var("GLIMMER_DFLASH_DIR")

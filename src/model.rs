@@ -6,6 +6,13 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{fs::File, path::Path};
 
+#[derive(Debug, Clone, Copy)]
+pub enum MemoryMode {
+    Device,
+    MappedEmbeddings,
+    LowVram,
+}
+
 mod dflash;
 pub(crate) use dflash::TAPS;
 
@@ -462,13 +469,13 @@ impl Model {
     /// `prefill_chunk` is the number of prompt tokens processed per batched
     /// pass; 1 selects token-by-token prefill through the decode path.
     pub fn load(root: &Path, max_context: usize, prefill_chunk: usize) -> Result<Self> {
-        Self::load_with_storage(root, max_context, prefill_chunk, Storage::Device)
+        Self::load_with_storage(root, max_context, prefill_chunk, MemoryMode::Device)
     }
     pub fn load_with_storage(
         root: &Path,
         max_context: usize,
         prefill_chunk: usize,
-        storage: Storage,
+        mode: MemoryMode,
     ) -> Result<Self> {
         let config: Config = serde_json::from_reader(File::open(root.join("config.json"))?)?;
         let c = config.text_config;
@@ -483,7 +490,14 @@ impl Model {
             "unsupported architecture"
         );
         let mut gpu = Gpu::new()?;
-        gpu.lookup_storage = storage;
+        let storage = match mode {
+            MemoryMode::Device => Storage::Device,
+            MemoryMode::MappedEmbeddings => Storage::Mapped,
+            MemoryMode::LowVram => {
+                gpu.lookup_storage = Storage::Mapped;
+                Storage::Mapped
+            }
+        };
         let mut ck = Checkpoint::open(root)?;
         let embed = Matrix::load_in(&mut ck, &gpu, "model.language_model.embed_tokens", storage)?;
         let head = Matrix::load(&mut ck, &gpu, "lm_head")?;
