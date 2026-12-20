@@ -1442,7 +1442,7 @@ __global__ void argmax_rows(const bf16 *logits, int *ids, int width,
       ids[blockIdx.x] = i;
   }
 }
-extern "C" int gl_greedy_rows(const void *w, const void *scales, float global,
+extern "C" int gl_greedy_rows(Context *ctx, const void *w, const void *scales, float global,
                               const void *x, void *logits, void *ids, int rows,
                               int width, int n) {
   if (width != 6656 || rows % head_tile || n < 1 || n > verify_rows) {
@@ -1458,14 +1458,12 @@ extern "C" int gl_greedy_rows(const void *w, const void *scales, float global,
   if (n == 1) {
     launch_gemv4<26>(wp, sp, global, xp, lp, rows);
     CU(cudaGetLastError());
-  } else if (n <= 4) {
-    if (launch_gemv4_rows<4, 1>(wp, sp, global, xp, lp, rows, width, n))
-      return -1;
-  } else if (n <= 8) {
-    if (launch_gemv4_rows<8, 1>(wp, sp, global, xp, lp, rows, width, n))
-      return -1;
   } else {
-    if (launch_gemv4_rows<16, 2>(wp, sp, global, xp, lp, rows, width, n))
+    auto launch = n <= 4    ? verify_head::launch_rows<4>
+                  : n <= 8  ? verify_head::launch_rows<8>
+                  : n <= 12 ? verify_head::launch_rows<12>
+                            : verify_head::launch_rows<16>;
+    if (launch(wp, sp, global, xp, lp, rows, n, (float *)ctx->workspace))
       return -1;
   }
   argmax_rows<<<n, 1024>>>(lp, (int *)ids, rows);

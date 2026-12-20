@@ -219,6 +219,7 @@ unsafe extern "C" {
         width: i32,
     ) -> i32;
     fn gl_greedy_rows(
+        ctx: *mut c_void,
         w: *const c_void,
         scales: *const c_void,
         global: f32,
@@ -940,6 +941,7 @@ impl Gpu {
         );
         check(unsafe {
             gl_greedy_rows(
+                self.ctx.as_ptr(),
                 w.p(),
                 s.p(),
                 g,

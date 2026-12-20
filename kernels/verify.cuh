@@ -9,14 +9,18 @@ __device__ __forceinline__ void cp_async_cg_16(void *dst, const void *src) {
                : "r"(addr), "l"(src)
                : "memory");
 }
+__device__ __forceinline__ void cp_async_ca_4(void *dst, const void *src) {
+  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
+               :
+               : "r"(addr), "l"(src)
+               : "memory");
+}
 __device__ __forceinline__ void cp_async_commit() {
   asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
 template <int N> __device__ __forceinline__ void cp_async_wait() {
   asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
-}
-__device__ __forceinline__ void sync_pair(int barrier_id) {
-  asm volatile("bar.sync %0, 64;\n" : : "r"(barrier_id) : "memory");
 }
 
 // Decode two (E2M1 weight, E4M3 scale) pairs into BF16-rounded FP32 weights.
@@ -41,242 +45,342 @@ __device__ __forceinline__ void decode_nvfp4_pair(uint32_t nibs, uint32_t scs,
   w1 = __uint_as_float(u & 0xffff0000u);
 }
 
-// Each pair of warps works on four vocabulary rows. The order 0,2,1,3
-// reproduces the single-token reduction across the eight original warps.
-// All pairs reuse the same transposed activations for each 64-column slice.
-template <int N_MAX, int M_PASSES>
-__global__ void __launch_bounds__(512, N_MAX <= 8 ? 2 : 1)
-    gemv4_rows(const uint8_t *__restrict__ w,
-               const uint8_t *__restrict__ scales, float global,
-               const bf16 *__restrict__ x, bf16 *__restrict__ out, int rows,
-               int width, int n) {
-  constexpr int K_WIDTH = 6656;
-  constexpr int K_ITERS = 26;
-  constexpr int W_ROW_BYTES = 3328;
-  constexpr int S_ROW_BYTES = 416;
-  constexpr int WARP_PAIRS = 8;
-  constexpr int CHUNK_I = 8;
-  constexpr int ROWS_PER_CTA = WARP_PAIRS * M_PASSES * head_tile;
-  constexpr int SLOT_W = (N_MAX == 4) ? 4 : 8;
-  constexpr int N_GROUPS = N_MAX / SLOT_W;
+// The verification logits must equal the single-token head bit for bit, so
+// every logit keeps that kernel's summation: 256 sequential FMA chains, each
+// over the 26 columns c, c + 256, ..., then a 32-lane tree inside each of the
+// eight 32-column slices and the tree (s, s + 4), (s, s + 2), (0, 1) across
+// slices. A warp owns R vocabulary rows and walks the slices in turn; the lane
+// tree runs as a halving exchange and the slice tree stays in registers.
+namespace verify_head {
+constexpr int width = 6656;
+constexpr int blocks = 26;
+constexpr int slices = 8;
+constexpr int steps = slices * blocks;
+constexpr int w_row_bytes = width / 2;
+constexpr int s_row_bytes = width / 16;
 
-  extern __shared__ __align__(16) uint8_t smem[];
-  auto xs = reinterpret_cast<uint16_t (*)[N_GROUPS][64][SLOT_W]>(smem);
-  size_t xs_bytes = sizeof(uint16_t) * K_ITERS * N_GROUPS * 64 * SLOT_W;
-  auto scratch = reinterpret_cast<float (*)[N_MAX][4]>(smem + xs_bytes);
-  size_t scratch_bytes = sizeof(float) * ROWS_PER_CTA * N_MAX * 4;
-  auto w_stage = reinterpret_cast<uint8_t (*)[2][head_tile][CHUNK_I][32]>(
-      smem + xs_bytes + scratch_bytes);
+// Activations widened to FP32 and laid out [slice][block][lane][token], so a
+// tile's step reads one contiguous run. Token quads are XOR-swizzled by lane
+// to keep each quarter-warp's 16-byte reads on distinct banks.
 
-  const int tid = threadIdx.x;
-  const int pair_id = tid >> 6;
-  const int local_tid = tid & 63;
-  const int sub_warp = local_tid >> 5;
-  const int lane = local_tid & 31;
-  const int row_base = blockIdx.x * ROWS_PER_CTA;
+template <int N_MAX> __device__ __forceinline__ int quad_swizzle(int lane) {
+  constexpr int Q = N_MAX / 4;
+  if constexpr (Q == 4)
+    return (lane >> 1) & 3;
+  else if constexpr (Q == 2)
+    return (lane >> 2) & 1;
+  else
+    return 0;
+}
 
-  const int cp_half = local_tid & 1;
-  const int cp_di = (local_tid >> 1) & 7;
-  const int cp_ri = local_tid >> 4;
-  const int byte_idx = local_tid >> 1;
-  const int scale_off = local_tid >> 4;
-  const int nib_shift = (local_tid & 1) * 4;
-  const int nib_shift_hi = 4 - nib_shift;
-  const int barrier_id = pair_id + 1;
+template <int N_MAX>
+__global__ void __launch_bounds__(256) widen_x(const bf16 *__restrict__ x,
+                                               int n, float *xt) {
+  constexpr int Q = N_MAX / 4;
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= width)
+    return;
+  int col = c & 255;
+  int lane = col & 31;
+  int step = (col >> 5) * blocks + (c >> 8);
+  float v[N_MAX];
+#pragma unroll
+  for (int t = 0; t < N_MAX; ++t)
+    v[t] = t < n ? __bfloat162float(x[size_t(t) * width + c]) : 0.0f;
+  float4 *dst = reinterpret_cast<float4 *>(xt + (step * 32 + lane) * N_MAX);
+  int swz = quad_swizzle<N_MAX>(lane);
+#pragma unroll
+  for (int q = 0; q < Q; ++q)
+    dst[q ^ swz] = make_float4(v[4 * q], v[4 * q + 1], v[4 * q + 2],
+                               v[4 * q + 3]);
+}
 
-  constexpr int pair_order[4] = {0, 2, 1, 3};
+// Number of values each lane holds after the halving exchange of K values.
+__host__ __device__ constexpr int lane_share(int K) {
+  for (int level = 0; level < 5; ++level)
+    if (K % 2 == 0)
+      K /= 2;
+  return K;
+}
 
-  for (int p_idx = 0; p_idx < 4; ++p_idx) {
-    const int pair = pair_order[p_idx];
-
-    // Cooperatively load and transpose x for this 64-column pair into SMEM.
-    constexpr int TOTAL_X_U4 = K_ITERS * N_MAX * 8;
-    for (int idx = tid; idx < TOTAL_X_U4; idx += 512) {
-      int c_grp = idx & 7;
-      int ir = idx >> 3;
-      int i = ir / N_MAX;
-      int r = ir - i * N_MAX;
-      uint4 v = make_uint4(0, 0, 0, 0);
-      if (r < n) {
-        v = *reinterpret_cast<const uint4 *>(x + size_t(r) * K_WIDTH + i * 256 +
-                                             pair * 64 + c_grp * 8);
+// Pairs lane l with l ^ (16 >> LEVEL), in the order of the single-token
+// shfl_down tree. With an even count each lane keeps half of the sums.
+template <int K, int LEVEL>
+__device__ __forceinline__ void lane_tree(float *v, int lane) {
+  if constexpr (LEVEL < 5) {
+    constexpr int mask = 16 >> LEVEL;
+    if constexpr (K % 2 == 0) {
+      constexpr int H = K / 2;
+      const bool upper = lane & mask;
+#pragma unroll
+      for (int k = 0; k < H; ++k) {
+        float send = upper ? v[k] : v[k + H];
+        float keep = upper ? v[k + H] : v[k];
+        v[k] = keep + __shfl_xor_sync(0xffffffff, send, mask);
       }
-      const uint16_t *h = reinterpret_cast<const uint16_t *>(&v);
-      int grp = r / SLOT_W;
-      int slot = r - grp * SLOT_W;
+      lane_tree<H, LEVEL + 1>(v, lane);
+    } else {
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        int k_rot = (k + c_grp) & 7;
-        xs[i][grp][c_grp * 8 + k_rot][slot] = h[k_rot];
-      }
-    }
-    __syncthreads();
-
-#pragma unroll
-    for (int pass = 0; pass < M_PASSES; ++pass) {
-      const int row_local0 = (pair_id * M_PASSES + pass) * head_tile;
-      const int r0 = row_base + row_local0;
-      if (r0 < rows) {
-        const uint8_t *w_cp_base =
-            w + size_t(r0 + cp_ri) * W_ROW_BYTES + pair * 32 + cp_half * 16;
-        const uint8_t *s_row[head_tile];
-#pragma unroll
-        for (int ri = 0; ri < head_tile; ++ri)
-          s_row[ri] =
-              scales + size_t(r0 + ri) * S_ROW_BYTES + pair * 4 + scale_off;
-
-        float acc[head_tile][N_MAX] = {};
-
-        // Prefetch chunk 0 (i = 0..7).
-        cp_async_cg_16(&w_stage[pair_id][0][cp_ri][cp_di][cp_half * 16],
-                       w_cp_base + cp_di * 128);
-        cp_async_commit();
-
-        for (int chunk = 0; chunk < 4; ++chunk) {
-          const int i0 = chunk * CHUNK_I;
-          const int cur = chunk & 1;
-          const int nxt = cur ^ 1;
-          if (chunk < 3) {
-            const int i_next = (chunk + 1) * CHUNK_I + cp_di;
-            if (i_next < K_ITERS) {
-              cp_async_cg_16(&w_stage[pair_id][nxt][cp_ri][cp_di][cp_half * 16],
-                             w_cp_base + i_next * 128);
-            }
-            cp_async_commit();
-            cp_async_wait<1>();
-          } else {
-            cp_async_wait<0>();
-          }
-          sync_pair(barrier_id);
-
-          const int di_end = (chunk < 3) ? CHUNK_I : (K_ITERS - 3 * CHUNK_I);
-          for (int di = 0; di < di_end; ++di) {
-            const int i = i0 + di;
-            uint32_t b0 = w_stage[pair_id][cur][0][di][byte_idx];
-            uint32_t b1 = w_stage[pair_id][cur][1][di][byte_idx];
-            uint32_t b2 = w_stage[pair_id][cur][2][di][byte_idx];
-            uint32_t b3 = w_stage[pair_id][cur][3][di][byte_idx];
-            uint32_t s0 = __ldg(s_row[0] + i * 16);
-            uint32_t s1 = __ldg(s_row[1] + i * 16);
-            uint32_t s2 = __ldg(s_row[2] + i * 16);
-            uint32_t s3 = __ldg(s_row[3] + i * 16);
-
-            uint32_t nib01 =
-                ((b0 >> nib_shift) & 0x0fu) | ((b1 << nib_shift_hi) & 0xf0u);
-            uint32_t nib23 =
-                ((b2 >> nib_shift) & 0x0fu) | ((b3 << nib_shift_hi) & 0xf0u);
-            uint32_t sc01 = __byte_perm(s0, s1, 0x0040);
-            uint32_t sc23 = __byte_perm(s2, s3, 0x0040);
-
-            float weights[head_tile];
-            decode_nvfp4_pair(nib01, sc01, global, weights[0], weights[1]);
-            decode_nvfp4_pair(nib23, sc23, global, weights[2], weights[3]);
-
-            if constexpr (N_MAX == 4) {
-              uint2 xv = *reinterpret_cast<const uint2 *>(xs[i][0][local_tid]);
-              uint32_t words[2] = {xv.x, xv.y};
-#pragma unroll
-              for (int w_i = 0; w_i < 2; ++w_i) {
-                float v0 = __uint_as_float(words[w_i] << 16);
-                float v1 = __uint_as_float(words[w_i] & 0xffff0000u);
-#pragma unroll
-                for (int ri = 0; ri < head_tile; ++ri) {
-                  acc[ri][w_i * 2] += weights[ri] * v0;
-                  acc[ri][w_i * 2 + 1] += weights[ri] * v1;
-                }
-              }
-            } else {
-#pragma unroll
-              for (int g = 0; g < N_GROUPS; ++g) {
-                uint4 xv =
-                    *reinterpret_cast<const uint4 *>(xs[i][g][local_tid]);
-                uint32_t words[4] = {xv.x, xv.y, xv.z, xv.w};
-#pragma unroll
-                for (int w_i = 0; w_i < 4; ++w_i) {
-                  float v0 = __uint_as_float(words[w_i] << 16);
-                  float v1 = __uint_as_float(words[w_i] & 0xffff0000u);
-#pragma unroll
-                  for (int ri = 0; ri < head_tile; ++ri) {
-                    acc[ri][g * 8 + w_i * 2] += weights[ri] * v0;
-                    acc[ri][g * 8 + w_i * 2 + 1] += weights[ri] * v1;
-                  }
-                }
-              }
-            }
-          }
-          // Both warps must finish reading before either reuses the slot.
-          if (chunk < 3 || pass + 1 < M_PASSES)
-            sync_pair(barrier_id);
-        }
-
-        // Exact single-token warp reduction and 8-warp tree accumulation.
-#pragma unroll
-        for (int ri = 0; ri < head_tile; ++ri) {
-#pragma unroll
-          for (int r = 0; r < N_MAX; ++r) {
-            float v = acc[ri][r];
-            for (int d = 16; d; d >>= 1)
-              v += __shfl_down_sync(0xffffffff, v, d);
-            if (lane == 0) {
-              // Match sum_block's d=16 and d=8 additions with 0.f (normalizes
-              // -0.f).
-              v = __fadd_rn(v, 0.0f);
-              float *sc = scratch[row_local0 + ri][r];
-              if (p_idx == 0) {
-                sc[sub_warp] = v;
-              } else if (p_idx == 1) {
-                sc[sub_warp] = sc[sub_warp] + v;
-              } else if (p_idx == 2) {
-                sc[2 + sub_warp] = v;
-              } else {
-                float a_hi = sc[2 + sub_warp] + v;
-                sc[2 + sub_warp] = sc[sub_warp] + a_hi;
-              }
-            }
-          }
-        }
-      }
-    }
-    __syncthreads();
-  }
-
-  // Coalesced final reduction (b0 + b1) and BF16 output store.
-  const int total_out = ROWS_PER_CTA * n;
-  for (int k = tid; k < total_out; k += 512) {
-    int r = k / ROWS_PER_CTA;
-    int row_local = k - r * ROWS_PER_CTA;
-    int row_global = row_base + row_local;
-    if (row_global < rows) {
-      out[size_t(r) * rows + row_global] =
-          bf16(scratch[row_local][r][2] + scratch[row_local][r][3]);
+      for (int k = 0; k < K; ++k)
+        v[k] += __shfl_xor_sync(0xffffffff, v[k], mask);
+      lane_tree<K, LEVEL + 1>(v, lane);
     }
   }
 }
 
-template <int N_MAX, int M_PASSES>
-static int launch_gemv4_rows(const uint8_t *w, const uint8_t *scales,
-                             float global, const bf16 *x, bf16 *out, int rows,
-                             int width, int n) {
-  constexpr int K_ITERS = 26;
-  constexpr int WARP_PAIRS = 8;
-  constexpr int CHUNK_I = 8;
-  constexpr int ROWS_PER_CTA = WARP_PAIRS * M_PASSES * head_tile;
-  constexpr int SLOT_W = (N_MAX == 4) ? 4 : 8;
-  constexpr int N_GROUPS = N_MAX / SLOT_W;
-  constexpr size_t smem_bytes =
-      sizeof(uint16_t) * K_ITERS * N_GROUPS * 64 * SLOT_W +
-      sizeof(float) * ROWS_PER_CTA * N_MAX * 4 +
-      sizeof(uint8_t) * WARP_PAIRS * 2 * head_tile * CHUNK_I * 32;
-  static thread_local bool configured = false;
-  if (!configured && smem_bytes > 49152) {
-    CU(cudaFuncSetAttribute(gemv4_rows<N_MAX, M_PASSES>,
-                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                            static_cast<int>(smem_bytes)));
-    configured = true;
+template <int N_MAX, int R, int WARPS, int CI, int STAGES> struct Config {
+  static_assert(R % 4 == 0 && N_MAX % 4 == 0 && N_MAX <= verify_rows);
+  static_assert(blocks % CI == 0 && STAGES >= 2);
+  static constexpr int threads = WARPS * 32;
+  static constexpr int tile_rows = WARPS * R;
+  static constexpr int chunks_per_tile = steps / CI;
+  static constexpr int x_bytes = CI * 32 * N_MAX * 4;
+  static constexpr int w_bytes = WARPS * CI * R * 16;
+  static constexpr int s_bytes = WARPS * CI * R * 4;
+  static constexpr int stage_bytes = x_bytes + w_bytes + s_bytes;
+  static constexpr int out_bytes = N_MAX * tile_rows * 2;
+  static constexpr size_t smem_bytes = size_t(STAGES) * stage_bytes + out_bytes;
+  static_assert(chunks_per_tile >= 2);
+};
+
+template <int N_MAX, int R, int WARPS, int CI, int STAGES>
+__global__ void __launch_bounds__(WARPS * 32, R == 4 ? 16 / WARPS : 1)
+    head(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
+         float global, bf16 *__restrict__ out, int rows, int n, float *xt) {
+  using C = Config<N_MAX, R, WARPS, CI, STAGES>;
+  constexpr int Q = N_MAX / 4;
+  constexpr int T = R * N_MAX;
+  constexpr int P = lane_share(T);
+
+  extern __shared__ __align__(16) uint8_t smem[];
+  auto out_s = reinterpret_cast<bf16(*)[C::tile_rows]>(
+      smem + size_t(STAGES) * C::stage_bytes);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int tiles = (rows + C::tile_rows - 1) / C::tile_rows;
+  const int my_tiles =
+      int(blockIdx.x) < tiles ? (tiles - 1 - blockIdx.x) / gridDim.x + 1 : 0;
+  const int total = my_tiles * C::chunks_per_tile;
+
+  // Lane-constant position of this lane's values after the lane tree.
+  int base = 0, dup = 0;
+  {
+    int K = T;
+#pragma unroll
+    for (int level = 0; level < 5; ++level) {
+      int mask = 16 >> level;
+      if (K % 2 == 0) {
+        K /= 2;
+        if (lane & mask)
+          base += K;
+      } else {
+        dup |= mask;
+      }
+    }
   }
-  int grid = (rows + ROWS_PER_CTA - 1) / ROWS_PER_CTA;
-  gemv4_rows<N_MAX, M_PASSES>
-      <<<grid, 512, smem_bytes>>>(w, scales, global, x, out, rows, width, n);
+
+  // Copy k of a stage takes row k % R of warp (k / R) % WARPS at block
+  // k / (R * WARPS) of the chunk, and lands in the warp's [block][row] order.
+  auto load = [&](int slot, int tile, int slice, int i0) {
+    uint8_t *st = smem + slot * C::stage_bytes;
+    const uint8_t *xsrc = reinterpret_cast<const uint8_t *>(
+        xt + (slice * blocks + i0) * 32 * N_MAX);
+#pragma unroll
+    for (int k = tid; k < C::x_bytes / 16; k += C::threads)
+      cp_async_cg_16(st + k * 16, xsrc + k * 16);
+    const int row0 = tile * C::tile_rows;
+    const int w_off = i0 * 128 + slice * 16;
+    const int s_off = i0 * 16 + (slice >> 1) * 4;
+#pragma unroll
+    for (int k = tid; k < WARPS * CI * R; k += C::threads) {
+      const int ri = k % R, wp = (k / R) % WARPS, j = k / (R * WARPS);
+      const int row = min(row0 + wp * R + ri, rows - 1);
+      const int d = (wp * CI + j) * R + ri;
+      cp_async_cg_16(st + C::x_bytes + d * 16,
+                     w + size_t(row) * w_row_bytes + w_off + j * 128);
+      cp_async_ca_4(st + C::x_bytes + C::w_bytes + d * 4,
+                    scales + size_t(row) * s_row_bytes + s_off + j * 16);
+    }
+  };
+  auto advance = [&](int &tile, int &slice, int &i0) {
+    i0 += CI;
+    if (i0 == blocks) {
+      i0 = 0;
+      if (++slice == slices) {
+        slice = 0;
+        tile += gridDim.x;
+      }
+    }
+  };
+  auto flush = [&](int tile) {
+    for (int k = tid; k < n * C::tile_rows; k += C::threads) {
+      int t = k / C::tile_rows, rl = k - t * C::tile_rows;
+      int row = tile * C::tile_rows + rl;
+      if (row < rows)
+        out[size_t(t) * rows + row] = out_s[t][rl];
+    }
+  };
+
+  int p_tile = blockIdx.x, p_slice = 0, p_i0 = 0;
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    if (s < total) {
+      load(s, p_tile, p_slice, p_i0);
+      advance(p_tile, p_slice, p_i0);
+    }
+    cp_async_commit();
+  }
+
+  const int nib_shift = (lane & 1) * 4;
+  const int nib_shift_hi = 4 - nib_shift;
+  const int swz = quad_swizzle<N_MAX>(lane);
+
+  float acc[R][N_MAX];
+  float part[4][P];
+#pragma unroll
+  for (int ri = 0; ri < R; ++ri)
+#pragma unroll
+    for (int t = 0; t < N_MAX; ++t)
+      acc[ri][t] = 0.0f;
+
+  int c_tile = blockIdx.x, c_slice = 0, c_i0 = 0;
+  int slot = 0, load_slot = STAGES - 1;
+  int flush_tile = -1;
+  for (int c = 0; c < total; ++c) {
+    cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    if (flush_tile >= 0) {
+      flush(flush_tile);
+      flush_tile = -1;
+    }
+    if (c + STAGES - 1 < total) {
+      load(load_slot, p_tile, p_slice, p_i0);
+      advance(p_tile, p_slice, p_i0);
+    }
+    cp_async_commit();
+    load_slot = load_slot + 1 == STAGES ? 0 : load_slot + 1;
+
+    const uint8_t *st = smem + slot * C::stage_bytes;
+    const float *xs = reinterpret_cast<const float *>(st);
+    const uint8_t *ws = st + C::x_bytes + warp * CI * R * 16 + (lane >> 1);
+    const uint8_t *ss = st + C::x_bytes + C::w_bytes + warp * CI * R * 4;
+    const int sk = (c_slice & 1) * 2 + (lane >> 4);
+    const uint32_t ssel = sk | ((sk + 4) << 4);
+    slot = slot + 1 == STAGES ? 0 : slot + 1;
+
+#pragma unroll
+    for (int j = 0; j < CI; ++j) {
+      float wt[R];
+#pragma unroll
+      for (int g = 0; g < R / 4; ++g) {
+        const int r0 = j * R + g * 4;
+        uint32_t b0 = ws[(r0 + 0) * 16];
+        uint32_t b1 = ws[(r0 + 1) * 16];
+        uint32_t b2 = ws[(r0 + 2) * 16];
+        uint32_t b3 = ws[(r0 + 3) * 16];
+        uint4 sv = *reinterpret_cast<const uint4 *>(ss + r0 * 4);
+        uint32_t nib01 =
+            ((b0 >> nib_shift) & 0x0fu) | ((b1 << nib_shift_hi) & 0xf0u);
+        uint32_t nib23 =
+            ((b2 >> nib_shift) & 0x0fu) | ((b3 << nib_shift_hi) & 0xf0u);
+        decode_nvfp4_pair(nib01, __byte_perm(sv.x, sv.y, ssel), global,
+                          wt[g * 4], wt[g * 4 + 1]);
+        decode_nvfp4_pair(nib23, __byte_perm(sv.z, sv.w, ssel), global,
+                          wt[g * 4 + 2], wt[g * 4 + 3]);
+      }
+      const float4 *xv =
+          reinterpret_cast<const float4 *>(xs + (j * 32 + lane) * N_MAX);
+#pragma unroll
+      for (int q = 0; q < Q; ++q) {
+        float4 v = xv[q ^ swz];
+#pragma unroll
+        for (int ri = 0; ri < R; ++ri) {
+          acc[ri][4 * q + 0] += wt[ri] * v.x;
+          acc[ri][4 * q + 1] += wt[ri] * v.y;
+          acc[ri][4 * q + 2] += wt[ri] * v.z;
+          acc[ri][4 * q + 3] += wt[ri] * v.w;
+        }
+      }
+    }
+
+    if (c_i0 + CI == blocks) {
+      float *v = &acc[0][0];
+      lane_tree<T, 0>(v, lane);
+      // Matches the single-token tree's additions of 0.f, which normalize -0.f.
+#pragma unroll
+      for (int p = 0; p < P; ++p)
+        v[p] = __fadd_rn(v[p], 0.0f);
+#pragma unroll
+      for (int s = 0; s < 4; ++s)
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+          if (c_slice == s)
+            part[s][p] = v[p];
+          else if (c_slice == s + 4)
+            part[s][p] = part[s][p] + v[p];
+        }
+      if (c_slice == slices - 1) {
+        if ((lane & dup) == 0) {
+#pragma unroll
+          for (int p = 0; p < P; ++p) {
+            int idx = base + p;
+            int ri = idx / N_MAX, t = idx - ri * N_MAX;
+            if (t < n)
+              out_s[t][warp * R + ri] =
+                  bf16((part[0][p] + part[2][p]) + (part[1][p] + part[3][p]));
+          }
+        }
+        flush_tile = c_tile;
+      }
+#pragma unroll
+      for (int ri = 0; ri < R; ++ri)
+#pragma unroll
+        for (int t = 0; t < N_MAX; ++t)
+          acc[ri][t] = 0.0f;
+    }
+    advance(c_tile, c_slice, c_i0);
+  }
+  cp_async_wait<0>();
+  __syncthreads();
+  if (flush_tile >= 0)
+    flush(flush_tile);
+}
+
+template <int N_MAX, int R, int WARPS, int CI, int STAGES>
+static int launch(const uint8_t *w, const uint8_t *scales, float global,
+                  const bf16 *x, bf16 *out, int rows, int n, float *xt) {
+  using C = Config<N_MAX, R, WARPS, CI, STAGES>;
+  auto kernel = head<N_MAX, R, WARPS, CI, STAGES>;
+  static thread_local int grid_cap = 0;
+  if (!grid_cap) {
+    CU(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            static_cast<int>(C::smem_bytes)));
+    int device, sms, per_sm;
+    CU(cudaGetDevice(&device));
+    CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    CU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel,
+                                                     C::threads, C::smem_bytes));
+    if (per_sm < 1) {
+      snprintf(error_text, sizeof(error_text),
+               "verification head does not fit an SM");
+      return -1;
+    }
+    grid_cap = sms * per_sm;
+  }
+  widen_x<N_MAX><<<(width + 255) / 256, 256>>>(x, n, xt);
+  CU(cudaGetLastError());
+  int tiles = (rows + C::tile_rows - 1) / C::tile_rows;
+  kernel<<<std::min(tiles, grid_cap), C::threads, C::smem_bytes>>>(
+      w, scales, global, out, rows, n, xt);
   CU(cudaGetLastError());
   return 0;
 }
+
+template <int N_MAX>
+static int launch_rows(const uint8_t *w, const uint8_t *scales, float global,
+                       const bf16 *x, bf16 *out, int rows, int n, float *xt) {
+  return launch<N_MAX, 8, 8, 13, 2>(w, scales, global, x, out, rows, n, xt);
+}
+} // namespace verify_head

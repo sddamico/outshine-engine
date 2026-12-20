@@ -88,6 +88,8 @@ check_projections()
 
 # Compare every verification logit against ordinary decode, including tail
 # tiles, finite subnormal scales and short batches at dispatch boundaries.
+ctx = C.c_void_p()
+call("gl_init", C.byref(ctx))
 vocab, width = 1092, 6656
 packed = torch.randint(256, (vocab, width // 2), dtype=torch.uint8, device=device)
 scales = torch.randint(127, (vocab, width // 16), dtype=torch.uint8, device=device)
@@ -100,7 +102,7 @@ for x, row in zip(inputs, reference):
     call("gl_gemv4", ptr(packed), ptr(scales), scale, ptr(x), ptr(row), vocab, width)
 for n in (1, 2, 4, 5, 8, 9, 15, 16):
     logits.fill_(float("nan"))
-    call("gl_greedy_rows", ptr(packed), ptr(scales), scale, ptr(inputs), ptr(logits),
+    call("gl_greedy_rows", ctx, ptr(packed), ptr(scales), scale, ptr(inputs), ptr(logits),
          ptr(ids), vocab, width, n)
     assert torch.equal(logits[:n], reference[:n]), f"verification differs for {n} tokens"
     assert logits[n:].isnan().all()
@@ -201,8 +203,6 @@ for i, t in enumerate(tokens.tolist()):
     call("gl_embed", ptr(weights), ptr(scales), C.c_float(0.5), ptr(single), t, width)
     assert torch.equal(single, embedded[i]), "embed_rows differs from embed"
 
-ctx = C.c_void_p()
-call("gl_init", C.byref(ctx))
 for width in (103, 202752):
     scores = torch.full((width,), -float("inf"), device=device, dtype=dtype)
     for maximum in (-float("inf"), -0.5, 1.0):
