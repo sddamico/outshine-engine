@@ -14,9 +14,12 @@ __global__ void __launch_bounds__(DG_WARPS * 32)
     draft_gemm4(const uint8_t *w, const uint8_t *scales, float global,
                 const bf16 *x, Out *out, int m, int n, int k) {
   using namespace nvcuda;
+  // A 64-element row maps every lane pair to the same shared banks.
+  // Keep the wider four-tile batch below 48 KiB per block.
+  constexpr int DG_STRIDE = NT == 1 ? 88 : 72;
   struct Tiles {
-    bf16 w[DG_WARPS][16 * DG_K];
-    bf16 x[DG_WARPS][NT][16 * DG_K];
+    bf16 w[DG_WARPS][16 * DG_STRIDE];
+    bf16 x[DG_WARPS][NT][16 * DG_STRIDE];
   };
   union Shared {
     Tiles tiles;
@@ -44,17 +47,18 @@ __global__ void __launch_bounds__(DG_WARPS * 32)
       float s = i < 2 ? s0 : s1;
       uint4 group;
 #pragma unroll
-      for (int j = 0; j < 8; j++) {
-        uint32_t n = words[i] >> (4 * j);
-        float q = __uint_as_float(((n & 7) << 22) | ((n & 8) << 28)) * 0x1p126f;
-        ((bf16 *)&group)[j] = bf16(q * s);
+      for (int j = 0; j < 4; j++) {
+        uint8_t pair = words[i] >> (8 * j);
+        float2 q =
+            __bfloat1622float2(__nv_cvt_fp4x2_to_bf162raw(pair, __NV_E2M1));
+        ((__nv_bfloat162 *)&group)[j] = __floats2bfloat162_rn(q.x * s, q.y * s);
       }
-      ((uint4 *)(wt + row * DG_K + half * 32))[i] = group;
+      ((uint4 *)(wt + row * DG_STRIDE + half * 32))[i] = group;
     }
 #pragma unroll
     for (int t = 0; t < NT; t++) {
       int nrow = n0 + t * 16 + row;
-      uint4 *dst = (uint4 *)(shared.tiles.x[warp][t] + row * DG_K + half * 32);
+      uint4 *dst = (uint4 *)(shared.tiles.x[warp][t] + row * DG_STRIDE + half * 32);
       const uint4 *src = (const uint4 *)(x + size_t(nrow) * k + k0 + half * 32);
 #pragma unroll
       for (int i = 0; i < 4; i++)
@@ -64,11 +68,11 @@ __global__ void __launch_bounds__(DG_WARPS * 32)
 #pragma unroll
     for (int d = 0; d < DG_K; d += 16) {
       wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
-      wmma::load_matrix_sync(a, wt + d, DG_K);
+      wmma::load_matrix_sync(a, wt + d, DG_STRIDE);
 #pragma unroll
       for (int t = 0; t < NT; t++) {
         wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> b;
-        wmma::load_matrix_sync(b, shared.tiles.x[warp][t] + d, DG_K);
+        wmma::load_matrix_sync(b, shared.tiles.x[warp][t] + d, DG_STRIDE);
         wmma::mma_sync(acc[t], a, b, acc[t]);
       }
     }
