@@ -32,3 +32,4 @@
 - **Accepted drafts**: the leading drafts that match the target's greedy choices; the target's prediction after the last of them is the bonus token, which becomes the next anchor
 - **Observe**: feeding the draft the target's hidden features for rows kept in the KV cache
 - **Packed scales**: lossless 5-bit per-row delta-encoded NVFP4 weight scales stored as 20-byte coalesced 8×4 MMA tiles alongside a per-row base byte for `n=1` decode, falling back on sentinel `0xFFFFF` to the swizzled prefill scales
+- **Mapped storage** means pinned system memory visible to CUDA. Low VRAM mode uses it for sparse lookups and the prefix snapshot while attention reads active K/V from GPU memory

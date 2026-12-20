@@ -2,7 +2,7 @@
 
 A Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5090. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
 
-The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use a custom SM120a NVFP4 Tensor Core kernel for single-token decode and 16-row gate and up projections. Gate and up share one activation quantization pass. Single-token decode and 16-row gate/up share an extra 812 MB of five-bit scale deltas. Outliers use the original E4M3 scale, preserving all scale values exactly. Other batched MLP products use cuBLASLt. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
+By default the official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use a custom SM120a NVFP4 Tensor Core kernel for single-token decode and 16-row gate and up projections. Gate and up share one activation quantization pass. Single-token decode and 16-row gate/up share an extra 812 MB of five-bit scale deltas. Outliers use the original E4M3 scale, preserving all scale values exactly. Other batched MLP products use cuBLASLt. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
 
 Generation is single-request with an 8,192-token default context. Decode uses split-KV attention and a single warp-level CUDA launch for query, gate, key and value projections. A second kernel normalizes and rotates the heads and writes the new cache entries while computing attention. Greedy decoding selects the next token on the GPU. Ordinary text retries can reuse the last prompt's first-token logits while its KV entries remain resident. DFlash2 is optional.
 
@@ -41,6 +41,20 @@ GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glim
 Set `"temperature": 0` in Messages requests to use the assistant. The five-layer drafter proposes up to 15 tokens per block. The target verifies them together, keeps only the matching prefix, and restores any displaced sliding-window cache entries. Logs report acceptance and tokens per verification. For text conversations, a multi-message follow-up can reuse the last prompt through its final complete chunk before the logits chunk. The server checks that every token in that prefix matches, then restores both models’ sliding KV caches. The snapshot uses up to 118 MiB of extra VRAM. A changed prefix or a single-message request starts from scratch. Media and ordinary requests invalidate the snapshot. The prefill chunk must be at least 16. Omit the environment variable to run the target alone.
 
 Nonzero or omitted temperatures still use standard sampling. Batched verification changes floating-point reduction order, so the two modes can produce different greedy text. Compare on your workload with [the benchmark](docs/benchmarking.md).
+
+## Native context on a 32 GiB RTX 5090
+
+For text with DFlash2, stop other GPU workloads first and run
+
+```sh
+GLIMMER_LOW_VRAM=1 GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8012 1048576
+```
+
+The server keeps active BF16 keys and values on the GPU. It maps the input embedding, draft lookup tables and reusable sliding-window snapshot into about 1 GiB of pinned system RAM. It also skips the extra five-bit MLP scale layout, which can slow decode. Leave this mode off when the default fits.
+
+At the default 1,024-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `GLIMMER_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
+
+Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request can take tens of minutes.
 
 ## Messages contract
 

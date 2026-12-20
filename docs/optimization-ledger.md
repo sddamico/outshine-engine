@@ -88,6 +88,9 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 81 | `0325e59` | Duplicate down weights using 64 interleaved eight-row groups | 78 | dropped | 46.37 → 45.15 µs, preliminary 105.93 and 104.40 tok/s | Adds 3.46 GB and prevents native context allocation. All 14 layouts matched in isolation |
 | 82 | local | Reorder down CTAs with the original row-major layout | 78 | dropped | Best of three sweeps saved 0.07 µs | All 32 permutations matched in each trial |
 | 83 | `8dc7ef1` | Save target and draft sliding rings at the last reusable prompt chunk | 78 | kept | 99.39 → 22.08 s for 34 fixed coding requests | Reused 88.9% of prompt tokens. All 2,168 generated IDs matched |
+| 84 | Down projection | Coalesce weight reads with 12 alternative layouts | 83 | rejected | Best 46.50 vs 46.42 µs | Exact, no improvement |
+| 85 | `7bcba29` | Map input embeddings and draft codebooks and skip duplicate scales | 83 | opt-in | 47,057 input at native capacity with 512-token chunks | The 1,024-token run ran out of VRAM saving the snapshot |
+| 86 | `80c057c` | Store the sliding-window snapshot in pinned RAM | 85 | opt-in | 47,057 input in 9.88 s with 1,024-token chunks, follow-up in 0.53 s | Active K/V stays BF16 on the GPU |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
