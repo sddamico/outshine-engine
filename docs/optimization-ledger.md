@@ -23,6 +23,9 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 16 | local | Split short queries over 128 keys per block | 11 | dropped | 112 at 152, 153 at 536 | Faster verification, lower acceptance |
 | 17 | local | Split over 32 keys per block | 11 | dropped | 139 at 152, 157 at 536 | Natural exponent combine gave 138 at 536 |
 | 18 | `b41b6ac` | Split over roughly 64 keys, capped at 32 splits | 11 | kept | 308 at 152, 157 at 536 | Faster per pass, different greedy sequences. See full answers in PROOF.md |
+| 19 | local | 16-output SM120a MLP tile | 18, ordinary | superseded | 57.6 → 66.7 at 152 | 2 warps for gate/up and 4 for down |
+| 20 | `400287c` | Prepack weights and fuse gate/up | 18 | dropped | 143.5 µs per MLP | An extra 11.66 GB for the second layout would crowd out media and KV |
+| 21 | `fb9caee` | 8-output SM120a MLP tile and vectorized activation packing | 19 | kept | 67.6 at 152, 67.3 at 536 | 12 warps for gate/up and 4 for down. Batched projections stay on cuBLASLt |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

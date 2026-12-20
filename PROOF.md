@@ -2,6 +2,24 @@
 
 Validated on December 19, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## SM120a single-token MLP at fb9caee
+
+The custom kernel reads the packed checkpoint weights directly. In a
+four-layer rotation with 100 repetitions, one MLP took 150.0 µs against
+177.9 µs for padded cuBLASLt. The prepacked experiment took 143.5 µs but
+retaining both layouts for 52 layers would add 11.66 GB.
+
+| Same comparison procedure as below | 152 input | 536 input |
+| --- | ---: | ---: |
+| Ordinary decode | 66.5 tok/s | 66.1 tok/s |
+| DFlash2 decode | 311.9 tok/s | 156.5 tok/s |
+| DFlash2 complete count | 1.020 s | 1.092 s |
+
+Torch checked the activation codes and E4M3 scales exactly and compared
+both real MLP shapes against cuBLASLt within BF16 tolerance. Batched
+verification still uses cuBLASLt. Both modes passed the HTTP smoke and
+retrieval checks. The four full-model GPU tests passed.
+
 ## RTX 5090 comparison at b41b6ac
 
 Median of three requests after a warmup, one server at a time. Both used
