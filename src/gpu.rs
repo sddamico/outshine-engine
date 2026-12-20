@@ -85,6 +85,13 @@ unsafe extern "C" {
         k: i32,
         alpha: f32,
     ) -> i32;
+    fn gl_post_norm(
+        x: *const c_void,
+        w: *const c_void,
+        residual: *mut c_void,
+        rows: i32,
+        eps: f32,
+    ) -> i32;
     fn gl_norm(
         x: *const c_void,
         w: *const c_void,
@@ -521,6 +528,21 @@ impl Gpu {
                 alpha,
             )
         })
+    }
+    pub fn post_norm(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        residual: &Buffer,
+        rows: usize,
+        width: usize,
+        eps: f32,
+    ) -> Result<()> {
+        ensure!(width == 6656, "unsupported hidden width");
+        x.fits(rows * width)?;
+        w.fits(width)?;
+        residual.fits(rows * width)?;
+        check(unsafe { gl_post_norm(x.p(), w.p(), residual.p(), rows as _, eps) })
     }
     pub fn norm(
         &self,

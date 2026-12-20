@@ -26,6 +26,11 @@ for mode in [0, 1, 3]:
     out = torch.empty_like(x)
     eps = 1e-5
     call("gl_norm", ptr(x), ptr(w), ptr(b), ptr(out), 7, 6656, C.c_float(eps), mode)
+    if mode == 1:
+        residual = torch.randn_like(x)
+        expected_sum = residual + out
+        call("gl_post_norm", ptr(x), ptr(w), ptr(residual), 7, C.c_float(eps))
+        assert torch.equal(residual, expected_sum), "post-norm must round before residual addition"
     xf = x.float()
     if mode == 3:
         centered = xf - xf.mean(-1, keepdim=True)

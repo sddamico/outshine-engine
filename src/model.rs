@@ -505,17 +505,14 @@ impl Model {
                 1.,
             )?;
             l.o.forward(g, &a.attn, &a.projected, &a.scratch)?;
-            g.norm(
+            g.post_norm(
                 &a.projected,
-                Some(&l.post_attn_norm),
-                None,
-                &a.projected,
+                &l.post_attn_norm,
+                &a.x,
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
-                1,
             )?;
-            g.element(&a.x, Some(&a.projected), &a.x, c.hidden_size, 0, 1.)?;
             g.norm(
                 &a.x,
                 Some(&l.pre_ffn_norm),
@@ -538,17 +535,14 @@ impl Model {
                 1.,
             )?;
             l.down.forward(g, &a.product, &a.projected, &a.scratch)?;
-            g.norm(
+            g.post_norm(
                 &a.projected,
-                Some(&l.post_ffn_norm),
-                None,
-                &a.projected,
+                &l.post_ffn_norm,
+                &a.x,
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
-                1,
             )?;
-            g.element(&a.x, Some(&a.projected), &a.x, c.hidden_size, 0, 1.)?;
         }
         self.position += 1;
         if !logits {
@@ -730,17 +724,14 @@ impl Model {
             g.cache_rows(&a.k, &a.v, &l.kc, &l.vc, pos, n, l.capacity, kvh * dim)?;
             g.element(&a.attn, Some(&a.gate), &a.attn, n * qh * dim, 2, 1.)?;
             l.o.forward_rows(g, &a.attn, &a.projected, n, &a.scratch, &a.dense)?;
-            g.norm(
+            g.post_norm(
                 &a.projected,
-                Some(&l.post_attn_norm),
-                None,
-                &a.projected,
+                &l.post_attn_norm,
+                &a.x,
                 n,
                 hidden,
                 c.post_norm_eps,
-                1,
             )?;
-            g.element(&a.x, Some(&a.projected), &a.x, n * hidden, 0, 1.)?;
             g.norm(
                 &a.x,
                 Some(&l.pre_ffn_norm),
@@ -764,17 +755,14 @@ impl Model {
             )?;
             l.down
                 .forward_rows(g, &a.product, &a.projected, n, &a.scratch, &a.dense)?;
-            g.norm(
+            g.post_norm(
                 &a.projected,
-                Some(&l.post_ffn_norm),
-                None,
-                &a.projected,
+                &l.post_ffn_norm,
+                &a.x,
                 n,
                 hidden,
                 c.post_norm_eps,
-                1,
             )?;
-            g.element(&a.x, Some(&a.projected), &a.x, n * hidden, 0, 1.)?;
             if let Some(d) = &self.dflash {
                 d.capture(g, i, &a.x, n, hidden)?;
             }
