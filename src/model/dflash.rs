@@ -68,6 +68,18 @@ fn check_layers(c: &TextConfig) -> Result<()> {
 }
 
 impl Model {
+    pub(crate) fn ring_buffers(&self) -> impl Iterator<Item = &Buffer> {
+        self.layers
+            .iter()
+            .filter(|l| is_ring(l.capacity, self.max_context))
+            .flat_map(|l| [&l.kc, &l.vc])
+    }
+
+    pub(crate) fn prefix_boundary(&self, tokens: usize) -> usize {
+        let rows = self.chunk.as_ref().unwrap().rows;
+        tokens.saturating_sub(1) / rows * rows
+    }
+
     pub fn enable_dflash(&mut self) -> Result<()> {
         if self.dflash.is_some() {
             return Ok(());
@@ -213,6 +225,60 @@ mod tests {
         m.enable_dflash().unwrap();
         m
     }
+    #[test]
+    #[ignore = "needs GPU and target and assistant checkpoints"]
+    fn draft_prefix_restores_both_rings_for_a_changed_suffix() {
+        use crate::draft::{Draft, DraftPrefix};
+        let mut m = model();
+        let root = std::env::var("GLIMMER_DFLASH_DIR")
+            .unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4-assistant".into());
+        let mut draft = Draft::load(std::path::Path::new(&root), &m).unwrap();
+        let mut cache = DraftPrefix::default();
+        let mut ids = prompt();
+        ids.extend(1..450);
+        cache
+            .prefill(&mut m, &mut draft, &ids, &vec![None; ids.len()], || false)
+            .unwrap();
+        ids[0] += 1;
+        assert_eq!(cache.restore(&m, &mut draft, &ids).unwrap(), 0);
+        ids[0] -= 1;
+        ids.truncate(2048);
+        assert_eq!(cache.restore(&m, &mut draft, &ids).unwrap(), 0);
+        ids.extend(670..1260);
+        let reused = cache.restore(&m, &mut draft, &ids).unwrap();
+        assert_eq!(reused, 2048);
+        m.position = reused;
+        let restored = cache
+            .prefill(
+                &mut m,
+                &mut draft,
+                &ids,
+                &vec![None; ids.len() - reused],
+                || false,
+            )
+            .unwrap();
+        let proposal = draft.propose(&m, 42).unwrap();
+        m.position = 0;
+        let fresh = m
+            .prefill_observed(
+                &ids,
+                &vec![None; ids.len()],
+                || false,
+                |model, rows| draft.observe(model, rows),
+            )
+            .unwrap();
+        assert_eq!(restored.len(), fresh.len());
+        assert!(
+            restored
+                .iter()
+                .zip(fresh)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_eq!(proposal, draft.propose(&m, 42).unwrap());
+        cache.invalidate();
+        assert_eq!(cache.restore(&m, &mut draft, &ids).unwrap(), 0);
+    }
+
     /// Long enough that verify rows wrap the 2,048-slot sliding ring.
     fn prompt() -> Vec<u32> {
         (0..2100u32).map(|i| 1000 + i * 7919 % 50000).collect()

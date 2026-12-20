@@ -244,6 +244,81 @@ fn projection(m: &Matrix, out: &Buffer) -> Projection {
     }
 }
 
+/// Only the sliding layers overwrite earlier positions during generation.
+/// Keep the full-attention prefix in place and snapshot both models' rings.
+#[derive(Default)]
+pub(crate) struct DraftPrefix {
+    tokens: Vec<u32>,
+    rings: Option<Buffer>,
+}
+
+impl DraftPrefix {
+    pub fn invalidate(&mut self) {
+        self.tokens.clear();
+    }
+
+    fn buffers<'a>(model: &'a Model, draft: &'a Draft) -> impl Iterator<Item = &'a Buffer> {
+        model
+            .ring_buffers()
+            .chain(draft.layers.iter().flat_map(|l| [&l.kc, &l.vc]))
+    }
+
+    fn save(&mut self, model: &Model, draft: &Draft, ids: &[u32]) -> Result<()> {
+        if self.rings.is_none() {
+            let bytes = Self::buffers(model, draft).map(Buffer::byte_len).sum();
+            self.rings = Some(Buffer::new(bytes)?);
+        }
+        let dst = self.rings.as_ref().unwrap();
+        let mut offset = 0;
+        for src in Self::buffers(model, draft) {
+            let n = src.byte_len() / 2;
+            model.gpu.copy(src, 0, dst, offset, n)?;
+            offset += n;
+        }
+        self.tokens.clear();
+        self.tokens.extend_from_slice(&ids[..model.position]);
+        Ok(())
+    }
+
+    pub fn restore(&self, model: &Model, draft: &mut Draft, ids: &[u32]) -> Result<usize> {
+        let n = self.tokens.len();
+        if n == 0 || n >= ids.len() || !ids.starts_with(&self.tokens) {
+            return Ok(0);
+        }
+        let src = self.rings.as_ref().unwrap();
+        let mut offset = 0;
+        for dst in Self::buffers(model, draft) {
+            let len = dst.byte_len() / 2;
+            model.gpu.copy(src, offset, dst, 0, len)?;
+            offset += len;
+        }
+        draft.observed = n;
+        Ok(n)
+    }
+
+    pub fn prefill(
+        &mut self,
+        model: &mut Model,
+        draft: &mut Draft,
+        ids: &[u32],
+        media: &[Option<&[f32]>],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<f32>> {
+        // Leave one chunk for logits and preserve the original GEMM shapes.
+        let boundary = model.prefix_boundary(ids.len());
+        if model.position == 0 {
+            self.invalidate();
+        }
+        model.prefill_observed(&ids[model.position..], media, cancelled, |model, rows| {
+            draft.observe(model, rows)?;
+            if model.position == boundary {
+                self.save(model, draft, ids)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl Draft {
     pub fn load(root: &Path, model: &Model) -> Result<Self> {
         let c: Config = serde_json::from_reader(File::open(root.join("config.json"))?)

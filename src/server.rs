@@ -1,5 +1,5 @@
 use crate::{
-    draft::Draft,
+    draft::{Draft, DraftPrefix},
     messages::{self, Output, Request},
     model::Model,
     prompt::Prompt,
@@ -158,6 +158,7 @@ struct Engine {
     cached_tokens: Vec<u32>,
     prompt_logits: Option<(usize, Vec<f32>)>,
     draft: Option<Draft>,
+    draft_prefix: DraftPrefix,
     speculative_totals: speculative::Stats,
 }
 pub fn reusable_prefix(
@@ -259,12 +260,17 @@ impl Engine {
         emit(
             json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","content":[],"model":messages::MODEL,"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":ids.len(),"output_tokens":0}}}),
         )?;
-        // Speculative decode is exact only for greedy sampling, and the draft
-        // needs every prompt row observed, so it never reuses a cached prefix.
         let speculative = self.draft.is_some() && request.temperature == Some(0.);
         let run = (|| -> Result<_> {
             let cacheable = !speculative && features.is_empty();
-            let reuse = if cacheable && self.model.position == self.cached_tokens.len() {
+            let checkpoint = speculative && features.is_empty();
+            if !checkpoint {
+                self.draft_prefix.invalidate();
+            }
+            let reuse = if checkpoint && request.messages.len() > 1 {
+                self.draft_prefix
+                    .restore(&self.model, self.draft.as_mut().unwrap(), &ids)?
+            } else if cacheable && self.model.position == self.cached_tokens.len() {
                 reusable_prefix(
                     &self.cached_tokens,
                     &ids,
@@ -299,6 +305,10 @@ impl Engine {
                 None
             };
             let logits = match draft.as_deref_mut() {
+                Some(draft) if checkpoint => {
+                    self.draft_prefix
+                        .prefill(&mut self.model, draft, &ids, &media, || events.is_closed())?
+                }
                 Some(draft) => self.model.prefill_observed(
                     &ids[reuse..],
                     &media,
@@ -433,6 +443,7 @@ impl Engine {
             Ok(())
         })();
         if let Err(e) = run {
+            self.draft_prefix.invalidate();
             self.cached_tokens.clear();
             self.prompt_logits = None;
             tracing::warn!(error=%e,"inference request failed");
@@ -471,6 +482,7 @@ pub async fn serve(
                 cached_tokens: Vec::new(),
                 prompt_logits: None,
                 draft,
+                draft_prefix: DraftPrefix::default(),
                 speculative_totals: speculative::Stats::default(),
             })
         })();
