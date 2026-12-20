@@ -221,6 +221,13 @@ for theta in (0., 500000.):
     rows, keys = q.clone(), k.clone()
     call("gl_prepare_qk", ptr(rows), ptr(keys), None, None, None, 9, heads, 2, 37, 0, *args)
     assert torch.equal(rows, expected_q) and torch.equal(keys, expected_k)
+    rows, keys = q.clone(), k.clone()
+    kc = torch.zeros(46, 2, dim, device=device, dtype=dtype)
+    vc = torch.zeros_like(kc)
+    call("gl_prepare_qk", ptr(rows), ptr(keys), ptr(v), ptr(kc), ptr(vc), 9, heads, 2, 37, 46, *args)
+    assert torch.equal(rows, expected_q) and torch.equal(keys, expected_k)
+    assert torch.equal(kc[37:], expected_k) and torch.equal(vc[37:], v)
+    assert not kc[:37].any() and not vc[:37].any()
     kc, vc = torch.zeros_like(k[:4]), torch.zeros_like(v[:4])
     for i in range(9):
         pos = 37 + i
@@ -239,9 +246,9 @@ for pos in (0, 15, 300, 1000, 2100, 8000):
     q = torch.randn(qh, dim, device=device, dtype=dtype)
     k = torch.randn(kvh, dim, device=device, dtype=dtype)
     v = torch.randn_like(k)
-    q2, kc2, vc2 = q.clone(), kc.clone(), vc.clone()
+    q2, k2, kc2, vc2 = q.clone(), k.clone(), kc.clone(), vc.clone()
     expected, out = torch.empty_like(q), torch.empty_like(q)
-    call("gl_prepare_qk", ptr(q2), ptr(k), ptr(v), ptr(kc2), ptr(vc2), 1, qh, kvh, pos, capacity, *args)
+    call("gl_prepare_qk", ptr(q2), ptr(k2), ptr(v), ptr(kc2), ptr(vc2), 1, qh, kvh, pos, capacity, *args)
     call("gl_attention", ptr(q2), ptr(kc2), ptr(vc2), ptr(expected), ptr(workspace), pos, capacity, qh, kvh, dim, ptr(gate))
     call("gl_decode_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), ptr(workspace), ptr(gate),
          pos, capacity, qh, kvh, dim, *args)

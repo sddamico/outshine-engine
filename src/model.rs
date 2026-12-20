@@ -841,9 +841,12 @@ impl Model {
                     m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
                 }
             }
+            // A wrapped append could evict rows still needed by earlier queries.
+            let append = (pos + n <= l.capacity).then_some((&a.v, &l.kc, &l.vc, l.capacity));
             g.prepare_qk(
                 &a.q,
                 &a.k,
+                append,
                 n,
                 qh,
                 kvh,
@@ -856,7 +859,9 @@ impl Model {
             g.prefill_attention(
                 &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.capacity, qh, kvh, dim, &a.gate,
             )?;
-            g.cache_rows(&a.k, &a.v, &l.kc, &l.vc, pos, n, l.capacity, kvh * dim)?;
+            if append.is_none() {
+                g.cache_rows(&a.k, &a.v, &l.kc, &l.vc, pos, n, l.capacity, kvh * dim)?;
+            }
             l.o.forward_rows(g, &a.attn, &a.projected, n, &a.scratch, &a.dense)?;
             g.post_norm(
                 &a.projected,

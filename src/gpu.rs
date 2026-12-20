@@ -818,6 +818,7 @@ impl Gpu {
         &self,
         q: &Buffer,
         k: &Buffer,
+        cache: Option<(&Buffer, &Buffer, &Buffer, usize)>,
         rows: usize,
         qh: usize,
         kvh: usize,
@@ -830,18 +831,31 @@ impl Gpu {
         ensure!(dim == 128, "unsupported rotary head size");
         q.fits(rows * qh * dim)?;
         k.fits(rows * kvh * dim)?;
+        let (v, kc, vc, capacity) = if let Some((v, kc, vc, cap)) = cache {
+            v.fits(rows * kvh * dim)?;
+            kc.fits(cap * kvh * dim)?;
+            vc.fits(cap * kvh * dim)?;
+            (v.p().cast_const(), kc.p(), vc.p(), cap)
+        } else {
+            (
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
         check(unsafe {
             gl_prepare_qk(
                 q.p(),
                 k.p(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                v,
+                kc,
+                vc,
                 rows as _,
                 qh as _,
                 kvh as _,
                 pos as _,
-                0,
+                capacity as _,
                 eps,
                 theta,
                 multiplier,

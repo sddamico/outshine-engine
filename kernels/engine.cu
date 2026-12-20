@@ -969,12 +969,17 @@ __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
   __syncthreads();
   bf16 *dst = x;
   if (!query && capacity) {
-    int slot = (pos % capacity * kvh + head - qh) * 128;
+    int slot = ((pos + row) % capacity * kvh + head - qh) * 128;
     vc[slot + j] = v[offset + j];
     dst = kc + slot;
   }
-  if (j < 64)
+  if (j < 64) {
     rotate_pair(normalized[j], normalized[j + 64], pos + row, j, theta, dst);
+    if (dst != x) {
+      x[j] = dst[j];
+      x[j + 64] = dst[j + 64];
+    }
+  }
 }
 extern "C" int gl_prepare_qk(void *q, void *k, const void *v, void *kc, void *vc,
                              int rows, int qh, int kvh, int pos, int capacity,
