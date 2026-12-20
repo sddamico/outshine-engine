@@ -111,6 +111,7 @@ int main(int argc, char **argv) {
 
   Shape shapes[] = {
       {"q/gate_proj", 4096, 6656, 16, 52},
+      {"k/v_proj", 256, 6656, 16, 120},
       {"o_proj", 6656, 4096, 16, 52},
   };
 

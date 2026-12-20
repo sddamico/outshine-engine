@@ -1050,7 +1050,7 @@ impl Gpu {
         k: usize,
     ) -> Result<()> {
         ensure!(
-            n == 16 && matches!((m, k), (4096, 6656) | (6656, 4096)),
+            n == 16 && matches!((m, k), (4096, 6656) | (6656, 4096) | (256, 6656)),
             "invalid W4A16 n16 GEMM shape {m}x{n}x{k}"
         );
         x.fits(n * k)?;

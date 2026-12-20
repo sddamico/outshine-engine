@@ -177,7 +177,10 @@ impl Matrix {
         }
         if self.format == Format::Nvfp4
             && n == 16
-            && matches!((self.rows, self.cols), (4096, 6656) | (6656, 4096))
+            && matches!(
+                (self.rows, self.cols),
+                (4096, 6656) | (6656, 4096) | (256, 6656)
+            )
         {
             return gpu.gemm4_n16(
                 &self.weight,

@@ -1,3 +1,52 @@
+// CUDA 13.5 accumulates each 16-wide slice of a 128-wide K tile
+// independently, then adds the eight accumulators in order. Assigning
+// one slice per warp keeps the 256-output projection parallel.
+__global__ void verify_kv(const uint8_t *w, const uint8_t *scales, float global,
+                          const bf16 *x, float *partial) {
+  using namespace nvcuda;
+  constexpr int m = 256, k = 6656;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int base = blockIdx.x * 16, row = lane / 2, col = lane % 2 * 8;
+  const int split = blockIdx.y;
+  __shared__ __align__(32) bf16 inputs[8][16][24], weights[8][16][24];
+  __shared__ float results[8][16][16];
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+  wmma::fill_fragment(acc, 0.f);
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    int kk = (split + j * 16) * 128 + warp * 16 + col;
+    if (kk >= k)
+      break;
+    int offset = (base + row) * k + kk;
+    unsigned packed = *(const unsigned *)(w + offset / 2);
+    float scale = fp8(scales[offset / 16]);
+    *(uint4 *)&inputs[warp][row][col] = *(const uint4 *)(x + row * k + kk);
+    uint4 data;
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+      float2 q = __bfloat1622float2(
+          __nv_cvt_fp4x2_to_bf162raw((uint8_t)(packed >> (r * 8)), __NV_E2M1));
+      ((__nv_bfloat162 *)&data)[r] =
+          __floats2bfloat162_rn(q.x * scale * global, q.y * scale * global);
+    }
+    *(uint4 *)&weights[warp][row][col] = data;
+    __syncwarp();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> b;
+    wmma::load_matrix_sync(a, &inputs[warp][0][0], 24);
+    wmma::load_matrix_sync(b, &weights[warp][0][0], 24);
+    wmma::mma_sync(acc, a, b, acc);
+    __syncwarp();
+  }
+  wmma::store_matrix_sync(&results[warp][0][0], acc, 16, wmma::mem_row_major);
+  __syncthreads();
+  int y = threadIdx.x / 16, z = threadIdx.x % 16;
+  float sum = results[0][y][z];
+#pragma unroll
+  for (int i = 1; i < 8; i++)
+    sum += results[i][y][z];
+  partial[(split * 16 + y) * m + base + z] = sum;
+}
 template <int SPLITS>
 __global__ void __launch_bounds__(256)
     w4a16_splitk_reduce(const float *__restrict__ partials,
@@ -24,13 +73,13 @@ __global__ void __launch_bounds__(256)
 }
 
 // Verification uses the same K partitions as the server's 16-row BF16 GEMM.
-template <int M, int K, int Splits, int Tile>
+template <int M, int K, int Splits, int Tile, int warps>
 __global__ void verify_projection(const uint8_t *w, const uint8_t *scales,
                                   float global, const bf16 *x,
                                   float *partials) {
   using namespace nvcuda;
   constexpr int stride = Tile + 8;
-  constexpr int warps = 4;
+
   __shared__ __align__(32) bf16 weights[warps][16][stride];
   __shared__ __align__(32) bf16 inputs[16][stride];
   const int warp = threadIdx.x / 32;
@@ -99,9 +148,11 @@ template <int M, int K, int Splits, int Tile>
 static void project(Context *c, const void *w, const void *scales, float global,
                     const void *x, void *out) {
   float *buf = (float *)c->workspace;
-  verify_projection<M, K, Splits, Tile><<<dim3(M / 64, Splits), 128>>>(
-      (const uint8_t *)w, (const uint8_t *)scales, global, (const bf16 *)x,
-      buf);
+  constexpr int warps = Tile == 128 ? 4 : 2;
+  verify_projection<M, K, Splits, Tile, warps>
+      <<<dim3(M / (16 * warps), Splits), warps * 32>>>(
+          (const uint8_t *)w, (const uint8_t *)scales, global, (const bf16 *)x,
+          buf);
   w4a16_splitk_reduce<Splits><<<M / 64, 256>>>(buf, (bf16 *)out, M * 16);
 }
 extern "C" int gl_gemm4_n16(Context *c, const void *w, const void *scales,
@@ -109,7 +160,13 @@ extern "C" int gl_gemm4_n16(Context *c, const void *w, const void *scales,
                             int n, int k) {
   if (n != 16)
     return -1;
-  if (m == 4096 && k == 6656)
+  if (m == 256 && k == 6656) {
+    auto buf = (float *)c->workspace;
+    verify_kv<<<dim3(16, 16), 256>>>((const uint8_t *)w,
+                                     (const uint8_t *)scales, global,
+                                     (const bf16 *)x, buf);
+    w4a16_splitk_reduce<16><<<16, 64>>>(buf, (bf16 *)out, 4096);
+  } else if (m == 4096 && k == 6656)
     project<4096, 6656, 10, 128>(c, w, scales, global, x, out);
   else if (m == 6656 && k == 4096)
     project<6656, 4096, 5, 64>(c, w, scales, global, x, out);
