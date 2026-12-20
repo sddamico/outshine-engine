@@ -255,12 +255,9 @@ __global__ void __launch_bounds__(256)
         out[row0 + r] = bf16(sum);
     }
 }
-// Warp-level W4A16 GEMV kernels producing bit-identical results to gemv4.
-// Each thread processes contiguous nibbles of a row so weights arrive via
-// coalesced 128-byte streaming loads and
-// activations arrive via coalesced 128-bit loads, with zero shared memory and
-// zero block barriers. Scaling fp4 raw bits (2^-126) against fp8*2^90 and
-// global*2^36 preserves exact IEEE-754 products before BF16 rounding.
+// Eight adjacent columns per lane keep loads coalesced. The raw E2M1
+// bits represent values scaled by 2^-126. Split the compensating exponent
+// between the E4M3 and global scales so the products stay representable.
 template <int K> __device__ __forceinline__ float decode_fp4_raw(uint32_t w8) {
   constexpr int se = 22 - 4 * K;
   constexpr int ss = 28 - 4 * K;
@@ -1141,72 +1138,8 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
   return 0;
 }
 
-// DFlash target verification.
-constexpr int verify_rows = 16;
-// Reuse each activation load across four vocabulary rows. Keep the same
-// column order and FP32 reduction tree as single-token GEMV.
-constexpr int head_tile = 4;
-__global__ void __launch_bounds__(256)
-    gemv4_rows(const uint8_t *w, const uint8_t *scales, float global,
-               const bf16 *x, bf16 *out, int rows, int width, int n) {
-  constexpr int nw = 6656 / 32, ns = 6656 / 256;
-  __shared__ uint4 stage[head_tile][nw + ns];
-  __shared__ float scratch[head_tile][verify_rows][8];
-  int row = blockIdx.x * head_tile, t = threadIdx.x;
-  int lane = t % 32, warp = t / 32;
-#pragma unroll
-  for (int i = 0; i < head_tile; ++i) {
-    if (t < nw)
-      stage[i][t] = __ldcs((const uint4 *)w + (row + i) * nw + t);
-    if (t < ns)
-      stage[i][nw + t] = __ldcs((const uint4 *)scales + (row + i) * ns + t);
-  }
-  __syncthreads();
-  float acc[head_tile][verify_rows] = {};
-#pragma unroll 2
-  for (int j = t; j < 6656; j += 256) {
-    float weights[head_tile];
-#pragma unroll
-    for (int i = 0; i < head_tile; ++i) {
-      const auto bytes = (const uint8_t *)stage[i];
-      unsigned code = bytes[j / 2] >> (4 * (t % 2));
-      unsigned b = bytes[3328 + j / 16];
-      float q =
-          __uint_as_float(((code & 7) << 22) | ((code & 8) << 28)) * 0x1p126f;
-      float scale =
-          __uint_as_float(((b & 127) << 20) | ((b & 128) << 24)) * 0x1p120f;
-      weights[i] = bf16_round(q * scale * global);
-    }
-#pragma unroll
-    for (int r = 0; r < verify_rows; ++r) {
-      float v = r < n ? __uint_as_float(
-                            unsigned(((const uint16_t *)x)[r * 6656 + j]) << 16)
-                      : 0.f;
-#pragma unroll
-      for (int i = 0; i < head_tile; ++i)
-        acc[i][r] += weights[i] * v;
-    }
-  }
-#pragma unroll
-  for (int i = 0; i < head_tile; ++i)
-#pragma unroll
-    for (int r = 0; r < verify_rows; ++r) {
-      float v = acc[i][r];
-      for (int d = 16; d; d /= 2)
-        v += __shfl_down_sync(0xffffffff, v, d);
-      if (!lane)
-        scratch[i][r][warp] = v;
-    }
-  __syncthreads();
-  for (int k = warp; k < head_tile * verify_rows; k += 8) {
-    int i = k / verify_rows, r = k % verify_rows;
-    float v = lane < 8 ? scratch[i][r][lane] : 0.f;
-    for (int d = 16; d; d /= 2)
-      v += __shfl_down_sync(0xffffffff, v, d);
-    if (!lane && r < n)
-      out[r * rows + row + i] = bf16(v);
-  }
-}
+#include "verify.cuh"
+
 // Greedy id per logits row. Softcapping is monotonic, so the maximum raw
 // logit is the maximum capped one. Ties go to the highest id, as in the
 // host-side greedy sampler.
@@ -1262,11 +1195,23 @@ extern "C" int gl_greedy_rows(const void *w, const void *scales, float global,
              head_tile, verify_rows, width, rows, n);
     return -1;
   }
-  gemv4_rows<<<rows / head_tile, 256>>>(
-      (const uint8_t *)w, (const uint8_t *)scales, global, (const bf16 *)x,
-      (bf16 *)logits, rows, width, n);
-  CU(cudaGetLastError());
-  argmax_rows<<<n, 1024>>>((const bf16 *)logits, (int *)ids, rows);
+  auto wp = (const uint8_t *)w, sp = (const uint8_t *)scales;
+  auto xp = (const bf16 *)x;
+  auto lp = (bf16 *)logits;
+  if (n == 1) {
+    launch_gemv4<26>(wp, sp, global, xp, lp, rows);
+    CU(cudaGetLastError());
+  } else if (n <= 4) {
+    if (launch_gemv4_rows<4, 1>(wp, sp, global, xp, lp, rows, width, n))
+      return -1;
+  } else if (n <= 8) {
+    if (launch_gemv4_rows<8, 1>(wp, sp, global, xp, lp, rows, width, n))
+      return -1;
+  } else {
+    if (launch_gemv4_rows<16, 2>(wp, sp, global, xp, lp, rows, width, n))
+      return -1;
+  }
+  argmax_rows<<<n, 1024>>>(lp, (int *)ids, rows);
   CU(cudaGetLastError());
   return 0;
 }

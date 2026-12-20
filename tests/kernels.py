@@ -36,6 +36,29 @@ for mode in [0, 1, 3]:
         expected = expected * (w.float() + (1 if mode == 1 else 0))
     torch.testing.assert_close(out, expected.to(dtype), atol=0.03125, rtol=0.008)
 
+# Compare every verification logit against ordinary decode, including tail
+# tiles, finite subnormal scales and short batches at dispatch boundaries.
+vocab, width = 1092, 6656
+packed = torch.randint(256, (vocab, width // 2), dtype=torch.uint8, device=device)
+scales = torch.randint(127, (vocab, width // 16), dtype=torch.uint8, device=device)
+inputs = torch.randn(16, width, dtype=dtype, device=device)
+reference = torch.empty(16, vocab, dtype=dtype, device=device)
+logits = torch.empty_like(reference)
+ids = torch.empty(16, dtype=torch.int32, device=device)
+scale = C.c_float(.00171)
+for x, row in zip(inputs, reference):
+    call("gl_gemv4", ptr(packed), ptr(scales), scale, ptr(x), ptr(row), vocab, width)
+for n in (1, 2, 4, 5, 8, 9, 15, 16):
+    logits.fill_(float("nan"))
+    call("gl_greedy_rows", ptr(packed), ptr(scales), scale, ptr(inputs), ptr(logits),
+         ptr(ids), vocab, width, n)
+    assert torch.equal(logits[:n], reference[:n]), f"verification differs for {n} tokens"
+    assert logits[n:].isnan().all()
+    # Ties go to the largest id.
+    expected = vocab - 1 - reference[:n].flip(1).argmax(1)
+    assert torch.equal(ids[:n], expected)
+
+
 def attention_workspace(qh):
     return torch.empty(lib.gl_attention_workspace(qh), device=device, dtype=torch.uint8)
 
@@ -252,4 +275,4 @@ for i in range(steps):
     scores = values[i] + succ[ids[i]].float() @ (hidden[i] * pred[previous]).float()
     previous = ids[i, scores.argmax()].item()
     assert tokens[i].item() == previous
-print("PASS: NVFP4 MLP, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and selection")
+print("PASS: NVFP4 MLP, verification head, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and selection")
