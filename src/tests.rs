@@ -107,12 +107,17 @@ fn greedy_selects_max_and_top_k_one_is_deterministic() {
     assert_eq!(sample(&[-2., 9., 1.], 1., 1., 1, &mut state).unwrap(), 1);
 }
 #[test]
-fn reuse_requires_unoverwritten_sliding_cache_and_recomputes_last_logits() {
+fn reuse_requires_resident_kv_and_matching_logits_for_the_last_token() {
     use crate::server::reusable_prefix;
-    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 5], 8), 3);
-    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 4], 8), 3);
-    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 5], 3), 0);
-    assert_eq!(reusable_prefix(&[], &[1], 8), 0);
+    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 5], 8, None), 3);
+    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 4], 8, None), 3);
+    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 5], 3, None), 0);
+    assert_eq!(reusable_prefix(&[], &[1], 8, None), 0);
+    let history = [1, 2, 3, 4];
+    assert_eq!(reusable_prefix(&history, &[1, 2], 8, Some(2)), 2);
+    assert_eq!(reusable_prefix(&history, &[1, 2], 8, Some(3)), 1);
+    assert_eq!(reusable_prefix(&history, &[1, 5], 8, Some(2)), 1);
+    assert_eq!(reusable_prefix(&history, &[1, 2], 3, Some(2)), 0);
 }
 #[test]
 fn incomplete_stop_prefix_is_flushed_at_token_limit() {

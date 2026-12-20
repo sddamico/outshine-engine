@@ -156,10 +156,16 @@ struct Engine {
     vision: Option<Vision>,
     root: PathBuf,
     cached_tokens: Vec<u32>,
+    prompt_logits: Option<(usize, Vec<f32>)>,
     draft: Option<Draft>,
     speculative_totals: speculative::Stats,
 }
-pub fn reusable_prefix(previous: &[u32], incoming: &[u32], cache_capacity: usize) -> usize {
+pub fn reusable_prefix(
+    previous: &[u32],
+    incoming: &[u32],
+    cache_capacity: usize,
+    logits_position: Option<usize>,
+) -> usize {
     if previous.len() > cache_capacity {
         return 0;
     }
@@ -168,7 +174,11 @@ pub fn reusable_prefix(previous: &[u32], incoming: &[u32], cache_capacity: usize
         .zip(incoming)
         .take_while(|(a, b)| a == b)
         .count()
-        .min(incoming.len().saturating_sub(1))
+        .min(if logits_position == Some(incoming.len()) {
+            incoming.len()
+        } else {
+            incoming.len().saturating_sub(1)
+        })
 }
 impl Engine {
     fn media(&mut self, prepared: &messages::Prepared) -> Result<Vec<MediaFeatures>> {
@@ -253,14 +263,13 @@ impl Engine {
         // needs every prompt row observed, so it never reuses a cached prefix.
         let speculative = self.draft.is_some() && request.temperature == Some(0.);
         let run = (|| -> Result<_> {
-            let reuse = if !speculative
-                && features.is_empty()
-                && self.model.position == self.cached_tokens.len()
-            {
+            let cacheable = !speculative && features.is_empty();
+            let reuse = if cacheable && self.model.position == self.cached_tokens.len() {
                 reusable_prefix(
                     &self.cached_tokens,
                     &ids,
                     self.model.config.sliding_window.min(self.model.max_context),
+                    self.prompt_logits.as_ref().map(|(pos, _)| *pos),
                 )
             } else {
                 0
@@ -296,11 +305,17 @@ impl Engine {
                     || events.is_closed(),
                     |model, rows| draft.observe(model, rows),
                 )?,
+                None if reuse == ids.len() => {
+                    self.prompt_logits
+                        .take()
+                        .context("missing cached logits")?
+                        .1
+                }
                 None => self
                     .model
                     .prefill(&ids[reuse..], &media, || events.is_closed())?,
             };
-            if !speculative && features.is_empty() {
+            if cacheable {
                 self.cached_tokens.extend_from_slice(&ids[reuse..]);
             }
             let prefill_seconds = started.elapsed().as_secs_f64();
@@ -329,6 +344,7 @@ impl Engine {
                 )
             };
             let mut token = messages::sample(&logits, temperature, top_p, top_k, &mut state)?;
+            self.prompt_logits = cacheable.then_some((ids.len(), logits));
             let mut stats = speculative::Stats::default();
             let (count, done) = match draft {
                 Some(draft) => {
@@ -418,6 +434,7 @@ impl Engine {
         })();
         if let Err(e) = run {
             self.cached_tokens.clear();
+            self.prompt_logits = None;
             tracing::warn!(error=%e,"inference request failed");
             let _ =
                 emit(json!({"type":"error","error":{"type":"api_error","message":e.to_string()}}));
@@ -452,6 +469,7 @@ pub async fn serve(
                 vision: None,
                 root,
                 cached_tokens: Vec::new(),
+                prompt_logits: None,
                 draft,
                 speculative_totals: speculative::Stats::default(),
             })
