@@ -1,6 +1,6 @@
 use crate::{
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, PackedScales},
+    gpu::{Buffer, Gpu, PackedScales, Storage},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -53,6 +53,9 @@ pub enum Format {
 }
 impl Matrix {
     pub fn load(ck: &mut Checkpoint, gpu: &Gpu, name: &str) -> Result<Self> {
+        Self::load_in(ck, gpu, name, Storage::Device)
+    }
+    fn load_in(ck: &mut Checkpoint, gpu: &Gpu, name: &str, storage: Storage) -> Result<Self> {
         let info = ck.info(&format!("{name}.weight"))?.clone();
         ensure!(info.shape.len() == 2, "matrix {name} must be 2D");
         let rows = info.shape[0];
@@ -63,16 +66,19 @@ impl Matrix {
             x => anyhow::bail!("unsupported matrix dtype {x}"),
         };
         let cols = info.shape[1] * if format == Format::Nvfp4 { 2 } else { 1 };
-        let weight = Buffer::upload(&ck.read(&format!("{name}.weight"))?)?;
+        let weight = Buffer::lookup(&ck.read(&format!("{name}.weight"))?, storage)?;
         let scales = if format != Format::Bf16 {
-            Some(Buffer::upload(&ck.read(&format!(
-                "{name}.{}",
-                if format == Format::Nvfp4 {
-                    "weight_scale"
-                } else {
-                    "weight_scale_inv"
-                }
-            ))?)?)
+            Some(Buffer::lookup(
+                &ck.read(&format!(
+                    "{name}.{}",
+                    if format == Format::Nvfp4 {
+                        "weight_scale"
+                    } else {
+                        "weight_scale_inv"
+                    }
+                ))?,
+                storage,
+            )?)
         } else {
             None
         };
@@ -91,12 +97,14 @@ impl Matrix {
         } else {
             None
         };
-        let packed_scales =
-            if input_scale.is_some() && matches!((rows, cols), (19968, 6656) | (6656, 19968)) {
-                Some(gpu.pack_scales5(scales.as_ref().unwrap(), rows, cols)?)
-            } else {
-                None
-            };
+        let packed_scales = if gpu.lookup_storage == Storage::Device
+            && input_scale.is_some()
+            && matches!((rows, cols), (19968, 6656) | (6656, 19968))
+        {
+            Some(gpu.pack_scales5(scales.as_ref().unwrap(), rows, cols)?)
+        } else {
+            None
+        };
         let scales = if swizzled.is_some() { None } else { scales };
         Ok(Self {
             weight,
@@ -454,6 +462,14 @@ impl Model {
     /// `prefill_chunk` is the number of prompt tokens processed per batched
     /// pass; 1 selects token-by-token prefill through the decode path.
     pub fn load(root: &Path, max_context: usize, prefill_chunk: usize) -> Result<Self> {
+        Self::load_with_storage(root, max_context, prefill_chunk, Storage::Device)
+    }
+    pub fn load_with_storage(
+        root: &Path,
+        max_context: usize,
+        prefill_chunk: usize,
+        storage: Storage,
+    ) -> Result<Self> {
         let config: Config = serde_json::from_reader(File::open(root.join("config.json"))?)?;
         let c = config.text_config;
         ensure!(
@@ -466,9 +482,10 @@ impl Model {
                 && c.layer_types.len() == c.layer_rope_theta.len(),
             "unsupported architecture"
         );
-        let gpu = Gpu::new()?;
+        let mut gpu = Gpu::new()?;
+        gpu.lookup_storage = storage;
         let mut ck = Checkpoint::open(root)?;
-        let embed = Matrix::load(&mut ck, &gpu, "model.language_model.embed_tokens")?;
+        let embed = Matrix::load_in(&mut ck, &gpu, "model.language_model.embed_tokens", storage)?;
         let head = Matrix::load(&mut ck, &gpu, "lm_head")?;
         let final_norm = vector(&mut ck, "model.language_model.norm.weight")?;
         let mut layers = Vec::new();

@@ -464,7 +464,12 @@ pub async fn serve(
     let (startup_tx, startup_rx) = oneshot::channel();
     std::thread::spawn(move || {
         let init = (|| -> Result<_> {
-            let mut model = Model::load(&root, context, prefill_chunk)?;
+            let storage = match std::env::var("GLIMMER_LOW_VRAM").as_deref() {
+                Ok("1") => crate::gpu::Storage::Mapped,
+                Err(std::env::VarError::NotPresent) | Ok("0") => crate::gpu::Storage::Device,
+                _ => anyhow::bail!("GLIMMER_LOW_VRAM must be 0 or 1"),
+            };
+            let mut model = Model::load_with_storage(&root, context, prefill_chunk, storage)?;
             let draft = match draft_root {
                 Some(draft_root) => {
                     model.enable_dflash()?;

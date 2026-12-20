@@ -208,6 +208,14 @@ pub struct Draft {
 }
 
 fn vector(ck: &mut Checkpoint, name: &str, shape: &[usize]) -> Result<Buffer> {
+    vector_in(ck, name, shape, crate::gpu::Storage::Device)
+}
+fn vector_in(
+    ck: &mut Checkpoint,
+    name: &str,
+    shape: &[usize],
+    storage: crate::gpu::Storage,
+) -> Result<Buffer> {
     let info = ck.info(name)?;
     ensure!(
         info.dtype == "BF16" && info.shape == shape,
@@ -215,7 +223,7 @@ fn vector(ck: &mut Checkpoint, name: &str, shape: &[usize]) -> Result<Buffer> {
         info.dtype,
         info.shape
     );
-    Buffer::upload(&ck.read(name)?)
+    Buffer::lookup(&ck.read(name)?, storage)
 }
 fn matrix(
     ck: &mut Checkpoint,
@@ -377,15 +385,17 @@ impl Draft {
             d.selector_rank,
             hidden,
         )?;
-        let predecessor = vector(
+        let predecessor = vector_in(
             &mut ck,
             "candidate_selector.predecessor_codebook",
             &[c.vocab_size, d.selector_rank],
+            g.lookup_storage,
         )?;
-        let successor = vector(
+        let successor = vector_in(
             &mut ck,
             "candidate_selector.successor_codebook",
             &[c.vocab_size, d.selector_rank],
+            g.lookup_storage,
         )?;
         let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let inter = c.intermediate_size;

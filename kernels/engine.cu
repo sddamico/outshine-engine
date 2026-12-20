@@ -104,6 +104,15 @@ extern "C" int gl_alloc(void **p, size_t bytes) {
   return 0;
 }
 extern "C" void gl_free(void *p) { cudaFree(p); }
+// SM120 uses the same address for mapped host memory on CPU and GPU.
+extern "C" int gl_alloc_mapped(void **p, size_t bytes) {
+  CU(cudaHostAlloc(p, bytes, cudaHostAllocMapped));
+  return 0;
+}
+extern "C" void gl_free_mapped(void *p) {
+  cudaDeviceSynchronize();
+  cudaFreeHost(p);
+}
 extern "C" int gl_upload(void *dst, const void *src, size_t bytes) {
   CU(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
   return 0;

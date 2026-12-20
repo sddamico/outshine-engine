@@ -83,6 +83,8 @@ unsafe extern "C" {
     fn gl_destroy(ctx: *mut c_void);
     fn gl_alloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
     fn gl_free(ptr: *mut c_void);
+    fn gl_alloc_mapped(ptr: *mut *mut c_void, bytes: usize) -> i32;
+    fn gl_free_mapped(ptr: *mut c_void);
     fn gl_upload(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     fn gl_download(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     fn gl_sync() -> i32;
@@ -331,17 +333,33 @@ pub fn f32_bf16(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    Device,
+    Mapped,
+}
+
 pub struct Buffer {
+    storage: Storage,
     ptr: NonNull<c_void>,
     bytes: usize,
     _thread: PhantomData<Rc<()>>,
 }
 impl Buffer {
     pub fn new(bytes: usize) -> Result<Self> {
+        Self::allocate(bytes, Storage::Device)
+    }
+    fn allocate(bytes: usize, storage: Storage) -> Result<Self> {
         ensure!(bytes > 0, "empty GPU allocation");
         let mut p = std::ptr::null_mut();
-        check(unsafe { gl_alloc(&mut p, bytes) })?;
+        check(unsafe {
+            match storage {
+                Storage::Device => gl_alloc(&mut p, bytes),
+                Storage::Mapped => gl_alloc_mapped(&mut p, bytes),
+            }
+        })?;
         Ok(Self {
+            storage,
             ptr: NonNull::new(p).unwrap(),
             bytes,
             _thread: PhantomData,
@@ -353,6 +371,15 @@ impl Buffer {
     pub fn upload(data: &[u8]) -> Result<Self> {
         let out = Self::new(data.len())?;
         out.write(data)?;
+        Ok(out)
+    }
+    pub fn lookup(data: &[u8], storage: Storage) -> Result<Self> {
+        if storage == Storage::Device {
+            return Self::upload(data);
+        }
+        let out = Self::allocate(data.len(), storage)?;
+        // This allocation is private until the immutable table is initialized.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), out.p().cast(), data.len()) };
         Ok(out)
     }
     pub fn floats(data: &[f32]) -> Result<Self> {
@@ -401,7 +428,12 @@ impl Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe { gl_free(self.p()) }
+        unsafe {
+            match self.storage {
+                Storage::Device => gl_free(self.p()),
+                Storage::Mapped => gl_free_mapped(self.p()),
+            }
+        }
     }
 }
 fn ptr(x: Option<&Buffer>) -> *const c_void {
@@ -414,6 +446,7 @@ pub struct PackedScales {
 }
 
 pub struct Gpu {
+    pub lookup_storage: Storage,
     ctx: NonNull<c_void>,
     _thread: PhantomData<Rc<()>>,
 }
@@ -509,6 +542,7 @@ impl Gpu {
         let mut p = std::ptr::null_mut();
         check(unsafe { gl_init(&mut p) })?;
         Ok(Self {
+            lookup_storage: Storage::Device,
             ctx: NonNull::new(p).unwrap(),
             _thread: PhantomData,
         })
