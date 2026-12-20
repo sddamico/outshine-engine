@@ -36,12 +36,20 @@ __global__ void __launch_bounds__(DG_WARPS * 32)
     uint4 packed = *(const uint4 *)(w + idx / 2);
     float s0 = fp8(scales[idx / 16]) * global,
           s1 = fp8(scales[idx / 16 + 1]) * global;
-    const uint8_t *bytes = (const uint8_t *)&packed;
+    // Store eight BF16 elements at once. Scalar writes here send the whole
+    // warp to just two shared-memory banks.
+    const uint32_t *words = (const uint32_t *)&packed;
 #pragma unroll
-    for (int i = 0; i < 16; i++) {
-      float s = i < 8 ? s0 : s1;
-      wt[row * DG_K + half * 32 + 2 * i] = bf16(fp4(bytes[i] & 15) * s);
-      wt[row * DG_K + half * 32 + 2 * i + 1] = bf16(fp4(bytes[i] >> 4) * s);
+    for (int i = 0; i < 4; i++) {
+      float s = i < 2 ? s0 : s1;
+      uint4 group;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        uint32_t n = words[i] >> (4 * j);
+        float q = __uint_as_float(((n & 7) << 22) | ((n & 8) << 28)) * 0x1p126f;
+        ((bf16 *)&group)[j] = bf16(q * s);
+      }
+      ((uint4 *)(wt + row * DG_K + half * 32))[i] = group;
     }
 #pragma unroll
     for (int t = 0; t < NT; t++) {
