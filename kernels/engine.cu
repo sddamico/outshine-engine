@@ -1259,14 +1259,10 @@ __global__ void __launch_bounds__(Rows * 4)
     }
   }
 }
-// Prefill chunks fill the GPU with 64-row CTAs. A verification pass has at
-// most four blocks per KV head, so it divides each block until there is at
-// least one CTA per SM or each CTA holds 16 rows.
+// Short verification runs leave SMs idle with 64-row blocks. Halving
+// them keeps enough value reuse to outperform the 16-row variant.
 static int attention_divisions(int ctas, int rows, int sms) {
-  int divisions = 1;
-  while (rows <= 16 && divisions < PA_ROWS / 16 && ctas * divisions < sms)
-    divisions *= 2;
-  return divisions;
+  return rows <= 16 && ctas < sms ? 2 : 1;
 }
 template <bool Split>
 static void
@@ -1430,6 +1426,8 @@ __global__ void ring_backup(bf16 *kc, bf16 *vc, bf16 *backup, int pos,
 extern "C" int gl_ring_backup(void *kc, void *vc, void *backup, int pos,
                               int first, int rows, int capacity, int width,
                               int restore) {
+  // Only a wrap can displace a key that a rejected draft must restore.
+  first = std::max(first, capacity - pos);
   if (first >= rows)
     return 0;
   ring_backup<<<dim3((width + 255) / 256, rows - first), 256>>>(
