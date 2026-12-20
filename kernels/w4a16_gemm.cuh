@@ -110,10 +110,19 @@ __global__ void verify_projection(const uint8_t *w, const uint8_t *scales,
 #pragma unroll
         for (int r = 0; r < 4; r++) {
           uint8_t pair = ((uint32_t *)&packed)[i] >> (r * 8);
-          float2 q =
-              __bfloat1622float2(__nv_cvt_fp4x2_to_bf162raw(pair, __NV_E2M1));
+          __nv_bfloat162 q = __nv_cvt_fp4x2_to_bf162raw(pair, __NV_E2M1);
+          float2 v;
+          if constexpr (Tile == 64) {
+            // E2M1 times E4M3 fits exactly in BF16. The paired multiply
+            // helps O, while Q and gate run faster with scalar multiplies.
+            v = __bfloat1622float2(__hmul2(q, __float2bfloat162_rn(s)));
+          } else {
+            v = __bfloat1622float2(q);
+            v.x *= s;
+            v.y *= s;
+          }
           ((__nv_bfloat162 *)&group)[r] =
-              __floats2bfloat162_rn(q.x * s * global, q.y * s * global);
+              __floats2bfloat162_rn(v.x * global, v.y * global);
         }
         *(uint4 *)&weights[warp][row][col + j + i * 8] = group;
       }
