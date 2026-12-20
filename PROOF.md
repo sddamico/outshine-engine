@@ -2,6 +2,47 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Dedicated RTX 5090 recheck
+
+After moving the desktop, I repeated the two-pass protocol below at
+`aca2318` with default memory settings and six measured samples per row.
+The baseline remains `c13194a`. Only three rows cleared 10% on this run.
+The count completions were close enough to the threshold that the earlier
+result did not repeat.
+
+| Workload | Before | After | Improvement |
+| --- | ---: | ---: | ---: |
+| Ordinary decode, 152 input | 102.05 tok/s | 103.99 tok/s | 1.90% |
+| Ordinary decode, 536 input | 101.20 tok/s | 102.65 tok/s | 1.44% |
+| DFlash2 decode, 152 input | 526.78 tok/s | 610.30 tok/s | 15.86% |
+| DFlash2 decode, 536 input | 260.37 tok/s | 294.19 tok/s | 12.99% |
+| DFlash2 full count, 152 input | 597.16 ms | 537.77 ms | 9.95% |
+| DFlash2 full count, 536 input | 656.56 ms | 594.99 ms | 9.38% |
+| DFlash2 CSV to JSON, 619 input | 605.56 ms | 540.48 ms | 10.75% |
+
+With `GLIMMER_LOW_VRAM=1`, the same 25 requests including warmups matched
+all 5,373 reference token IDs. The 34 fixed coding requests matched all
+2,168 IDs and took 23.06 s versus 22.08 s for the earlier default run.
+The HTTP smoke and greedy suites passed with and without DFlash2 in both
+default and low VRAM modes. The CPU reference self-test and standalone
+CUDA suite passed.
+
+### Mapping just the input embeddings at `9f552b6`
+
+With `GLIMMER_LOW_VRAM=embeddings`, the 1,048,576-slot DFlash2 server
+had 356 MiB free on startup and 236 MiB after the snapshot. It returned
+`256` in 9.97 s on the same 47,057-token prompt and `64` in 0.53 s on
+the follow-up. The actual million-token retrieval below used mode `1`.
+
+One instrumented pass at 8,192 slots matched all 5,373 reference IDs.
+Ordinary decode measured 103.93 and 102.75 tok/s. DFlash2 measured
+608.83 and 294.55 tok/s. These three-sample medians are diagnostic.
+All five GPU checkpoint tests passed, including bitwise equality of
+restored logits and identical draft proposals across all three modes.
+The DFlash2 HTTP smoke and greedy suites passed in embeddings mode,
+including streaming, tools, image and MP4 video input. All 17 unit tests,
+11 benchmark tests, formatting and Clippy passed during this round.
+
 ## RTX 5090 improvements at `8dc7ef1`
 
 The baseline is the December 20 comparison recorded at `c13194a` below.
@@ -140,7 +181,8 @@ Decode rates use all generated tokens including the first.
 
 The desktop moved off the 5090 during cold prefill. Free VRAM rose from
 118 to 1,488 MiB with the same server. Both answers were correct. This
-checks retrieval on synthetic input, not code quality across a real repo.
+checks retrieval on synthetic input. Code quality across a real repository
+requires separate evaluation.
 
 ## RTX 5090 improvements at `23f4874`
 

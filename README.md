@@ -52,7 +52,9 @@ GLIMMER_LOW_VRAM=1 GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ta
 
 The server keeps active BF16 keys and values on the GPU. It maps the input embedding, draft lookup tables and reusable sliding-window snapshot into about 1 GiB of pinned system RAM. It also skips the extra five-bit MLP scale layout, which can slow decode. Leave this mode off when the default fits.
 
-At the default 1,024-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `GLIMMER_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
+On a dedicated 5090, try `GLIMMER_LOW_VRAM=embeddings` to map just the 721 MiB input table. This retains the faster MLP scales, draft tables and snapshot in VRAM. With the desktop moved off the GPU, 236 MiB remained after a 47K request at native capacity. Use `1` for more headroom.
+
+With the desktop on the 5090 and the default 1,024-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `GLIMMER_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
 
 Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request can take tens of minutes.
 
