@@ -326,8 +326,8 @@ __global__ void __launch_bounds__(128)
 extern "C" int gl_residual_norm(const void *x, const void *w, void *residual,
                                 int rows, float eps, const void *next_w,
                                 void *next, float next_eps) {
-  if (rows == 1)
-    residual_norm_v2<true><<<1, 128>>>(
+  if (rows == 1 || rows == 16)
+    residual_norm_v2<true><<<rows, 128>>>(
         (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
         (const bf16 *)next_w, (bf16 *)next, next_eps);
   else
@@ -775,8 +775,8 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
     CU(cudaGetLastError());
     return 0;
   }
-  if (rows == 1) {
-    int threads = width / 2;
+  if (rows == 1 || rows == 16) {
+    int threads = rows * width / 2;
     CU(launch_after(quant4_lanes<8>, dim3((threads + 127) / 128), dim3(128),
                     (const bf16 *)x, (uint8_t *)packed, (uint8_t *)scales,
                     threads, width / 16, global));

@@ -48,6 +48,19 @@ for mode in [0, 1, 3]:
         expected = expected * (w.float() + (1 if mode == 1 else 0))
     torch.testing.assert_close(out, expected.to(dtype), atol=0.03125, rtol=0.008)
 
+for rows in (1, 16):
+    w = torch.randn(6656, device=device, dtype=dtype)
+    gain = torch.randn_like(w)
+    x = torch.randn(rows, 6656, device=device, dtype=dtype)
+    residual = torch.randn_like(x)
+    fused = residual.clone()
+    ref, actual = torch.empty_like(x), torch.empty_like(x)
+    call("gl_post_norm", ptr(x), ptr(w), ptr(residual), rows, C.c_float(1e-5))
+    call("gl_norm", ptr(residual), ptr(gain), None, ptr(ref), rows, 6656, C.c_float(1e-6), 1)
+    call("gl_residual_norm", ptr(x), ptr(w), ptr(fused), rows, C.c_float(1e-5),
+         ptr(gain), ptr(actual), C.c_float(1e-6))
+    assert torch.equal(fused, residual) and torch.equal(actual, ref)
+
 for rows in (1, 16, 144):
     width = 19968
     gate = torch.randn(rows, width, device=device, dtype=dtype) * 4
@@ -307,6 +320,15 @@ def check_mlp(m, k):
     packed = torch.empty(32, k // 2, **u8)
     xs = torch.zeros(128, k // 16, **u8)
     call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 32, k, C.c_float(.125), None)
+
+    for rows in (1, 16):
+        short = torch.empty_like(packed[:rows])
+        short_scales = torch.zeros_like(xs)
+        call("gl_quant4", ptr(activations), ptr(short), ptr(short_scales),
+             rows, k, C.c_float(.125), None)
+        assert torch.equal(short, packed[:rows])
+        assert torch.equal(short_scales.view(-1, 32, 4, 4)[:, :rows],
+                           xs.view(-1, 32, 4, 4)[:, :rows])
 
     blocks = activations.float().view(-1, 16)
     expected = (blocks.abs().amax(1) / .75).clamp(2**-9, 448).to(torch.float8_e4m3fn)
