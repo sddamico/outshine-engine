@@ -74,6 +74,10 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 67 | `fe937f2` | Replace cuBLASLt down projection with packed scales and split K | 59 | dropped | 45.31 → 83.38 µs | Opus. Slower even before resolving 54 mismatches |
 | 68 | `837d7fb` | Use 16-row W4A16 projections for matching short batches | 66 | kept | DFlash2 559 → 572 and 277 → 280 tok/s | Matched server cuBLAS for K/V at 1–16 rows and Q, gate and O at 9–16 rows |
 | 69 | `1fdbf5f` | Use paired BF16 multiplies for the O projection | 68 | kept | O 20.38 → 18.03 µs | Kept scalar Q/gate after a 32-variant sweep |
+| 70 | `775ad2f` | Reuse paired RMS and eight-lane scale quantization at 16 rows | 69 | kept | Residual RMS plus quantization 5.57 → 3.28 µs | Packed bytes, scales, residual and normalized rows matched |
+| 71 | `21d8b56`, `5aa496f` | Combine verification Q, gate, K and V and reduce within the last split | 70 | kept | All five projections 61.81 → 50.34 µs with two-warp O | Opus. Q/gate first. Four-warp O won separately at 15.15 vs 16.34 µs |
+| 72 | `a0172bb` | Pack four-bit scales and store outliers in an exception table | 69 | dropped | Best combination across 54 variants 137.23 vs 133.19 µs | Opus. All variants matched eight checkpoint layers and three synthetic distributions |
+| 73 | `f3d9a9a` | Decode buffered response text at block boundaries | 71 | kept | Avoids repeated decoding of growing prefixes | Streaming and stop sequences retain per-token handling |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
