@@ -177,6 +177,7 @@ template <bool Offset, bool Residual = false, bool Next = false>
 __global__ void rms_hidden(const bf16 *x, const bf16 *w, bf16 *y, float eps,
                            const bf16 *next_w = nullptr, bf16 *next = nullptr,
                            float next_eps = 0) {
+  release_dependents();
   constexpr int width = 6656;
   int start = blockIdx.x * width + threadIdx.x;
   float v[width / 256], weight[width / 256];
@@ -452,6 +453,8 @@ __device__ __forceinline__ void
     cur_w1[r] = __ldcs(wr[r] + 32);
     cur_s[r] = __ldcs(sr[r]);
   }
+  if constexpr (ROWS == 1)
+    await_prerequisites();
 
 #pragma unroll 1
   for (int p = 0; p < PAIRS; p++) {
@@ -516,7 +519,8 @@ __global__ void project_attention(const bf16 *x, Projection q, Projection gate,
                              x, p.out, blocks * 2);
 }
 extern "C" int gl_project_attention(const void *x, const Projection *p) {
-  project_attention<<<4352, 64>>>((const bf16 *)x, p[0], p[1], p[2], p[3]);
+  CU(launch_after(project_attention, 4352, 64, (const bf16 *)x, p[0], p[1],
+                  p[2], p[3]));
   CU(cudaGetLastError());
   return 0;
 }
@@ -540,7 +544,10 @@ extern "C" int gl_gemv4(const void *w, const void *scales, float global,
   auto op = (bf16 *)out;
   if (width == 6656)
     launch_gemv4<26>(wp, sp, global, xp, op, rows);
-  else if (width == 4096)
+  else if (width == 4096 && rows == 6656) {
+    CU(launch_after(gemv4_warp<1, 16, 2>, rows / 2, 64, wp, sp,
+                    global * 0x1p36f, xp, op, rows));
+  } else if (width == 4096)
     launch_gemv4<16>(wp, sp, global, xp, op, rows);
   else
     gemv4<<<rows, 256>>>(wp, sp, global, xp, op, rows, width);
@@ -635,11 +642,10 @@ extern "C" int gl_matmul4_packed(const PackedMlp *p, const void *x,
   auto input_scales = static_cast<const unsigned *>(xs);
   if (k == 6656 && m == 19968)
     mlp_mma_p5_single_6656<<<m / 8, 12 * 32>>>(*p, input, input_scales);
-  else if (k == 19968 && m == 6656)
-    {
-      CU(launch_after(mlp_mma_p5_down_19968, m / 8, 4 * 32, *p, input, input_scales));
-    }
-  else {
+  else if (k == 19968 && m == 6656) {
+    CU(launch_after(mlp_mma_p5_down_19968, m / 8, 4 * 32, *p, input,
+                    input_scales));
+  } else {
     snprintf(error_text, sizeof(error_text),
              "unsupported packed NVFP4 decode shape %dx%d", m, k);
     return -1;
@@ -895,6 +901,7 @@ __global__ void __launch_bounds__(128)
 __global__ void attention_combine(const float *partial_ml,
                                   const float *partial_acc, bf16 *out,
                                   int splits, const bf16 *gate = nullptr) {
+  release_dependents();
   constexpr int dim = attention_dim;
   int head = blockIdx.x, d = threadIdx.x;
   const float *ml = partial_ml + size_t(head) * splits * 2;
