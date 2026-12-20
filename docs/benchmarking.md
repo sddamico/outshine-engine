@@ -108,3 +108,19 @@ projection shapes and fails on any difference. The timing rotates through
 /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/w4a16_proj_bench.cu -lcublasLt -lcublas -o artifacts/w4a16_proj_bench
 ./artifacts/w4a16_proj_bench
 ```
+
+## Single-token MLP scale compression microbenchmark
+
+`tools/mlp_scale_bench.cu` verifies bit-identical BF16 output for both `n=1`
+MLP shapes (`19968x6656` gate/up and `6656x19968` down) across narrow,
+realistic (`62..126` with outliers and exact sentinel words), wide (`0..126`)
+and extreme scale regimes before timing. It rotates through 16 copies (~1.28 GB
+per shape, >13× L2) so every launch streams from GDDR7, reporting baseline
+swizzled `gl_matmul4`, separate `gl_matmul4_packed`, fused
+`gl_mlp_gate_up_packed`, per-layer `2x gate/up + down` totals and 52-layer
+extra VRAM.
+
+```sh
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/mlp_scale_bench.cu -lcublasLt -lcublas -o artifacts/mlp_scale_bench
+./artifacts/mlp_scale_bench
+```

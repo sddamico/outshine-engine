@@ -582,6 +582,54 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
   return 0;
 }
 #include "mlp.cuh"
+extern "C" int gl_pack_scales5(const void *src, void *packed, void *bases,
+                               int rows, int k) {
+  if (rows <= 0 || rows % 8 != 0 || k <= 0 || k % 64 != 0) {
+    snprintf(error_text, sizeof(error_text),
+             "invalid packed scale shape %dx%d", rows, k);
+    return -1;
+  }
+  int blocks = k / 16;
+  pack_scales5_bases<<<rows, 128>>>((const uint8_t *)src, (uint8_t *)bases,
+                                    blocks);
+  CU(cudaGetLastError());
+  size_t tiles = size_t(rows / 8) * (blocks / 4);
+  pack_scales5_tiles<<<(tiles + 255) / 256, 256>>>(
+      (const uint8_t *)src, (const uint8_t *)bases, (unsigned *)packed, rows,
+      blocks);
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_matmul4_packed(const PackedMlp *p, const void *x,
+                                 const void *xs, int m, int k) {
+  auto input = static_cast<const unsigned *>(x);
+  auto input_scales = static_cast<const unsigned *>(xs);
+  if (k == 6656 && m == 19968)
+    mlp_mma_p5_single_6656<<<m / 8, 12 * 32>>>(*p, input, input_scales);
+  else if (k == 19968 && m == 6656)
+    mlp_mma_p5_down_19968<<<m / 8, 4 * 32>>>(*p, input, input_scales);
+  else {
+    snprintf(error_text, sizeof(error_text),
+             "unsupported packed NVFP4 decode shape %dx%d", m, k);
+    return -1;
+  }
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_mlp_gate_up_packed(const PackedMlp *p, const void *x,
+                                     const void *xs, int m, int k) {
+  if (k != 6656 || m != 19968) {
+    snprintf(error_text, sizeof(error_text),
+             "unsupported packed NVFP4 gate/up shape %dx%d", m, k);
+    return -1;
+  }
+  auto input = static_cast<const unsigned *>(x);
+  auto input_scales = static_cast<const unsigned *>(xs);
+  mlp_mma_p5_gate_up_6656<<<dim3(m / 8, 2), 12 * 32>>>(p[0], p[1], input,
+                                                       input_scales);
+  CU(cudaGetLastError());
+  return 0;
+}
 extern "C" int gl_matmul4(Context *c, const void *w, const void *ws,
                           const void *x, const void *xs, void *out, int m,
                           int n, int k, float alpha) {

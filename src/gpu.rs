@@ -13,8 +13,38 @@ struct Projection {
     out: *mut c_void,
     global: f32,
 }
+#[repr(C)]
+struct PackedMlp {
+    weight: *const c_void,
+    packed_scales: *const c_void,
+    scale_bases: *const c_void,
+    swizzled_scales: *const c_void,
+    out: *mut c_void,
+    alpha: f32,
+}
 unsafe extern "C" {
     fn gl_project_attention(x: *const c_void, p: *const Projection) -> i32;
+    fn gl_pack_scales5(
+        src: *const c_void,
+        packed: *mut c_void,
+        bases: *mut c_void,
+        rows: i32,
+        k: i32,
+    ) -> i32;
+    fn gl_matmul4_packed(
+        p: *const PackedMlp,
+        x: *const c_void,
+        xs: *const c_void,
+        m: i32,
+        k: i32,
+    ) -> i32;
+    fn gl_mlp_gate_up_packed(
+        p: *const PackedMlp,
+        x: *const c_void,
+        xs: *const c_void,
+        m: i32,
+        k: i32,
+    ) -> i32;
     fn gl_matmul16_bias(
         ctx: *mut c_void,
         w: *const c_void,
@@ -364,6 +394,11 @@ fn ptr(x: Option<&Buffer>) -> *const c_void {
     x.map_or(std::ptr::null(), |b| b.p())
 }
 
+pub struct PackedScales {
+    pub data: Buffer,
+    pub bases: Buffer,
+}
+
 pub struct Gpu {
     ctx: NonNull<c_void>,
     _thread: PhantomData<Rc<()>>,
@@ -473,6 +508,17 @@ impl Gpu {
         let dst = Buffer::new(rows.div_ceil(128) * 128 * (k / 16))?;
         check(unsafe { gl_swizzle(src.p(), dst.p(), rows as _, (k / 16) as _) })?;
         Ok(dst)
+    }
+    pub fn pack_scales5(&self, src: &Buffer, rows: usize, k: usize) -> Result<PackedScales> {
+        ensure!(
+            rows > 0 && rows.is_multiple_of(8) && k > 0 && k.is_multiple_of(64),
+            "invalid packed NVFP4 scale shape {rows}x{k}"
+        );
+        ensure!(src.bytes >= rows * (k / 16), "NVFP4 scales exceed buffer");
+        let data = Buffer::new((rows / 8) * (k / 64) * 20)?;
+        let bases = Buffer::new(rows)?;
+        check(unsafe { gl_pack_scales5(src.p(), data.p(), bases.p(), rows as _, k as _) })?;
+        Ok(PackedScales { data, bases })
     }
     pub fn embed(
         &self,
@@ -591,6 +637,82 @@ impl Gpu {
                 alpha,
             )
         })
+    }
+    pub fn matmul4_packed(
+        &self,
+        w: &Buffer,
+        packed: &PackedScales,
+        swizzled: &Buffer,
+        x: &Buffer,
+        xs: &Buffer,
+        out: &Buffer,
+        m: usize,
+        k: usize,
+        alpha: f32,
+    ) -> Result<()> {
+        ensure!(
+            m > 0 && m.is_multiple_of(8) && k > 0 && k.is_multiple_of(64),
+            "invalid packed FP4 shape {m}x{k}"
+        );
+        out.fits(m)?;
+        ensure!(
+            w.bytes >= m * k / 2 && x.bytes >= k / 2,
+            "invalid FP4 matmul buffers"
+        );
+        let stride = (k / 16).div_ceil(4) * 4;
+        ensure!(
+            packed.data.bytes >= (m / 8) * (k / 64) * 20
+                && packed.bases.bytes >= m
+                && swizzled.bytes >= m.div_ceil(128) * 128 * stride
+                && xs.bytes >= 128 * stride,
+            "invalid packed FP4 scale buffers"
+        );
+        let proj = PackedMlp {
+            weight: w.p(),
+            packed_scales: packed.data.p(),
+            scale_bases: packed.bases.p(),
+            swizzled_scales: swizzled.p(),
+            out: out.p(),
+            alpha,
+        };
+        check(unsafe { gl_matmul4_packed(&proj, x.p(), xs.p(), m as _, k as _) })
+    }
+    pub fn mlp_gate_up_packed(
+        &self,
+        matrices: [(&Buffer, &PackedScales, &Buffer, &Buffer, f32); 2],
+        x: &Buffer,
+        xs: &Buffer,
+        m: usize,
+        k: usize,
+    ) -> Result<()> {
+        ensure!(
+            m > 0 && m.is_multiple_of(8) && k > 0 && k.is_multiple_of(64),
+            "invalid packed FP4 gate/up shape {m}x{k}"
+        );
+        let stride = (k / 16).div_ceil(4) * 4;
+        ensure!(
+            x.bytes >= k / 2 && xs.bytes >= 128 * stride,
+            "invalid FP4 activation buffers"
+        );
+        for (w, packed, swizzled, out, _) in &matrices {
+            out.fits(m)?;
+            ensure!(
+                w.bytes >= m * k / 2
+                    && packed.data.bytes >= (m / 8) * (k / 64) * 20
+                    && packed.bases.bytes >= m
+                    && swizzled.bytes >= m.div_ceil(128) * 128 * stride,
+                "invalid packed FP4 gate/up buffers"
+            );
+        }
+        let projs = matrices.map(|(w, packed, swizzled, out, alpha)| PackedMlp {
+            weight: w.p(),
+            packed_scales: packed.data.p(),
+            scale_bases: packed.bases.p(),
+            swizzled_scales: swizzled.p(),
+            out: out.p(),
+            alpha,
+        });
+        check(unsafe { gl_mlp_gate_up_packed(projs.as_ptr(), x.p(), xs.p(), m as _, k as _) })
     }
     pub fn post_norm(
         &self,

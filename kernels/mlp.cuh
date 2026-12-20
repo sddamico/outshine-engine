@@ -47,3 +47,364 @@ mlp_mma(const unsigned *__restrict__ w, const unsigned *__restrict__ ws,
     out[(t / 8) * (gridDim.x * 8) + first + t % 8] = bf16(alpha * sum);
   }
 }
+
+// Lossless 5-bit per-row delta packing of NVFP4 weight scales for n=1 decode.
+// Each 8-row x 4-scale MMA tile packs into five contiguous uint32 words
+// (20 bytes vs 32 bytes scattered across four L2 sectors in swizzled layout).
+// Sentinel 0xFFFFF falls back to the prefill swizzled scale buffer so every
+// E4M3 code in [0, 255] reproduces bit-identical MMA operands.
+struct PackedMlp {
+  const unsigned *w;
+  const unsigned *ws_packed;
+  const uint8_t *ws_bases;
+  const unsigned *ws_swizzled;
+  bf16 *out;
+  float alpha;
+};
+
+__global__ void pack_scales5_bases(const uint8_t *__restrict__ src,
+                                   uint8_t *__restrict__ bases, int blocks) {
+  int row = blockIdx.x, t = threadIdx.x;
+  __shared__ unsigned hist[256];
+  hist[t] = 0;
+  hist[t + 128] = 0;
+  __syncthreads();
+
+  const uint8_t *rp = src + size_t(row) * blocks;
+  for (int c = t; c < blocks; c += 128)
+    atomicAdd(&hist[rp[c]], 1u);
+  __syncthreads();
+
+  // Base is clamped to <= 224 so base + 31 never overflows a byte.
+  auto eval = [&](int b) -> uint64_t {
+    unsigned cnt = 0;
+#pragma unroll
+    for (int d = 0; d < 32; d++)
+      cnt += hist[b + d];
+    unsigned top = hist[b + 31];
+    unsigned inv_top = top < 0x0FFFFFFFu ? (0x0FFFFFFFu - top) : 0u;
+    return (uint64_t(cnt) << 36) | (uint64_t(inv_top) << 8) | uint64_t(255 - b);
+  };
+
+  uint64_t best = eval(t);
+  if (t + 128 <= 224) {
+    uint64_t alt = eval(t + 128);
+    if (alt > best)
+      best = alt;
+  }
+
+  __shared__ uint64_t red[128];
+  red[t] = best;
+  __syncthreads();
+  for (int s = 64; s > 0; s >>= 1) {
+    if (t < s && red[t + s] > red[t])
+      red[t] = red[t + s];
+    __syncthreads();
+  }
+  if (t == 0)
+    bases[row] = uint8_t(255 - (red[0] & 0xFFu));
+}
+
+__global__ void pack_scales5_tiles(const uint8_t *__restrict__ src,
+                                   const uint8_t *__restrict__ bases,
+                                   unsigned *__restrict__ dst, int rows,
+                                   int blocks) {
+  int k_tiles = blocks / 4;
+  size_t tile = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  size_t total = size_t(rows / 8) * k_tiles;
+  if (tile >= total)
+    return;
+
+  int tm = int(tile / k_tiles);
+  int tk = int(tile % k_tiles);
+  int r0 = tm * 8;
+  int b0 = tk * 4;
+
+  unsigned v[8];
+#pragma unroll
+  for (int r = 0; r < 8; r++) {
+    int base = int(bases[r0 + r]);
+    const uint8_t *p = src + size_t(r0 + r) * blocks + b0;
+    unsigned d0 = unsigned(int(p[0]) - base);
+    unsigned d1 = unsigned(int(p[1]) - base);
+    unsigned d2 = unsigned(int(p[2]) - base);
+    unsigned d3 = unsigned(int(p[3]) - base);
+    if ((d0 | d1 | d2 | d3) > 31u) {
+      v[r] = 0xFFFFFu;
+    } else {
+      v[r] = d0 | (d1 << 5) | (d2 << 10) | (d3 << 15);
+    }
+  }
+
+  unsigned *out = dst + tile * 5;
+  out[0] = v[0] | (v[1] << 20);
+  out[1] = (v[1] >> 12) | (v[2] << 8) | (v[3] << 28);
+  out[2] = (v[3] >> 4) | (v[4] << 16);
+  out[3] = (v[4] >> 16) | (v[5] << 4) | (v[6] << 24);
+  out[4] = (v[6] >> 8) | (v[7] << 12);
+}
+
+__device__ __forceinline__ unsigned
+decode_scales5(unsigned raw, int bit_pos, unsigned base_byte,
+               const unsigned *__restrict__ ws_swizzled, int abs_row, int i,
+               int blocks) {
+  int w_idx = bit_pos >> 5;
+  int w_hi = w_idx < 4 ? w_idx + 1 : 4;
+  unsigned lo = __shfl_sync(0xffffffff, raw, w_idx);
+  unsigned hi = __shfl_sync(0xffffffff, raw, w_hi);
+  unsigned v20 = __funnelshift_r(lo, hi, bit_pos) & 0xFFFFFu;
+  unsigned sw = ((v20 & 0x0000001Fu) | ((v20 << 3) & 0x00001F00u) |
+                 ((v20 << 6) & 0x001F0000u) | ((v20 << 9) & 0x1F000000u)) +
+                base_byte * 0x01010101u;
+  if (__builtin_expect(v20 == 0xFFFFFu, 0)) {
+    sw = ws_swizzled[scale_idx(abs_row, i * 4, blocks) / 4];
+  }
+  return sw;
+}
+
+__device__ __forceinline__ void
+mma_n1_step(float &a, float &b, float &c, float &d, unsigned v0, unsigned v4,
+            unsigned p0, unsigned p4, unsigned sx, unsigned sw) {
+  asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale."
+               "scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, "
+               "{0,0}, %11, {0,0};"
+               : "+f"(a), "+f"(b), "+f"(c), "+f"(d)
+               : "r"(v0), "r"(v0), "r"(v4), "r"(v4), "r"(p0), "r"(p4), "r"(sx),
+                 "r"(sw));
+}
+
+template <int Warps>
+__device__ __forceinline__ void
+mlp_mma_n1_reduce(int blk, float a, float b, bf16 *out, float alpha) {
+  int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  int row = lane >> 2, col = lane & 3;
+  __shared__ float partial[Warps][8];
+  if (row == 0) {
+    partial[warp][2 * col] = a;
+    partial[warp][2 * col + 1] = b;
+  }
+  __syncthreads();
+  if (t < 8) {
+    float sum = 0;
+#pragma unroll
+    for (int j = 0; j < Warps; j++)
+      sum += partial[j][t];
+    out[blk * 8 + t] = bf16(alpha * sum);
+  }
+}
+
+// Software-pipelined 2-deep n=1 accumulator preserving mlp_mma's exact warp
+// stride and FP32 accumulation order.
+template <int K, int Warps>
+__device__ __forceinline__ void
+mlp_mma_p5_accum_d2(int blk, const unsigned *__restrict__ w,
+                    const unsigned *__restrict__ ws_packed,
+                    const uint8_t *__restrict__ ws_bases,
+                    const unsigned *__restrict__ ws_swizzled,
+                    const unsigned *__restrict__ x,
+                    const unsigned *__restrict__ xs, float &a, float &b) {
+  constexpr int ITERS = K / 64;
+  constexpr int BLOCKS = K / 16;
+  int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  int row = lane >> 2, col = lane & 3;
+  int abs_row = blk * 8 + row;
+
+  unsigned base_byte = unsigned(__ldg(ws_bases + abs_row));
+  int bit_pos = row * 20;
+
+  const unsigned *wp = w + size_t(abs_row) * (K / 8) + warp * 8 + col;
+  const unsigned *sp =
+      ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
+  const unsigned *vp = x + warp * 8 + col;
+  const unsigned *xsp = xs + warp * 128;
+
+  a = 0;
+  b = 0;
+  float c = 0, d = 0;
+
+  unsigned p0 = __ldcs(wp);
+  unsigned p4 = __ldcs(wp + 4);
+  unsigned raw = (lane < 5) ? __ldcs(sp) : 0u;
+
+  int i = warp;
+  for (; i + Warps < ITERS; i += Warps) {
+    wp += Warps * 8;
+    sp += Warps * 5;
+    unsigned np0 = __ldcs(wp);
+    unsigned np4 = __ldcs(wp + 4);
+    unsigned nraw = (lane < 5) ? __ldcs(sp) : 0u;
+
+    unsigned v0 = __ldg(vp);
+    unsigned v4 = __ldg(vp + 4);
+    unsigned sx = __ldg(xsp);
+    vp += Warps * 8;
+    xsp += Warps * 128;
+
+    unsigned sw = decode_scales5(raw, bit_pos, base_byte, ws_swizzled, abs_row,
+                                 i, BLOCKS);
+    mma_n1_step(a, b, c, d, v0, v4, p0, p4, sx, sw);
+
+    p0 = np0;
+    p4 = np4;
+    raw = nraw;
+  }
+  {
+    unsigned v0 = __ldg(vp);
+    unsigned v4 = __ldg(vp + 4);
+    unsigned sx = __ldg(xsp);
+    unsigned sw = decode_scales5(raw, bit_pos, base_byte, ws_swizzled, abs_row,
+                                 i, BLOCKS);
+    mma_n1_step(a, b, c, d, v0, v4, p0, p4, sx, sw);
+  }
+}
+
+__global__ void __launch_bounds__(12 * 32, 4)
+    mlp_mma_p5_single_6656(PackedMlp m, const unsigned *__restrict__ x,
+                           const unsigned *__restrict__ xs) {
+  float a, b;
+  mlp_mma_p5_accum_d2<6656, 12>(blockIdx.x, m.w, m.ws_packed, m.ws_bases,
+                                m.ws_swizzled, x, xs, a, b);
+  mlp_mma_n1_reduce<12>(blockIdx.x, a, b, m.out, m.alpha);
+}
+
+__global__ void __launch_bounds__(12 * 32, 4)
+    mlp_mma_p5_gate_up_6656(PackedMlp m0, PackedMlp m1,
+                            const unsigned *__restrict__ x,
+                            const unsigned *__restrict__ xs) {
+  float a, b;
+  if (blockIdx.y == 0) {
+    mlp_mma_p5_accum_d2<6656, 12>(blockIdx.x, m0.w, m0.ws_packed, m0.ws_bases,
+                                  m0.ws_swizzled, x, xs, a, b);
+    mlp_mma_n1_reduce<12>(blockIdx.x, a, b, m0.out, m0.alpha);
+  } else {
+    mlp_mma_p5_accum_d2<6656, 12>(blockIdx.x, m1.w, m1.ws_packed, m1.ws_bases,
+                                  m1.ws_swizzled, x, xs, a, b);
+    mlp_mma_n1_reduce<12>(blockIdx.x, a, b, m1.out, m1.alpha);
+  }
+}
+
+// Down projection (6656x19968) has 832 blocks (~5 per SM on RTX 5090), leaving
+// ample register headroom for a 3-deep ring-buffered pipeline including xs.
+__global__ void __launch_bounds__(4 * 32, 5)
+    mlp_mma_p5_down_19968(PackedMlp m, const unsigned *__restrict__ x,
+                          const unsigned *__restrict__ xs) {
+  constexpr int K = 19968;
+  constexpr int Warps = 4;
+  constexpr int ITERS = K / 64;
+  constexpr int BLOCKS = K / 16;
+  constexpr int STEPS = ITERS / Warps;
+  static_assert(ITERS % Warps == 0 && STEPS % 3 == 0);
+
+  int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  int row = lane >> 2, col = lane & 3;
+  int blk = blockIdx.x;
+  int abs_row = blk * 8 + row;
+
+  unsigned base_byte = unsigned(__ldg(m.ws_bases + abs_row));
+  int bit_pos = row * 20;
+
+  const unsigned *wp = m.w + size_t(abs_row) * (K / 8) + warp * 8 + col;
+  const unsigned *sp =
+      m.ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
+  const unsigned *vp = x + warp * 8 + col;
+  const unsigned *xsp = xs + warp * 128;
+
+  float a = 0, b = 0, c = 0, d = 0;
+
+  unsigned p0[3], p4[3], raw[3], sx[3];
+  p0[0] = __ldcs(wp);
+  p4[0] = __ldcs(wp + 4);
+  raw[0] = (lane < 5) ? __ldcs(sp) : 0u;
+  sx[0] = __ldg(xsp);
+  wp += Warps * 8;
+  sp += Warps * 5;
+  xsp += Warps * 128;
+
+  p0[1] = __ldcs(wp);
+  p4[1] = __ldcs(wp + 4);
+  raw[1] = (lane < 5) ? __ldcs(sp) : 0u;
+  sx[1] = __ldg(xsp);
+
+  int i = warp;
+#pragma unroll 1
+  for (int s = 0; s < (STEPS / 3) - 1; s++) {
+    wp += Warps * 8;
+    sp += Warps * 5;
+    xsp += Warps * 128;
+    p0[2] = __ldcs(wp);
+    p4[2] = __ldcs(wp + 4);
+    raw[2] = (lane < 5) ? __ldcs(sp) : 0u;
+    sx[2] = __ldg(xsp);
+    {
+      unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+      vp += Warps * 8;
+      unsigned sw = decode_scales5(raw[0], bit_pos, base_byte, m.ws_swizzled,
+                                   abs_row, i, BLOCKS);
+      mma_n1_step(a, b, c, d, v0, v4, p0[0], p4[0], sx[0], sw);
+      i += Warps;
+    }
+
+    wp += Warps * 8;
+    sp += Warps * 5;
+    xsp += Warps * 128;
+    p0[0] = __ldcs(wp);
+    p4[0] = __ldcs(wp + 4);
+    raw[0] = (lane < 5) ? __ldcs(sp) : 0u;
+    sx[0] = __ldg(xsp);
+    {
+      unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+      vp += Warps * 8;
+      unsigned sw = decode_scales5(raw[1], bit_pos, base_byte, m.ws_swizzled,
+                                   abs_row, i, BLOCKS);
+      mma_n1_step(a, b, c, d, v0, v4, p0[1], p4[1], sx[1], sw);
+      i += Warps;
+    }
+
+    wp += Warps * 8;
+    sp += Warps * 5;
+    xsp += Warps * 128;
+    p0[1] = __ldcs(wp);
+    p4[1] = __ldcs(wp + 4);
+    raw[1] = (lane < 5) ? __ldcs(sp) : 0u;
+    sx[1] = __ldg(xsp);
+    {
+      unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+      vp += Warps * 8;
+      unsigned sw = decode_scales5(raw[2], bit_pos, base_byte, m.ws_swizzled,
+                                   abs_row, i, BLOCKS);
+      mma_n1_step(a, b, c, d, v0, v4, p0[2], p4[2], sx[2], sw);
+      i += Warps;
+    }
+  }
+  {
+    wp += Warps * 8;
+    sp += Warps * 5;
+    xsp += Warps * 128;
+    p0[2] = __ldcs(wp);
+    p4[2] = __ldcs(wp + 4);
+    raw[2] = (lane < 5) ? __ldcs(sp) : 0u;
+    sx[2] = __ldg(xsp);
+    unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+    vp += Warps * 8;
+    unsigned sw = decode_scales5(raw[0], bit_pos, base_byte, m.ws_swizzled,
+                                 abs_row, i, BLOCKS);
+    mma_n1_step(a, b, c, d, v0, v4, p0[0], p4[0], sx[0], sw);
+    i += Warps;
+  }
+  {
+    unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+    vp += Warps * 8;
+    unsigned sw = decode_scales5(raw[1], bit_pos, base_byte, m.ws_swizzled,
+                                 abs_row, i, BLOCKS);
+    mma_n1_step(a, b, c, d, v0, v4, p0[1], p4[1], sx[1], sw);
+    i += Warps;
+  }
+  {
+    unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+    unsigned sw = decode_scales5(raw[2], bit_pos, base_byte, m.ws_swizzled,
+                                 abs_row, i, BLOCKS);
+    mma_n1_step(a, b, c, d, v0, v4, p0[2], p4[2], sx[2], sw);
+  }
+  mlp_mma_n1_reduce<Warps>(blk, a, b, m.out, m.alpha);
+}

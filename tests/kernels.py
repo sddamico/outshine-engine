@@ -255,14 +255,36 @@ for window in [0, 1]:
     probs_ref = reference_scores.softmax(-1).to(dtype)
     expected = torch.einsum("hqk,khd->qhd", probs_ref.float(), v.float()).to(dtype)
     torch.testing.assert_close(out, expected, atol=0.0078125, rtol=0.015625)
+class PackedMlp(C.Structure):
+    _fields_ = [
+        ("w", C.c_void_p),
+        ("ws_packed", C.c_void_p),
+        ("ws_bases", C.c_void_p),
+        ("ws_swizzled", C.c_void_p),
+        ("out", C.c_void_p),
+        ("alpha", C.c_float),
+    ]
+
+
 # Single-token decode uses the same packed weights and scale layout as
-# batched cuBLASLt. Compare against its first column for each actual MLP shape.
+# batched cuBLASLt. Compare against its first column for each actual MLP shape,
+# and verify 5-bit packed scales match the swizzled n=1 kernel bit for bit.
 def check_mlp(m, k):
     u8 = dict(device=device, dtype=torch.uint8)
     weights = torch.randint(256, (m, k // 2), **u8)
     scales = torch.randint(20, 74, (m, k // 16), **u8)
+    # Exercise a narrow 0-fallback row, a span-65 outlier row and an exact sentinel word.
+    scales[0].fill_(92)
+    scales[1] = torch.randint(80, 111, (k // 16,), **u8)
+    scales[1, 4:8] = 111
+    scales[2] = torch.randint(80, 108, (k // 16,), **u8)
+    scales[2, 0] = 62
+    scales[2, -1] = 126
     swizzled = torch.empty_like(scales)
     call("gl_swizzle", ptr(scales), ptr(swizzled), m, k // 16)
+    packed_scales = torch.empty((m // 8) * (k // 64) * 20, **u8)
+    scale_bases = torch.empty(m, **u8)
+    call("gl_pack_scales5", ptr(scales), ptr(packed_scales), ptr(scale_bases), m, k)
     activations = torch.randn(32, k, device=device, dtype=dtype)
     packed = torch.empty(32, k // 2, **u8)
     xs = torch.zeros(128, k // 16, **u8)
@@ -289,6 +311,35 @@ def check_mlp(m, k):
              ptr(out), m, rows, k, C.c_float(.013))
     torch.testing.assert_close(batch, ref[:16], rtol=.008, atol=.001)
     torch.testing.assert_close(single, ref[0], rtol=.008, atol=.001)
+
+    single_p5 = torch.empty(m, device=device, dtype=dtype)
+    proj = PackedMlp(ptr(weights), ptr(packed_scales), ptr(scale_bases),
+                     ptr(swizzled), ptr(single_p5), C.c_float(.013))
+    call("gl_matmul4_packed", C.byref(proj), ptr(packed), ptr(xs), m, k)
+    assert torch.equal(single_p5, single), f"packed5 single differs for {m}x{k}"
+
+    if (m, k) == (19968, 6656):
+        weights2 = torch.randint(256, (m, k // 2), **u8)
+        scales2 = torch.randint(62, 127, (m, k // 16), **u8)
+        swizzled2 = torch.empty_like(scales2)
+        call("gl_swizzle", ptr(scales2), ptr(swizzled2), m, k // 16)
+        packed_scales2 = torch.empty((m // 8) * (k // 64) * 20, **u8)
+        scale_bases2 = torch.empty(m, **u8)
+        call("gl_pack_scales5", ptr(scales2), ptr(packed_scales2), ptr(scale_bases2), m, k)
+        ref2 = torch.empty(m, device=device, dtype=dtype)
+        call("gl_matmul4", ctx, ptr(weights2), ptr(swizzled2), ptr(packed), ptr(xs),
+             ptr(ref2), m, 1, k, C.c_float(.019))
+        out0 = torch.empty(m, device=device, dtype=dtype)
+        out1 = torch.empty(m, device=device, dtype=dtype)
+        pair = (PackedMlp * 2)(
+            PackedMlp(ptr(weights), ptr(packed_scales), ptr(scale_bases),
+                      ptr(swizzled), ptr(out0), C.c_float(.013)),
+            PackedMlp(ptr(weights2), ptr(packed_scales2), ptr(scale_bases2),
+                      ptr(swizzled2), ptr(out1), C.c_float(.019)),
+        )
+        call("gl_mlp_gate_up_packed", pair, ptr(packed), ptr(xs), m, k)
+        assert torch.equal(out0, single), "packed5 fused gate/up[0] differs"
+        assert torch.equal(out1, ref2), "packed5 fused gate/up[1] differs"
 
 
 check_mlp(19968, 6656)

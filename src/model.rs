@@ -1,6 +1,6 @@
 use crate::{
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu},
+    gpu::{Buffer, Gpu, PackedScales},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -38,6 +38,7 @@ pub struct Matrix {
     pub weight: Buffer,
     pub scales: Option<Buffer>,
     pub swizzled: Option<Buffer>,
+    pub packed_scales: Option<PackedScales>,
     pub global: f32,
     pub input_scale: Option<f32>,
     pub rows: usize,
@@ -90,11 +91,18 @@ impl Matrix {
         } else {
             None
         };
+        let packed_scales =
+            if input_scale.is_some() && matches!((rows, cols), (19968, 6656) | (6656, 19968)) {
+                Some(gpu.pack_scales5(scales.as_ref().unwrap(), rows, cols)?)
+            } else {
+                None
+            };
         let scales = if swizzled.is_some() { None } else { scales };
         Ok(Self {
             weight,
             scales,
             swizzled,
+            packed_scales,
             global,
             input_scale,
             rows,
@@ -268,6 +276,21 @@ impl Layer {
             m.cols,
             input,
         )?;
+        if rows == 1
+            && let Some(packed) = &m.packed_scales
+        {
+            return gpu.matmul4_packed(
+                &m.weight,
+                packed,
+                m.swizzled.as_ref().unwrap(),
+                &scratch.packed,
+                &scratch.scales,
+                out,
+                m.rows,
+                m.cols,
+                m.global * input,
+            );
+        }
         gpu.matmul4(
             &m.weight,
             m.swizzled.as_ref().unwrap(),
@@ -299,6 +322,33 @@ impl Layer {
             self.up.cols,
             input,
         )?;
+        if rows == 1
+            && let (Some(up_packed), Some(gate_packed)) =
+                (&self.up.packed_scales, &self.mlp_gate.packed_scales)
+        {
+            return gpu.mlp_gate_up_packed(
+                [
+                    (
+                        &self.up.weight,
+                        up_packed,
+                        self.up.swizzled.as_ref().unwrap(),
+                        up,
+                        self.up.global * input,
+                    ),
+                    (
+                        &self.mlp_gate.weight,
+                        gate_packed,
+                        self.mlp_gate.swizzled.as_ref().unwrap(),
+                        gate,
+                        self.mlp_gate.global * input,
+                    ),
+                ],
+                &scratch.packed,
+                &scratch.scales,
+                self.up.rows,
+                self.up.cols,
+            );
+        }
         for (matrix, out) in [(&self.up, up), (&self.mlp_gate, gate)] {
             gpu.matmul4(
                 &matrix.weight,
@@ -428,6 +478,7 @@ impl Model {
             ensure!(
                 up.input_scale.is_some()
                     && up.input_scale == mlp_gate.input_scale
+                    && up.rows == mlp_gate.rows
                     && up.cols == mlp_gate.cols,
                 "expected shared NVFP4 gate and up activation scale at layer {i}"
             );
