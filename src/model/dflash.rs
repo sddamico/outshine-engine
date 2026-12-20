@@ -216,20 +216,37 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::Storage;
     use crate::messages::sample;
 
     fn model() -> Model {
+        model_in(Storage::Device)
+    }
+
+    fn model_in(storage: Storage) -> Model {
         let root = std::env::var("GLIMMER_MODEL")
             .unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4".into());
-        let mut m = Model::load(std::path::Path::new(&root), 4096, 512).unwrap();
+        let mut m =
+            Model::load_with_storage(std::path::Path::new(&root), 4096, 512, storage).unwrap();
         m.enable_dflash().unwrap();
         m
     }
+
     #[test]
     #[ignore = "needs GPU and target and assistant checkpoints"]
     fn draft_prefix_restores_both_rings_for_a_changed_suffix() {
+        let reference = changed_suffix(Storage::Device);
+        let mapped = changed_suffix(Storage::Mapped);
+        assert_eq!(reference.1, mapped.1);
+        assert_eq!(reference.0.len(), mapped.0.len());
+        for (i, (a, b)) in reference.0.iter().zip(mapped.0).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "logit {i}");
+        }
+    }
+
+    fn changed_suffix(storage: Storage) -> (Vec<f32>, Vec<u32>) {
         use crate::draft::{Draft, DraftPrefix};
-        let mut m = model();
+        let mut m = model_in(storage);
         let root = std::env::var("GLIMMER_DFLASH_DIR")
             .unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4-assistant".into());
         let mut draft = Draft::load(std::path::Path::new(&root), &m).unwrap();
@@ -277,6 +294,7 @@ mod tests {
         assert_eq!(proposal, draft.propose(&m, 42).unwrap());
         cache.invalidate();
         assert_eq!(cache.restore(&m, &mut draft, &ids).unwrap(), 0);
+        (restored, proposal)
     }
 
     /// Long enough that verify rows wrap the 2,048-slot sliding ring.
