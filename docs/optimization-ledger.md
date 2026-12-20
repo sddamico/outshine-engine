@@ -64,6 +64,9 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 57 | local | Combine four K partitions in one warp, vary pipeline depth | 56 | dropped | Down 46.8 → 49.3 µs or more | The best alternate pipeline took 47.2 µs |
 | 58 | `8226879` | Start MLP weight reads while activations are being packed | 56 | kept | Ordinary 100.88 and 99.85 tok/s | CUDA programmatic dependent launch waits before reading activation data |
 | 59 | `8fb1923` | Start attention projection weight reads during RMS normalization and KV reduction | 58 | kept | Ordinary 101.83 and 101.18 tok/s | Kept the original GEMV grid and omitted explicit L2 prefetch |
+| 60 | `0da6b24` | Combine attention splits in one block | 53 | isolated only | Cold attention 10.24 → 8.19 µs at 152, unchanged at 536 | Neon. All 684 checks passed. Compared with the kernel before dependent launches |
+| 61 | `b7b962f` | Vectorize residual RMS and fuse pre-FFN quantization | 53 | dropped | Best fused variant 9.33 µs vs 5.52 µs separate | Neon. Standalone two-value preload was promising at 2.10 vs 2.85 µs |
+| 62 | `01e283e` | Sweep projection register loads and warp grouping | 53 | isolated only | Best Q/gate/K/V 21.13 µs and O 10.61 µs | Neon. Compared with the kernel before dependent launches |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

@@ -2,6 +2,47 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## RTX 5090 improvements at `8fb1923`
+
+The baseline is the December 20 comparison recorded at `d279f36` below.
+Both columns use medians of six measured requests per workload. We used
+[the same prompts and scoring](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+with 8,192 context slots and one greedy request at a time. Each new pass
+used four fresh Glimmer servers, one at a time, with one discarded warmup
+per server. The second pass reversed the workload order. Decode counts
+63 intervals for 64 generated tokens. Completion times include prompt
+processing, generation and HTTP overhead. Percentages use unrounded medians.
+
+| Workload | Before | After | Improvement |
+| --- | ---: | ---: | ---: |
+| Ordinary decode, 152 input | 91.98 tok/s | 102.05 tok/s | 10.95% higher throughput |
+| Ordinary decode, 536 input | 91.37 tok/s | 101.20 tok/s | 10.76% higher throughput |
+| DFlash2 decode, 152 input | 451.16 tok/s | 526.78 tok/s | 16.76% higher throughput |
+| DFlash2 decode, 536 input | 224.07 tok/s | 260.37 tok/s | 16.20% higher throughput |
+| DFlash2 full count, 152 input | 0.7013 s | 0.5972 s | 14.85% lower latency |
+| DFlash2 full count, 536 input | 0.7576 s | 0.6566 s | 13.33% lower latency |
+| DFlash2 CSV to JSON, 619 input | 0.6869 s | 0.6056 s | 11.84% lower latency |
+
+An initial timing run overlapped parallel Rust and CUDA builds and showed
+large stalls in ordinary decode. We repeated the full comparison after
+the builds finished. The table excludes that run.
+
+For a separate correctness check, temporary builds of both revisions
+recorded token IDs before output filtering. All 5,373 IDs matched across
+25 requests, including warmups and private reasoning. The timed release
+build has no token logging. Both count prompts returned all 100 words.
+The CSV response preserved every SKU and integer quantity in order.
+
+The release build, formatting, Clippy with warnings denied, 16 unit tests,
+four GPU checkpoint tests, CUDA self-test, PyTorch kernel comparisons
+and all seven standalone CUDA benchmarks passed. Both server modes
+passed streaming, tools and continuation, image, MP4, token-budget,
+retrieval and stop-sequence checks.
+
+The extra decode scale buffers use 812 MB of VRAM. See the
+[optimization ledger](docs/optimization-ledger.md) for the kernel changes
+and rejected variants.
+
 ## RTX 5090 comparison at e48071b
 
 On December 20, Glimmer led llama.cpp build 13492 (`f405ec246`) on all
