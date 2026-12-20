@@ -1200,7 +1200,14 @@ impl Gpu {
         let g = m.map(|(_, _, g, _)| g);
         let out = m.map(|(.., o)| o.p());
         check(unsafe {
-            gl_qkvg_n16(self.ctx.as_ptr(), w.as_ptr(), s.as_ptr(), g.as_ptr(), x.p(), out.as_ptr())
+            gl_qkvg_n16(
+                self.ctx.as_ptr(),
+                w.as_ptr(),
+                s.as_ptr(),
+                g.as_ptr(),
+                x.p(),
+                out.as_ptr(),
+            )
         })
     }
     pub fn gemm4_n16(
