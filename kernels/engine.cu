@@ -523,6 +523,24 @@ __device__ __forceinline__ float reduce_warp8_exact(float acc[8]) {
   return wsum;
 }
 
+// E2M1 times E4M3 needs at most six significant bits. The product is
+// exact in FP16, including the smallest nonzero pair (2^-10).
+__device__ __forceinline__ void fma_8_packed(float acc[8], uint32_t w,
+                                             float scale, float global,
+                                             uint4 x) {
+  __half2 s = __float2half2_rn(scale);
+  uint32_t pairs[] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    __half2 q = __nv_cvt_fp4x2_to_halfraw2(w >> (8 * i), __NV_E2M1);
+    float2 v = __half22float2(__hmul2(q, s));
+    auto rounded = __float22bfloat162_rn(make_float2(v.x * global, v.y * global));
+    float2 weight = __bfloat1622float2(rounded);
+    acc[2 * i] += weight.x * __uint_as_float(pairs[i] << 16);
+    acc[2 * i + 1] += weight.y * __uint_as_float(pairs[i] & 0xffff0000u);
+  }
+}
+
 template <int ROWS, int ITERS, int WPB, bool RELEASE = false>
 __device__ __forceinline__ void
     gemv4_rows_warp(int block, const uint8_t *__restrict__ w,
@@ -585,11 +603,16 @@ __device__ __forceinline__ void
     uint4 x1 = __ldg(xr + p * 64 + 32);
 #pragma unroll
     for (int r = 0; r < ROWS; r++) {
-      float s_all = fp8(cur_s[r]) * 0x1p90f;
+      float s_all = fp8(cur_s[r]) * (ROWS == 1 ? 1.f : 0x1p90f);
       float s0 = __shfl_sync(0xffffffff, s_all, lane >> 1);
       float s1 = __shfl_sync(0xffffffff, s_all, 16 + (lane >> 1));
-      fma_8_raw(acc[r], cur_w0[r], s0, g_scaled, x0);
-      fma_8_raw(acc[r], cur_w1[r], s1, g_scaled, x1);
+      if constexpr (ROWS == 1) {
+        fma_8_packed(acc[r], cur_w0[r], s0, g_scaled * 0x1p-36f, x0);
+        fma_8_packed(acc[r], cur_w1[r], s1, g_scaled * 0x1p-36f, x1);
+      } else {
+        fma_8_raw(acc[r], cur_w0[r], s0, g_scaled, x0);
+        fma_8_raw(acc[r], cur_w1[r], s1, g_scaled, x1);
+      }
     }
     if (p + 1 < PAIRS) {
 #pragma unroll
@@ -620,7 +643,7 @@ struct Projection {
   bf16 *out;
   float global;
 };
-__global__ void project_attention(const bf16 *x, Projection q, Projection gate,
+__global__ void __launch_bounds__(64, 16) project_attention(const bf16 *x, Projection q, Projection gate,
                                   Projection k, Projection v) {
   int block = blockIdx.x;
   // Interleave the two short projections with the large ones in one grid.
