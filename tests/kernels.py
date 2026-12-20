@@ -162,15 +162,15 @@ def check_mlp(m, k):
     scales = torch.randint(20, 74, (m, k // 16), **u8)
     swizzled = torch.empty_like(scales)
     call("gl_swizzle", ptr(scales), ptr(swizzled), m, k // 16)
-    activations = torch.randn(16, k, device=device, dtype=dtype)
-    packed = torch.empty(16, k // 2, **u8)
+    activations = torch.randn(32, k, device=device, dtype=dtype)
+    packed = torch.empty(32, k // 2, **u8)
     xs = torch.zeros(128, k // 16, **u8)
-    call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 16, k, C.c_float(.125))
+    call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 32, k, C.c_float(.125))
 
     blocks = activations.float().view(-1, 16)
     expected = (blocks.abs().amax(1) / .75).clamp(2**-9, 448).to(torch.float8_e4m3fn)
-    # Invert the 128-row cuBLASLt scale packing for the first 16 rows.
-    actual = xs.view(-1, 32, 4, 4)[:, :16, 0, :].transpose(0, 1).reshape(-1)
+    # Invert the 128-row cuBLASLt scale packing for the first 32 rows.
+    actual = xs.view(-1, 32, 4, 4)[:, :, 0, :].transpose(0, 1).reshape(-1)
     assert torch.equal(expected.view(torch.uint8), actual)
     values = blocks / (expected.float().unsqueeze(1) * .125)
     # E2M1 ties go to the even encoding.
@@ -180,11 +180,13 @@ def check_mlp(m, k):
              + (magnitudes == thresholds[1::2]).sum(-1) + values.signbit() * 8)
     assert torch.equal(packed, (codes[:, ::2] | (codes[:, 1::2] << 4)).view_as(packed))
 
-    ref = torch.empty(16, m, device=device, dtype=dtype)
+    ref = torch.empty(32, m, device=device, dtype=dtype)
+    batch = torch.empty(16, m, device=device, dtype=dtype)
     single = torch.empty(m, device=device, dtype=dtype)
-    for rows, out in [(16, ref), (1, single)]:
+    for rows, out in [(32, ref), (16, batch), (1, single)]:
         call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
              ptr(out), m, rows, k, C.c_float(.013))
+    torch.testing.assert_close(batch, ref[:16], rtol=.008, atol=.001)
     torch.testing.assert_close(single, ref[0], rtol=.008, atol=.001)
 
 

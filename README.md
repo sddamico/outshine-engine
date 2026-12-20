@@ -2,7 +2,7 @@
 
 A Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5090. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
 
-The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use a custom SM120a NVFP4 Tensor Core kernel for single-token decode and cuBLASLt for batched prefill and verification. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
+The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use a custom SM120a NVFP4 Tensor Core kernel for single-token decode and 16-row gate and up projections. Other batched products use cuBLASLt. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
 
 Generation is single-request with an 8,192-token default context. Decode uses split-KV attention and staged W4A16 projections. Greedy decoding selects the next token on the GPU. DFlash2 is optional.
 

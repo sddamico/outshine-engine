@@ -319,17 +319,20 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
 extern "C" int gl_matmul4(Context *c, const void *w, const void *ws,
                           const void *x, const void *xs, void *out, int m,
                           int n, int k, float alpha) {
-  if (n == 1) {
+  if (n == 1 || (n == 16 && k == 6656 && m == 19968)) {
     auto weights = static_cast<const unsigned *>(w);
     auto scales = static_cast<const unsigned *>(ws);
     auto input = static_cast<const unsigned *>(x);
     auto input_scales = static_cast<const unsigned *>(xs);
-    if (k == 6656 && m == 19968)
-      mlp_decode<6656, 12><<<m / 8, 12 * 32>>>(
+    if (n == 16)
+      mlp_mma<6656, 8, true><<<m / 8, 8 * 32>>>(
           weights, scales, input, input_scales, (bf16 *)out, alpha);
+    else if (k == 6656 && m == 19968)
+      mlp_mma<6656, 12><<<m / 8, 12 * 32>>>(weights, scales, input,
+                                            input_scales, (bf16 *)out, alpha);
     else if (k == 19968 && m == 6656)
-      mlp_decode<19968, 4><<<m / 8, 4 * 32>>>(weights, scales, input,
-                                              input_scales, (bf16 *)out, alpha);
+      mlp_mma<19968, 4><<<m / 8, 4 * 32>>>(weights, scales, input, input_scales,
+                                           (bf16 *)out, alpha);
     else {
       snprintf(error_text, sizeof(error_text),
                "unsupported NVFP4 decode shape %dx%d", m, k);
