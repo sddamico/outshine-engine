@@ -1393,17 +1393,24 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
 // Greedy id per logits row. Softcapping is monotonic, so the maximum raw
 // logit is the maximum capped one. Ties go to the highest id, as in the
 // host-side greedy sampler.
-__global__ void argmax_rows(const bf16 *logits, int *ids, int width) {
+template <bool Partition = false>
+__global__ void argmax_rows(const bf16 *logits, int *ids, int width,
+                            const int *candidates = nullptr) {
   __shared__ float best_v[32];
   __shared__ int best_i[32];
-  const bf16 *x = logits + size_t(blockIdx.x) * width;
+  const bf16 *x = Partition ? logits : logits + size_t(blockIdx.x) * width;
   float v = -INFINITY;
   int i = -1;
-  for (int j = threadIdx.x; j < width; j += blockDim.x) {
-    float c = float(x[j]);
+  int start = Partition ? blockIdx.x * blockDim.x : 0;
+  int step = Partition ? gridDim.x * blockDim.x : blockDim.x;
+  for (int j = start + threadIdx.x; j < width; j += step) {
+    int token = candidates ? candidates[j] : j;
+    if (token < 0)
+      continue;
+    float c = float(x[token]);
     if (c >= v) {
       v = c;
-      i = j;
+      i = token;
     }
   }
   for (int delta = 16; delta; delta /= 2) {
@@ -1505,8 +1512,12 @@ extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
   return 0;
 }
 
-extern "C" int gl_argmax(const void *logits, void *ids, int width) {
-  argmax_rows<<<1, 1024>>>((const bf16 *)logits, (int *)ids, width);
+extern "C" int gl_argmax(Context *ctx, const void *logits, void *ids, int width) {
+  constexpr int partitions = 256;
+  int *winners = (int *)ctx->workspace;
+  argmax_rows<true><<<partitions, 256>>>((const bf16 *)logits, winners, width);
+  CU(cudaGetLastError());
+  argmax_rows<<<1, partitions>>>((const bf16 *)logits, (int *)ids, partitions, winners);
   CU(cudaGetLastError());
   return 0;
 }
