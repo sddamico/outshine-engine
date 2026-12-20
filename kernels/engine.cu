@@ -2201,18 +2201,19 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
 // Greedy id per logits row. Softcapping is monotonic, so the maximum raw
 // logit is the maximum capped one. Ties go to the highest id, as in the
 // host-side greedy sampler.
-template <bool Partition = false>
+template <bool Partition>
 __global__ void argmax_rows(const bf16 *logits, int *ids, int width,
                             const int *candidates = nullptr) {
   __shared__ float best_v[32];
   __shared__ int best_i[32];
-  const bf16 *x = Partition ? logits : logits + size_t(blockIdx.x) * width;
+  const bf16 *x = logits + size_t(blockIdx.y) * width;
   float v = -INFINITY;
   int i = -1;
   int start = Partition ? blockIdx.x * blockDim.x : 0;
   int step = Partition ? gridDim.x * blockDim.x : blockDim.x;
-  for (int j = start + threadIdx.x; j < width; j += step) {
-    int token = candidates ? candidates[j] : j;
+  int count = Partition ? width : blockDim.x;
+  for (int j = start + threadIdx.x; j < count; j += step) {
+    int token = Partition ? j : candidates[blockIdx.y * blockDim.x + j];
     if (token < 0)
       continue;
     float c = float(x[token]);
@@ -2247,9 +2248,20 @@ __global__ void argmax_rows(const bf16 *logits, int *ids, int width,
       }
     }
     if (lane == 0)
-      ids[blockIdx.x] = i;
+      ids[blockIdx.y * gridDim.x + blockIdx.x] = i;
   }
 }
+
+template <int Partitions>
+static int select_rows(Context *ctx, const bf16 *logits, int *ids, int width, int n) {
+  int *winners = (int *)ctx->workspace;
+  argmax_rows<true><<<dim3(Partitions, n), 256>>>(logits, winners, width);
+  CU(cudaGetLastError());
+  argmax_rows<false><<<dim3(1, n), Partitions>>>(logits, ids, width, winners);
+  CU(cudaGetLastError());
+  return 0;
+}
+
 extern "C" int gl_greedy_rows(Context *ctx, const void *w, const void *scales, float global,
                               const void *x, void *logits, void *ids, int rows,
                               int width, int n) {
@@ -2274,9 +2286,7 @@ extern "C" int gl_greedy_rows(Context *ctx, const void *w, const void *scales, f
     if (launch(wp, sp, global, xp, lp, rows, n, (float *)ctx->workspace))
       return -1;
   }
-  argmax_rows<<<n, 1024>>>(lp, (int *)ids, rows);
-  CU(cudaGetLastError());
-  return 0;
+  return select_rows<128>(ctx, lp, (int *)ids, rows, n);
 }
 // Copies rows first..rows-1 of a chunk at pos between the KV ring and a
 // backup laid out [rows][width] for k then v. Saving before a verify pass and
@@ -2319,13 +2329,7 @@ extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
 }
 
 extern "C" int gl_argmax(Context *ctx, const void *logits, void *ids, int width) {
-  constexpr int partitions = 256;
-  int *winners = (int *)ctx->workspace;
-  argmax_rows<true><<<partitions, 256>>>((const bf16 *)logits, winners, width);
-  CU(cudaGetLastError());
-  argmax_rows<<<1, partitions>>>((const bf16 *)logits, (int *)ids, partitions, winners);
-  CU(cudaGetLastError());
-  return 0;
+  return select_rows<256>(ctx, (const bf16 *)logits, (int *)ids, width, 1);
 }
 #include "w4a16_gemm.cuh"
 #include "draft.cuh"

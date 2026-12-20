@@ -131,6 +131,8 @@ vocab, width = 1092, 6656
 packed = torch.randint(256, (vocab, width // 2), dtype=torch.uint8, device=device)
 scales = torch.randint(127, (vocab, width // 16), dtype=torch.uint8, device=device)
 inputs = torch.randn(16, width, dtype=dtype, device=device)
+# Every token ties on this row, including the final partial partition.
+inputs[1].zero_()
 reference = torch.empty(16, vocab, dtype=dtype, device=device)
 logits = torch.empty_like(reference)
 ids = torch.empty(16, dtype=torch.int32, device=device)
