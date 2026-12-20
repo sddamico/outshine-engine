@@ -2,7 +2,7 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
-## RTX 5090 improvements at `3863138`
+## RTX 5090 improvements at `23f4874`
 
 The baseline is the December 20 comparison recorded at `c13194a` below.
 Both columns use medians of six measured requests per workload. We used
@@ -15,13 +15,13 @@ processing, generation and HTTP overhead. Percentages use unrounded medians.
 
 | Workload | Before | After | Improvement |
 | --- | ---: | ---: | ---: |
-| Ordinary decode, 152 input | 102.05 tok/s | 103.78 tok/s | 1.69% higher throughput |
-| Ordinary decode, 536 input | 101.20 tok/s | 102.51 tok/s | 1.30% higher throughput |
-| DFlash2 decode, 152 input | 526.78 tok/s | 610.47 tok/s | 15.89% higher throughput |
-| DFlash2 decode, 536 input | 260.37 tok/s | 297.71 tok/s | 14.34% higher throughput |
-| DFlash2 full count, 152 input | 0.5972 s | 0.5336 s | 10.65% lower latency |
-| DFlash2 full count, 536 input | 0.6566 s | 0.5890 s | 10.29% lower latency |
-| DFlash2 CSV to JSON, 619 input | 0.6056 s | 0.5360 s | 11.49% lower latency |
+| Ordinary decode, 152 input | 102.05 tok/s | 104.76 tok/s | 2.66% higher throughput |
+| Ordinary decode, 536 input | 101.20 tok/s | 103.19 tok/s | 1.97% higher throughput |
+| DFlash2 decode, 152 input | 526.78 tok/s | 611.53 tok/s | 16.09% higher throughput |
+| DFlash2 decode, 536 input | 260.37 tok/s | 298.63 tok/s | 14.69% higher throughput |
+| DFlash2 full count, 152 input | 0.5972 s | 0.5331 s | 10.73% lower latency |
+| DFlash2 full count, 536 input | 0.6566 s | 0.5892 s | 10.27% lower latency |
+| DFlash2 CSV to JSON, 619 input | 0.6056 s | 0.5361 s | 11.47% lower latency |
 
 DFlash2 reprocessed every prompt. Both DFlash2 rates and all three
 completions cleared 10%. Ordinary decode fell short of 112.26 and
@@ -35,6 +35,11 @@ attention and head weights. At 112.26 tok/s these reads alone require
 1,691 GB/s across 16 launch configurations. This comparison excludes
 KV traffic, intermediate results and scale exceptions. It estimates
 the bandwidth pressure under the current layout.
+
+The final ordinary projection change uses FP16 for the exact product of
+an E2M1 weight and an E4M3 scale. It retains FP32 global scaling, BF16
+rounding and the original accumulation order. The previous revision
+`3863138` measured 103.78 and 102.51 tok/s on the two ordinary workloads.
 
 For a separate correctness check, temporary builds of both revisions
 recorded token IDs before output filtering. All 5,373 IDs matched across

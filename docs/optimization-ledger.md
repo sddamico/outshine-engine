@@ -81,6 +81,8 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 74 | `1fb6ad3` | Group draft K/V projections across five observed layers and proposal pairs | 73 | kept | Preliminary count times 535 and 591 ms | 1 MiB extra scratch, exact two- and ten-output checks |
 | 75 | `3863138` | Append K/V during rotary preparation before ring wrap | 74 | kept | Six-request count medians 533.6 and 589.0 ms | Retain post-attention append at wrap. All 5,373 token IDs matched the baseline |
 | 76 | local | Disable early launch at one to three splits and remove attention prefetch | 75 | dropped | 104.16 and 102.44 tok/s | No consistent improvement across ordinary decode lengths |
+| 77 | local | Packed BF16 products in ordinary projections | 75 | dropped | 38.65 and 40.76 µs vs 37.72 and 39.90 µs | Normalization through O with 16 rotating weight sets |
+| 78 | `23f4874` | Convert pairs of E2M1 weights to FP16 and multiply by the E4M3 scale before FP32 global scaling | 75 | kept | Same chain 36.15 and 38.50 µs at 152 and 536 | Tested 12 conversion, prefetch and occupancy combinations. The output head retains the original two-row path |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
