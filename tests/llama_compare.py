@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import pathlib
+import random
 import re
 import signal
 import statistics
@@ -27,8 +28,16 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--engine", action="store_true", help="benchmark the Rust release binary")
 parser.add_argument("--draft", action="store_true", help="enable DFlash2")
 parser.add_argument("--complete", action="store_true", help="time full HTTP responses including prefill")
+parser.add_argument("--records", action="store_true", help="time complete CSV to JSON conversions")
 options = parser.parse_args()
-budget = 1024 if options.complete else 64
+if options.records:
+    options.complete = True
+    rng = random.Random(5090)
+    records = [[f"SKU-{v:05}", rng.randrange(1, 100)] for v in rng.sample(range(100000), 64)]
+    csv = "\n".join(f"{sku},{qty}" for sku, qty in records)
+    conversion = ("Convert this CSV into a JSON array of [sku, quantity] pairs. "
+                  "Preserve order. Use integer quantities. Output only the JSON.\nsku,quantity\n" + csv)
+budget = 2048 if options.records else 1024 if options.complete else 64
 root = pathlib.Path(__file__).resolve().parents[2] / "Muse-Glimmer-1.5-30B-NVFP4"
 gguf = root.with_name(root.name + "-GGUF")
 tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
@@ -48,7 +57,7 @@ else:
                  "--spec-draft-n-max", "15", "--spec-draft-ngl", "all"]
 url = "http://127.0.0.1:8012"
 name = ("engine" if options.engine else "llama") + ("-draft" if options.draft else "")
-log = pathlib.Path("artifacts") / (name + ("-complete" if options.complete else "") + ".log")
+log = pathlib.Path("artifacts") / (name + ("-records" if options.records else "-complete" if options.complete else "") + ".log")
 log.parent.mkdir(exist_ok=True)
 rates = []
 with log.open("w") as out:
@@ -64,13 +73,14 @@ with log.open("w") as out:
                 time.sleep(.5)
         else:
             raise TimeoutError()
-        for n in [0, 0, 0, 0, 384, 384, 384]:
-            text = "apple " * n + "Count from 1 to 100 in English words."
+        for n in ([0] * 4 if options.records else [0, 0, 0, 0, 384, 384, 384]):
+            text = conversion if options.records else "apple " * n + "Count from 1 to 100 in English words."
             prompt = template.render(messages=[dict(role="user", content=text)], tools=None,
                                      reasoning_effort="low", add_generation_prompt=True,
                                      bos_token="<|begin_of_text|>", current_date=None)
             ids = tokenizer.encode(prompt, add_special_tokens=False).ids
-            assert len(ids) == 152 + n, len(ids)
+            if not options.records:
+                assert len(ids) == 152 + n, len(ids)
             body = dict(prompt=ids, temperature=0, n_predict=budget, cache_prompt=not options.complete)
             endpoint = "/completion"
             if options.engine:
@@ -89,6 +99,10 @@ with log.open("w") as out:
                     answer = "".join(block["text"] for block in result["content"] if block["type"] == "text")
                 else:
                     answer = result["content"].rsplit("<|message|>", 1)[-1]
+                if options.records:
+                    data = answer.strip().removeprefix("```json").removesuffix("```")
+                    assert json.loads(data) == records, "incorrect SKU, quantity or row order"
+                    continue
                 assert answer.strip().lower().splitlines() == counting_answer(), "unexpected count"
                 continue
             if options.engine:
@@ -104,6 +118,10 @@ if options.engine and not options.complete:
     # The first token comes from prefill. Glimmer includes it in the logged numerator.
     rates = [float(rate) * 63 / 64 for rate in re.findall(
         r"output_tokens=64 .*?decode_tokens_per_second=([0-9.]+)", log.read_text())]
+if options.records:
+    assert len(rates) == 4
+    print(name, len(ids), "records", round(statistics.median(rates[1:]), 3), "s", rates)
+    raise SystemExit
 assert len(rates) == 7, rates
 for length, samples in [(152, rates[1:4]), (536, rates[4:])]:
     print(name, length, round(statistics.median(samples), 3), "s" if options.complete else "tok/s", samples)
