@@ -86,3 +86,12 @@ against the source rows in order, including leading zeros in SKU strings.
 It allows 2048 output tokens, skips one warmup and reports the median of
 three complete requests. As with `--complete`, use DFlash2 on both servers
 to avoid measuring Glimmer's ordinary prompt cache.
+
+## Verification attention microbenchmark
+
+`tools/verify_attention_bench.cu` times one 16-row verify layer's attention and combine against the kernel from `071a578`, at sliding (2,048) and full (8,192) capacity, and sums 39 sliding and 13 full layers per pass. "hot" repeats a layer with its KV in L2; "cold" flushes L2 before each launch. Before timing it compares every output and split partial byte for byte, including partial blocks, ring wraparound, the unsplit path and prefill chunks, and exits nonzero on any difference.
+
+```sh
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/verify_attention_bench.cu -lcublasLt -lcublas -o artifacts/verify_attention_bench
+./artifacts/verify_attention_bench 152 536 1024 2304
+```

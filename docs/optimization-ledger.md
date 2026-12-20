@@ -39,6 +39,7 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 32 | `d48402d` | Reuse padded draft kernel in short target projections | 31 | dropped | 536-token fixed run fell from 177 to 144 tok/s | Smoke passed, complete count failed |
 | 33 | `0058257` | Neon direct W4A16 attention projections | 31 | dropped | Full 16-row blocks took 0.950 and 1.018 s for the counts | K/V exceeded numerical tolerance on 7 and 16 rows |
 | 34 | `59ed4a8` | Restrict direct 16-row projection to Q/gate and O | 31 | dropped | 32.3 → 15.6 µs and 31.9 → 14.3 µs in isolation | Full count failed, CSV took 0.975 s |
+| 35 | local | Widen verification V tiles to FP32 once, block P·V over 4 rows × 8 dims, prefetch the next K/V tile, and divide 64-row blocks into 32- or 16-row CTAs when splits leave SMs idle | 31 | pending GPU run | — | Replaced loop was 3 instructions per FMA (LDS, PRMT, 2 IMAD per BF16 pair); new loop issues 256 FFMA per 24 LDS.128. 152 tokens launched 16 CTAs. `tools/verify_attention_bench.cu` checks outputs and split partials byte for byte |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

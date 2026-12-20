@@ -35,6 +35,7 @@ struct Context {
   cublasHandle_t blas;
   void *workspace;
   size_t workspace_bytes = 32 << 20;
+  int sms;
 };
 
 extern "C" const char *gl_error() { return error_text; }
@@ -47,6 +48,7 @@ extern "C" int gl_init(Context **result) {
     return -1;
   }
   auto c = new Context{};
+  c->sms = prop.multiProcessorCount;
   BL(cublasLtCreate(&c->lt));
   BL(cublasCreate(&c->blas));
   CU(cudaMalloc(&c->workspace, c->workspace_bytes));
@@ -1043,41 +1045,41 @@ extern "C" int gl_cache_rows(const void *k, const void *v, void *kc, void *vc,
 // Causal prefill attention for a chunk of `rows` query tokens at positions
 // pos..pos+rows-1. Keys before the chunk come from the KV cache ring; keys in
 // the chunk come from k/v directly, because writing a sliding chunk into the
-// ring first would evict keys that its earliest queries still need. Each
-// block holds one KV head and the 64 query rows (tokens x grouped heads) that
-// share it. Scores use BF16 Tensor Cores with FP32 accumulation; softmax
-// weights and the value product stay in FP32, matching the decode kernel.
-constexpr int PA_DIM = 128, PA_ROWS = 64, PA_KEYS = 32, PA_THREADS = 256;
+// ring first would evict keys that its earliest queries still need. A block
+// is one KV head and the 64 query rows (tokens x grouped heads) that share
+// it. Scores use BF16 Tensor Cores with FP32 accumulation; softmax weights
+// and the value product stay in FP32, matching the decode kernel.
+//
+// Short verification passes leave most of the 5090 idle at 64 rows per CTA,
+// so a block can be divided over CTAs of `Rows` rows. Key tiles and split
+// ranges always come from the whole block, so each row takes the same
+// online-softmax steps and FMA sequence whatever the division.
+constexpr int PA_DIM = 128, PA_ROWS = 64, PA_KEYS = 32;
 constexpr int PA_PAD = PA_DIM + 8, PA_SPAD = PA_KEYS + 4;
-template <bool Split>
-__global__ void __launch_bounds__(PA_THREADS)
+template <bool Split, int Rows>
+__global__ void __launch_bounds__(Rows * 4)
     prefill_attention(const bf16 *q, const bf16 *k, const bf16 *v,
                       const bf16 *kc, const bf16 *vc, bf16 *out, int pos,
                       int rows, int capacity, int qheads, int kvheads,
                       float *ml, float *partial) {
   using namespace nvcuda;
-  __shared__ __align__(32) bf16 qs[PA_ROWS * PA_PAD];
+  constexpr int threads = Rows * 4, divisions = PA_ROWS / Rows;
+  constexpr int loads = PA_KEYS * PA_DIM / 8 / threads;
+  // Values are widened to FP32 once per tile instead of once per query row.
+  // The query tile is only read before the first value tile is stored.
+  constexpr int value_floats = PA_KEYS * PA_DIM > Rows * PA_PAD / 2
+                                   ? PA_KEYS * PA_DIM
+                                   : Rows * PA_PAD / 2;
   __shared__ __align__(32) bf16 ks[PA_KEYS * PA_PAD];
-  __shared__ __align__(32) bf16 vs[PA_KEYS * PA_PAD];
-  __shared__ __align__(32) float ss[PA_ROWS * PA_SPAD];
+  __shared__ __align__(32) float vs[value_floats];
+  __shared__ __align__(32) float ss[Rows * PA_SPAD];
+  bf16 *qs = reinterpret_cast<bf16 *>(vs);
   int group = qheads / kvheads, tokens = PA_ROWS / group;
-  int kh = blockIdx.y, first = blockIdx.x * tokens, tid = threadIdx.x;
-  int width = kvheads * PA_DIM, warp = tid / 32;
-  for (int e = tid; e < PA_ROWS * PA_DIM / 8; e += PA_THREADS) {
-    int r = e / (PA_DIM / 8), c = e % (PA_DIM / 8) * 8;
-    int token = first + r / group, head = kh * group + r % group;
-    uint4 value = make_uint4(0, 0, 0, 0);
-    if (token < rows)
-      value =
-          *(const uint4 *)(q + (size_t(token) * qheads + head) * PA_DIM + c);
-    *(uint4 *)(qs + r * PA_PAD + c) = value;
-  }
-  int r = tid / 4, part = tid % 4, token = first + r / group;
-  int head = kh * group + r % group, query = pos + token;
-  bool active = token < rows;
-  float maximum = -INFINITY, denom = 0, acc[32];
-  for (int i = 0; i < 32; i++)
-    acc[i] = 0;
+  int kh = blockIdx.y, first = blockIdx.x / divisions * tokens;
+  int row0 = blockIdx.x % divisions * Rows, tid = threadIdx.x, warp = tid / 32;
+  int width = kvheads * PA_DIM;
+  if (first + row0 / group >= rows)
+    return;
   int last = pos + min(first + tokens, rows) - 1;
   int begin = max(0, pos + first - capacity + 1);
   if constexpr (Split) {
@@ -1086,38 +1088,83 @@ __global__ void __launch_bounds__(PA_THREADS)
     begin += PA_KEYS * (blockIdx.z * tiles / gridDim.z);
     last = min(last, end - 1);
   }
-  float scale = rsqrtf(float(PA_DIM));
-  for (int base = begin; base <= last; base += PA_KEYS) {
-    __syncthreads();
-    for (int e = tid; e < PA_KEYS * PA_DIM / 8; e += PA_THREADS) {
-      int j = e / (PA_DIM / 8), c = e % (PA_DIM / 8) * 8, t = base + j;
-      uint4 kv = make_uint4(0, 0, 0, 0), vv = kv;
+  uint4 kr[loads], vr[loads];
+  auto fetch = [&](int base) {
+#pragma unroll
+    for (int i = 0; i < loads; i++) {
+      int e = tid + i * threads, j = e / (PA_DIM / 8), c = e % (PA_DIM / 8) * 8;
+      int t = base + j;
+      kr[i] = vr[i] = make_uint4(0, 0, 0, 0);
       if (t <= last) {
         size_t offset = kh * PA_DIM + c;
         if (t >= pos) {
           offset += size_t(t - pos) * width;
-          kv = *(const uint4 *)(k + offset);
-          vv = *(const uint4 *)(v + offset);
+          kr[i] = *(const uint4 *)(k + offset);
+          vr[i] = *(const uint4 *)(v + offset);
         } else {
           offset += size_t(t % capacity) * width;
-          kv = *(const uint4 *)(kc + offset);
-          vv = *(const uint4 *)(vc + offset);
+          kr[i] = *(const uint4 *)(kc + offset);
+          vr[i] = *(const uint4 *)(vc + offset);
         }
       }
-      *(uint4 *)(ks + j * PA_PAD + c) = kv;
-      *(uint4 *)(vs + j * PA_PAD + c) = vv;
+    }
+  };
+  if (begin <= last)
+    fetch(begin);
+  for (int e = tid; e < Rows * PA_DIM / 8; e += threads) {
+    int r = e / (PA_DIM / 8), c = e % (PA_DIM / 8) * 8, br = row0 + r;
+    int token = first + br / group, head = kh * group + br % group;
+    uint4 value = make_uint4(0, 0, 0, 0);
+    if (token < rows)
+      value =
+          *(const uint4 *)(q + (size_t(token) * qheads + head) * PA_DIM + c);
+    *(uint4 *)(qs + r * PA_PAD + c) = value;
+  }
+  __syncthreads();
+  int row_tile = warp / 2, key_tile = warp % 2;
+  wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major>
+      qa[PA_DIM / 16];
+#pragma unroll
+  for (int d = 0; d < PA_DIM / 16; d++)
+    wmma::load_matrix_sync(qa[d], qs + row_tile * 16 * PA_PAD + d * 16, PA_PAD);
+  // Softmax: four threads per row, eight keys each.
+  int r = tid / 4, part = tid % 4, br = row0 + r, token = first + br / group;
+  int head = kh * group + br % group, query = pos + token;
+  bool active = token < rows;
+  float maximum = -INFINITY, denom = 0;
+  // Value product: four rows by eight dimensions per thread. A warp holds
+  // the same eight rows in both layouts, so weights pass by __syncwarp.
+  int dims = tid % 16 * 4, rg = tid / 16 * 4, owner = rg % 8 * 4;
+  float acc[4][8];
+#pragma unroll
+  for (int i = 0; i < 4; i++)
+#pragma unroll
+    for (int d = 0; d < 8; d++)
+      acc[i][d] = 0;
+  float scale = rsqrtf(float(PA_DIM));
+  for (int base = begin; base <= last; base += PA_KEYS) {
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < loads; i++) {
+      int e = tid + i * threads, j = e / (PA_DIM / 8), c = e % (PA_DIM / 8) * 8;
+      *(uint4 *)(ks + j * PA_PAD + c) = kr[i];
+      const __nv_bfloat162 *h = (const __nv_bfloat162 *)&vr[i];
+      float2 a = __bfloat1622float2(h[0]), b = __bfloat1622float2(h[1]),
+             x = __bfloat1622float2(h[2]), y = __bfloat1622float2(h[3]);
+      *(float4 *)(vs + j * PA_DIM + c) = make_float4(a.x, a.y, b.x, b.y);
+      *(float4 *)(vs + j * PA_DIM + c + 4) = make_float4(x.x, x.y, y.x, y.y);
     }
     __syncthreads();
+    if (base + PA_KEYS <= last)
+      fetch(base + PA_KEYS);
     {
-      int row_tile = warp / 2, key_tile = warp % 2;
-      wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
       wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> b;
       wmma::fragment<wmma::accumulator, 16, 16, 16, float> s;
       wmma::fill_fragment(s, 0.f);
-      for (int d = 0; d < PA_DIM; d += 16) {
-        wmma::load_matrix_sync(a, qs + row_tile * 16 * PA_PAD + d, PA_PAD);
-        wmma::load_matrix_sync(b, ks + key_tile * 16 * PA_PAD + d, PA_PAD);
-        wmma::mma_sync(s, a, b, s);
+#pragma unroll
+      for (int d = 0; d < PA_DIM / 16; d++) {
+        wmma::load_matrix_sync(b, ks + key_tile * 16 * PA_PAD + d * 16, PA_PAD);
+        wmma::mma_sync(s, qa[d], b, s);
       }
       wmma::store_matrix_sync(ss + row_tile * 16 * PA_SPAD + key_tile * 16, s,
                               PA_SPAD, wmma::mem_row_major);
@@ -1144,38 +1191,102 @@ __global__ void __launch_bounds__(PA_THREADS)
     sum += __shfl_xor_sync(0xffffffff, sum, 2);
     denom = denom * old + sum;
     maximum = next;
-    for (int i = 0; i < 32; i++)
-      acc[i] *= old;
     __syncwarp();
-    for (int j = 0; j < PA_KEYS; j++) {
-      float weight = ss[r * PA_SPAD + j];
-      const __nv_bfloat162 *value = (const __nv_bfloat162 *)(vs + j * PA_PAD);
-      for (int i = 0; i < 16; i++) {
-        float2 pair = __bfloat1622float2(value[part + 4 * i]);
-        acc[2 * i] += weight * pair.x;
-        acc[2 * i + 1] += weight * pair.y;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      float o = __shfl_sync(0xffffffff, old, owner + 4 * i);
+#pragma unroll
+      for (int d = 0; d < 8; d++)
+        acc[i][d] = __fmul_rn(acc[i][d], o);
+    }
+#pragma unroll 2
+    for (int j = 0; j < PA_KEYS; j += 4) {
+      float4 w[4];
+#pragma unroll
+      for (int i = 0; i < 4; i++)
+        w[i] = *(const float4 *)(ss + (rg + i) * PA_SPAD + j);
+#pragma unroll
+      for (int u = 0; u < 4; u++) {
+        const float *row = vs + (j + u) * PA_DIM + dims;
+        float4 lo = *(const float4 *)row, hi = *(const float4 *)(row + 64);
+        float value[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          float weight = u == 0   ? w[i].x
+                         : u == 1 ? w[i].y
+                         : u == 2 ? w[i].z
+                                  : w[i].w;
+#pragma unroll
+          for (int d = 0; d < 8; d++)
+            acc[i][d] = __fmaf_rn(weight, value[d], acc[i][d]);
+        }
       }
     }
   }
   if constexpr (Split) {
-    if (!active)
-      return;
-    size_t index = (size_t(token) * qheads + head) * gridDim.z + blockIdx.z;
-    if (part == 0) {
+    if (active && part == 0) {
+      size_t index = (size_t(token) * qheads + head) * gridDim.z + blockIdx.z;
       // Decode's shared combine kernel uses base-2 exponentials.
       ml[index * 2] = maximum * 1.4426950408889634f;
       ml[index * 2 + 1] = denom;
     }
-    auto dst = (float2 *)(partial + index * PA_DIM);
-    for (int i = 0; i < 16; ++i)
-      dst[part + 4 * i] = make_float2(acc[2 * i], acc[2 * i + 1]);
-  } else if (active) {
-    __nv_bfloat162 *o =
-        (__nv_bfloat162 *)(out + (size_t(token) * qheads + head) * PA_DIM);
-    for (int i = 0; i < 16; i++)
-      o[part + 4 * i] =
-          __floats2bfloat162_rn(acc[2 * i] / denom, acc[2 * i + 1] / denom);
   }
+  float scale_out[4];
+#pragma unroll
+  for (int i = 0; i < 4; i++)
+    scale_out[i] = __shfl_sync(0xffffffff, denom, owner + 4 * i);
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    int row = row0 + rg + i, t = first + row / group;
+    if (t >= rows)
+      continue;
+    size_t index = size_t(t) * qheads + kh * group + row % group;
+    if constexpr (Split) {
+      float *dst = partial + (index * gridDim.z + blockIdx.z) * PA_DIM + dims;
+      *(float4 *)dst = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+      *(float4 *)(dst + 64) =
+          make_float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7]);
+    } else {
+      bf16 *o = out + index * PA_DIM + dims;
+      float n = scale_out[i];
+      __nv_bfloat162 h[4] = {
+          __floats2bfloat162_rn(acc[i][0] / n, acc[i][1] / n),
+          __floats2bfloat162_rn(acc[i][2] / n, acc[i][3] / n),
+          __floats2bfloat162_rn(acc[i][4] / n, acc[i][5] / n),
+          __floats2bfloat162_rn(acc[i][6] / n, acc[i][7] / n)};
+      *(uint2 *)o = *(const uint2 *)&h[0];
+      *(uint2 *)(o + 64) = *(const uint2 *)&h[2];
+    }
+  }
+}
+// Prefill chunks fill the GPU with 64-row CTAs. A verification pass has at
+// most four blocks per KV head, so it divides each block until there is at
+// least one CTA per SM or each CTA holds 16 rows.
+static int attention_divisions(int ctas, int rows, int sms) {
+  int divisions = 1;
+  while (rows <= 16 && divisions < PA_ROWS / 16 && ctas * divisions < sms)
+    divisions *= 2;
+  return divisions;
+}
+template <bool Split>
+static void
+launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
+                         const bf16 *v, const bf16 *kc, const bf16 *vc,
+                         bf16 *out, int pos, int rows, int capacity, int qheads,
+                         int kvheads, float *ml, float *partial) {
+  grid.x *= divisions;
+  if (divisions == 4)
+    prefill_attention<Split, 16><<<grid, 64>>>(q, k, v, kc, vc, out, pos, rows,
+                                               capacity, qheads, kvheads, ml,
+                                               partial);
+  else if (divisions == 2)
+    prefill_attention<Split, 32><<<grid, 128>>>(q, k, v, kc, vc, out, pos, rows,
+                                                capacity, qheads, kvheads, ml,
+                                                partial);
+  else
+    prefill_attention<Split, 64><<<grid, 256>>>(q, k, v, kc, vc, out, pos, rows,
+                                                capacity, qheads, kvheads, ml,
+                                                partial);
 }
 extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
                                     const void *kc, const void *vc, void *out,
@@ -1195,21 +1306,25 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
   // Borrow the idle cuBLAS workspace on the same stream between projections.
   int splits = std::min(32, std::min(pos, capacity) / 64);
   size_t count = size_t(rows) * qheads * splits;
+  auto qp = (const bf16 *)q, kp = (const bf16 *)k, vp = (const bf16 *)v;
+  auto kcp = (const bf16 *)kc, vcp = (const bf16 *)vc;
   if (rows <= 16 && splits > 1 &&
       count * (PA_DIM + 2) * sizeof(float) <= ctx->workspace_bytes) {
     float *ml = (float *)ctx->workspace, *partial = ml + count * 2;
-    prefill_attention<true><<<dim3(blocks, kvheads, splits), PA_THREADS>>>(
-        (const bf16 *)q, (const bf16 *)k, (const bf16 *)v, (const bf16 *)kc,
-        (const bf16 *)vc, (bf16 *)out, pos, rows, capacity, qheads, kvheads, ml,
+    launch_prefill_attention<true>(
+        dim3(blocks, kvheads, splits),
+        attention_divisions(blocks * kvheads * splits, rows, ctx->sms), qp, kp,
+        vp, kcp, vcp, (bf16 *)out, pos, rows, capacity, qheads, kvheads, ml,
         partial);
     CU(cudaGetLastError());
     attention_combine<<<rows * qheads, PA_DIM>>>(ml, partial, (bf16 *)out,
                                                  splits);
   } else {
-    prefill_attention<false><<<dim3(blocks, kvheads), PA_THREADS>>>(
-        (const bf16 *)q, (const bf16 *)k, (const bf16 *)v, (const bf16 *)kc,
-        (const bf16 *)vc, (bf16 *)out, pos, rows, capacity, qheads, kvheads,
-        nullptr, nullptr);
+    launch_prefill_attention<false>(
+        dim3(blocks, kvheads),
+        attention_divisions(blocks * kvheads, rows, ctx->sms), qp, kp, vp, kcp,
+        vcp, (bf16 *)out, pos, rows, capacity, qheads, kvheads, nullptr,
+        nullptr);
   }
   CU(cudaGetLastError());
   return 0;
