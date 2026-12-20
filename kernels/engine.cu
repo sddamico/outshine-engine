@@ -713,10 +713,15 @@ __device__ void load16(const bf16 *p, float *out) {
   for (int i = 0; i < 16; i++)
     out[i] = float(h[i]);
 }
+__device__ inline bf16 gated_attention(bf16 x, const bf16 *gate, int offset) {
+  if (!gate)
+    return x;
+  return bf16(float(x) * float(bf16(1.f / (1.f + expf(-float(gate[offset]))))));
+}
 __global__ void __launch_bounds__(128)
     attention_split(const bf16 *q, const bf16 *kc, const bf16 *vc, bf16 *out,
                     float *partial_ml, float *partial_acc, AttentionPlan plan,
-                    int capacity, int qheads, int kvheads) {
+                    int capacity, int qheads, int kvheads, const bf16 *gate) {
   constexpr int dim = attention_dim;
   __shared__ float stream_m[attention_streams], stream_l[attention_streams],
       stream_acc[attention_streams][dim];
@@ -770,7 +775,7 @@ __global__ void __launch_bounds__(128)
     block_acc += stream_acc[s][d] * w;
   }
   if (gridDim.y == 1) {
-    out[head * dim + d] = bf16(block_acc / block_l);
+    out[head * dim + d] = gated_attention(bf16(block_acc / block_l), gate, head * dim + d);
     return;
   }
   size_t index = size_t(head) * gridDim.y + split;
@@ -782,7 +787,7 @@ __global__ void __launch_bounds__(128)
 }
 __global__ void attention_combine(const float *partial_ml,
                                   const float *partial_acc, bf16 *out,
-                                  int splits) {
+                                  int splits, const bf16 *gate = nullptr) {
   constexpr int dim = attention_dim;
   int head = blockIdx.x, d = threadIdx.x;
   const float *ml = partial_ml + size_t(head) * splits * 2;
@@ -796,7 +801,7 @@ __global__ void attention_combine(const float *partial_ml,
     l += ml[s * 2 + 1] * w;
     a += acc[s * dim + d] * w;
   }
-  out[head * dim + d] = bf16(a / l);
+  out[head * dim + d] = gated_attention(bf16(a / l), gate, head * dim + d);
 }
 extern "C" size_t gl_attention_workspace(int qheads) {
   return size_t(qheads) * attention_max_splits * (attention_dim + 2) *
@@ -804,7 +809,7 @@ extern "C" size_t gl_attention_workspace(int qheads) {
 }
 extern "C" int gl_attention(const void *q, const void *kc, const void *vc,
                             void *out, void *workspace, int pos, int capacity,
-                            int qheads, int kvheads, int dim) {
+                            int qheads, int kvheads, int dim, const bf16 *gate = nullptr) {
   if (dim != attention_dim) {
     snprintf(error_text, sizeof(error_text),
              "attention head dimension %d unsupported", dim);
@@ -815,11 +820,11 @@ extern "C" int gl_attention(const void *q, const void *kc, const void *vc,
         *partial_acc = partial_ml + size_t(qheads) * plan.splits * 2;
   attention_split<<<dim3(qheads, plan.splits), 128>>>(
       (const bf16 *)q, (const bf16 *)kc, (const bf16 *)vc, (bf16 *)out,
-      partial_ml, partial_acc, plan, capacity, qheads, kvheads);
+      partial_ml, partial_acc, plan, capacity, qheads, kvheads, gate);
   CU(cudaGetLastError());
   if (plan.splits > 1) {
     attention_combine<<<qheads, attention_dim>>>(partial_ml, partial_acc,
-                                                 (bf16 *)out, plan.splits);
+                                                 (bf16 *)out, plan.splits, gate);
     CU(cudaGetLastError());
   }
   return 0;
@@ -1314,7 +1319,7 @@ launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
 extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
                                     const void *kc, const void *vc, void *out,
                                     int pos, int rows, int capacity, int qheads,
-                                    int kvheads, int dim, Context *ctx) {
+                                    int kvheads, int dim, Context *ctx, const bf16 *gate = nullptr) {
   int group = qheads / kvheads;
   if (dim != PA_DIM || qheads % kvheads || PA_ROWS % group) {
     snprintf(error_text, sizeof(error_text),
@@ -1341,13 +1346,15 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
         partial);
     CU(cudaGetLastError());
     attention_combine<<<rows * qheads, PA_DIM>>>(ml, partial, (bf16 *)out,
-                                                 splits);
+                                                 splits, gate);
   } else {
     launch_prefill_attention<false>(
         dim3(blocks, kvheads),
         attention_divisions(blocks * kvheads, rows, ctx->sms), qp, kp, vp, kcp,
         vcp, (bf16 *)out, pos, rows, capacity, qheads, kvheads, nullptr,
         nullptr);
+    if (gate)
+      return gl_element(out, gate, out, rows * qheads * dim, 2, 1.f);
   }
   CU(cudaGetLastError());
   return 0;

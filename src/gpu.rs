@@ -155,6 +155,7 @@ unsafe extern "C" {
         qheads: i32,
         kvheads: i32,
         dim: i32,
+        gate: *const c_void,
     ) -> i32;
     fn gl_dequant(
         w: *const c_void,
@@ -208,6 +209,7 @@ unsafe extern "C" {
         kvheads: i32,
         dim: i32,
         ctx: *mut c_void,
+        gate: *const c_void,
     ) -> i32;
     fn gl_argmax(logits: *const std::ffi::c_void, id: *mut std::ffi::c_void, width: i32) -> i32;
     fn gl_greedy_rows(
@@ -721,6 +723,7 @@ impl Gpu {
         qh: usize,
         kvh: usize,
         dim: usize,
+        gate: &Buffer,
     ) -> Result<()> {
         ensure!(
             dim == 128 && cap > 0 && kvh > 0 && qh.is_multiple_of(kvh),
@@ -731,6 +734,7 @@ impl Gpu {
             "attention workspace too small"
         );
         q.fits(qh * dim)?;
+        gate.fits(qh * dim)?;
         out.fits(qh * dim)?;
         kc.fits(cap * kvh * dim)?;
         vc.fits(cap * kvh * dim)?;
@@ -746,6 +750,7 @@ impl Gpu {
                 qh as _,
                 kvh as _,
                 dim as _,
+                gate.p(),
             )
         })
     }
@@ -865,9 +870,11 @@ impl Gpu {
         qh: usize,
         kvh: usize,
         dim: usize,
+        gate: &Buffer,
     ) -> Result<()> {
         ensure!(cap > 0, "empty cache");
         q.fits(rows * qh * dim)?;
+        gate.fits(rows * qh * dim)?;
         out.fits(rows * qh * dim)?;
         k.fits(rows * kvh * dim)?;
         v.fits(rows * kvh * dim)?;
@@ -888,6 +895,7 @@ impl Gpu {
                 kvh as _,
                 dim as _,
                 self.ctx.as_ptr(),
+                gate.p(),
             )
         })
     }

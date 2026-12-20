@@ -552,14 +552,7 @@ impl Model {
                 c.num_attention_heads,
                 c.num_key_value_heads,
                 c.head_dim,
-            )?;
-            g.element(
-                &a.attn,
-                Some(&a.gate),
-                &a.attn,
-                c.num_attention_heads * c.head_dim,
-                2,
-                1.,
+                &a.gate,
             )?;
             l.o.forward(g, &a.attn, &a.projected, &a.scratch)?;
             g.post_norm(
@@ -770,10 +763,9 @@ impl Model {
                 c.qk_scale_factor,
             )?;
             g.prefill_attention(
-                &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.capacity, qh, kvh, dim,
+                &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.capacity, qh, kvh, dim, &a.gate,
             )?;
             g.cache_rows(&a.k, &a.v, &l.kc, &l.vc, pos, n, l.capacity, kvh * dim)?;
-            g.element(&a.attn, Some(&a.gate), &a.attn, n * qh * dim, 2, 1.)?;
             l.o.forward_rows(g, &a.attn, &a.projected, n, &a.scratch, &a.dense)?;
             g.post_norm(
                 &a.projected,

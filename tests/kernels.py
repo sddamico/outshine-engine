@@ -95,6 +95,15 @@ for n in (1, 2, 4, 5, 8, 9, 15, 16):
     assert torch.equal(ids[:n], expected)
 
 
+def check_gated_attention(name, out, *args):
+    gate, expected = torch.randn_like(out), torch.empty_like(out)
+    call(name, *args, None)
+    original = out.clone()
+    call("gl_element", ptr(out), ptr(gate), ptr(expected), out.numel(), 2, C.c_float(1.0))
+    call(name, *args, ptr(gate))
+    assert torch.equal(out, expected)
+    out.copy_(original)
+
 def attention_workspace(qh):
     return torch.empty(lib.gl_attention_workspace(qh), device=device, dtype=torch.uint8)
 
@@ -116,7 +125,7 @@ for pos in range(12):
     q = torch.randn(qh, dim, device=device, dtype=dtype)
     out = torch.empty_like(q)
     call("gl_cache_rows", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, 1, capacity, kvh * dim)
-    call("gl_attention", ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
+    check_gated_attention("gl_attention", out, ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
     torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, capacity), atol=0.015625, rtol=0.015625)
 
 # Long contexts cross split-KV chunk boundaries, the 64-split cap, and the
@@ -139,7 +148,7 @@ for capacity, positions in [(2048, [0, 127, 128, 129, 1000, 2047, 2048, 3001, 81
         for q_scale in [1, 8]:
             q = (torch.randn(qh, dim, device=device) * q_scale).to(dtype)
             out = torch.empty_like(q)
-            call("gl_attention", ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
+            check_gated_attention("gl_attention", out, ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
             torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, capacity), atol=0.015625, rtol=0.015625)
 
 # Chunked prefill must agree with token-by-token decode: RoPE bit-for-bit,
@@ -192,7 +201,7 @@ for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100]), (517,
     for n in chunks:
         q, k, v = (t[pos:pos + n].contiguous() for t in (q_all, k_all, v_all))
         chunk_out = torch.empty_like(q)
-        call("gl_prefill_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(chunk_out), pos, n, capacity, qh, kvh, dim, ctx)
+        check_gated_attention("gl_prefill_attention", chunk_out, ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(chunk_out), pos, n, capacity, qh, kvh, dim, ctx)
         call("gl_cache_rows", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, n, capacity, kvh * dim)
         out[pos:pos + n] = chunk_out
         pos += n
