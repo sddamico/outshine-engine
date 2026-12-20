@@ -49,6 +49,19 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 42 | `831a333` | Preserve cuBLAS partitioning and the three-accumulator Q/gate sum order in W4A16 WMMA | 41 | kept | Q/gate 32.3 → 25.1 µs, output 31.8 → 25.8 µs | Based on Neon `0058257`. All 172032 BF16 outputs matched. Kept K/V and partial blocks on cuBLAS |
 | 43 | `76165c4` | Cap short attention blocks at two subdivisions and skip ring backups until eviction | 42 | kept | 536-token attention 11.1 → 9.8 µs per layer with hot cache | Ring backup and restore use the same first evicted slot |
 | 44 | `e48071b` | Load each 16-row activation tile once across four warps | 43 | kept | Q/gate 16.9 µs and output 21.6 µs | Every tested BF16 output matched the CUDA 13.5 baseline |
+| 45 | `730b806` | Fuse residual addition and the next RMS normalization | 44 | kept | Ordinary 92.73 and 92.07 tok/s | Matched both BF16 outputs |
+| 46 | `9bdfef0` | Apply the sigmoid gate during attention reduction | 45 | kept | Ordinary 93.05 and 92.73 | Matched separate gate through ring wrap |
+| 47 | `955dc94` | Pack rounded SwiGLU directly into NVFP4 | 46 | kept | Ordinary 93.88 and 93.24 | Packed bytes and E4M3 scales matched. Isolated 536-row pack slowed by 5 µs, complete counts improved |
+| 48 | `b218db1` | Partition greedy token selection | 47 | kept | 8.77 → 3.43 µs | Preserved highest token ID on ties. Server change within noise |
+| 49 | `7ec10f2` | Reuse MLP activation fragments across output tiles | 44 | dropped | 51.4 → 65.2–69.7 µs | All 319488 elements matched |
+| 50 | `65bcb5d` | Prefetch GEMV weights with dependent launches | 44 | dropped | Attention with norms 26.5 → 88.7 µs | All outputs exact |
+| 51 | local | Direct register MMA for 16-row Q/gate and O | 48 | dropped | 25.3 and 24.7 µs | BF16 lookup tables also regressed at 23.5 and 25.1 µs |
+| 52 | `74f7555` | Match eight K/V accumulators per cuBLAS partition, tune O to two warps | 48 | kept | DFlash2 462.42 and 229.42 tok/s | 16 partitions. All 176128 BF16 outputs matched |
+| 53 | `2710e81` | Pipeline verification logits over persistent warps | 52 | kept | 16-row head 1.96 → 1.10 ms | Opus. Eight warps, 13 K blocks per stage, two stages. All logits matched for 2–16 rows |
+| 54 | `912292d` | Register MMA for short draft projections | 53 | kept | Draft head 982 → 468 µs, down 122 → 55 µs | Neon. Four groups of four warps for large matrices. All benchmark BF16 and FP32 outputs matched |
+| 55 | `f05a8e4` | Fuse single-token MLP with activation packing | 44 | dropped | Full MLP 151 → 146 µs | Slower than compressed scales plus fused SwiGLU |
+| 56 | `028b63d` | Pack five-bit scale deltas for decode, overlap gate and up in one grid | 54 | kept | Ordinary 99.98 and 99.37 tok/s | Neon. Retains full scales for outliers and prefill. Adds 812 MB |
+| 57 | local | Combine four K partitions in one warp, vary pipeline depth | 56 | dropped | Down 46.8 → 49.3 µs or more | The best alternate pipeline took 47.2 µs |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
