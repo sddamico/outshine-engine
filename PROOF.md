@@ -2,6 +2,40 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Longer prompts on the RTX 5090
+
+The `--long` comparison in `2674797` used the engine from `23f4874`.
+Each rate is the median of three 64-token greedy generations in tok/s
+after one 152-token warmup. All four modes had 8,192 context slots.
+[Benchmark commands and scoring](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+also describe how the GGUF and NVFP4 runs can generate different tokens.
+
+| Input tokens | Glimmer | llama.cpp | Glimmer DFlash2 | llama.cpp DFlash2 |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 100.69 | 88.50 | 286.89 | 284.18 |
+| 4,096 | 99.73 | 87.53 | 289.65 | 318.23 |
+| 8,064 | 98.45 | 87.31 | 359.48 | 203.48 |
+
+Ordinary decode lost 2.2% between 2,048 and 8,064 tokens. DFlash2
+throughput varied with acceptance. At 4,096 tokens llama.cpp was faster
+with DFlash2. These prompts contain repeated padding.
+
+### Source retrieval at native capacity
+
+The ordinary text server started with the checkpoint's native limit of
+1,048,576 slots. Its 13 full-attention layers each store 1,024 bytes
+per position for BF16 K/V. The 39 sliding layers each keep 2,048
+positions. Together those buffers need 13 GiB plus 78 MiB. The system
+reported only 229 MiB free at startup. This leaves little room for other
+GPU clients or the vision encoder. DFlash2 was disabled.
+
+A cold Messages request concatenated `kernels/engine.cu`, `src/model.rs`
+and `src/gpu.rs` and asked for the value of `attention_max_atomic_heads`.
+The model returned exactly `256` in 9.80 s, including 8.94 s prefill
+(47,057 input and 75 generated tokens including private tokens).
+This tests allocation at the native limit and retrieval at 47K. A full
+million-token prompt remains untested.
+
 ## RTX 5090 improvements at `23f4874`
 
 The baseline is the December 20 comparison recorded at `c13194a` below.

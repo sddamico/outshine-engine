@@ -83,6 +83,10 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 76 | local | Disable early launch at one to three splits and remove attention prefetch | 75 | dropped | 104.16 and 102.44 tok/s | No consistent improvement across ordinary decode lengths |
 | 77 | local | Packed BF16 products in ordinary projections | 75 | dropped | 38.65 and 40.76 µs vs 37.72 and 39.90 µs | Normalization through O with 16 rotating weight sets |
 | 78 | `23f4874` | Convert pairs of E2M1 weights to FP16 and multiply by the E4M3 scale before FP32 global scaling | 75 | kept | Same chain 36.15 and 38.50 µs at 152 and 536 | Tested 12 conversion, prefetch and occupancy combinations. The output head retains the original two-row path |
+| 79 | `4a6f012` | Start residual normalization during O and down projection | 78 | dropped | 104.82 and 103.53 vs 104.81 and 103.31 tok/s | Insufficient evidence of a consistent gain across six samples per length |
+| 80 | `e92e6b8` | Load two MLP weight tiles before waiting on activations | 78 | dropped | 104.67 and 103.23 tok/s | No gain |
+| 81 | `0325e59` | Duplicate down weights using 64 interleaved eight-row groups | 78 | dropped | 46.37 → 45.15 µs, preliminary 105.93 and 104.40 tok/s | Adds 3.46 GB and prevents native context allocation. All 14 layouts matched in isolation |
+| 82 | local | Reorder down CTAs with the original row-major layout | 78 | dropped | Best of three sweeps saved 0.07 µs | All 32 permutations matched in each trial |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
