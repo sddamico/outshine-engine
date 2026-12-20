@@ -112,8 +112,35 @@ A cold Messages request concatenated `kernels/engine.cu`, `src/model.rs`
 and `src/gpu.rs` and asked for the value of `attention_max_atomic_heads`.
 The model returned exactly `256` in 9.80 s, including 8.94 s prefill
 (47,057 input and 75 generated tokens including private tokens).
-This tests allocation at the native limit and retrieval at 47K. A full
-million-token prompt remains untested.
+This tests allocation at the native limit and retrieval at 47K.
+
+### DFlash2 at one million tokens
+
+With the default GPU-only layout, DFlash2 did not fit at native capacity
+alongside the desktop. Mapping the sparse tables and omitting duplicate
+MLP scales let it start, but saving a prefix at a 1,024-token chunk still
+ran out of memory. Moving the 118 MiB snapshot to pinned RAM fixed that.
+All active KV entries stayed BF16 in VRAM.
+
+With `GLIMMER_LOW_VRAM=1` and a 1,024-token chunk, the 47,057-token
+source test returned `256` in 9.88 s. A 47,080-token follow-up returned
+`64` in 0.53 s, reusing 46,080 tokens.
+
+The [native test](tests/native_context.py) repeated the three files from
+`9389c01` 22 times, inserted a single deployment record after copy five,
+then padded the prompt. The server rejected a budget exceeding 1,048,576
+by one token. The following requests ran on the implementation in
+`065a01f` before the upload refactor. Times are client wall time.
+Decode rates use all generated tokens including the first.
+
+| Request | Input | Reused | Output | Answer | Wall time | Decode |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Deployment number | 1,048,065 | 0 | 40 | 739152 | 2,259.63 s | 49.43 tok/s |
+| Attention constant | 1,048,088 | 1,047,552 | 62 | 256 | 4.62 s | 49.92 tok/s |
+
+The desktop moved off the 5090 during cold prefill. Free VRAM rose from
+118 to 1,488 MiB with the same server. Both answers were correct. This
+checks retrieval on synthetic input, not code quality across a real repo.
 
 ## RTX 5090 improvements at `23f4874`
 
