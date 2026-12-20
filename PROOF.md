@@ -214,6 +214,33 @@ The desktop moved off the 5090 during cold prefill. Free VRAM rose from
 checks retrieval on synthetic input. Code quality across a real repository
 requires separate evaluation.
 
+### Same million-token retrieval on llama.cpp
+
+The [llama.cpp replay](docs/benchmarking.md#native-context-retrieval-with-llamacpp)
+used build 13492 (`f405ec246`), the NVFP4 GGUF, DFlash2, 1,048,576 slots,
+Q4_1 global KV and FP16 sliding KV. Glimmer's run above used BF16 KV
+and the ModelOpt weights. Both used a 256-token output budget with
+greedy decoding. Each system ran once. Neither truncated the prompt.
+Both returned `739152` and `256`.
+
+| Measurement | Glimmer | llama.cpp |
+| --- | ---: | ---: |
+| Cold wall time, 1,048,065 input | 2,259.63 s | 689.80 s |
+| Cold server prefill | 2,258.81 s | 687.00 s |
+| Cold generated tokens | 40 | 48 |
+| Follow-up wall time, 1,048,088 input | 4.62 s | 2.97 s |
+| Follow-up reused tokens | 1,047,552 | 1,048,066 |
+| Follow-up newly processed tokens | 536 | 22 |
+| Follow-up generated tokens | 62 | 69 |
+
+llama.cpp finished 3.28× faster cold and 1.56× faster on the follow-up.
+Wall time includes Python tokenization for llama.cpp and server-side
+tokenization for Glimmer. The desktop had already moved off the GPU for
+llama.cpp. The different cache formats, attention implementations and
+generated sequences prevent attributing the gap to quantization alone.
+Glimmer restores a chunk-aligned prefix to preserve the original batched
+arithmetic. This left 514 extra tokens to process on the follow-up.
+
 ## RTX 5090 improvements at `23f4874`
 
 The baseline is the December 20 comparison recorded at `c13194a` below.
