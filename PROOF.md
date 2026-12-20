@@ -2,6 +2,47 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## RTX 5090 improvements at `1fdbf5f`
+
+The baseline is the December 20 comparison recorded at `c13194a` below.
+Both columns use medians of six measured requests per workload. We used
+[the same prompts and scoring](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+with 8,192 context slots and one greedy request at a time. Each new pass
+used four fresh Glimmer servers, one at a time, with one discarded warmup
+per server. The second pass reversed the workload order. Decode counts
+63 intervals for 64 generated tokens. Completion times include prompt
+processing, generation and HTTP overhead. Percentages use unrounded medians.
+
+| Workload | Before | After | Improvement |
+| --- | ---: | ---: | ---: |
+| Ordinary decode, 152 input | 102.05 tok/s | 103.82 tok/s | 1.73% higher throughput |
+| Ordinary decode, 536 input | 101.20 tok/s | 102.49 tok/s | 1.27% higher throughput |
+| DFlash2 decode, 152 input | 526.78 tok/s | 575.80 tok/s | 9.31% higher throughput |
+| DFlash2 decode, 536 input | 260.37 tok/s | 283.38 tok/s | 8.84% higher throughput |
+| DFlash2 full count, 152 input | 0.5972 s | 0.5663 s | 5.17% lower latency |
+| DFlash2 full count, 536 input | 0.6566 s | 0.6246 s | 4.87% lower latency |
+| DFlash2 CSV to JSON, 619 input | 0.6056 s | 0.5786 s | 4.45% lower latency |
+
+All seven workloads improved. None reached the additional 10% target.
+The CSV medians for the two individual passes were 567 and 601 ms.
+Both passes are included. DFlash2 reprocessed every prompt.
+
+For a separate correctness check, temporary builds of both revisions
+recorded token IDs before output filtering. All 5,373 IDs matched across
+25 requests, including warmups and private reasoning. The timed release
+build has no token logging. Both count prompts returned all 100 words.
+The CSV response preserved every SKU and integer quantity in order.
+
+The release build, formatting, Clippy with warnings denied, 16 unit tests,
+four GPU checkpoint tests, CUDA self-test, PyTorch kernel comparisons
+and all nine standalone CUDA benchmarks passed. Both server modes
+passed streaming, tools and continuation, image, MP4, token-budget,
+retrieval and stop-sequence checks.
+
+Verification reuses the existing 812 MB of decode scale buffers. See the
+[optimization ledger](docs/optimization-ledger.md) for the kernel changes
+and rejected variants.
+
 ## RTX 5090 improvements at `8fb1923`
 
 The baseline is the December 20 comparison recorded at `d279f36` below.
