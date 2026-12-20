@@ -41,6 +41,30 @@ for mode in [0, 1, 3]:
         expected = expected * (w.float() + (1 if mode == 1 else 0))
     torch.testing.assert_close(out, expected.to(dtype), atol=0.03125, rtol=0.008)
 
+class Projection(C.Structure):
+    _fields_ = [("w", C.c_void_p), ("s", C.c_void_p), ("out", C.c_void_p), ("global_scale", C.c_float)]
+
+
+def check_projections():
+    x = torch.randn(6656, device=device, dtype=dtype)
+    args = (Projection * 4)()
+    matrices = []
+    for i, rows in enumerate((4096, 4096, 256, 256)):
+        w = torch.randint(256, (rows, 3328), device=device, dtype=torch.uint8)
+        s = torch.randint(127, (rows, 416), device=device, dtype=torch.uint8)
+        y = torch.empty(rows, device=device, dtype=dtype)
+        ref = torch.empty_like(y)
+        scale = C.c_float(.00013 * (i + 1))
+        call("gl_gemv4", ptr(w), ptr(s), scale, ptr(x), ptr(ref), rows, 6656)
+        matrices.append((w, s, y, ref))
+        args[i] = Projection(ptr(w), ptr(s), ptr(y), scale)
+    call("gl_project_attention", ptr(x), args)
+    for _, _, y, ref in matrices:
+        assert torch.equal(y, ref), "combined projection changed BF16 outputs"
+
+
+check_projections()
+
 # Compare every verification logit against ordinary decode, including tail
 # tiles, finite subnormal scales and short batches at dispatch boundaries.
 vocab, width = 1092, 6656

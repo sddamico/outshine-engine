@@ -357,14 +357,14 @@ __device__ __forceinline__ float reduce_warp8_exact(float acc[8]) {
 }
 
 template <int ROWS, int ITERS, int WPB>
-__global__ void __launch_bounds__(WPB * 32)
-    gemv4_warp(const uint8_t *__restrict__ w,
+__device__ __forceinline__ void
+    gemv4_rows_warp(int block, const uint8_t *__restrict__ w,
                const uint8_t *__restrict__ scales, float g_scaled,
                const bf16 *__restrict__ x, bf16 *__restrict__ out, int rows) {
   static_assert(ITERS % 2 == 0);
   constexpr int width = ITERS * 256;
   constexpr int PAIRS = ITERS / 2;
-  int warp = blockIdx.x * WPB + (threadIdx.x >> 5);
+  int warp = block * WPB + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   int row0 = warp * ROWS;
   if (row0 >= rows)
@@ -438,6 +438,32 @@ __global__ void __launch_bounds__(WPB * 32)
   }
 }
 
+template <int ROWS, int ITERS, int WPB>
+__global__ void __launch_bounds__(WPB * 32)
+    gemv4_warp(const uint8_t *w, const uint8_t *scales, float global,
+               const bf16 *x, bf16 *out, int rows) {
+  gemv4_rows_warp<ROWS, ITERS, WPB>(blockIdx.x, w, scales, global, x, out, rows);
+}
+struct Projection {
+  const uint8_t *w, *scales;
+  bf16 *out;
+  float global;
+};
+__global__ void project_attention(const bf16 *x, Projection q, Projection gate,
+                                  Projection k, Projection v) {
+  int block = blockIdx.x;
+  // Interleave the two short projections with the large ones in one grid.
+  bool small = block >= 4096;
+  int blocks = small ? 128 : 2048;
+  Projection p = small ? (block < 4224 ? k : v) : (block < 2048 ? q : gate);
+  gemv4_rows_warp<1, 26, 2>(block % blocks, p.w, p.scales, p.global * 0x1p36f,
+                             x, p.out, blocks * 2);
+}
+extern "C" int gl_project_attention(const void *x, const Projection *p) {
+  project_attention<<<4352, 64>>>((const bf16 *)x, p[0], p[1], p[2], p[3]);
+  CU(cudaGetLastError());
+  return 0;
+}
 template <int ITERS>
 static void launch_gemv4(const uint8_t *w, const uint8_t *scales, float global,
                          const bf16 *x, bf16 *out, int rows) {

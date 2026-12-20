@@ -6,7 +6,15 @@ use std::{
     rc::Rc,
 };
 
+#[repr(C)]
+struct Projection {
+    weight: *const c_void,
+    scales: *const c_void,
+    out: *mut c_void,
+    global: f32,
+}
 unsafe extern "C" {
+    fn gl_project_attention(x: *const c_void, p: *const Projection) -> i32;
     fn gl_matmul16_bias(
         ctx: *mut c_void,
         w: *const c_void,
@@ -451,6 +459,27 @@ impl Gpu {
         );
         out.fits(k)?;
         check(unsafe { gl_embed(w.p(), s.p(), g, out.p(), token as _, k as _) })
+    }
+    pub fn project_attention(
+        &self,
+        x: &Buffer,
+        matrices: [(&Buffer, &Buffer, &Buffer, f32); 4],
+    ) -> Result<()> {
+        x.fits(6656)?;
+        for ((w, s, out, _), rows) in matrices.iter().zip([4096, 4096, 256, 256]) {
+            ensure!(
+                w.bytes == rows * 6656 / 2 && s.bytes == rows * 6656 / 16,
+                "invalid attention weights"
+            );
+            out.fits(rows)?;
+        }
+        let p = matrices.map(|(w, s, out, global)| Projection {
+            weight: w.p(),
+            scales: s.p(),
+            out: out.p(),
+            global,
+        });
+        check(unsafe { gl_project_attention(x.p(), p.as_ptr()) })
     }
     pub fn gemv4(
         &self,

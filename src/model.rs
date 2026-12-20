@@ -508,10 +508,11 @@ impl Model {
                 c.rms_norm_eps,
                 1,
             )?;
-            l.q.forward(g, &a.normalized, &a.q, &a.scratch)?;
-            l.k.forward(g, &a.normalized, &a.k, &a.scratch)?;
-            l.v.forward(g, &a.normalized, &a.v, &a.scratch)?;
-            l.gate.forward(g, &a.normalized, &a.gate, &a.scratch)?;
+            g.project_attention(
+                &a.normalized,
+                [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)]
+                    .map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), out, m.global)),
+            )?;
             g.prepare_qk(
                 &a.q,
                 &a.k,
