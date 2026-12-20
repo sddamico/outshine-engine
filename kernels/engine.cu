@@ -255,18 +255,164 @@ __global__ void __launch_bounds__(256)
         out[row0 + r] = bf16(sum);
     }
 }
-template <int ITERS>
-static void launch_gemv4_staged(const uint8_t *w, const uint8_t *scales,
-                                float global, const bf16 *x, bf16 *out,
-                                int rows) {
-  // Grouping rows only pays off once there are enough blocks to fill the GPU
-  // several times over (the output head); for attention projections it costs
-  // parallelism.
-  if (rows >= 32768)
-    gemv4_staged<4, ITERS>
-        <<<(rows + 3) / 4, 256>>>(w, scales, global, x, out, rows);
+// Warp-level W4A16 GEMV kernels producing bit-identical results to gemv4.
+// Each thread processes contiguous nibbles of a row so weights arrive via
+// coalesced 128-byte streaming loads and
+// activations arrive via coalesced 128-bit loads, with zero shared memory and
+// zero block barriers. Scaling fp4 raw bits (2^-126) against fp8*2^90 and
+// global*2^36 preserves exact IEEE-754 products before BF16 rounding.
+template <int K> __device__ __forceinline__ float decode_fp4_raw(uint32_t w8) {
+  constexpr int se = 22 - 4 * K;
+  constexpr int ss = 28 - 4 * K;
+  uint32_t e;
+  if constexpr (se > 0)
+    e = (w8 << se) & 0x01c00000u;
+  else if constexpr (se < 0)
+    e = (w8 >> -se) & 0x01c00000u;
   else
+    e = w8 & 0x01c00000u;
+  uint32_t s;
+  if constexpr (ss > 0)
+    s = (w8 << ss) & 0x80000000u;
+  else
+    s = w8 & 0x80000000u;
+  return __uint_as_float(e | s);
+}
+
+template <int K0>
+__device__ __forceinline__ void fma_pair_raw(float &acc0, float &acc1,
+                                             uint32_t w8, float s_big,
+                                             float g_scaled, uint32_t x2) {
+  float v0 = (decode_fp4_raw<K0>(w8) * s_big) * g_scaled;
+  float v1 = (decode_fp4_raw<K0 + 1>(w8) * s_big) * g_scaled;
+  __nv_bfloat162 h2 = __float22bfloat162_rn(make_float2(v0, v1));
+  uint32_t u = *reinterpret_cast<const uint32_t *>(&h2);
+  float q0 = __uint_as_float(u << 16);
+  float q1 = __uint_as_float(u & 0xffff0000u);
+  float x0 = __uint_as_float(x2 << 16);
+  float x1 = __uint_as_float(x2 & 0xffff0000u);
+  acc0 += q0 * x0;
+  acc1 += q1 * x1;
+}
+
+__device__ __forceinline__ void
+fma_8_raw(float acc[8], uint32_t w8, float s_big, float g_scaled, uint4 x8) {
+  fma_pair_raw<0>(acc[0], acc[1], w8, s_big, g_scaled, x8.x);
+  fma_pair_raw<2>(acc[2], acc[3], w8, s_big, g_scaled, x8.y);
+  fma_pair_raw<4>(acc[4], acc[5], w8, s_big, g_scaled, x8.z);
+  fma_pair_raw<6>(acc[6], acc[7], w8, s_big, g_scaled, x8.w);
+}
+
+__device__ __forceinline__ float reduce_warp8_exact(float acc[8]) {
+#pragma unroll
+  for (int k = 0; k < 8; k++)
+    acc[k] += __shfl_down_sync(0xffffffff, acc[k], 2);
+#pragma unroll
+  for (int k = 0; k < 8; k++)
+    acc[k] += __shfl_down_sync(0xffffffff, acc[k], 1);
+  float a0 = acc[0] + acc[4], a1 = acc[1] + acc[5];
+  float a2 = acc[2] + acc[6], a3 = acc[3] + acc[7];
+  float wsum = __fadd_rn((a0 + a2) + (a1 + a3), 0.0f);
+  wsum += __shfl_down_sync(0xffffffff, wsum, 16);
+  wsum += __shfl_down_sync(0xffffffff, wsum, 8);
+  wsum += __shfl_down_sync(0xffffffff, wsum, 4);
+  return wsum;
+}
+
+template <int ROWS, int ITERS, int WPB>
+__global__ void __launch_bounds__(WPB * 32)
+    gemv4_warp(const uint8_t *__restrict__ w,
+               const uint8_t *__restrict__ scales, float g_scaled,
+               const bf16 *__restrict__ x, bf16 *__restrict__ out, int rows) {
+  static_assert(ITERS % 2 == 0);
+  constexpr int width = ITERS * 256;
+  constexpr int PAIRS = ITERS / 2;
+  int warp = blockIdx.x * WPB + (threadIdx.x >> 5);
+  int lane = threadIdx.x & 31;
+  int row0 = warp * ROWS;
+  if (row0 >= rows)
+    return;
+
+  const uint32_t *wr[ROWS];
+  const uint8_t *sr[ROWS];
+#pragma unroll
+  for (int r = 0; r < ROWS; r++) {
+    int rr = (r == 0) ? row0 : min(row0 + r, rows - 1);
+    wr[r] =
+        reinterpret_cast<const uint32_t *>(w + size_t(rr) * (width / 2)) + lane;
+    sr[r] = scales + size_t(rr) * (width / 16) + lane;
+  }
+  const uint4 *xr = reinterpret_cast<const uint4 *>(x) + lane;
+
+  float acc[ROWS][8];
+#pragma unroll
+  for (int r = 0; r < ROWS; r++)
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+      acc[r][k] = 0.0f;
+
+  uint32_t cur_w0[ROWS], cur_w1[ROWS];
+  uint8_t cur_s[ROWS];
+#pragma unroll
+  for (int r = 0; r < ROWS; r++) {
+    cur_w0[r] = __ldcs(wr[r]);
+    cur_w1[r] = __ldcs(wr[r] + 32);
+    cur_s[r] = __ldcs(sr[r]);
+  }
+
+#pragma unroll 1
+  for (int p = 0; p < PAIRS; p++) {
+    uint32_t nxt_w0[ROWS], nxt_w1[ROWS];
+    uint8_t nxt_s[ROWS];
+    if (p + 1 < PAIRS) {
+      int np = p + 1;
+#pragma unroll
+      for (int r = 0; r < ROWS; r++) {
+        nxt_w0[r] = __ldcs(wr[r] + np * 64);
+        nxt_w1[r] = __ldcs(wr[r] + np * 64 + 32);
+        nxt_s[r] = __ldcs(sr[r] + np * 32);
+      }
+    }
+    uint4 x0 = __ldg(xr + p * 64);
+    uint4 x1 = __ldg(xr + p * 64 + 32);
+#pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+      float s_all = fp8(cur_s[r]) * 0x1p90f;
+      float s0 = __shfl_sync(0xffffffff, s_all, lane >> 1);
+      float s1 = __shfl_sync(0xffffffff, s_all, 16 + (lane >> 1));
+      fma_8_raw(acc[r], cur_w0[r], s0, g_scaled, x0);
+      fma_8_raw(acc[r], cur_w1[r], s1, g_scaled, x1);
+    }
+    if (p + 1 < PAIRS) {
+#pragma unroll
+      for (int r = 0; r < ROWS; r++) {
+        cur_w0[r] = nxt_w0[r];
+        cur_w1[r] = nxt_w1[r];
+        cur_s[r] = nxt_s[r];
+      }
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < ROWS; r++) {
+    float sum = reduce_warp8_exact(acc[r]);
+    if (lane == 0 && row0 + r < rows)
+      out[row0 + r] = bf16(sum);
+  }
+}
+
+template <int ITERS>
+static void launch_gemv4(const uint8_t *w, const uint8_t *scales, float global,
+                         const bf16 *x, bf16 *out, int rows) {
+  // K/V have only 256 rows, so dedicate a whole CTA to each row.
+  if (rows <= 512)
     gemv4_staged<1, ITERS><<<rows, 256>>>(w, scales, global, x, out, rows);
+  else if (rows >= 32768)
+    gemv4_warp<2, ITERS, 4>
+        <<<(rows + 7) / 8, 128>>>(w, scales, global * 0x1p36f, x, out, rows);
+  else
+    gemv4_warp<1, ITERS, 2>
+        <<<(rows + 1) / 2, 64>>>(w, scales, global * 0x1p36f, x, out, rows);
 }
 extern "C" int gl_gemv4(const void *w, const void *scales, float global,
                         const void *x, void *out, int rows, int width) {
@@ -274,9 +420,9 @@ extern "C" int gl_gemv4(const void *w, const void *scales, float global,
   auto xp = (const bf16 *)x;
   auto op = (bf16 *)out;
   if (width == 6656)
-    launch_gemv4_staged<26>(wp, sp, global, xp, op, rows);
+    launch_gemv4<26>(wp, sp, global, xp, op, rows);
   else if (width == 4096)
-    launch_gemv4_staged<16>(wp, sp, global, xp, op, rows);
+    launch_gemv4<16>(wp, sp, global, xp, op, rows);
   else
     gemv4<<<rows, 256>>>(wp, sp, global, xp, op, rows, width);
   CU(cudaGetLastError());
