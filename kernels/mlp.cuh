@@ -410,3 +410,123 @@ __global__ void __launch_bounds__(4 * 32, 5)
   }
   mlp_mma_n1_reduce<Warps>(blk, a, b, m.out, m.alpha);
 }
+
+__device__ __forceinline__ unsigned
+decode_scales5_row(unsigned raw, int bit_pos, unsigned base4,
+                   const unsigned *__restrict__ ws_swiz_row, int i) {
+  int w_idx = bit_pos >> 5;
+  int w_hi = w_idx < 4 ? w_idx + 1 : 4;
+  unsigned lo = __shfl_sync(0xffffffff, raw, w_idx);
+  unsigned hi = __shfl_sync(0xffffffff, raw, w_hi);
+  unsigned v20 = __funnelshift_r(lo, hi, bit_pos) & 0xFFFFFu;
+  unsigned sw = ((v20 & 0x0000001Fu) | ((v20 << 3) & 0x00001F00u) |
+                 ((v20 << 6) & 0x001F0000u) | ((v20 << 9) & 0x1F000000u)) +
+                base4;
+  if (__builtin_expect(v20 == 0xFFFFFu, 0)) {
+    sw = ws_swiz_row[size_t(i) * 128];
+  }
+  return sw;
+}
+
+__device__ __forceinline__ void
+mma_n16_step(float &a, float &b, float &c, float &d, unsigned v0, unsigned v1,
+             unsigned v2, unsigned v3, unsigned p0, unsigned p4, unsigned sx,
+             unsigned sw) {
+  asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale."
+               "scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, "
+               "{0,0}, %11, {0,0};"
+               : "+f"(a), "+f"(b), "+f"(c), "+f"(d)
+               : "r"(v0), "r"(v1), "r"(v2), "r"(v3), "r"(p0), "r"(p4), "r"(sx),
+                 "r"(sw));
+}
+
+template <int M>
+__device__ __forceinline__ void
+mlp_mma_n16_reduce8(float (&partial)[8][128], int blk, int t, int warp, int row,
+                    int col, float a, float b, float c, float d, bf16 *out,
+                    float alpha) {
+  int idx = row * 8 + 2 * col;
+  *reinterpret_cast<float2 *>(&partial[warp][idx]) = make_float2(a, b);
+  *reinterpret_cast<float2 *>(&partial[warp][idx + 64]) = make_float2(c, d);
+  __syncthreads();
+  if (t < 128) {
+    float sum = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      sum += partial[j][t];
+    out[(t >> 3) * M + blk * 8 + (t & 7)] = bf16(alpha * sum);
+  }
+}
+
+// Keep the eight interleaved K partitions of mlp_mma<6656, 8, true>.
+__global__ void __launch_bounds__(8 * 32, 5)
+    mlp_mma_p5_gate_up16_6656(PackedMlp m0, PackedMlp m1, const unsigned *__restrict__ x,
+            const unsigned *__restrict__ xs) {
+  constexpr int M = 19968;
+  constexpr int K = 6656;
+  constexpr int Warps = 8;
+  constexpr int ITERS = K / 64;
+  constexpr int BLOCKS = K / 16;
+
+  PackedMlp m = blockIdx.y == 0 ? m0 : m1;
+  int blk = blockIdx.x;
+  int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  int row = lane >> 2, col = lane & 3;
+  int abs_row = blk * 8 + row;
+
+  unsigned base4 = unsigned(__ldg(m.ws_bases + abs_row)) * 0x01010101u;
+  int bit_pos = row * 20;
+  const unsigned *ws_swiz_row =
+      m.ws_swizzled + (scale_idx(abs_row, 0, BLOCKS) / 4);
+
+  const unsigned *wp = m.w + size_t(abs_row) * (K / 8) + warp * 8 + col;
+  const unsigned *sp =
+      m.ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
+  const unsigned *vp = x + row * (K / 8) + warp * 8 + col;
+  const unsigned *xsp = xs + warp * 128 + (row + 8 * (col & 1)) * 4;
+
+  float a = 0, b = 0, c = 0, d = 0;
+
+  unsigned p0 = __ldcs(wp);
+  unsigned p4 = __ldcs(wp + 4);
+  unsigned raw = (lane < 5) ? __ldcs(sp) : 0u;
+
+  await_prerequisites();
+  int i = warp;
+  for (; i + Warps < ITERS; i += Warps) {
+    wp += Warps * 8;
+    sp += Warps * 5;
+    unsigned np0 = __ldcs(wp);
+    unsigned np4 = __ldcs(wp + 4);
+    unsigned nraw = (lane < 5) ? __ldcs(sp) : 0u;
+
+    unsigned v0 = __ldg(vp);
+    unsigned v1 = __ldg(vp + K);
+    unsigned v2 = __ldg(vp + 4);
+    unsigned v3 = __ldg(vp + K + 4);
+    unsigned sx = __ldg(xsp);
+    vp += Warps * 8;
+    xsp += Warps * 128;
+
+    unsigned sw = decode_scales5_row(raw, bit_pos, base4, ws_swiz_row, i);
+    mma_n16_step(a, b, c, d, v0, v1, v2, v3, p0, p4, sx, sw);
+
+    p0 = np0;
+    p4 = np4;
+    raw = nraw;
+  }
+  {
+    unsigned v0 = __ldg(vp);
+    unsigned v1 = __ldg(vp + K);
+    unsigned v2 = __ldg(vp + 4);
+    unsigned v3 = __ldg(vp + K + 4);
+    unsigned sx = __ldg(xsp);
+    unsigned sw = decode_scales5_row(raw, bit_pos, base4, ws_swiz_row, i);
+    mma_n16_step(a, b, c, d, v0, v1, v2, v3, p0, p4, sx, sw);
+  }
+
+  __shared__ float partial[8][128];
+  mlp_mma_n16_reduce8<M>(partial, blk, t, warp, row, col, a, b, c, d, m.out,
+                         m.alpha);
+}

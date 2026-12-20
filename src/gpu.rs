@@ -43,6 +43,7 @@ unsafe extern "C" {
         x: *const c_void,
         xs: *const c_void,
         m: i32,
+        n: i32,
         k: i32,
     ) -> i32;
     fn gl_matmul16_bias(
@@ -688,19 +689,20 @@ impl Gpu {
         x: &Buffer,
         xs: &Buffer,
         m: usize,
+        n: usize,
         k: usize,
     ) -> Result<()> {
         ensure!(
             m > 0 && m.is_multiple_of(8) && k > 0 && k.is_multiple_of(64),
-            "invalid packed FP4 gate/up shape {m}x{k}"
+            "invalid packed FP4 gate/up shape {m}x{n}x{k}"
         );
         let stride = (k / 16).div_ceil(4) * 4;
         ensure!(
-            x.bytes >= k / 2 && xs.bytes >= 128 * stride,
+            x.bytes >= n * k / 2 && xs.bytes >= n.div_ceil(128) * 128 * stride,
             "invalid FP4 activation buffers"
         );
         for (w, packed, swizzled, out, _) in &matrices {
-            out.fits(m)?;
+            out.fits(m * n)?;
             ensure!(
                 w.bytes >= m * k / 2
                     && packed.data.bytes >= (m / 8) * (k / 64) * 20
@@ -717,7 +719,9 @@ impl Gpu {
             out: out.p(),
             alpha,
         });
-        check(unsafe { gl_mlp_gate_up_packed(projs.as_ptr(), x.p(), xs.p(), m as _, k as _) })
+        check(unsafe {
+            gl_mlp_gate_up_packed(projs.as_ptr(), x.p(), xs.p(), m as _, n as _, k as _)
+        })
     }
     pub fn post_norm(
         &self,

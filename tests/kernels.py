@@ -355,9 +355,24 @@ def check_mlp(m, k):
             PackedMlp(ptr(weights2), ptr(packed_scales2), ptr(scale_bases2),
                       ptr(swizzled2), ptr(out1), C.c_float(.019)),
         )
-        call("gl_mlp_gate_up_packed", pair, ptr(packed), ptr(xs), m, k)
+        call("gl_mlp_gate_up_packed", pair, ptr(packed), ptr(xs), m, 1, k)
         assert torch.equal(out0, single), "packed5 fused gate/up[0] differs"
         assert torch.equal(out1, ref2), "packed5 fused gate/up[1] differs"
+
+        batch2 = torch.empty(16, m, device=device, dtype=dtype)
+        call("gl_matmul4", ctx, ptr(weights2), ptr(swizzled2), ptr(packed), ptr(xs),
+             ptr(batch2), m, 16, k, C.c_float(.019))
+        out16_0 = torch.empty(16, m, device=device, dtype=dtype)
+        out16_1 = torch.empty(16, m, device=device, dtype=dtype)
+        pair16 = (PackedMlp * 2)(
+            PackedMlp(ptr(weights), ptr(packed_scales), ptr(scale_bases),
+                      ptr(swizzled), ptr(out16_0), C.c_float(.013)),
+            PackedMlp(ptr(weights2), ptr(packed_scales2), ptr(scale_bases2),
+                      ptr(swizzled2), ptr(out16_1), C.c_float(.019)),
+        )
+        call("gl_mlp_gate_up_packed", pair16, ptr(packed), ptr(xs), m, 16, k)
+        assert torch.equal(out16_0, batch), "packed5 fused 16-row gate/up[0] differs"
+        assert torch.equal(out16_1, batch2), "packed5 fused 16-row gate/up[1] differs"
 
 
 check_mlp(19968, 6656)

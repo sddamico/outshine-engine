@@ -322,7 +322,7 @@ impl Layer {
             self.up.cols,
             input,
         )?;
-        if rows == 1
+        if matches!(rows, 1 | 16)
             && let (Some(up_packed), Some(gate_packed)) =
                 (&self.up.packed_scales, &self.mlp_gate.packed_scales)
         {
@@ -346,6 +346,7 @@ impl Layer {
                 &scratch.packed,
                 &scratch.scales,
                 self.up.rows,
+                rows,
                 self.up.cols,
             );
         }

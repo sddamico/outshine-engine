@@ -825,16 +825,21 @@ extern "C" int gl_matmul4_packed(const PackedMlp *p, const void *x,
   return 0;
 }
 extern "C" int gl_mlp_gate_up_packed(const PackedMlp *p, const void *x,
-                                     const void *xs, int m, int k) {
-  if (k != 6656 || m != 19968) {
+                                     const void *xs, int m, int n, int k) {
+  if (k != 6656 || m != 19968 || (n != 1 && n != 16)) {
     snprintf(error_text, sizeof(error_text),
-             "unsupported packed NVFP4 gate/up shape %dx%d", m, k);
+             "unsupported packed NVFP4 gate/up shape %dx%dx%d", m, n, k);
     return -1;
   }
   auto input = static_cast<const unsigned *>(x);
   auto input_scales = static_cast<const unsigned *>(xs);
-  CU(launch_after(mlp_mma_p5_gate_up_6656, dim3(m / 8, 2), 12 * 32, p[0], p[1],
-                  input, input_scales));
+  if (n == 1) {
+    CU(launch_after(mlp_mma_p5_gate_up_6656, dim3(m / 8, 2), 12 * 32, p[0],
+                    p[1], input, input_scales));
+  } else {
+    CU(launch_after(mlp_mma_p5_gate_up16_6656, dim3(m / 8, 2), 8 * 32, p[0],
+                    p[1], input, input_scales));
+  }
   CU(cudaGetLastError());
   return 0;
 }

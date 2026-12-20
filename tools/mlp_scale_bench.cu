@@ -160,7 +160,7 @@ static void check_regime(Context *ctx, const char *label, int m, int k,
     };
     CK(cudaMemset(dgot, 0, size_t(m) * 2));
     CK(cudaMemset(dgot2, 0, size_t(m) * 2));
-    GL(gl_mlp_gate_up_packed(pair, dxp, dxs, m, k));
+    GL(gl_mlp_gate_up_packed(pair, dxp, dxs, m, 1, k));
     CK(cudaDeviceSynchronize());
     std::vector<uint16_t> href2(m), hgot2(m);
     CK(cudaMemcpy(hgot.data(), dgot, size_t(m) * 2, cudaMemcpyDeviceToHost));
@@ -350,7 +350,7 @@ int main(int argc, char **argv) {
              ds_bases + bbytes * c1, (const unsigned *)(ds_swiz + sbytes * c1),
              dout1, alpha},
         };
-        GL(gl_mlp_gate_up_packed(pair, dxp, dxs, s.m, s.k));
+        GL(gl_mlp_gate_up_packed(pair, dxp, dxs, s.m, 1, s.k));
       });
       printf("%-8s 2x%-10s  2xbase   %6.2f us (%6.1f GB/s)  fused5  %6.2f us "
              "(%6.1f GB/s)  %.3fx\n",
