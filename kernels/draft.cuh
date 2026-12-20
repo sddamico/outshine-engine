@@ -136,15 +136,17 @@ __device__ __forceinline__ void dg_mma_step(
   }
 }
 
+struct DraftKv {
+  Projection matrices[10];
+};
+
 // Register-MMA W4A16 GEMM for short batches (n <= 16). Preserves the exact
 // 4-way K reduction, per-step HMMA.16816.F32.BF16 order and FP32 weight
 // scaling of draft_gemm4 while sharing double-buffered activations across WM
 // warp groups and MR output tiles per warp, keeping NVFP4 weights in registers.
 template <int WM, int MR, bool N8, typename Out,
           bool Unroll2 = (WM != 2 || MR != 2)>
-__global__ void __launch_bounds__(WM * 128,
-                                  WM <= 1 ? 8 : (WM <= 2 ? 4 : (WM <= 4 ? 2 : 1)))
-    draft_gemm4_reg(const uint8_t *__restrict__ w,
+__device__ __forceinline__ void draft_gemm4_tile(const uint8_t *__restrict__ w,
                     const uint8_t *__restrict__ scales, float global,
                     const bf16 *__restrict__ x, Out *__restrict__ out, int m,
                     int n, int k) {
@@ -382,6 +384,24 @@ __global__ void __launch_bounds__(WM * 128,
   }
 }
 
+template <int WM, int MR, bool N8, typename Out,
+          bool Unroll2 = (WM != 2 || MR != 2)>
+__global__ void __launch_bounds__(WM * 128,
+                                  WM <= 1 ? 8 : (WM <= 2 ? 4 : (WM <= 4 ? 2 : 1)))
+    draft_gemm4_reg(const uint8_t *__restrict__ w,
+                    const uint8_t *__restrict__ scales, float global,
+                    const bf16 *__restrict__ x, Out *__restrict__ out, int m,
+                    int n, int k) {
+  draft_gemm4_tile<WM, MR, N8, Out, Unroll2>(w, scales, global, x, out, m, n, k);
+}
+
+template <bool N8>
+__global__ void __launch_bounds__(128, 8)
+    draft_kv(const __grid_constant__ DraftKv kv, const bf16 *x, int n) {
+  const auto &p = kv.matrices[blockIdx.y];
+  draft_gemm4_tile<1, 1, N8, bf16>(p.w, p.scales, p.global, x, p.out, 1024, n, 6656);
+}
+
 template <int WM, int MR, bool N8, typename Out>
 static void launch_draft_gemm4_reg(const uint8_t *w, const uint8_t *scales,
                                    float global, const bf16 *x, Out *out, int m,
@@ -525,6 +545,23 @@ extern "C" int dr_gemm4(const void *w, const void *scales, float global,
       draft_gemm4<4, bf16>
           <<<grid, DG_WARPS * 32>>>(u8, s8, global, xb, (bf16 *)out, m, n, k);
   }
+  CU(cudaGetLastError());
+  return 0;
+}
+
+// All draft layers observe the same hidden rows. Grouping their small
+// K/V matrices fills the SMs without changing the four-way reduction.
+extern "C" int dr_kv(const Projection *p, int count, const void *x, int n) {
+  if ((count != 2 && count != 10) || n < 1 || n > 16)
+    return -1;
+  DraftKv args{};
+  for (int i = 0; i < count; i++)
+    args.matrices[i] = p[i];
+  dim3 grid(1024 / 16, count);
+  if (n <= 8)
+    draft_kv<true><<<grid, 128>>>(args, (const bf16 *)x, n);
+  else
+    draft_kv<false><<<grid, 128>>>(args, (const bf16 *)x, n);
   CU(cudaGetLastError());
   return 0;
 }

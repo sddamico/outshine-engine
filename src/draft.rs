@@ -15,7 +15,7 @@
 
 use crate::{
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu},
+    gpu::{Buffer, Gpu, Projection},
     model::{Format, Matrix, Model},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -28,6 +28,7 @@ use std::{
 
 unsafe extern "C" {
     fn gl_error() -> *const c_char;
+    fn dr_kv(p: *const Projection, count: i32, x: *const c_void, n: i32) -> i32;
     fn dr_gemm4(
         w: *const c_void,
         scales: *const c_void,
@@ -186,8 +187,7 @@ struct Block {
 /// Activations of one tile of observed context rows.
 struct ContextTile {
     hidden: Buffer,
-    k: Buffer,
-    v: Buffer,
+    kv: Vec<(Buffer, Buffer)>,
 }
 
 pub struct Draft {
@@ -235,6 +235,15 @@ fn matrix(
     Ok(m)
 }
 
+fn projection(m: &Matrix, out: &Buffer) -> Projection {
+    Projection {
+        weight: m.weight.p(),
+        scales: m.scales.as_ref().unwrap().p(),
+        global: m.global,
+        out: out.p(),
+    }
+}
+
 impl Draft {
     pub fn load(root: &Path, model: &Model) -> Result<Self> {
         let c: Config = serde_json::from_reader(File::open(root.join("config.json"))?)
@@ -242,7 +251,8 @@ impl Draft {
         let d = &c.dflash_config;
         let hidden = c.hidden_size;
         ensure!(
-            hidden == model.config.hidden_size
+            hidden == 6656
+                && hidden == model.config.hidden_size
                 && d.target_layer_ids == crate::model::TAPS
                 && c.vocab_size == model.config.vocab_size
                 && c.num_hidden_layers == 5
@@ -400,8 +410,12 @@ impl Draft {
         };
         let context = ContextTile {
             hidden: Buffer::zeros(OBSERVE_TILE * hidden)?,
-            k: Buffer::zeros(OBSERVE_TILE * kvh * dim)?,
-            v: Buffer::zeros(OBSERVE_TILE * kvh * dim)?,
+            kv: (0..layers.len())
+                .map(|_| {
+                    let size = OBSERVE_TILE * kvh * dim;
+                    Ok((Buffer::zeros(size)?, Buffer::zeros(size)?))
+                })
+                .collect::<Result<_>>()?,
         };
         g.sync()?;
         tracing::info!(
@@ -444,6 +458,7 @@ impl Draft {
         let g = &model.gpu;
         let hidden = c.hidden_size;
         let (kvh, dim) = (c.num_key_value_heads, c.head_dim);
+        let d = &c.dflash_config;
         let width = self.fc.cols;
         let (features, available) = model.draft_features();
         ensure!(
@@ -468,21 +483,26 @@ impl Draft {
                 0,
             )?;
             let x = Buffer::p(&t.hidden);
-            for l in &self.layers {
-                self.nvfp4(&l.k, x, &t.k, n, false)?;
-                self.nvfp4(&l.v, x, &t.v, n, false)?;
-                g.norm(
-                    &t.k,
-                    Some(&l.k_norm),
-                    None,
-                    &t.k,
-                    n * kvh,
-                    dim,
-                    c.rms_norm_eps,
-                    0,
-                )?;
-                g.rope_rows(&t.k, n, kvh, dim, pos, c.rope_parameters.rope_theta, 1.)?;
-                g.cache_rows(&t.k, &t.v, &l.kc, &l.vc, pos, n, self.capacity, kvh * dim)?;
+            if n <= d.block_size {
+                let matrices: [Projection; 10] = std::array::from_fn(|i| {
+                    let l = &self.layers[i / 2];
+                    let (k, v) = &t.kv[i / 2];
+                    if i % 2 == 0 {
+                        projection(&l.k, k)
+                    } else {
+                        projection(&l.v, v)
+                    }
+                });
+                check(unsafe { dr_kv(matrices.as_ptr(), 10, x, n as _) })?;
+            }
+            for (l, (k, v)) in self.layers.iter().zip(&t.kv) {
+                if n > d.block_size {
+                    self.nvfp4(&l.k, x, k, n, false)?;
+                    self.nvfp4(&l.v, x, v, n, false)?;
+                }
+                g.norm(k, Some(&l.k_norm), None, k, n * kvh, dim, c.rms_norm_eps, 0)?;
+                g.rope_rows(k, n, kvh, dim, pos, c.rope_parameters.rope_theta, 1.)?;
+                g.cache_rows(k, v, &l.kc, &l.vc, pos, n, self.capacity, kvh * dim)?;
             }
         }
         self.observed = start + rows;
@@ -540,8 +560,8 @@ impl Draft {
             self.conv_in(g, &l.attn_conv, &b.normalized, rows)?;
             let x = Buffer::p(&b.convolved);
             self.nvfp4(&l.q, x, &b.q, rows, false)?;
-            self.nvfp4(&l.k, x, &b.k, rows, false)?;
-            self.nvfp4(&l.v, x, &b.v, rows, false)?;
+            let kv = [projection(&l.k, &b.k), projection(&l.v, &b.v)];
+            check(unsafe { dr_kv(kv.as_ptr(), 2, x, rows as _) })?;
             g.norm(&b.q, Some(&l.q_norm), None, &b.q, rows * qh, dim, eps, 0)?;
             g.norm(&b.k, Some(&l.k_norm), None, &b.k, rows * kvh, dim, eps, 0)?;
             g.rope_rows(&b.q, rows, qh, dim, pos, theta, 1.)?;

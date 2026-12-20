@@ -7,11 +7,11 @@ use std::{
 };
 
 #[repr(C)]
-struct Projection {
-    weight: *const c_void,
-    scales: *const c_void,
-    out: *mut c_void,
-    global: f32,
+pub(crate) struct Projection {
+    pub weight: *const c_void,
+    pub scales: *const c_void,
+    pub out: *mut c_void,
+    pub global: f32,
 }
 #[repr(C)]
 struct PackedMlp {

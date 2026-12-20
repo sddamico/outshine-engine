@@ -79,6 +79,30 @@ class Projection(C.Structure):
     _fields_ = [("w", C.c_void_p), ("s", C.c_void_p), ("out", C.c_void_p), ("global_scale", C.c_float)]
 
 
+def check_draft_kv():
+    m, k = 1024, 6656
+    u8 = dict(dtype=torch.uint8, device=device)
+    w = torch.randint(256, (10, m, k // 2), **u8)
+    scales = torch.randint(127, (10, m, k // 16), **u8)
+    x = torch.randn(16, k, dtype=dtype, device=device)
+    out = torch.empty(10, 16, m, dtype=dtype, device=device)
+    args = (Projection * 10)(*(Projection(ptr(w[i]), ptr(scales[i]), ptr(out[i]),
+                                        .001 + i * .0001) for i in range(10)))
+    ref = torch.empty_like(out)
+    for n in (1, 8, 9, 16):
+        for i in range(10):
+            call("dr_gemm4", ptr(w[i]), ptr(scales[i]), C.c_float(args[i].global_scale),
+                 ptr(x), ptr(ref[i]), m, n, k, 0)
+        for count in (2, 10):
+            out.fill_(float("nan"))
+            call("dr_kv", args, count, ptr(x), n)
+            assert torch.equal(out[:count, :n], ref[:count, :n])
+            assert out[count:].isnan().all() and out[:, n:].isnan().all()
+
+
+check_draft_kv()
+
+
 def check_projections():
     x = torch.randn(6656, device=device, dtype=dtype)
     args = (Projection * 4)()
