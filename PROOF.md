@@ -2,7 +2,7 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
-## RTX 5090 improvements at `f3d9a9a`
+## RTX 5090 improvements at `3863138`
 
 The baseline is the December 20 comparison recorded at `c13194a` below.
 Both columns use medians of six measured requests per workload. We used
@@ -15,16 +15,26 @@ processing, generation and HTTP overhead. Percentages use unrounded medians.
 
 | Workload | Before | After | Improvement |
 | --- | ---: | ---: | ---: |
-| Ordinary decode, 152 input | 102.05 tok/s | 103.90 tok/s | 1.81% higher throughput |
-| Ordinary decode, 536 input | 101.20 tok/s | 102.61 tok/s | 1.39% higher throughput |
-| DFlash2 decode, 152 input | 526.78 tok/s | 602.12 tok/s | 14.30% higher throughput |
-| DFlash2 decode, 536 input | 260.37 tok/s | 292.90 tok/s | 12.49% higher throughput |
-| DFlash2 full count, 152 input | 0.5972 s | 0.5402 s | 9.53% lower latency |
-| DFlash2 full count, 536 input | 0.6566 s | 0.5929 s | 9.69% lower latency |
-| DFlash2 CSV to JSON, 619 input | 0.6056 s | 0.5401 s | 10.81% lower latency |
+| Ordinary decode, 152 input | 102.05 tok/s | 103.78 tok/s | 1.69% higher throughput |
+| Ordinary decode, 536 input | 101.20 tok/s | 102.51 tok/s | 1.30% higher throughput |
+| DFlash2 decode, 152 input | 526.78 tok/s | 610.47 tok/s | 15.89% higher throughput |
+| DFlash2 decode, 536 input | 260.37 tok/s | 297.71 tok/s | 14.34% higher throughput |
+| DFlash2 full count, 152 input | 0.5972 s | 0.5336 s | 10.65% lower latency |
+| DFlash2 full count, 536 input | 0.6566 s | 0.5890 s | 10.29% lower latency |
+| DFlash2 CSV to JSON, 619 input | 0.6056 s | 0.5360 s | 11.49% lower latency |
 
-DFlash2 reprocessed every prompt. Both speculative decode rates and CSV
-conversion cleared 10%. Ordinary decode and the two counts fell short.
+DFlash2 reprocessed every prompt. Both DFlash2 rates and all three
+completions cleared 10%. Ordinary decode fell short of 112.26 and
+111.32 tok/s.
+
+The current ordinary path reads about 14.425 GB of weights and scales
+per token, assuming one pass through 52 layers and the output head.
+That estimate uses 69 bits per 16 MLP weights and 72 bits per 16
+attention and head weights. At 112.26 tok/s these reads alone require
+1,619 GB/s. A separate 2 GiB streaming read benchmark peaked at
+1,691 GB/s across 16 launch configurations. This comparison excludes
+KV traffic, intermediate results and scale exceptions. It estimates
+the bandwidth pressure under the current layout.
 
 For a separate correctness check, temporary builds of both revisions
 recorded token IDs before output filtering. All 5,373 IDs matched across

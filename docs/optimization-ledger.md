@@ -78,6 +78,9 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 71 | `21d8b56`, `5aa496f` | Combine verification Q, gate, K and V and reduce within the last split | 70 | kept | All five projections 61.81 → 50.34 µs with two-warp O | Opus. Q/gate first. Four-warp O won separately at 15.15 vs 16.34 µs |
 | 72 | `a0172bb` | Pack four-bit scales and store outliers in an exception table | 69 | dropped | Best combination across 54 variants 137.23 vs 133.19 µs | Opus. All variants matched eight checkpoint layers and three synthetic distributions |
 | 73 | `f3d9a9a` | Decode buffered response text at block boundaries | 71 | kept | Avoids repeated decoding of growing prefixes | Streaming and stop sequences retain per-token handling |
+| 74 | `1fb6ad3` | Group draft K/V projections across five observed layers and proposal pairs | 73 | kept | Preliminary count times 535 and 591 ms | 1 MiB extra scratch, exact two- and ten-output checks |
+| 75 | `3863138` | Append K/V during rotary preparation before ring wrap | 74 | kept | Six-request count medians 533.6 and 589.0 ms | Retain post-attention append at wrap. All 5,373 token IDs matched the baseline |
+| 76 | local | Disable early launch at one to three splits and remove attention prefetch | 75 | dropped | 104.16 and 102.44 tok/s | No consistent improvement across ordinary decode lengths |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
