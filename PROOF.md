@@ -2,6 +2,37 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## RTX 5090 improvements at `8dc7ef1`
+
+The baseline is the December 20 comparison recorded at `c13194a` below.
+Both columns use medians of six measured requests per workload. We used
+[the same prompts and scoring](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+with 8,192 context slots and one greedy request at a time. Each new pass
+used four fresh Glimmer servers, one at a time, with one discarded warmup
+per server. The second pass reversed the workload order. Decode counts
+63 intervals for 64 generated tokens. Completion times include prompt
+processing, generation and HTTP overhead. Percentages use unrounded medians.
+
+| Workload | Before | After | Improvement |
+| --- | ---: | ---: | ---: |
+| Ordinary decode, 152 input | 102.05 tok/s | 104.46 tok/s | 2.35% higher throughput |
+| Ordinary decode, 536 input | 101.20 tok/s | 103.19 tok/s | 1.97% higher throughput |
+| DFlash2 decode, 152 input | 526.78 tok/s | 609.10 tok/s | 15.63% higher throughput |
+| DFlash2 decode, 536 input | 260.37 tok/s | 298.48 tok/s | 14.64% higher throughput |
+| DFlash2 full count, 152 input | 0.5972 s | 0.5338 s | 10.61% lower latency |
+| DFlash2 full count, 536 input | 0.6566 s | 0.5885 s | 10.36% lower latency |
+| DFlash2 CSV to JSON, 619 input | 0.6056 s | 0.5355 s | 11.57% lower latency |
+
+All seven workloads are single-message requests. The draft prefix
+checkpoint had no reuse opportunities. Both DFlash2 rates and all three
+completion times cleared 10%. Ordinary decode remains below 112.26 and
+111.32 tok/s. A separate trace of the 25 requests including warmups
+matched all 5,373 token IDs from `c13194a`.
+
+All 17 unit tests, five serial checkpoint tests, 11 benchmark tests,
+formatting, Clippy with warnings denied and both HTTP smoke and greedy
+suites passed. CUDA sources are unchanged from `23f4874`.
+
 ## Coding workloads and DFlash2 follow-ups at `8dc7ef1`
 
 ### Fixed tool histories
@@ -25,7 +56,8 @@ new build reused 504,832 of 568,177 input tokens and cut total server
 time by 77.8%. The snapshot uses up to 118 MiB, including 78 MiB for
 the target and 40 MiB for the draft. A GPU test changed the tail after
 ring wraparound and matched every logit bit and the next draft proposal
-against full prefill.
+against full prefill. A release run without token logging reproduced
+the same reuse count in 22.05 s, including 11.73 s of prefill.
 
 ### Live coding
 
