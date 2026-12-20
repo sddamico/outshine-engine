@@ -164,7 +164,7 @@ constexpr int SLIDING = 2048, FULL = 8192, SLIDING_LAYERS = 39,
               FULL_LAYERS = 13;
 
 struct Inputs {
-  bf16 *q, *k, *v, *kc, *vc;
+  bf16 *q, *k, *v, *kc, *vc, *gate;
 };
 struct Outputs {
   bf16 *out;
@@ -183,7 +183,7 @@ static void run_reference(const Inputs &in, const Outputs &o, int pos, int rows,
     reference_attention<true><<<dim3(blocks, KVHEADS, splits), REF_THREADS>>>(
         in.q, in.k, in.v, in.kc, in.vc, o.out, pos, rows, capacity, QHEADS,
         KVHEADS, ml, partial);
-    attention_combine<<<rows * QHEADS, DIM>>>(ml, partial, o.out, splits);
+    attention_combine<<<rows * QHEADS, DIM>>>(ml, partial, o.out, splits, in.gate);
   } else {
     reference_attention<false><<<dim3(blocks, KVHEADS), REF_THREADS>>>(
         in.q, in.k, in.v, in.kc, in.vc, o.out, pos, rows, capacity, QHEADS,
@@ -194,11 +194,13 @@ static void run_reference(const Inputs &in, const Outputs &o, int pos, int rows,
 // divisions 0 takes the engine's own choice through gl_prefill_attention.
 static void run_candidate(Context *ctx, const Inputs &in, const Outputs &o,
                           int pos, int rows, int capacity, int divisions) {
+  bool split = rows <= 16 && split_count(pos, capacity) > 1;
   if (divisions == 0) {
     void *saved = ctx->workspace;
     ctx->workspace = o.workspace;
     if (gl_prefill_attention(in.q, in.k, in.v, in.kc, in.vc, o.out, pos, rows,
-                             capacity, QHEADS, KVHEADS, DIM, ctx)) {
+                             capacity, QHEADS, KVHEADS, DIM, ctx,
+                             split ? in.gate : nullptr)) {
       printf("gl_prefill_attention: %s\n", gl_error());
       exit(1);
     }
@@ -211,7 +213,7 @@ static void run_candidate(Context *ctx, const Inputs &in, const Outputs &o,
     launch_prefill_attention<true>(
         dim3(blocks, KVHEADS, splits), divisions, in.q, in.k, in.v, in.kc,
         in.vc, o.out, pos, rows, capacity, QHEADS, KVHEADS, ml, partial);
-    attention_combine<<<rows * QHEADS, DIM>>>(ml, partial, o.out, splits);
+    attention_combine<<<rows * QHEADS, DIM>>>(ml, partial, o.out, splits, in.gate);
   } else {
     launch_prefill_attention<false>(
         dim3(blocks, KVHEADS), divisions, in.q, in.k, in.v, in.kc, in.vc, o.out,
@@ -260,6 +262,8 @@ int main(int argc, char **argv) {
   fill(in.v, MAX_ROWS * width, 1, rng);
   fill(in.kc, FULL * width, 1, rng);
   fill(in.vc, FULL * width, 1, rng);
+  CK(cudaMalloc(&in.gate, size_t(16) * QHEADS * DIM * sizeof(bf16)));
+  fill(in.gate, size_t(16) * QHEADS * DIM, 1, rng);
   Outputs ref, cand;
   size_t out_bytes = size_t(MAX_ROWS) * QHEADS * DIM * sizeof(bf16);
   size_t ws_bytes = ctx->workspace_bytes;
@@ -292,6 +296,11 @@ int main(int argc, char **argv) {
                                   {1500, 1024, SLIDING},
                                   {3000, 1000, SLIDING}})
     cases.push_back(c);
+  // Cover each compiled combine size and both sides of the ring boundary.
+  for (int splits = 2; splits <= 17; ++splits)
+    cases.push_back({64 * splits + 31, 16, FULL});
+  cases.push_back({SLIDING - 16, 16, SLIDING});
+  cases.push_back({SLIDING - 15, 16, SLIDING});
   int failures = 0;
   for (Case c : cases) {
     int splits = split_count(c.pos, c.capacity);

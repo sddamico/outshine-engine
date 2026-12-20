@@ -1179,12 +1179,15 @@ __device__ inline bf16 gated_attention(bf16 x, const bf16 *gate, int offset) {
               float(bf16(1.f / (1.f + expf(-float(__ldg(gate + offset)))))));
 }
 // Merges split partials for prefill attention.
+template <int FixedSplits = 0>
 __global__ void attention_combine(const float *partial_ml,
                                   const float *partial_acc, bf16 *out,
                                   int splits, const bf16 *gate = nullptr) {
   release_dependents();
   constexpr int dim = attention_dim;
   int head = blockIdx.x, d = threadIdx.x;
+  if constexpr (FixedSplits)
+    splits = FixedSplits;
   const float *ml = partial_ml + size_t(head) * splits * 2;
   const float *acc = partial_acc + size_t(head) * splits * dim;
   float m = -INFINITY;
@@ -1198,40 +1201,15 @@ __global__ void attention_combine(const float *partial_ml,
   }
   out[head * dim + d] = gated_attention(bf16(a / l), gate, head * dim + d);
 }
+// Fixed split counts let the compiler overlap loads without changing the
+// left-to-right accumulation order. Keep the dynamic loop for longer contexts.
 template <int N>
-__global__ void combine_verify(const float2 *__restrict__ partial_ml,
-                               const float *__restrict__ partial_acc, bf16 *out,
-                               const bf16 *gate) {
-  release_dependents();
-  int head = blockIdx.x, d = threadIdx.x;
-  float m = -INFINITY;
-  float2 ml[N];
-  float acc[N];
-#pragma unroll
-  for (int i = 0; i < N; ++i) {
-    int index = head * N + i;
-    ml[i] = partial_ml[index];
-    acc[i] = partial_acc[index * attention_dim + d];
-    m = fmaxf(m, ml[i].x);
-  }
-  float l = 0;
-  float a = {};
-#pragma unroll
-  for (int i = 0; i < N; ++i) {
-    float w = exp2f(ml[i].x - m);
-    l += ml[i].y * w;
-    a += acc[i] * w;
-  }
-  int j = head * attention_dim + d;
-  out[j] = gated_attention(bf16(a / l), gate, j);
-}
-template<int N>
 static void launch_combine(int heads, int splits, const float *ml, const float *acc,
                            bf16 *out, const bf16 *gate) {
   if (splits == N) {
-    combine_verify<N><<<heads, attention_dim>>>((const float2 *)ml, (const float *)acc, out, gate);
+    attention_combine<N><<<heads, attention_dim>>>(ml, acc, out, splits, gate);
   } else if constexpr (N > 2) {
-    launch_combine<N-1>(heads, splits, ml, acc, out, gate);
+    launch_combine<N - 1>(heads, splits, ml, acc, out, gate);
   } else {
     attention_combine<<<heads, attention_dim>>>(ml, acc, out, splits, gate);
   }
@@ -2182,13 +2160,16 @@ launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
                          bf16 *out, int pos, int rows, int capacity, int qheads,
                          int kvheads, float *ml, float *partial) {
   grid.x *= divisions;
-  if (Split && rows == 16 && qheads == 32 && kvheads == 2 && pos + rows <= capacity && divisions != 4) {
+  // A full DFlash2 block before ring wrap has a fixed GQA ratio and
+  // contiguous cache indices. Tail blocks still use the general masks.
+  if (Split && rows == 16 && qheads == 32 && kvheads == 2 &&
+      pos + rows <= capacity && divisions != 4) {
     if (divisions == 2)
-      prefill_attention<true, 32, true><<<grid, 128>>>(q, k, v, kc, vc, out, pos, rows,
-                                                       capacity, qheads, kvheads, ml, partial);
+      prefill_attention<true, 32, true><<<grid, 128>>>(
+          q, k, v, kc, vc, out, pos, rows, capacity, qheads, kvheads, ml, partial);
     else
-      prefill_attention<true, 64, true><<<grid, 256>>>(q, k, v, kc, vc, out, pos, rows,
-                                                       capacity, qheads, kvheads, ml, partial);
+      prefill_attention<true, 64, true><<<grid, 256>>>(
+          q, k, v, kc, vc, out, pos, rows, capacity, qheads, kvheads, ml, partial);
   } else if (divisions == 4)
     prefill_attention<Split, 16><<<grid, 64>>>(q, k, v, kc, vc, out, pos, rows,
                                                capacity, qheads, kvheads, ml,
