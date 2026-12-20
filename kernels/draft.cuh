@@ -359,6 +359,48 @@ __global__ void draft_topk_segments(const float *logits, size_t stride,
     previous = best;
   }
 }
+// Same picks as draft_topk_segments in one read of the segment: each thread
+// keeps its own best K in order, and every round the block takes the best
+// list head and the owning thread pops it.
+template <int K>
+__global__ void draft_topk_segments_listed(const float *logits, size_t stride,
+                                           int vocab, float *values,
+                                           int *indices) {
+  int row = blockIdx.x, segment = blockIdx.y;
+  int length = (vocab + DT_SEGMENTS - 1) / DT_SEGMENTS;
+  int begin = segment * length, end = min(vocab, begin + length);
+  const float *x = logits + row * stride;
+  Pick list[K];
+#pragma unroll
+  for (int j = 0; j < K; j++)
+    list[j] = {-INFINITY, INT_MAX};
+  for (int i = begin + threadIdx.x; i < end; i += blockDim.x) {
+    Pick carry = {x[i], i};
+    if (!pick_before(carry, list[K - 1]))
+      continue;
+#pragma unroll
+    for (int j = 0; j < K; j++)
+      if (pick_before(carry, list[j])) {
+        Pick t = list[j];
+        list[j] = carry;
+        carry = t;
+      }
+  }
+  for (int round = 0; round < K; round++) {
+    Pick best = best_block(list[0]);
+    if (threadIdx.x == 0) {
+      size_t out = (size_t(row) * DT_SEGMENTS + segment) * K + round;
+      values[out] = best.value;
+      indices[out] = best.index;
+    }
+    if (list[0].index == best.index && best.index != INT_MAX) {
+#pragma unroll
+      for (int j = 0; j + 1 < K; j++)
+        list[j] = list[j + 1];
+      list[K - 1] = {-INFINITY, INT_MAX};
+    }
+  }
+}
 __global__ void draft_topk_merge(const float *values, const int *indices,
                                  int top_k, float *out_values,
                                  int *out_indices) {
@@ -391,8 +433,12 @@ extern "C" int dr_topk(const void *logits, size_t stride, int rows, int vocab,
   }
   float *values = (float *)workspace;
   int *indices = (int *)(values + size_t(rows) * DT_SEGMENTS * top_k);
-  draft_topk_segments<<<dim3(rows, DT_SEGMENTS), 256>>>(
-      (const float *)logits, stride, vocab, top_k, values, indices);
+  if (top_k == DT_MAX_K)
+    draft_topk_segments_listed<DT_MAX_K><<<dim3(rows, DT_SEGMENTS), 256>>>(
+        (const float *)logits, stride, vocab, values, indices);
+  else
+    draft_topk_segments<<<dim3(rows, DT_SEGMENTS), 256>>>(
+        (const float *)logits, stride, vocab, top_k, values, indices);
   CU(cudaGetLastError());
   draft_topk_merge<<<rows, DT_SEGMENTS * DT_MAX_K>>>(
       values, indices, top_k, (float *)out_values, (int *)out_indices);
