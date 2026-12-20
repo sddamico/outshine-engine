@@ -39,7 +39,16 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 32 | `d48402d` | Reuse padded draft kernel in short target projections | 31 | dropped | 536-token fixed run fell from 177 to 144 tok/s | Smoke passed, complete count failed |
 | 33 | `0058257` | Neon direct W4A16 attention projections | 31 | dropped | Full 16-row blocks took 0.950 and 1.018 s for the counts | K/V exceeded numerical tolerance on 7 and 16 rows |
 | 34 | `59ed4a8` | Restrict direct 16-row projection to Q/gate and O | 31 | dropped | 32.3 → 15.6 µs and 31.9 → 14.3 µs in isolation | Full count failed, CSV took 0.975 s |
-| 35 | local | Widen verification V tiles to FP32 once, block P·V over 4 rows × 8 dims, prefetch the next K/V tile, and divide 64-row blocks into 32- or 16-row CTAs when splits leave SMs idle | 31 | pending GPU run | — | Replaced loop was 3 instructions per FMA (LDS, PRMT, 2 IMAD per BF16 pair); new loop issues 256 FFMA per 24 LDS.128. 152 tokens launched 16 CTAs. `tools/verify_attention_bench.cu` checks outputs and split partials byte for byte |
+| 35 | `ce0fe46` | Keep hidden values live through the RMS reduction | 31 | kept | Ordinary decode 71.2 → 86.4 at 152 and 70.7 → 85.9 at 536 | CUPTI identified 3 ms of normalization per token. Specialized the 6656-wide case and retained the 256-thread sum order |
+| 36 | `9dd26e9` | Fuse Q/K RMS, rotary embedding and decode cache writes | 35 | kept | 88.3 and 87.8 tok/s | Matched separate operations through ring wraparound |
+| 37 | `1043cf2` | Add the residual after rounding in the post-norm kernel | 36 | kept | 88.8 and 88.1 tok/s | Full counts 0.826 and 0.891 s |
+| 38 | `c464a1e` | Share gate and up activation quantization | 37 | kept | 89.3 and 88.8 tok/s | Checked the two input scales match in every layer |
+| 39 | `ae3ffe2` | Schedule Q, gate, K and V in one decode grid | 38 | kept | 92.2 and 91.5 tok/s | All four projections matched the prior BF16 outputs |
+| 40 | `f37fa96` | Repack the MLP weights at load | 39 | dropped | 143 → 138 µs per layer for one row, 153 → 164 for 16 | Neon. Reconstructing prefill weights doubled projection time and the 16-row down projection changed rounding |
+| 41 | `f267925` | Let verification queries share widened FP32 values | 39 | kept | Cold attention at 536 fell from 1.38 to 0.85 ms per pass | Opus `3569f95`, 53 cases matched exactly. Fixed unsplit benchmark workspace handling in `653923d` |
+| 42 | `831a333` | Preserve cuBLAS partitioning and the three-accumulator Q/gate sum order in W4A16 WMMA | 41 | kept | Q/gate 32.3 → 25.1 µs, output 31.8 → 25.8 µs | Based on Neon `0058257`. All 172032 BF16 outputs matched. Kept K/V and partial blocks on cuBLAS |
+| 43 | `76165c4` | Cap short attention blocks at two subdivisions and skip ring backups until eviction | 42 | kept | 536-token attention 11.1 → 9.8 µs per layer with hot cache | Ring backup and restore use the same first evicted slot |
+| 44 | `e48071b` | Load each 16-row activation tile once across four warps | 43 | kept | Q/gate 16.9 µs and output 21.6 µs | Every tested BF16 output matched the CUDA 13.5 baseline |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

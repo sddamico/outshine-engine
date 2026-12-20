@@ -7,6 +7,7 @@
 - **MXFP8**: E4M3 vision weights with one E8M0 scale per 32 values
 - **SWA**: causal sliding-window attention over 2,048 tokens, with rotary positions
 - **Global attention**: causal attention over the full request, without rotary positions
+- **Split-K** divides a matrix multiplication along its inner dimension. Each partition produces a partial sum, and the reduction order affects BF16 rounding
 - **Split-KV**: CUDA blocks process disjoint ranges of keys and values for the same query, then combine their partial softmax results
 - **Prefill**: processing prompt tokens to populate the KV cache
 - **Prompt logits**: scores for the first generated token. An ordinary text request can reuse these when the complete previous prompt matches and its KV entries remain resident

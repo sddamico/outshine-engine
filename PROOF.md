@@ -2,6 +2,43 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## RTX 5090 comparison at e48071b
+
+On December 20, Glimmer led llama.cpp build 13492 (`f405ec246`) on all
+seven [comparison workloads](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+in both server orders. One server held the GPU at a time. Each pass started
+fresh processes, discarded one warmup per invocation and measured three
+requests per prompt. The table pools the six measurements per server and
+reports their median. The two ordinary decode margins are small enough
+that machine load could reverse them.
+
+| Workload | Glimmer | llama.cpp | Glimmer advantage |
+| --- | ---: | ---: | ---: |
+| Ordinary decode, 152 input | 91.98 tok/s | 91.33 tok/s | 0.7% higher throughput |
+| Ordinary decode, 536 input | 91.37 tok/s | 90.20 tok/s | 1.3% higher throughput |
+| DFlash2 decode, 152 input | 451.16 tok/s | 217.79 tok/s | 107.2% higher throughput |
+| DFlash2 decode, 536 input | 224.07 tok/s | 204.28 tok/s | 9.7% higher throughput |
+| DFlash2 full count, 152 input | 0.701 s | 0.743 s | 5.7% lower latency |
+| DFlash2 full count, 536 input | 0.758 s | 0.887 s | 14.6% lower latency |
+| DFlash2 CSV to JSON, 619 input | 0.687 s | 0.834 s | 17.6% lower latency |
+
+The first four rows time 63 decode intervals at a 64-token budget, including
+private reasoning. Full responses include prefill, generation and HTTP
+overhead. Both servers returned all 100 words and all 64 ordered SKU and
+integer quantity pairs correctly. The GGUF and ModelOpt checkpoints can
+generate different private tokens. Draft acceptance varies by prompt.
+The comparison covers one greedy request at a time with 8192 context slots.
+
+The standalone CUDA 13.5 projection benchmark matched all 65,536 query/gate
+and 106,496 output BF16 elements. Verification attention produced identical
+outputs and split partials on 53 cases. See the
+[optimization ledger](docs/optimization-ledger.md) for rejected kernels.
+
+The release build, formatting, Clippy with warnings denied, 16 unit tests,
+four GPU checkpoint tests, CUDA self-test and PyTorch comparisons passed.
+Both server modes passed streaming, tool call and continuation, image,
+base64 MP4, retrieval, token-budget and stop-sequence checks.
+
 ## DFlash2 draft kernels at afe259f
 
 Three measured HTTP requests after warmup on the same RTX 5090. Each run

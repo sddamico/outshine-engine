@@ -95,3 +95,16 @@ to avoid measuring Glimmer's ordinary prompt cache.
 /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/verify_attention_bench.cu -lcublasLt -lcublas -o artifacts/verify_attention_bench
 ./artifacts/verify_attention_bench 152 536 1024 2304
 ```
+
+## Verification projection microbenchmark
+
+Build the standalone comparison against the same CUDA installation used by
+the Rust binary. PyTorch may load a different cuBLAS version and choose
+different reductions. This check covers every BF16 output for both 16-row
+projection shapes and fails on any difference. The timing rotates through
+52 copies of the weights to avoid repeated reads from L2.
+
+```sh
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/w4a16_proj_bench.cu -lcublasLt -lcublas -o artifacts/w4a16_proj_bench
+./artifacts/w4a16_proj_bench
+```
