@@ -93,6 +93,16 @@ unsafe extern "C" {
         k: i32,
         alpha: f32,
     ) -> i32;
+    fn gl_residual_norm(
+        x: *const c_void,
+        w: *const c_void,
+        residual: *mut c_void,
+        rows: i32,
+        eps: f32,
+        next_w: *const c_void,
+        next: *mut c_void,
+        next_eps: f32,
+    ) -> i32;
     fn gl_post_norm(
         x: *const c_void,
         w: *const c_void,
@@ -574,6 +584,9 @@ impl Gpu {
         x: &Buffer,
         w: &Buffer,
         residual: &Buffer,
+        next_w: Option<&Buffer>,
+        next: &Buffer,
+        next_eps: f32,
         rows: usize,
         width: usize,
         eps: f32,
@@ -582,6 +595,22 @@ impl Gpu {
         x.fits(rows * width)?;
         w.fits(width)?;
         residual.fits(rows * width)?;
+        if let Some(gain) = next_w {
+            gain.fits(width)?;
+            next.fits(rows * width)?;
+            return check(unsafe {
+                gl_residual_norm(
+                    x.p(),
+                    w.p(),
+                    residual.p(),
+                    rows as _,
+                    eps,
+                    gain.p(),
+                    next.p(),
+                    next_eps,
+                )
+            });
+        }
         check(unsafe { gl_post_norm(x.p(), w.p(), residual.p(), rows as _, eps) })
     }
     pub fn norm(

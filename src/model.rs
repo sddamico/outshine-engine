@@ -512,17 +512,17 @@ impl Model {
             )?;
             g.norm(&a.x, None, None, &a.x, 1, c.hidden_size, c.rms_norm_eps, 0)?;
         }
+        g.norm(
+            &a.x,
+            Some(&self.layers[0].input_norm),
+            None,
+            &a.normalized,
+            1,
+            c.hidden_size,
+            c.rms_norm_eps,
+            1,
+        )?;
         for (i, l) in self.layers.iter().enumerate() {
-            g.norm(
-                &a.x,
-                Some(&l.input_norm),
-                None,
-                &a.normalized,
-                1,
-                c.hidden_size,
-                c.rms_norm_eps,
-                1,
-            )?;
             g.project_attention(
                 &a.normalized,
                 [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)]
@@ -566,19 +566,12 @@ impl Model {
                 &a.projected,
                 &l.post_attn_norm,
                 &a.x,
+                Some(&l.pre_ffn_norm),
+                &a.normalized,
+                c.rms_norm_eps,
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
-            )?;
-            g.norm(
-                &a.x,
-                Some(&l.pre_ffn_norm),
-                None,
-                &a.normalized,
-                1,
-                c.hidden_size,
-                c.rms_norm_eps,
-                1,
             )?;
             l.gate_up(g, &a.normalized, &a.up, &a.mlp_gate, 1, &a.scratch)?;
             g.element(
@@ -594,6 +587,9 @@ impl Model {
                 &a.projected,
                 &l.post_ffn_norm,
                 &a.x,
+                self.layers.get(i + 1).map(|l| &l.input_norm),
+                &a.normalized,
+                c.rms_norm_eps,
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
@@ -746,17 +742,17 @@ impl Model {
                 )?;
             }
         }
+        g.norm(
+            &a.x,
+            Some(&self.layers[0].input_norm),
+            None,
+            &a.normalized,
+            n,
+            hidden,
+            c.rms_norm_eps,
+            1,
+        )?;
         for (i, l) in self.layers.iter().enumerate() {
-            g.norm(
-                &a.x,
-                Some(&l.input_norm),
-                None,
-                &a.normalized,
-                n,
-                hidden,
-                c.rms_norm_eps,
-                1,
-            )?;
             for (m, out) in [(&l.q, &a.q), (&l.k, &a.k), (&l.v, &a.v), (&l.gate, &a.gate)] {
                 m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
             }
@@ -783,19 +779,12 @@ impl Model {
                 &a.projected,
                 &l.post_attn_norm,
                 &a.x,
+                Some(&l.pre_ffn_norm),
+                &a.normalized,
+                c.rms_norm_eps,
                 n,
                 hidden,
                 c.post_norm_eps,
-            )?;
-            g.norm(
-                &a.x,
-                Some(&l.pre_ffn_norm),
-                None,
-                &a.normalized,
-                n,
-                hidden,
-                c.rms_norm_eps,
-                1,
             )?;
             l.gate_up(
                 g,
@@ -819,6 +808,9 @@ impl Model {
                 &a.projected,
                 &l.post_ffn_norm,
                 &a.x,
+                self.layers.get(i + 1).map(|l| &l.input_norm),
+                &a.normalized,
+                c.rms_norm_eps,
                 n,
                 hidden,
                 c.post_norm_eps,

@@ -146,15 +146,19 @@ __global__ void norm(const bf16 *x, const bf16 *w, const bf16 *bias, bf16 *y,
 }
 // Keep each thread's 26 values live across the reduction. The 256-lane
 // stride preserves the generic kernel's FP32 accumulation order.
-template <bool Offset, bool Residual = false>
-__global__ void rms_hidden(const bf16 *x, const bf16 *w, bf16 *y, float eps) {
+template <bool Offset, bool Residual = false, bool Next = false>
+__global__ void rms_hidden(const bf16 *x, const bf16 *w, bf16 *y, float eps,
+                           const bf16 *next_w = nullptr, bf16 *next = nullptr,
+                           float next_eps = 0) {
   constexpr int width = 6656;
   int start = blockIdx.x * width + threadIdx.x;
   float v[width / 256], weight[width / 256];
-  float residual[width / 256];
+  float residual[width / 256], gain[width / 256];
   float sq = 0;
 #pragma unroll
   for (int i = 0; i < width / 256; i++) {
+    if constexpr (Next)
+      gain[i] = 1.f + float(next_w[threadIdx.x + 256 * i]);
     if constexpr (Residual)
       residual[i] = float(y[start + 256 * i]);
     v[i] = float(x[start + 256 * i]);
@@ -170,7 +174,30 @@ __global__ void rms_hidden(const bf16 *x, const bf16 *w, bf16 *y, float eps) {
     if constexpr (Residual)
       normalized = bf16(residual[i] + float(normalized));
     y[start + 256 * i] = normalized;
+    if constexpr (Next)
+      v[i] = float(normalized);
   }
+  if constexpr (Next) {
+    // The second reduction reuses the first reduction's shared scratch.
+    __syncthreads();
+    float sum = 0;
+#pragma unroll
+    for (int i = 0; i < width / 256; i++)
+      sum += v[i] * v[i];
+    float inv = rsqrtf(fmaxf(sum_block(sum) / width, 0.f) + next_eps);
+#pragma unroll
+    for (int i = 0; i < width / 256; i++)
+      next[start + 256 * i] = bf16(v[i] * inv * gain[i]);
+  }
+}
+extern "C" int gl_residual_norm(const void *x, const void *w, void *residual,
+                                int rows, float eps, const void *next_w,
+                                void *next, float next_eps) {
+  rms_hidden<true, true, true><<<rows, 256>>>(
+      (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
+      (const bf16 *)next_w, (bf16 *)next, next_eps);
+  CU(cudaGetLastError());
+  return 0;
 }
 extern "C" int gl_post_norm(const void *x, const void *w, void *residual,
                             int rows, float eps) {
