@@ -231,8 +231,7 @@ __global__ void __launch_bounds__(256)
       int j = t + 256 * i;
       uint32_t n = uint32_t(ws[j / 2]) >> shift;
       uint32_t b = ss[j / 16];
-      float q =
-          __uint_as_float(((n & 7) << 22) | ((n & 8) << 28)) * 0x1p126f;
+      float q = __uint_as_float(((n & 7) << 22) | ((n & 8) << 28)) * 0x1p126f;
       float s =
           __uint_as_float(((b & 0x7f) << 20) | ((b & 0x80) << 24)) * 0x1p120f;
       acc[r] += bf16_round(q * s * global) * xv[i];
@@ -421,8 +420,9 @@ static AttentionPlan attention_plan(int pos, int capacity) {
   AttentionPlan p;
   p.start = std::max(0, pos - capacity + 1);
   p.tokens = pos - p.start + 1;
-  p.splits = std::min(attention_max_splits,
-                      (p.tokens + attention_min_chunk - 1) / attention_min_chunk);
+  p.splits =
+      std::min(attention_max_splits,
+               (p.tokens + attention_min_chunk - 1) / attention_min_chunk);
   p.chunk = (p.tokens + p.splits - 1) / p.splits;
   p.splits = (p.tokens + p.chunk - 1) / p.chunk;
   return p;
@@ -452,8 +452,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
   for (int i = 0; i < 16; i++)
     query[i] *= scale;
-  int first = split * plan.chunk,
-      last = min(plan.tokens, first + plan.chunk);
+  int first = split * plan.chunk, last = min(plan.tokens, first + plan.chunk);
   for (int i = first + stream; i < last; i += attention_streams) {
     size_t row = size_t((plan.start + i) % capacity) * kvheads * dim +
                  kh * dim + part * 16;
@@ -572,7 +571,8 @@ __global__ void unpack_nvfp4(const uint32_t *w, const uint8_t *scales,
 #pragma unroll
   for (int j = 0; j < 8; j++) {
     uint32_t code = word >> (4 * j);
-    float v = __uint_as_float(((code & 7) << 22) | ((code & 8) << 28)) * 0x1p126f;
+    float v =
+        __uint_as_float(((code & 7) << 22) | ((code & 8) << 28)) * 0x1p126f;
     ((bf16 *)&result)[j] = bf16(v * scale * global);
   }
   out[i] = result;
@@ -581,7 +581,8 @@ extern "C" int gl_dequant(const void *w, const void *scales, void *out,
                           size_t count, int width, int mode, float global) {
   if (mode == 0 && count % 8 == 0) {
     unpack_nvfp4<<<(count / 8 + 255) / 256, 256>>>(
-        (const uint32_t *)w, (const uint8_t *)scales, (uint4 *)out, count / 8, global);
+        (const uint32_t *)w, (const uint8_t *)scales, (uint4 *)out, count / 8,
+        global);
     CU(cudaGetLastError());
     return 0;
   }
@@ -737,8 +738,9 @@ __global__ void embed_rows(const uint8_t *w, const uint8_t *scales,
   if (j >= width)
     return;
   size_t idx = size_t(tokens[row]) * width + j;
-  out[size_t(row) * width + j] = bf16(fp4((w[idx / 2] >> (4 * (idx % 2))) & 15) *
-                                      fp8(scales[idx / 16]) * global);
+  out[size_t(row) * width + j] =
+      bf16(fp4((w[idx / 2] >> (4 * (idx % 2))) & 15) * fp8(scales[idx / 16]) *
+           global);
 }
 extern "C" int gl_embed_rows(const void *w, const void *scales, float global,
                              void *out, const void *tokens, int rows,
@@ -755,8 +757,7 @@ __global__ void rope_rows(bf16 *x, int heads, int dim, int pos, float theta,
   int head = blockIdx.x, row = blockIdx.y, j = threadIdx.x;
   if (j >= dim / 2)
     return;
-  float angle =
-      theta > 0 ? (pos + row) * powf(theta, -float(2 * j) / dim) : 0;
+  float angle = theta > 0 ? (pos + row) * powf(theta, -float(2 * j) / dim) : 0;
   float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
   size_t base = (size_t(row) * heads + head) * dim;
   float a = float(bf16(float(x[base + j]) * multiplier)),
@@ -816,7 +817,8 @@ __global__ void __launch_bounds__(PA_THREADS)
     int token = first + r / group, head = kh * group + r % group;
     uint4 value = make_uint4(0, 0, 0, 0);
     if (token < rows)
-      value = *(const uint4 *)(q + (size_t(token) * qheads + head) * PA_DIM + c);
+      value =
+          *(const uint4 *)(q + (size_t(token) * qheads + head) * PA_DIM + c);
     *(uint4 *)(qs + r * PA_PAD + c) = value;
   }
   int r = tid / 4, part = tid % 4, token = first + r / group;
@@ -890,8 +892,7 @@ __global__ void __launch_bounds__(PA_THREADS)
     __syncwarp();
     for (int j = 0; j < PA_KEYS; j++) {
       float weight = ss[r * PA_SPAD + j];
-      const __nv_bfloat162 *value =
-          (const __nv_bfloat162 *)(vs + j * PA_PAD);
+      const __nv_bfloat162 *value = (const __nv_bfloat162 *)(vs + j * PA_PAD);
       for (int i = 0; i < 16; i++) {
         float2 pair = __bfloat1622float2(value[part + 4 * i]);
         acc[2 * i] += weight * pair.x;
@@ -907,10 +908,9 @@ __global__ void __launch_bounds__(PA_THREADS)
           __floats2bfloat162_rn(acc[2 * i] / denom, acc[2 * i + 1] / denom);
   }
 }
-extern "C" int gl_prefill_attention(const void *q, const void *k,
-                                    const void *v, const void *kc,
-                                    const void *vc, void *out, int pos,
-                                    int rows, int capacity, int qheads,
+extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
+                                    const void *kc, const void *vc, void *out,
+                                    int pos, int rows, int capacity, int qheads,
                                     int kvheads, int dim) {
   int group = qheads / kvheads;
   if (dim != PA_DIM || qheads % kvheads || PA_ROWS % group) {
@@ -922,51 +922,78 @@ extern "C" int gl_prefill_attention(const void *q, const void *k,
   }
   int tokens = PA_ROWS / group;
   prefill_attention<<<dim3((rows + tokens - 1) / tokens, kvheads),
-                      PA_THREADS>>>((const bf16 *)q, (const bf16 *)k,
-                                    (const bf16 *)v, (const bf16 *)kc,
-                                    (const bf16 *)vc, (bf16 *)out, pos, rows,
-                                    capacity, qheads, kvheads);
+                      PA_THREADS>>>(
+      (const bf16 *)q, (const bf16 *)k, (const bf16 *)v, (const bf16 *)kc,
+      (const bf16 *)vc, (bf16 *)out, pos, rows, capacity, qheads, kvheads);
   CU(cudaGetLastError());
   return 0;
 }
 
 // DFlash target verification.
 constexpr int verify_rows = 16;
-// One output-head row per block for up to 16 activation rows, so the NVFP4
-// head is read once per verify pass instead of once per row. Each row keeps
-// gemv4's per-thread accumulation order and sum_block's reduction tree, so
-// its logits match the single-row decode head bit for bit.
+// Reuse each activation load across four vocabulary rows. Keep the same
+// column order and FP32 reduction tree as single-token GEMV.
+constexpr int head_tile = 4;
 __global__ void __launch_bounds__(256)
     gemv4_rows(const uint8_t *w, const uint8_t *scales, float global,
                const bf16 *x, bf16 *out, int rows, int width, int n) {
-  __shared__ float scratch[verify_rows][8];
-  int row = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  float acc[verify_rows] = {};
-  for (int j = threadIdx.x; j < width; j += blockDim.x) {
-    size_t idx = size_t(row) * width + j;
-    float a = float(bf16(fp4((w[idx / 2] >> (4 * (idx % 2))) & 15) *
-                         fp8(scales[idx / 16]) * global));
+  constexpr int nw = 6656 / 32, ns = 6656 / 256;
+  __shared__ uint4 stage[head_tile][nw + ns];
+  __shared__ float scratch[head_tile][verify_rows][8];
+  int row = blockIdx.x * head_tile, t = threadIdx.x;
+  int lane = t % 32, warp = t / 32;
 #pragma unroll
-    for (int r = 0; r < verify_rows; r++)
-      if (r < n)
-        acc[r] += a * float(x[size_t(r) * width + j]);
-  }
-#pragma unroll
-  for (int r = 0; r < verify_rows; r++) {
-    for (int delta = 16; delta; delta /= 2)
-      acc[r] += __shfl_down_sync(0xffffffff, acc[r], delta);
-    if (lane == 0)
-      scratch[r][warp] = acc[r];
+  for (int i = 0; i < head_tile; ++i) {
+    if (t < nw)
+      stage[i][t] = __ldcs((const uint4 *)w + (row + i) * nw + t);
+    if (t < ns)
+      stage[i][nw + t] = __ldcs((const uint4 *)scales + (row + i) * ns + t);
   }
   __syncthreads();
-  if (warp == 0)
-    for (int r = 0; r < n; r++) {
-      float v = lane < 8 ? scratch[r][lane] : 0;
-      for (int delta = 16; delta; delta /= 2)
-        v += __shfl_down_sync(0xffffffff, v, delta);
-      if (lane == 0)
-        out[size_t(r) * rows + row] = bf16(v);
+  float acc[head_tile][verify_rows] = {};
+#pragma unroll 2
+  for (int j = t; j < 6656; j += 256) {
+    float weights[head_tile];
+#pragma unroll
+    for (int i = 0; i < head_tile; ++i) {
+      const auto bytes = (const uint8_t *)stage[i];
+      unsigned code = bytes[j / 2] >> (4 * (t % 2));
+      unsigned b = bytes[3328 + j / 16];
+      float q =
+          __uint_as_float(((code & 7) << 22) | ((code & 8) << 28)) * 0x1p126f;
+      float scale =
+          __uint_as_float(((b & 127) << 20) | ((b & 128) << 24)) * 0x1p120f;
+      weights[i] = bf16_round(q * scale * global);
     }
+#pragma unroll
+    for (int r = 0; r < verify_rows; ++r) {
+      float v = r < n ? __uint_as_float(
+                            unsigned(((const uint16_t *)x)[r * 6656 + j]) << 16)
+                      : 0.f;
+#pragma unroll
+      for (int i = 0; i < head_tile; ++i)
+        acc[i][r] += weights[i] * v;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < head_tile; ++i)
+#pragma unroll
+    for (int r = 0; r < verify_rows; ++r) {
+      float v = acc[i][r];
+      for (int d = 16; d; d /= 2)
+        v += __shfl_down_sync(0xffffffff, v, d);
+      if (!lane)
+        scratch[i][r][warp] = v;
+    }
+  __syncthreads();
+  for (int k = warp; k < head_tile * verify_rows; k += 8) {
+    int i = k / verify_rows, r = k % verify_rows;
+    float v = lane < 8 ? scratch[i][r][lane] : 0.f;
+    for (int d = 16; d; d /= 2)
+      v += __shfl_down_sync(0xffffffff, v, d);
+    if (!lane && r < n)
+      out[r * rows + row + i] = bf16(v);
+  }
 }
 // Greedy id per logits row. Softcapping is monotonic, so the maximum raw
 // logit is the maximum capped one. Ties go to the highest id, as in the
@@ -1016,14 +1043,14 @@ __global__ void argmax_rows(const bf16 *logits, int *ids, int width) {
 extern "C" int gl_greedy_rows(const void *w, const void *scales, float global,
                               const void *x, void *logits, void *ids, int rows,
                               int width, int n) {
-  if (n < 1 || n > verify_rows) {
+  if (width != 6656 || rows % head_tile || n < 1 || n > verify_rows) {
     snprintf(error_text, sizeof(error_text),
              "greedy head takes 1 to %d rows, got %d", verify_rows, n);
     return -1;
   }
-  gemv4_rows<<<rows, 256>>>((const uint8_t *)w, (const uint8_t *)scales,
-                            global, (const bf16 *)x, (bf16 *)logits, rows,
-                            width, n);
+  gemv4_rows<<<rows / head_tile, 256>>>(
+      (const uint8_t *)w, (const uint8_t *)scales, global, (const bf16 *)x,
+      (bf16 *)logits, rows, width, n);
   CU(cudaGetLastError());
   argmax_rows<<<n, 1024>>>((const bf16 *)logits, (int *)ids, rows);
   CU(cudaGetLastError());
@@ -1055,8 +1082,8 @@ extern "C" int gl_ring_backup(void *kc, void *vc, void *backup, int pos,
   if (first >= rows)
     return 0;
   ring_backup<<<dim3((width + 255) / 256, rows - first), 256>>>(
-      (bf16 *)kc, (bf16 *)vc, (bf16 *)backup, pos, first, rows, capacity,
-      width, restore);
+      (bf16 *)kc, (bf16 *)vc, (bf16 *)backup, pos, first, rows, capacity, width,
+      restore);
   CU(cudaGetLastError());
   return 0;
 }
