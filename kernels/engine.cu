@@ -142,9 +142,35 @@ __global__ void norm(const bf16 *x, const bf16 *w, const bf16 *bias, bf16 *y,
                               (bias ? float(bias[j]) : 0.f));
   }
 }
+// Keep each thread's 26 values live across the reduction. The 256-lane
+// stride preserves the generic kernel's FP32 accumulation order.
+template <bool Offset>
+__global__ void rms_hidden(const bf16 *x, const bf16 *w, bf16 *y, float eps) {
+  constexpr int width = 6656;
+  int start = blockIdx.x * width + threadIdx.x;
+  float v[width / 256], weight[width / 256];
+  float sq = 0;
+#pragma unroll
+  for (int i = 0; i < width / 256; i++) {
+    v[i] = float(x[start + 256 * i]);
+    weight[i] = w ? float(w[threadIdx.x + 256 * i]) : 1.f;
+    if constexpr (Offset)
+      weight[i] += 1.f;
+    sq += v[i] * v[i];
+  }
+  float r = rsqrtf(fmaxf(sum_block(sq) / width, 0.f) + eps);
+#pragma unroll
+  for (int i = 0; i < width / 256; i++)
+    y[start + 256 * i] = bf16(v[i] * r * weight[i]);
+}
 extern "C" int gl_norm(const void *x, const void *w, const void *bias, void *y,
                        int rows, int width, float eps, int mode) {
-  norm<<<rows, 256>>>((const bf16 *)x, (const bf16 *)w, (const bf16 *)bias,
+  if (width == 6656 && !bias && mode == 1 && w)
+    rms_hidden<true><<<rows, 256>>>((const bf16 *)x, (const bf16 *)w, (bf16 *)y, eps);
+  else if (width == 6656 && !bias && mode == 0)
+    rms_hidden<false><<<rows, 256>>>((const bf16 *)x, (const bf16 *)w, (bf16 *)y, eps);
+  else
+    norm<<<rows, 256>>>((const bf16 *)x, (const bf16 *)w, (const bf16 *)bias,
                       (bf16 *)y, width, eps, mode);
   CU(cudaGetLastError());
   return 0;
