@@ -2,6 +2,53 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Coding workloads and DFlash2 follow-ups at `8dc7ef1`
+
+### Fixed tool histories
+
+The [tool replay client](docs/benchmarking.md#multi-turn-tool-history)
+appends recorded shell commands and results from the first live runs below.
+Each request generates up to 64 tokens. Both builds used a 131,072-token
+context, greedy DFlash2, 1,024-token chunks and the same recorded inputs.
+Each ran once on a fresh server with temporary token logging. Times are
+sums of server timings across requests, excluding server startup and
+tool execution.
+
+| History | Requests | Prefill before | Prefill after | Total before | Total after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| termenv | 10 | 18.83 s | 4.23 s | 21.37 s | 6.78 s |
+| sqlfmt | 24 | 70.25 s | 7.52 s | 78.02 s | 15.31 s |
+| Both | 34 | 89.08 s | 11.74 s | 99.39 s | 22.08 s |
+
+All 2,168 generated IDs matched `2674797` before output filtering. The
+new build reused 504,832 of 568,177 input tokens and cut total server
+time by 77.8%. The snapshot uses up to 118 MiB, including 78 MiB for
+the target and 40 MiB for the draft. A GPU test changed the tail after
+ring wraparound and matched every logit bit and the next draft proposal
+against full prefill.
+
+### Live coding
+
+Two tasks from the local ctxctl Harbor hard12 set used their original
+instructions, pinned Docker images and separate offline graders. A local
+Messages client gave Glimmer a shell inside each network-disabled
+container, up to 40 rounds, 8,192 output tokens per request, low effort
+and greedy DFlash2. The verifier applied the committed patch to a clean
+container. These runs evaluate a different agent from the Codex and
+ctxctl compaction experiment. No ctxctl hooks were enabled.
+
+| Task | Prefix reuse | Agent time | New tests passed | Existing tests passed | Reward |
+| --- | --- | ---: | ---: | ---: | ---: |
+| termenv-preserve-ansi-resets | off | 64.8 s | 29/35 | 87/87 | 0 |
+| termenv-preserve-ansi-resets | on | 39.3 s | 19/35 | 87/87 | 0 |
+| sqlfmt-create-table-ddl-formatting | off | 147.7 s | 29/32 | 1,269/1,272 | 0 |
+| sqlfmt-create-table-ddl-formatting | on | 76.7 s | 29/32 | 1,269/1,272 | 0 |
+
+Neither task passed the full grader. The sqlfmt patches were byte-identical.
+The termenv runs took different actions after the first shell result.
+Live trajectories also include shell and build times, so use the fixed
+replays above to compare inference speeds.
+
 ## Longer prompts on the RTX 5090
 
 The `--long` comparison in `2674797` used the engine from `23f4874`.

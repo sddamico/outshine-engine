@@ -87,6 +87,7 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 80 | `e92e6b8` | Load two MLP weight tiles before waiting on activations | 78 | dropped | 104.67 and 103.23 tok/s | No gain |
 | 81 | `0325e59` | Duplicate down weights using 64 interleaved eight-row groups | 78 | dropped | 46.37 → 45.15 µs, preliminary 105.93 and 104.40 tok/s | Adds 3.46 GB and prevents native context allocation. All 14 layouts matched in isolation |
 | 82 | local | Reorder down CTAs with the original row-major layout | 78 | dropped | Best of three sweeps saved 0.07 µs | All 32 permutations matched in each trial |
+| 83 | `8dc7ef1` | Save target and draft sliding rings at the last reusable prompt chunk | 78 | kept | 99.39 → 22.08 s for 34 fixed coding requests | Reused 88.9% of prompt tokens. All 2,168 generated IDs matched |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
