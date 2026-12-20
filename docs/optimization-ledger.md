@@ -62,6 +62,8 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 55 | `f05a8e4` | Fuse single-token MLP with activation packing | 44 | dropped | Full MLP 151 → 146 µs | Slower than compressed scales plus fused SwiGLU |
 | 56 | `028b63d` | Pack five-bit scale deltas for decode, overlap gate and up in one grid | 54 | kept | Ordinary 99.98 and 99.37 tok/s | Neon. Retains full scales for outliers and prefill. Adds 812 MB |
 | 57 | local | Combine four K partitions in one warp, vary pipeline depth | 56 | dropped | Down 46.8 → 49.3 µs or more | The best alternate pipeline took 47.2 µs |
+| 58 | `8226879` | Start MLP weight reads while activations are being packed | 56 | kept | Ordinary 100.88 and 99.85 tok/s | CUDA programmatic dependent launch waits before reading activation data |
+| 59 | `8fb1923` | Start attention projection weight reads during RMS normalization and KV reduction | 58 | kept | Ordinary 101.83 and 101.18 tok/s | Kept the original GEMV grid and omitted explicit L2 prefetch |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

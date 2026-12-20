@@ -100,9 +100,9 @@ to avoid measuring Glimmer's ordinary prompt cache.
 
 Build the standalone comparison against the same CUDA installation used by
 the Rust binary. PyTorch may load a different cuBLAS version and choose
-different reductions. This check covers every BF16 output for both 16-row
-projection shapes and fails on any difference. The timing rotates through
-52 copies of the weights to avoid repeated reads from L2.
+different reductions. This check covers every BF16 output for all three 16-row
+projection shapes and fails on any difference. It rotates through 52 weight
+copies for Q/gate and O, and 120 copies for the smaller K/V matrices.
 
 ```sh
 /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/w4a16_proj_bench.cu -lcublasLt -lcublas -o artifacts/w4a16_proj_bench
@@ -123,4 +123,19 @@ extra VRAM.
 ```sh
 /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/mlp_scale_bench.cu -lcublasLt -lcublas -o artifacts/mlp_scale_bench
 ./artifacts/mlp_scale_bench
+```
+
+## DFlash2 projection microbenchmarks
+
+Use the same CUDA toolkit as the Rust build. Each benchmark compares the
+candidate with the previous kernel before timing. The verification test checks
+every BF16 logit for 2–16 tokens. The draft test checks BF16 projections and
+the FP32 head. Pass `--sweep` after the repetition count to compare draft
+tile sizes.
+
+```sh
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/verify_head_bench.cu -lcublasLt -lcublas -o artifacts/verify_head_bench
+./artifacts/verify_head_bench 10
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/draft_gemm4_bench.cu -lcublasLt -lcublas -o artifacts/draft_gemm4_bench
+./artifacts/draft_gemm4_bench 5 --sweep
 ```
