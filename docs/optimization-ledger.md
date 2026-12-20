@@ -92,6 +92,8 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 85 | `2febae4` | Map input embeddings and draft codebooks and skip duplicate scales | 83 | opt-in | 47,057 input at native capacity with 512-token chunks | The 1,024-token run ran out of VRAM saving the snapshot |
 | 86 | `065a01f` | Store the sliding-window snapshot in pinned RAM | 85 | opt-in | 47,057 input in 9.88 s with 1,024-token chunks, follow-up in 0.53 s | Active K/V stays BF16 on the GPU |
 | 87 | `9f552b6` | Map only the input embeddings on a dedicated GPU | 86 | opt-in | 47,057 input in 9.97 s and follow-up in 0.53 s | 236 MiB free after snapshot with native capacity |
+| 88 | `be9a396` | Expand five-bit scales in two pairs and drop the final shuffle clamp | 87 | dropped | MLP 135.13 → 134.08 and 134.72 → 134.33 µs | Two passes per build in ABBA order. Ordinary medians 104.03 → 104.15 and 102.85 → 102.56 tok/s |
+| 89 | `177f92e` | Split each verification row across 128 vocabulary partitions before merging winners | 87 | kept | 16-row selection 8.95 → 6.29–6.36 µs | 202,048 logits per row, 1,000 iterations and forced ties. Full-request differences are small relative to noise |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
