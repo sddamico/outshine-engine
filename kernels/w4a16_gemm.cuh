@@ -275,8 +275,8 @@ __global__ void __launch_bounds__(Warps * 32)
       blockIdx.y, sh);
 }
 
-constexpr int W16_QKVG_WARPS = 4, W16_KV_WARPS = 8, W16_O_WARPS = 2;
-constexpr bool W16_KV_FIRST = true;
+constexpr int W16_QKVG_WARPS = 4, W16_KV_WARPS = 8, W16_O_WARPS = 4;
+constexpr bool W16_KV_FIRST = false;
 static_assert(2 * W16Qkvg<W16_QKVG_WARPS>::q_tiles + 32 <= W16_SOLO_COUNTERS);
 static_assert(6656 / (16 * W16_O_WARPS) <= W16_COUNTERS - W16_SOLO_COUNTERS);
 
