@@ -29,7 +29,12 @@ parser.add_argument("--engine", action="store_true", help="benchmark the Rust re
 parser.add_argument("--draft", action="store_true", help="enable DFlash2")
 parser.add_argument("--complete", action="store_true", help="time full HTTP responses including prefill")
 parser.add_argument("--records", action="store_true", help="time complete CSV to JSON conversions")
+parser.add_argument("--long", action="store_true", help="measure decode at 2048, 4096 and 8064 input tokens")
 options = parser.parse_args()
+if options.long and (options.complete or options.records):
+    parser.error("--long measures 64-token decode only")
+lengths = [2048, 4096, 8064] if options.long else [152, 536]
+padding = [0] * 4 if options.records else [0] + [length - 152 for length in lengths for _ in range(3)]
 if options.records:
     options.complete = True
     rng = random.Random(5090)
@@ -57,6 +62,8 @@ else:
                  "--spec-draft-n-max", "15", "--spec-draft-ngl", "all"]
 url = "http://127.0.0.1:8012"
 name = ("engine" if options.engine else "llama") + ("-draft" if options.draft else "")
+if options.long:
+    name += "-long"
 log = pathlib.Path("artifacts") / (name + ("-records" if options.records else "-complete" if options.complete else "") + ".log")
 log.parent.mkdir(exist_ok=True)
 rates = []
@@ -73,7 +80,7 @@ with log.open("w") as out:
                 time.sleep(.5)
         else:
             raise TimeoutError()
-        for n in ([0] * 4 if options.records else [0, 0, 0, 0, 384, 384, 384]):
+        for n in padding:
             text = conversion if options.records else "apple " * n + "Count from 1 to 100 in English words."
             prompt = template.render(messages=[dict(role="user", content=text)], tools=None,
                                      reasoning_effort="low", add_generation_prompt=True,
@@ -124,6 +131,7 @@ if options.records:
     assert len(rates) == 4
     print(name, len(ids), "records", round(statistics.median(rates[1:]), 3), "s", rates)
     raise SystemExit
-assert len(rates) == 7, rates
-for length, samples in [(152, rates[1:4]), (536, rates[4:])]:
+assert len(rates) == len(padding), rates
+for i, length in enumerate(lengths):
+    samples = rates[1 + 3 * i:4 + 3 * i]
     print(name, length, round(statistics.median(samples), 3), "s" if options.complete else "tok/s", samples)

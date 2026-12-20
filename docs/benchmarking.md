@@ -76,6 +76,13 @@ Private reasoning counts toward the budget. Compare decode rates separately
 from end-to-end latency because prefix reuse differs. GGUF and ModelOpt
 can produce different tokens and different draft acceptance rates.
 
+Add `--long` to any of the four decode commands for 2,048, 4,096 and
+8,064 input tokens. It keeps the 152-token warmup and the same output
+budget. Each length uses repeated "apple" padding and the original count
+question. This isolates decode throughput as the cache grows. It does
+not measure retrieval quality, coding ability or time to first token.
+The default 8,192 slots leave room for generation at all three lengths.
+
 With `--complete`, the script measures HTTP wall time, raises the output
 budget to 1024 and checks the entire count from one through one hundred.
 It disables llama.cpp prompt caching for this comparison with DFlash2.
