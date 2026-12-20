@@ -67,6 +67,13 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 60 | `0da6b24` | Combine attention splits in one block | 53 | isolated only | Cold attention 10.24 → 8.19 µs at 152, unchanged at 536 | Neon. All 684 checks passed. Compared with the kernel before dependent launches |
 | 61 | `b7b962f` | Vectorize residual RMS and fuse pre-FFN quantization | 53 | dropped | Best fused variant 9.33 µs vs 5.52 µs separate | Neon. Standalone two-value preload was promising at 2.10 vs 2.85 µs |
 | 62 | `01e283e` | Sweep projection register loads and warp grouping | 53 | isolated only | Best Q/gate/K/V 21.13 µs and O 10.61 µs | Neon. Compared with the kernel before dependent launches |
+| 63 | `949126f` | Spread draft queries over more blocks and unroll four independent key dots | 59 | kept | Draft attention 59.2 → 32.2 µs at 152 and 59.7 → 33.4 µs at 536 | Exact through ring wrap. Both 32 and 128 threads were slower than 64 |
+| 64 | `a11f67f` | Preload pairs for residual RMS and use eight lanes per activation scale | 63 | kept | Norm plus quantization 3.90 → 2.64 µs | Opus. Preserves the 256-lane reduction order |
+| 65 | `4e0f611` | Fuse Q/K preparation and cache update with attention | 64 | kept | Projection through O at 152 dropped from 39.0 to 37.9 µs | Opus. All 1,046 bitwise checks passed |
+| 66 | `a0db200` | Use packed scales in a single gate/up grid at 16 rows | 65 | kept | 104.27 → 91.52 µs | Neon. Five blocks per SM, streaming reads. All 24 variants matched across four scale distributions |
+| 67 | `fe937f2` | Replace cuBLASLt down projection with packed scales and split K | 59 | dropped | 45.31 → 83.38 µs | Opus. Slower even before resolving 54 mismatches |
+| 68 | `837d7fb` | Use 16-row W4A16 projections for matching short batches | 66 | kept | DFlash2 559 → 572 and 277 → 280 tok/s | Matched server cuBLAS for K/V at 1–16 rows and Q, gate and O at 9–16 rows |
+| 69 | `1fdbf5f` | Use paired BF16 multiplies for the O projection | 68 | kept | O 20.38 → 18.03 µs | Kept scalar Q/gate after a 32-variant sweep |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
