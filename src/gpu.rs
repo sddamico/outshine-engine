@@ -177,6 +177,7 @@ unsafe extern "C" {
         qheads: i32,
         kvheads: i32,
         dim: i32,
+        ctx: *mut c_void,
     ) -> i32;
     fn gl_argmax(logits: *const std::ffi::c_void, id: *mut std::ffi::c_void, width: i32) -> i32;
     fn gl_greedy_rows(
@@ -774,6 +775,7 @@ impl Gpu {
                 qh as _,
                 kvh as _,
                 dim as _,
+                self.ctx.as_ptr(),
             )
         })
     }

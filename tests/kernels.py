@@ -106,7 +106,9 @@ for i, t in enumerate(tokens.tolist()):
     call("gl_embed", ptr(weights), ptr(scales), C.c_float(0.5), ptr(single), t, width)
     assert torch.equal(single, embedded[i]), "embed_rows differs from embed"
 
-for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100])]:
+ctx = C.c_void_p()
+call("gl_init", C.byref(ctx))
+for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100]), (517, [512, 16, 1, 7])]:
     total = sum(chunks)
     q_all = torch.randn(total, qh, dim, device=device, dtype=dtype)
     k_all = torch.randn(total, kvh, dim, device=device, dtype=dtype)
@@ -118,7 +120,7 @@ for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100])]:
     for n in chunks:
         q, k, v = (t[pos:pos + n].contiguous() for t in (q_all, k_all, v_all))
         chunk_out = torch.empty_like(q)
-        call("gl_prefill_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(chunk_out), pos, n, capacity, qh, kvh, dim)
+        call("gl_prefill_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(chunk_out), pos, n, capacity, qh, kvh, dim, ctx)
         call("gl_cache_rows", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, n, capacity, kvh * dim)
         out[pos:pos + n] = chunk_out
         pos += n
@@ -134,8 +136,6 @@ for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100])]:
     assert torch.equal(kc[slots], k_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
     assert torch.equal(vc[slots], v_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
 
-ctx = C.c_void_p()
-call("gl_init", C.byref(ctx))
 for window in [0, 1]:
     # Cross both spatial window boundaries with a rectangular grid.
     height, width, heads, dim = 34, 34, 2, 96
@@ -164,6 +164,9 @@ for n in (1, 15, 16, 57, 64):
     scales = torch.randint(32, 65, (m, k // 16), dtype=torch.uint8, device=device)
     dense = levels[codes.long()] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1) / 8
     x = torch.randn(n, k, device=device, dtype=dtype)
+    expanded = torch.empty_like(dense, dtype=dtype)
+    call("gl_dequant", ptr(packed), ptr(scales), ptr(expanded), C.c_size_t(m*k), k, 0, C.c_float(.125))
+    assert torch.equal(expanded, dense.to(dtype)), "NVFP4 expansion differs from reference"
     out = torch.empty(n, m, device=device)
     call("dr_gemm4", ptr(packed), ptr(scales), C.c_float(.125), ptr(x), ptr(out), m, n, k, 1)
     torch.testing.assert_close(out, x.float() @ dense.T, atol=0.0005, rtol=0.0001)

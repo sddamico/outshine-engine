@@ -800,10 +800,12 @@ extern "C" int gl_cache_rows(const void *k, const void *v, void *kc, void *vc,
 // weights and the value product stay in FP32, matching the decode kernel.
 constexpr int PA_DIM = 128, PA_ROWS = 64, PA_KEYS = 32, PA_THREADS = 256;
 constexpr int PA_PAD = PA_DIM + 8, PA_SPAD = PA_KEYS + 4;
+template <bool Split>
 __global__ void __launch_bounds__(PA_THREADS)
     prefill_attention(const bf16 *q, const bf16 *k, const bf16 *v,
                       const bf16 *kc, const bf16 *vc, bf16 *out, int pos,
-                      int rows, int capacity, int qheads, int kvheads) {
+                      int rows, int capacity, int qheads, int kvheads,
+                      float *ml, float *partial) {
   using namespace nvcuda;
   __shared__ __align__(32) bf16 qs[PA_ROWS * PA_PAD];
   __shared__ __align__(32) bf16 ks[PA_KEYS * PA_PAD];
@@ -829,6 +831,12 @@ __global__ void __launch_bounds__(PA_THREADS)
     acc[i] = 0;
   int last = pos + min(first + tokens, rows) - 1;
   int begin = max(0, pos + first - capacity + 1);
+  if constexpr (Split) {
+    int tiles = (last - begin + PA_KEYS) / PA_KEYS;
+    int end = begin + PA_KEYS * ((blockIdx.z + 1) * tiles / gridDim.z);
+    begin += PA_KEYS * (blockIdx.z * tiles / gridDim.z);
+    last = min(last, end - 1);
+  }
   float scale = rsqrtf(float(PA_DIM));
   for (int base = begin; base <= last; base += PA_KEYS) {
     __syncthreads();
@@ -900,7 +908,19 @@ __global__ void __launch_bounds__(PA_THREADS)
       }
     }
   }
-  if (active) {
+  if constexpr (Split) {
+    if (!active)
+      return;
+    size_t index = (size_t(token) * qheads + head) * gridDim.z + blockIdx.z;
+    if (part == 0) {
+      // Decode's shared combine kernel uses base-2 exponentials.
+      ml[index * 2] = maximum * 1.4426950408889634f;
+      ml[index * 2 + 1] = denom;
+    }
+    auto dst = (float2 *)(partial + index * PA_DIM);
+    for (int i = 0; i < 16; ++i)
+      dst[part + 4 * i] = make_float2(acc[2 * i], acc[2 * i + 1]);
+  } else if (active) {
     __nv_bfloat162 *o =
         (__nv_bfloat162 *)(out + (size_t(token) * qheads + head) * PA_DIM);
     for (int i = 0; i < 16; i++)
@@ -911,7 +931,7 @@ __global__ void __launch_bounds__(PA_THREADS)
 extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
                                     const void *kc, const void *vc, void *out,
                                     int pos, int rows, int capacity, int qheads,
-                                    int kvheads, int dim) {
+                                    int kvheads, int dim, Context *ctx) {
   int group = qheads / kvheads;
   if (dim != PA_DIM || qheads % kvheads || PA_ROWS % group) {
     snprintf(error_text, sizeof(error_text),
@@ -921,10 +941,27 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
     return -1;
   }
   int tokens = PA_ROWS / group;
-  prefill_attention<<<dim3((rows + tokens - 1) / tokens, kvheads),
-                      PA_THREADS>>>(
-      (const bf16 *)q, (const bf16 *)k, (const bf16 *)v, (const bf16 *)kc,
-      (const bf16 *)vc, (bf16 *)out, pos, rows, capacity, qheads, kvheads);
+  int blocks = (rows + tokens - 1) / tokens;
+  // A full verification block launches only eight CTAs on the 170-SM 5090.
+  // Borrow the idle cuBLAS workspace on the same stream between projections.
+  int splits = std::min(32, std::min(pos, capacity) / 64);
+  size_t count = size_t(rows) * qheads * splits;
+  if (rows <= 16 && splits > 1 &&
+      count * (PA_DIM + 2) * sizeof(float) <= ctx->workspace_bytes) {
+    float *ml = (float *)ctx->workspace, *partial = ml + count * 2;
+    prefill_attention<true><<<dim3(blocks, kvheads, splits), PA_THREADS>>>(
+        (const bf16 *)q, (const bf16 *)k, (const bf16 *)v, (const bf16 *)kc,
+        (const bf16 *)vc, (bf16 *)out, pos, rows, capacity, qheads, kvheads, ml,
+        partial);
+    CU(cudaGetLastError());
+    attention_combine<<<rows * qheads, PA_DIM>>>(ml, partial, (bf16 *)out,
+                                                 splits);
+  } else {
+    prefill_attention<false><<<dim3(blocks, kvheads), PA_THREADS>>>(
+        (const bf16 *)q, (const bf16 *)k, (const bf16 *)v, (const bf16 *)kc,
+        (const bf16 *)vc, (bf16 *)out, pos, rows, capacity, qheads, kvheads,
+        nullptr, nullptr);
+  }
   CU(cudaGetLastError());
   return 0;
 }
@@ -1045,7 +1082,9 @@ extern "C" int gl_greedy_rows(const void *w, const void *scales, float global,
                               int width, int n) {
   if (width != 6656 || rows % head_tile || n < 1 || n > verify_rows) {
     snprintf(error_text, sizeof(error_text),
-             "greedy head takes 1 to %d rows, got %d", verify_rows, n);
+             "expected width 6656, vocab divisible by %d and 1..%d tokens, got "
+             "%d/%d/%d",
+             head_tile, verify_rows, width, rows, n);
     return -1;
   }
   gemv4_rows<<<rows / head_tile, 256>>>(
