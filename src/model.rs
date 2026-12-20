@@ -166,6 +166,21 @@ impl Matrix {
                 self.global * input,
             );
         }
+        if self.format == Format::Nvfp4
+            && n == 16
+            && matches!((self.rows, self.cols), (4096, 6656) | (6656, 4096))
+        {
+            return gpu.gemm4_n16(
+                &self.weight,
+                self.scales.as_ref().unwrap(),
+                self.global,
+                x,
+                out,
+                self.rows,
+                n,
+                self.cols,
+            );
+        }
         let weight = match self.format {
             Format::Bf16 => &self.weight,
             Format::Nvfp4 => {

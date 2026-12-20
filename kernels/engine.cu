@@ -1450,4 +1450,5 @@ extern "C" int gl_argmax(const void *logits, void *ids, int width) {
   CU(cudaGetLastError());
   return 0;
 }
+#include "w4a16_gemm.cuh"
 #include "draft.cuh"

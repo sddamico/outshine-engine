@@ -239,6 +239,17 @@ unsafe extern "C" {
         n: i32,
         k: i32,
     ) -> i32;
+    fn gl_gemm4_n16(
+        ctx: *mut c_void,
+        w: *const c_void,
+        scales: *const c_void,
+        global: f32,
+        x: *const c_void,
+        out: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> i32;
 }
 fn check(code: i32) -> Result<()> {
     if code != 0 {
@@ -972,6 +983,41 @@ impl Gpu {
             gl_matmul16(
                 self.ctx.as_ptr(),
                 w.p(),
+                x.p(),
+                out.p(),
+                m as _,
+                n as _,
+                k as _,
+            )
+        })
+    }
+    pub fn gemm4_n16(
+        &self,
+        w: &Buffer,
+        s: &Buffer,
+        g: f32,
+        x: &Buffer,
+        out: &Buffer,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        ensure!(
+            n == 16 && matches!((m, k), (4096, 6656) | (6656, 4096)),
+            "invalid W4A16 n16 GEMM shape {m}x{n}x{k}"
+        );
+        x.fits(n * k)?;
+        out.fits(m * n)?;
+        ensure!(
+            w.bytes >= m * k / 2 && s.bytes >= m * k / 16,
+            "invalid NVFP4 matrix"
+        );
+        check(unsafe {
+            gl_gemm4_n16(
+                self.ctx.as_ptr(),
+                w.p(),
+                s.p(),
+                g,
                 x.p(),
                 out.p(),
                 m as _,
