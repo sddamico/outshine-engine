@@ -274,7 +274,7 @@ impl DraftPrefix {
     fn save(&mut self, model: &Model, draft: &Draft, ids: &[u32]) -> Result<()> {
         if self.rings.is_none() {
             let bytes = Self::buffers(model, draft).map(Buffer::byte_len).sum();
-            self.rings = Some(Buffer::new(bytes)?);
+            self.rings = Some(Buffer::allocate(bytes, model.gpu.lookup_storage)?);
         }
         let dst = self.rings.as_ref().unwrap();
         let mut offset = 0;

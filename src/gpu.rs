@@ -349,7 +349,7 @@ impl Buffer {
     pub fn new(bytes: usize) -> Result<Self> {
         Self::allocate(bytes, Storage::Device)
     }
-    fn allocate(bytes: usize, storage: Storage) -> Result<Self> {
+    pub(crate) fn allocate(bytes: usize, storage: Storage) -> Result<Self> {
         ensure!(bytes > 0, "empty GPU allocation");
         let mut p = std::ptr::null_mut();
         check(unsafe {

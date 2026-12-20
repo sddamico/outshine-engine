@@ -1847,7 +1847,7 @@ extern "C" int gl_vision_attention(Context *c, const void *q, const void *k,
   return 0;
 }
 extern "C" int gl_copy(void *dst, const void *src, size_t bytes) {
-  CU(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice));
+  CU(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault));
   return 0;
 }
 __global__ void embed_rows(const uint8_t *w, const uint8_t *scales,
