@@ -80,6 +80,7 @@ unsafe extern "C" {
         rows: i32,
         width: i32,
         global: f32,
+        up: *const c_void,
     ) -> i32;
     fn gl_matmul4(
         ctx: *mut c_void,
@@ -525,6 +526,7 @@ impl Gpu {
     pub fn quant4(
         &self,
         x: &Buffer,
+        up: Option<&Buffer>,
         packed: &Buffer,
         s: &Buffer,
         n: usize,
@@ -541,7 +543,10 @@ impl Gpu {
                 && s.bytes >= n.div_ceil(128) * 128 * (k / 16).div_ceil(4) * 4,
             "activation buffers too small"
         );
-        check(unsafe { gl_quant4(x.p(), packed.p(), s.p(), n as _, k as _, g) })
+        if let Some(up) = up {
+            up.fits(n * k)?;
+        }
+        check(unsafe { gl_quant4(x.p(), packed.p(), s.p(), n as _, k as _, g, ptr(up)) })
     }
     pub fn matmul4(
         &self,
@@ -1086,7 +1091,7 @@ pub fn self_test() -> Result<()> {
     let x = Buffer::floats(&xvalues)?;
     let xp = Buffer::new(n * k / 2)?;
     let xs = Buffer::new(128 * k / 16)?;
-    gpu.quant4(&x, &xp, &xs, n, k, 1.)?;
+    gpu.quant4(&x, None, &xp, &xs, n, k, 1.)?;
     let out = Buffer::zeros(m * n)?;
     gpu.matmul4(&w, &sw, &xp, &xs, &out, m, n, k, 1.)?;
     let result = out.to_floats(m * n)?;

@@ -104,7 +104,15 @@ impl Matrix {
     }
     pub fn forward(&self, gpu: &Gpu, x: &Buffer, out: &Buffer, scratch: &Scratch) -> Result<()> {
         if let Some(input) = self.input_scale {
-            gpu.quant4(x, &scratch.packed, &scratch.scales, 1, self.cols, input)?;
+            gpu.quant4(
+                x,
+                None,
+                &scratch.packed,
+                &scratch.scales,
+                1,
+                self.cols,
+                input,
+            )?;
             gpu.matmul4(
                 &self.weight,
                 self.swizzled.as_ref().unwrap(),
@@ -148,6 +156,7 @@ impl Matrix {
             let padded = n.next_multiple_of(16);
             gpu.quant4(
                 x,
+                None,
                 &scratch.packed,
                 &scratch.scales,
                 padded,
@@ -234,6 +243,40 @@ struct Layer {
     capacity: usize,
 }
 impl Layer {
+    fn down(
+        &self,
+        gpu: &Gpu,
+        gate: &Buffer,
+        up: &Buffer,
+        out: &Buffer,
+        rows: usize,
+        scratch: &Scratch,
+    ) -> Result<()> {
+        let m = &self.down;
+        let input = m
+            .input_scale
+            .context("expected NVFP4 down activation scale")?;
+        gpu.quant4(
+            gate,
+            Some(up),
+            &scratch.packed,
+            &scratch.scales,
+            rows,
+            m.cols,
+            input,
+        )?;
+        gpu.matmul4(
+            &m.weight,
+            m.swizzled.as_ref().unwrap(),
+            &scratch.packed,
+            &scratch.scales,
+            out,
+            m.rows,
+            rows,
+            m.cols,
+            m.global * input,
+        )
+    }
     fn gate_up(
         &self,
         gpu: &Gpu,
@@ -246,6 +289,7 @@ impl Layer {
         let input = self.up.input_scale.unwrap();
         gpu.quant4(
             x,
+            None,
             &scratch.packed,
             &scratch.scales,
             rows,
@@ -284,7 +328,6 @@ struct Activations {
     projected: Buffer,
     up: Buffer,
     mlp_gate: Buffer,
-    product: Buffer,
     logits: Buffer,
     greedy_id: Buffer,
     scratch: Scratch,
@@ -303,7 +346,6 @@ struct Chunk {
     projected: Buffer,
     up: Buffer,
     mlp_gate: Buffer,
-    product: Buffer,
     dense: Buffer,
     scratch: Scratch,
 }
@@ -326,7 +368,6 @@ impl Chunk {
             projected: Buffer::zeros(padded * c.hidden_size)?,
             up: Buffer::zeros(padded * c.intermediate_size)?,
             mlp_gate: Buffer::zeros(padded * c.intermediate_size)?,
-            product: Buffer::zeros(padded * c.intermediate_size)?,
             dense: Buffer::zeros(dense)?,
             scratch: Scratch {
                 packed: Buffer::new(padded * widest / 2)?,
@@ -445,7 +486,6 @@ impl Model {
             projected: Buffer::zeros(hidden)?,
             up: Buffer::zeros(inter)?,
             mlp_gate: Buffer::zeros(inter)?,
-            product: Buffer::zeros(inter)?,
             logits: Buffer::zeros(c.vocab_size)?,
             greedy_id: Buffer::new(4)?,
             scratch: Scratch {
@@ -567,15 +607,7 @@ impl Model {
                 c.post_norm_eps,
             )?;
             l.gate_up(g, &a.normalized, &a.up, &a.mlp_gate, 1, &a.scratch)?;
-            g.element(
-                &a.mlp_gate,
-                Some(&a.up),
-                &a.product,
-                c.intermediate_size,
-                1,
-                1.,
-            )?;
-            l.down.forward(g, &a.product, &a.projected, &a.scratch)?;
+            l.down(g, &a.mlp_gate, &a.up, &a.projected, 1, &a.scratch)?;
             g.post_norm(
                 &a.projected,
                 &l.post_ffn_norm,
@@ -786,16 +818,14 @@ impl Model {
                 n.next_multiple_of(16),
                 &a.scratch,
             )?;
-            g.element(
+            l.down(
+                g,
                 &a.mlp_gate,
-                Some(&a.up),
-                &a.product,
-                n * c.intermediate_size,
-                1,
-                1.,
+                &a.up,
+                &a.projected,
+                n.next_multiple_of(16),
+                &a.scratch,
             )?;
-            l.down
-                .forward_rows(g, &a.product, &a.projected, n, &a.scratch, &a.dense)?;
             g.post_norm(
                 &a.projected,
                 &l.post_ffn_norm,

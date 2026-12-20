@@ -545,8 +545,36 @@ __global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
   }
   ((uint2 *)packed)[b] = result;
 }
+// Eight lanes share a scale. Round both SiLU and its product as in element().
+__global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
+                             uint8_t *scales, int pairs, int blocks, float global) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= pairs)
+    return;
+  float2 g = __bfloat1622float2(((const __nv_bfloat162 *)gate)[i]);
+  float2 u = __bfloat1622float2(((const __nv_bfloat162 *)up)[i]);
+  float x = float(bf16(float(bf16(g.x / (1 + expf(-g.x)))) * u.x));
+  float y = float(bf16(float(bf16(g.y / (1 + expf(-g.y)))) * u.y));
+  float amax = fmaxf(fabsf(x), fabsf(y));
+#pragma unroll
+  for (int delta = 4; delta; delta /= 2)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta, 8));
+  __nv_fp8_e4m3 scale(fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+  float s = float(scale) * global;
+  if (!(i % 8))
+    scales[scale_idx(i / 8 / blocks, i / 8 % blocks, blocks)] = scale.__x;
+  packed[i] = __nv_cvt_float2_to_fp4x2(make_float2(x / s, y / s), __NV_E2M1,
+                                        cudaRoundNearest);
+}
 extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
-                         int width, float global) {
+                         int width, float global, const bf16 *up = nullptr) {
+  if (up) {
+    int pairs = rows * width / 2;
+    quant_swiglu<<<(pairs + 63) / 64, 64>>>((const bf16 *)x, up, (uint8_t *)packed,
+        (uint8_t *)scales, pairs, width / 16, global);
+    CU(cudaGetLastError());
+    return 0;
+  }
   quant4<<<(rows * (width / 16) + 255) / 256, 256>>>(
       (const bf16 *)x, (uint8_t *)packed, (uint8_t *)scales, rows, width,
       global);
