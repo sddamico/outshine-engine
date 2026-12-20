@@ -103,15 +103,20 @@ unsafe extern "C" {
         mode: i32,
         scale: f32,
     ) -> i32;
-    fn gl_rope(x: *mut c_void, heads: i32, dim: i32, pos: i32, theta: f32, multiplier: f32) -> i32;
-    fn gl_cache(
-        k: *const c_void,
+    fn gl_prepare_qk(
+        q: *mut c_void,
+        k: *mut c_void,
         v: *const c_void,
         kc: *mut c_void,
         vc: *mut c_void,
+        rows: i32,
+        qh: i32,
+        kvh: i32,
         pos: i32,
         capacity: i32,
-        width: i32,
+        eps: f32,
+        theta: f32,
+        multiplier: f32,
     ) -> i32;
     fn gl_attention_workspace(qheads: i32) -> usize;
     fn gl_attention(
@@ -565,34 +570,50 @@ impl Gpu {
         }
         check(unsafe { gl_element(a.p(), ptr(b), out.p(), n as _, mode, scale) })
     }
-    pub fn rope(
+    pub fn prepare_qk(
         &self,
-        x: &Buffer,
-        heads: usize,
+        q: &Buffer,
+        k: &Buffer,
+        cache: Option<(&Buffer, &Buffer, &Buffer, usize)>,
+        rows: usize,
+        qh: usize,
+        kvh: usize,
         dim: usize,
         pos: usize,
+        eps: f32,
         theta: f32,
-        mult: f32,
+        multiplier: f32,
     ) -> Result<()> {
-        x.fits(heads * dim)?;
-        check(unsafe { gl_rope(x.p(), heads as _, dim as _, pos as _, theta, mult) })
-    }
-    pub fn cache(
-        &self,
-        k: &Buffer,
-        v: &Buffer,
-        kc: &Buffer,
-        vc: &Buffer,
-        pos: usize,
-        cap: usize,
-        width: usize,
-    ) -> Result<()> {
-        k.fits(width)?;
-        v.fits(width)?;
-        kc.fits(cap * width)?;
-        vc.fits(cap * width)?;
-        ensure!(cap > 0, "empty cache");
-        check(unsafe { gl_cache(k.p(), v.p(), kc.p(), vc.p(), pos as _, cap as _, width as _) })
+        ensure!(dim == 128, "unsupported rotary head size");
+        q.fits(rows * qh * dim)?;
+        k.fits(rows * kvh * dim)?;
+        // A chunk must attend to the old ring before replacing its entries.
+        let (v, kc, vc, capacity) = if let Some((v, kc, vc, capacity)) = cache {
+            ensure!(rows == 1 && capacity > 0, "invalid decode cache");
+            v.fits(kvh * dim)?;
+            kc.fits(capacity * kvh * dim)?;
+            vc.fits(capacity * kvh * dim)?;
+            (Some(v), Some(kc), Some(vc), capacity)
+        } else {
+            (None, None, None, 0)
+        };
+        check(unsafe {
+            gl_prepare_qk(
+                q.p(),
+                k.p(),
+                ptr(v),
+                ptr(kc).cast_mut(),
+                ptr(vc).cast_mut(),
+                rows as _,
+                qh as _,
+                kvh as _,
+                pos as _,
+                capacity as _,
+                eps,
+                theta,
+                multiplier,
+            )
+        })
     }
     pub fn attention_workspace(qh: usize) -> usize {
         unsafe { gl_attention_workspace(qh as _) }

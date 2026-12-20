@@ -79,7 +79,7 @@ for pos in range(12):
     v = torch.randn_like(k)
     q = torch.randn(qh, dim, device=device, dtype=dtype)
     out = torch.empty_like(q)
-    call("gl_cache", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, capacity, kvh * dim)
+    call("gl_cache_rows", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, 1, capacity, kvh * dim)
     call("gl_attention", ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
     torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, capacity), atol=0.015625, rtol=0.015625)
 
@@ -109,14 +109,27 @@ for capacity, positions in [(2048, [0, 127, 128, 129, 1000, 2047, 2048, 3001, 81
 # Chunked prefill must agree with token-by-token decode: RoPE bit-for-bit,
 # and attention across sliding-ring wraparound, including chunks longer than
 # the ring and the first chunk after a populated cache.
-heads, dim, theta = 32, 128, 500000.0
-x = torch.randn(9, heads, dim, device=device, dtype=dtype)
-rows = x.clone()
-call("gl_rope_rows", ptr(rows), 9, heads, dim, 37, C.c_float(theta), C.c_float(3.87))
-for i in range(9):
-    single = x[i].clone()
-    call("gl_rope", ptr(single), heads, dim, 37 + i, C.c_float(theta), C.c_float(3.87))
-    assert torch.equal(single, rows[i]), "rope_rows differs from rope"
+heads, dim = 32, 128
+for theta in (0., 500000.):
+    q = torch.randn(9, heads, dim, device=device, dtype=dtype)
+    k = torch.randn(9, 2, dim, device=device, dtype=dtype)
+    v = torch.randn_like(k)
+    eps = C.c_float(1e-6)
+    args = (eps, C.c_float(theta), C.c_float(3.87))
+    expected_q, expected_k = q.clone(), k.clone()
+    for x, scale in [(expected_q, 3.87), (expected_k, 1.)]:
+        call("gl_norm", ptr(x), None, None, ptr(x), 9 * x.size(1), dim, eps, 0)
+        call("gl_rope_rows", ptr(x), 9, x.size(1), dim, 37, C.c_float(theta), C.c_float(scale))
+    rows, keys = q.clone(), k.clone()
+    call("gl_prepare_qk", ptr(rows), ptr(keys), None, None, None, 9, heads, 2, 37, 0, *args)
+    assert torch.equal(rows, expected_q) and torch.equal(keys, expected_k)
+    kc, vc = torch.zeros_like(k[:4]), torch.zeros_like(v[:4])
+    for i in range(9):
+        pos = 37 + i
+        call("gl_prepare_qk", ptr(q[i]), ptr(k[i]), ptr(v[i]), ptr(kc), ptr(vc),
+             1, heads, 2, pos, 4, *args)
+        assert torch.equal(q[i], expected_q[i])
+        assert torch.equal(kc[pos % 4], expected_k[i]) and torch.equal(vc[pos % 4], v[i])
 
 vocab, width = 11, 6656
 weights = torch.randint(0, 256, (vocab, width // 2), device=device, dtype=torch.uint8)

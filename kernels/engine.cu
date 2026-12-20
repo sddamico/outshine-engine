@@ -582,31 +582,42 @@ extern "C" int gl_element(const void *a, const void *b, void *out, int count,
   CU(cudaGetLastError());
   return 0;
 }
-__global__ void rope(bf16 *x, int heads, int dim, int pos, float theta,
-                     float multiplier) {
-  int head = blockIdx.x;
-  int j = threadIdx.x;
-  if (j >= dim / 2)
-    return;
-  float angle = theta > 0 ? pos * powf(theta, -float(2 * j) / dim) : 0;
-  float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
-  float a = float(bf16(float(x[head * dim + j]) * multiplier)),
-        b = float(bf16(float(x[head * dim + j + dim / 2]) * multiplier));
-  x[head * dim + j] = bf16(a * co - b * si);
-  x[head * dim + j + dim / 2] = bf16(b * co + a * si);
+// One block per head. Four warps reproduce the generic RMS reduction
+// because the other four warps in the 256-thread version contribute zero.
+__global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
+                           int qh, int kvh, int pos, int capacity, float eps,
+                           float theta, float multiplier) {
+  int row = blockIdx.y, head = blockIdx.x, j = threadIdx.x;
+  bool query = head < qh;
+  int offset = query ? (row * qh + head) * 128 : (row * kvh + head - qh) * 128;
+  bf16 *x = (query ? q : k) + offset;
+  float a = float(x[j]);
+  float r = rsqrtf(sum_block(a * a) / 128 + eps);
+  __shared__ float normalized[128];
+  // Both roundings are visible to the rotary embedding.
+  normalized[j] = float(bf16(float(bf16(a * r)) * (query ? multiplier : 1.f)));
+  __syncthreads();
+  bf16 *dst = x;
+  if (!query && capacity) {
+    int slot = (pos % capacity * kvh + head - qh) * 128;
+    vc[slot + j] = v[offset + j];
+    dst = kc + slot;
+  }
+  if (j < 64) {
+    float angle = theta > 0 ? (pos + row) * powf(theta, -float(2 * j) / 128) : 0;
+    float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
+    float lo = normalized[j], hi = normalized[j + 64];
+    dst[j] = bf16(lo * co - hi * si);
+    dst[j + 64] = bf16(hi * co + lo * si);
+  }
 }
-extern "C" int gl_rope(void *x, int heads, int dim, int pos, float theta,
-                       float multiplier) {
-  rope<<<heads, dim / 2>>>((bf16 *)x, heads, dim, pos, theta, multiplier);
+extern "C" int gl_prepare_qk(void *q, void *k, const void *v, void *kc, void *vc,
+                             int rows, int qh, int kvh, int pos, int capacity,
+                             float eps, float theta, float multiplier) {
+  prepare_qk<<<dim3(qh + kvh, rows), 128>>>(
+      (bf16 *)q, (bf16 *)k, (const bf16 *)v, (bf16 *)kc, (bf16 *)vc, qh, kvh,
+      pos, capacity, eps, theta, multiplier);
   CU(cudaGetLastError());
-  return 0;
-}
-extern "C" int gl_cache(const void *k, const void *v, void *kc, void *vc,
-                        int pos, int capacity, int width) {
-  size_t offset = size_t(pos % capacity) * width * sizeof(bf16),
-         bytes = width * sizeof(bf16);
-  CU(cudaMemcpyAsync((char *)kc + offset, k, bytes, cudaMemcpyDeviceToDevice));
-  CU(cudaMemcpyAsync((char *)vc + offset, v, bytes, cudaMemcpyDeviceToDevice));
   return 0;
 }
 constexpr int attention_dim = 128, attention_streams = 16,

@@ -471,50 +471,18 @@ impl Model {
             l.k.forward(g, &a.normalized, &a.k, &a.scratch)?;
             l.v.forward(g, &a.normalized, &a.v, &a.scratch)?;
             l.gate.forward(g, &a.normalized, &a.gate, &a.scratch)?;
-            g.norm(
+            g.prepare_qk(
                 &a.q,
-                None,
-                None,
-                &a.q,
+                &a.k,
+                Some((&a.v, &l.kc, &l.vc, l.capacity)),
+                1,
                 c.num_attention_heads,
-                c.head_dim,
-                c.rms_norm_eps,
-                0,
-            )?;
-            g.norm(
-                &a.k,
-                None,
-                None,
-                &a.k,
                 c.num_key_value_heads,
                 c.head_dim,
-                c.rms_norm_eps,
-                0,
-            )?;
-            g.rope(
-                &a.q,
-                c.num_attention_heads,
-                c.head_dim,
                 pos,
+                c.rms_norm_eps,
                 c.layer_rope_theta[i],
                 c.qk_scale_factor,
-            )?;
-            g.rope(
-                &a.k,
-                c.num_key_value_heads,
-                c.head_dim,
-                pos,
-                c.layer_rope_theta[i],
-                1.,
-            )?;
-            g.cache(
-                &a.k,
-                &a.v,
-                &l.kc,
-                &l.vc,
-                pos,
-                l.capacity,
-                c.num_key_value_heads * c.head_dim,
             )?;
             g.attention(
                 &a.q,
@@ -743,11 +711,19 @@ impl Model {
             for (m, out) in [(&l.q, &a.q), (&l.k, &a.k), (&l.v, &a.v), (&l.gate, &a.gate)] {
                 m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
             }
-            g.norm(&a.q, None, None, &a.q, n * qh, dim, c.rms_norm_eps, 0)?;
-            g.norm(&a.k, None, None, &a.k, n * kvh, dim, c.rms_norm_eps, 0)?;
-            let theta = c.layer_rope_theta[i];
-            g.rope_rows(&a.q, n, qh, dim, pos, theta, c.qk_scale_factor)?;
-            g.rope_rows(&a.k, n, kvh, dim, pos, theta, 1.)?;
+            g.prepare_qk(
+                &a.q,
+                &a.k,
+                None,
+                n,
+                qh,
+                kvh,
+                dim,
+                pos,
+                c.rms_norm_eps,
+                c.layer_rope_theta[i],
+                c.qk_scale_factor,
+            )?;
             g.prefill_attention(
                 &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.capacity, qh, kvh, dim,
             )?;
