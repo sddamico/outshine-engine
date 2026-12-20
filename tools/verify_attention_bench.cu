@@ -305,7 +305,8 @@ int main(int argc, char **argv) {
       if (divisions > 1 && c.rows > 16)
         continue;
       CK(cudaMemset(cand.out, 0xff, out_n));
-      CK(cudaMemset(cand.workspace, 0xff, ml_n + partial_n));
+      if (split)
+        CK(cudaMemset(cand.workspace, 0xff, ml_n + partial_n));
       run_candidate(ctx, in, cand, c.pos, c.rows, c.capacity, divisions);
       CK(cudaDeviceSynchronize());
       bool ok = same_bytes(ref.out, cand.out, out_n);
