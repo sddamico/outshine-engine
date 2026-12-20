@@ -1198,6 +1198,44 @@ __global__ void attention_combine(const float *partial_ml,
   }
   out[head * dim + d] = gated_attention(bf16(a / l), gate, head * dim + d);
 }
+template <int N>
+__global__ void combine_verify(const float2 *__restrict__ partial_ml,
+                               const float *__restrict__ partial_acc, bf16 *out,
+                               const bf16 *gate) {
+  release_dependents();
+  int head = blockIdx.x, d = threadIdx.x;
+  float m = -INFINITY;
+  float2 ml[N];
+  float acc[N];
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    int index = head * N + i;
+    ml[i] = partial_ml[index];
+    acc[i] = partial_acc[index * attention_dim + d];
+    m = fmaxf(m, ml[i].x);
+  }
+  float l = 0;
+  float a = {};
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    float w = exp2f(ml[i].x - m);
+    l += ml[i].y * w;
+    a += acc[i] * w;
+  }
+  int j = head * attention_dim + d;
+  out[j] = gated_attention(bf16(a / l), gate, j);
+}
+template<int N>
+static void launch_combine(int heads, int splits, const float *ml, const float *acc,
+                           bf16 *out, const bf16 *gate) {
+  if (splits == N) {
+    combine_verify<N><<<heads, attention_dim>>>((const float2 *)ml, (const float *)acc, out, gate);
+  } else if constexpr (N > 2) {
+    launch_combine<N-1>(heads, splits, ml, acc, out, gate);
+  } else {
+    attention_combine<<<heads, attention_dim>>>(ml, acc, out, splits, gate);
+  }
+}
 struct DecodeAttention {
   const bf16 *q, *k, *v, *gate;
   bf16 *kc, *vc, *out;
@@ -1924,7 +1962,7 @@ extern "C" int gl_cache_rows(const void *k, const void *v, void *kc, void *vc,
 // online-softmax steps and FMA sequence whatever the division.
 constexpr int PA_DIM = 128, PA_ROWS = 64, PA_KEYS = 32;
 constexpr int PA_PAD = PA_DIM + 8, PA_SPAD = PA_KEYS + 4;
-template <bool Split, int Rows>
+template <bool Split, int Rows, bool Linear = false>
 __global__ void __launch_bounds__(Rows * 4)
     prefill_attention(const bf16 *q, const bf16 *k, const bf16 *v,
                       const bf16 *kc, const bf16 *vc, bf16 *out, int pos,
@@ -1942,6 +1980,11 @@ __global__ void __launch_bounds__(Rows * 4)
   __shared__ __align__(32) float vs[value_floats];
   __shared__ __align__(32) float ss[Rows * PA_SPAD];
   bf16 *qs = reinterpret_cast<bf16 *>(vs);
+  if constexpr (Linear) {
+    qheads = 32;
+    kvheads = 2;
+    rows = 16;
+  }
   int group = qheads / kvheads, tokens = PA_ROWS / group;
   int kh = blockIdx.y, first = blockIdx.x / divisions * tokens;
   int row0 = blockIdx.x % divisions * Rows, tid = threadIdx.x, warp = tid / 32;
@@ -1949,7 +1992,7 @@ __global__ void __launch_bounds__(Rows * 4)
   if (first + row0 / group >= rows)
     return;
   int last = pos + min(first + tokens, rows) - 1;
-  int begin = max(0, pos + first - capacity + 1);
+  int begin = Linear ? 0 : max(0, pos + first - capacity + 1);
   if constexpr (Split) {
     int tiles = (last - begin + PA_KEYS) / PA_KEYS;
     int end = begin + PA_KEYS * ((blockIdx.z + 1) * tiles / gridDim.z);
@@ -1970,7 +2013,7 @@ __global__ void __launch_bounds__(Rows * 4)
           kr[i] = *(const uint4 *)(k + offset);
           vr[i] = *(const uint4 *)(v + offset);
         } else {
-          offset += size_t(t % capacity) * width;
+          offset += size_t(Linear ? t : t % capacity) * width;
           kr[i] = *(const uint4 *)(kc + offset);
           vr[i] = *(const uint4 *)(vc + offset);
         }
@@ -2041,7 +2084,7 @@ __global__ void __launch_bounds__(Rows * 4)
     float score[PA_KEYS / 4], tile_max = -INFINITY;
     for (int i = 0; i < PA_KEYS / 4; i++) {
       int t = base + part * (PA_KEYS / 4) + i;
-      bool valid = active && t <= query && t > query - capacity;
+      bool valid = active && t <= query && (Linear || t > query - capacity);
       score[i] = valid ? ss[r * PA_SPAD + part * (PA_KEYS / 4) + i] * scale
                        : -INFINITY;
       tile_max = fmaxf(tile_max, score[i]);
@@ -2139,7 +2182,14 @@ launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
                          bf16 *out, int pos, int rows, int capacity, int qheads,
                          int kvheads, float *ml, float *partial) {
   grid.x *= divisions;
-  if (divisions == 4)
+  if (Split && rows == 16 && qheads == 32 && kvheads == 2 && pos + rows <= capacity && divisions != 4) {
+    if (divisions == 2)
+      prefill_attention<true, 32, true><<<grid, 128>>>(q, k, v, kc, vc, out, pos, rows,
+                                                       capacity, qheads, kvheads, ml, partial);
+    else
+      prefill_attention<true, 64, true><<<grid, 256>>>(q, k, v, kc, vc, out, pos, rows,
+                                                       capacity, qheads, kvheads, ml, partial);
+  } else if (divisions == 4)
     prefill_attention<Split, 16><<<grid, 64>>>(q, k, v, kc, vc, out, pos, rows,
                                                capacity, qheads, kvheads, ml,
                                                partial);
@@ -2181,8 +2231,7 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
         vp, kcp, vcp, (bf16 *)out, pos, rows, capacity, qheads, kvheads, ml,
         partial);
     CU(cudaGetLastError());
-    attention_combine<<<rows * qheads, PA_DIM>>>(ml, partial, (bf16 *)out,
-                                                 splits, gate);
+    launch_combine<16>(rows * qheads, splits, ml, partial, (bf16 *)out, gate);
   } else {
     launch_prefill_attention<false>(
         dim3(blocks, kvheads),
