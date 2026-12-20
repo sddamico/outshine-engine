@@ -294,6 +294,14 @@ unsafe extern "C" {
         n: i32,
         k: i32,
     ) -> i32;
+    fn gl_qkvg_n16(
+        ctx: *mut c_void,
+        w: *const *const c_void,
+        scales: *const *const c_void,
+        global: *const f32,
+        x: *const c_void,
+        out: *const *mut c_void,
+    ) -> i32;
     fn gl_gemm4_n16(
         ctx: *mut c_void,
         w: *const c_void,
@@ -1173,6 +1181,26 @@ impl Gpu {
                 n as _,
                 k as _,
             )
+        })
+    }
+    /// Q, gate (4096 x 6656), K and V (256 x 6656) of one layer over the same
+    /// 16 rows in one launch, bitwise equal to four `gemm4_n16` calls.
+    pub fn qkvg_n16(&self, m: [(&Buffer, &Buffer, f32, &Buffer); 4], x: &Buffer) -> Result<()> {
+        x.fits(16 * 6656)?;
+        for (i, (w, s, _, out)) in m.iter().enumerate() {
+            let rows = if i < 2 { 4096 } else { 256 };
+            out.fits(rows * 16)?;
+            ensure!(
+                w.bytes >= rows * 6656 / 2 && s.bytes >= rows * 6656 / 16,
+                "invalid NVFP4 matrix"
+            );
+        }
+        let w = m.map(|(w, ..)| w.p() as *const c_void);
+        let s = m.map(|(_, s, ..)| s.p() as *const c_void);
+        let g = m.map(|(_, _, g, _)| g);
+        let out = m.map(|(.., o)| o.p());
+        check(unsafe {
+            gl_qkvg_n16(self.ctx.as_ptr(), w.as_ptr(), s.as_ptr(), g.as_ptr(), x.p(), out.as_ptr())
         })
     }
     pub fn gemm4_n16(

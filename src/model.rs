@@ -183,15 +183,7 @@ impl Matrix {
                 self.global * input,
             );
         }
-        // cuBLAS uses the same K partitions for 9–16 rows. Smaller Q, gate
-        // and O batches need a different reduction order.
-        if self.format == Format::Nvfp4
-            && ((9..=16).contains(&n) || (self.rows == 256 && n <= 8))
-            && matches!(
-                (self.rows, self.cols),
-                (4096, 6656) | (6656, 4096) | (256, 6656)
-            )
-        {
+        if self.direct_n16(n) {
             return gpu.gemm4_n16(
                 &self.weight,
                 self.scales.as_ref().unwrap(),
@@ -212,6 +204,17 @@ impl Matrix {
             Format::Mxfp8 => anyhow::bail!("MXFP8 linear requires vision execution"),
         };
         gpu.matmul16(weight, x, out, self.rows, n, self.cols)
+    }
+    /// Whether `n` rows go through `gemm4_n16`, padded to 16. cuBLAS uses the
+    /// same K partitions for 9–16 rows. Smaller Q, gate and O batches need a
+    /// different reduction order.
+    fn direct_n16(&self, n: usize) -> bool {
+        self.format == Format::Nvfp4
+            && ((9..=16).contains(&n) || (self.rows == 256 && n <= 8))
+            && matches!(
+                (self.rows, self.cols),
+                (4096, 6656) | (6656, 4096) | (256, 6656)
+            )
     }
     pub fn dense(&self, gpu: &Gpu) -> Result<Buffer> {
         let out = Buffer::zeros(self.rows * self.cols)?;
@@ -827,8 +830,16 @@ impl Model {
             1,
         )?;
         for (i, l) in self.layers.iter().enumerate() {
-            for (m, out) in [(&l.q, &a.q), (&l.k, &a.k), (&l.v, &a.v), (&l.gate, &a.gate)] {
-                m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
+            let qkvg = [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)];
+            if l.q.rows == 4096 && qkvg.iter().all(|(m, _)| m.direct_n16(n)) {
+                g.qkvg_n16(
+                    qkvg.map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), m.global, out)),
+                    &a.normalized,
+                )?;
+            } else {
+                for (m, out) in qkvg {
+                    m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
+                }
             }
             g.prepare_qk(
                 &a.q,
