@@ -180,10 +180,106 @@ __global__ void gemv4(const uint8_t *w, const uint8_t *scales, float global,
   if (threadIdx.x == 0)
     out[row] = bf16(acc);
 }
+// gemv4_staged produces bit-identical results to gemv4: each thread owns the
+// same columns, accumulates them in the same order and reduces through the
+// same tree. It is faster because rows arrive through 16-byte loads into
+// shared memory, x stays in registers across ROWS rows, and decoding avoids
+// the conversion pipe, which bounds gemv4.
+//
+// E2M1 and E4M3 decode by placing the code bits in a float's exponent and
+// mantissa fields and rescaling by the bias difference; this is exact for
+// zero, subnormal and normal codes. E4M3 0x7f/0xff (NaN) decode as 480
+// rather than NaN; ModelOpt scales never use them.
+__device__ __forceinline__ float bf16_round(float v) {
+  uint32_t u = __float_as_uint(v);
+  return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1)) & 0xffff0000u);
+}
+template <int ROWS, int ITERS>
+__global__ void __launch_bounds__(256)
+    gemv4_staged(const uint8_t *w, const uint8_t *scales, float global,
+                 const bf16 *x, bf16 *out, int rows) {
+  constexpr int width = ITERS * 256, nw = width / 32, ns = width / 256;
+  __shared__ uint4 stage[ROWS][nw + ns];
+  __shared__ float scratch[ROWS][8];
+  int row0 = blockIdx.x * ROWS, t = threadIdx.x;
+  int lane = t % 32, warp = t / 32;
+#pragma unroll
+  for (int r = 0; r < ROWS; r++) {
+    if (row0 + r >= rows)
+      break;
+    auto wr = (const uint4 *)(w + size_t(row0 + r) * width / 2);
+    auto sr = (const uint4 *)(scales + size_t(row0 + r) * width / 16);
+    for (int i = t; i < nw; i += 256)
+      stage[r][i] = __ldcs(wr + i);
+    if (t < ns)
+      stage[r][nw + t] = __ldcs(sr + t);
+  }
+  auto xs = (const uint16_t *)x;
+  float xv[ITERS];
+#pragma unroll
+  for (int i = 0; i < ITERS; i++)
+    xv[i] = __uint_as_float(uint32_t(xs[t + 256 * i]) << 16);
+  __syncthreads();
+  int shift = 4 * (t % 2);
+  float acc[ROWS];
+#pragma unroll
+  for (int r = 0; r < ROWS; r++) {
+    auto ws = (const uint8_t *)stage[r], ss = ws + width / 2;
+    acc[r] = 0;
+#pragma unroll
+    for (int i = 0; i < ITERS; i++) {
+      int j = t + 256 * i;
+      uint32_t n = uint32_t(ws[j / 2]) >> shift;
+      uint32_t b = ss[j / 16];
+      float q =
+          __uint_as_float(((n & 7) << 22) | ((n & 8) << 28)) * 0x1p126f;
+      float s =
+          __uint_as_float(((b & 0x7f) << 20) | ((b & 0x80) << 24)) * 0x1p120f;
+      acc[r] += bf16_round(q * s * global) * xv[i];
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < ROWS; r++) {
+    for (int delta = 16; delta; delta /= 2)
+      acc[r] += __shfl_down_sync(0xffffffff, acc[r], delta);
+    if (lane == 0)
+      scratch[r][warp] = acc[r];
+  }
+  __syncthreads();
+  if (warp == 0)
+#pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+      float sum = lane < 8 ? scratch[r][lane] : 0;
+      for (int delta = 16; delta; delta /= 2)
+        sum += __shfl_down_sync(0xffffffff, sum, delta);
+      if (lane == 0 && row0 + r < rows)
+        out[row0 + r] = bf16(sum);
+    }
+}
+template <int ITERS>
+static void launch_gemv4_staged(const uint8_t *w, const uint8_t *scales,
+                                float global, const bf16 *x, bf16 *out,
+                                int rows) {
+  // Grouping rows only pays off once there are enough blocks to fill the GPU
+  // several times over (the output head); for attention projections it costs
+  // parallelism.
+  if (rows >= 32768)
+    gemv4_staged<4, ITERS>
+        <<<(rows + 3) / 4, 256>>>(w, scales, global, x, out, rows);
+  else
+    gemv4_staged<1, ITERS><<<rows, 256>>>(w, scales, global, x, out, rows);
+}
 extern "C" int gl_gemv4(const void *w, const void *scales, float global,
                         const void *x, void *out, int rows, int width) {
-  gemv4<<<rows, 256>>>((const uint8_t *)w, (const uint8_t *)scales, global,
-                       (const bf16 *)x, (bf16 *)out, rows, width);
+  auto wp = (const uint8_t *)w, sp = (const uint8_t *)scales;
+  auto xp = (const bf16 *)x;
+  auto op = (bf16 *)out;
+  if (width == 6656)
+    launch_gemv4_staged<26>(wp, sp, global, xp, op, rows);
+  else if (width == 4096)
+    launch_gemv4_staged<16>(wp, sp, global, xp, op, rows);
+  else
+    gemv4<<<rows, 256>>>(wp, sp, global, xp, op, rows, width);
   CU(cudaGetLastError());
   return 0;
 }
