@@ -218,6 +218,41 @@ struct Layer {
     vc: Buffer,
     capacity: usize,
 }
+impl Layer {
+    fn gate_up(
+        &self,
+        gpu: &Gpu,
+        x: &Buffer,
+        up: &Buffer,
+        gate: &Buffer,
+        rows: usize,
+        scratch: &Scratch,
+    ) -> Result<()> {
+        let input = self.up.input_scale.unwrap();
+        gpu.quant4(
+            x,
+            &scratch.packed,
+            &scratch.scales,
+            rows,
+            self.up.cols,
+            input,
+        )?;
+        for (matrix, out) in [(&self.up, up), (&self.mlp_gate, gate)] {
+            gpu.matmul4(
+                &matrix.weight,
+                matrix.swizzled.as_ref().unwrap(),
+                &scratch.packed,
+                &scratch.scales,
+                out,
+                matrix.rows,
+                rows,
+                matrix.cols,
+                matrix.global * input,
+            )?;
+        }
+        Ok(())
+    }
+}
 pub struct Scratch {
     packed: Buffer,
     scales: Buffer,
@@ -331,6 +366,12 @@ impl Model {
             let o = Matrix::load(&mut ck, &gpu, &format!("{base}.self_attn.o_proj"))?;
             let up = Matrix::load(&mut ck, &gpu, &format!("{base}.mlp.up_proj"))?;
             let mlp_gate = Matrix::load(&mut ck, &gpu, &format!("{base}.mlp.gate_proj"))?;
+            ensure!(
+                up.input_scale.is_some()
+                    && up.input_scale == mlp_gate.input_scale
+                    && up.cols == mlp_gate.cols,
+                "expected shared NVFP4 gate and up activation scale at layer {i}"
+            );
             let down = Matrix::load(&mut ck, &gpu, &format!("{base}.mlp.down_proj"))?;
             let input_norm = vector(&mut ck, &format!("{base}.input_layernorm.weight"))?;
             let post_attn_norm =
@@ -523,9 +564,7 @@ impl Model {
                 c.rms_norm_eps,
                 1,
             )?;
-            l.up.forward(g, &a.normalized, &a.up, &a.scratch)?;
-            l.mlp_gate
-                .forward(g, &a.normalized, &a.mlp_gate, &a.scratch)?;
+            l.gate_up(g, &a.normalized, &a.up, &a.mlp_gate, 1, &a.scratch)?;
             g.element(
                 &a.mlp_gate,
                 Some(&a.up),
@@ -742,9 +781,14 @@ impl Model {
                 c.rms_norm_eps,
                 1,
             )?;
-            l.up.forward_rows(g, &a.normalized, &a.up, n, &a.scratch, &a.dense)?;
-            l.mlp_gate
-                .forward_rows(g, &a.normalized, &a.mlp_gate, n, &a.scratch, &a.dense)?;
+            l.gate_up(
+                g,
+                &a.normalized,
+                &a.up,
+                &a.mlp_gate,
+                n.next_multiple_of(16),
+                &a.scratch,
+            )?;
             g.element(
                 &a.mlp_gate,
                 Some(&a.up),
