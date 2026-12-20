@@ -4,7 +4,7 @@ A Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5
 
 The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use native NVFP4 Tensor Core multiplication through cuBLASLt; attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
 
-This is an initial implementation, not a speed-optimized replacement for established engines. Generation is single-request and the default context is 8,192 tokens. There is no DFlash, quantized KV cache, or concurrent batching.
+Generation is single-request with an 8,192-token default context. Decode uses split-KV attention and staged W4A16 projections. Greedy decoding selects the next token on the GPU. DFlash2 is optional.
 
 Prefill runs in chunks of 1,024 prompt tokens: each chunk does one batched pass per layer, with the W4A16 attention projections expanded to BF16 per matrix for a cuBLAS GEMM and causal sliding/global attention computed by a dedicated kernel. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
 
@@ -28,6 +28,19 @@ curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{
 Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high`, and `xhigh`; the official template defaults to `xhigh`. Generated private reasoning counts toward `max_tokens` but is not included in public content. Use a sufficient token budget for reasoning-heavy requests.
 
 For this machine, the existing endpoint is managed by `local-llm.service`. Switching for a test is `systemctl stop local-llm.service`; after exiting Glimmer Engine, restore it with `systemctl start local-llm.service`. This project does not change that service or its selected model.
+
+## DFlash2
+
+Download the [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) into a separate directory and point the server at it. Both checkpoints are already present on this machine.
+
+```sh
+python3 tools/download.py --assistant ../Muse-Glimmer-1.5-30B-NVFP4-assistant
+GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8001 8192
+```
+
+Set `"temperature": 0` in Messages requests to use the assistant. The five-layer drafter proposes up to 15 tokens per block. The target verifies them together, keeps only the matching prefix, and restores any displaced sliding-window cache entries. Logs report acceptance and tokens per verification. Speculative requests prefill the full prompt, so cached follow-ups may benefit less. The prefill chunk must be at least 16. Omit the environment variable to run the target alone.
+
+Nonzero or omitted temperatures still use standard sampling. Batched verification changes floating-point reduction order, so the two modes can produce different greedy text. Compare on your workload with [the benchmark](docs/benchmarking.md).
 
 ## Messages contract
 
@@ -69,6 +82,13 @@ With the server running, prepare the fixtures using Python with Pillow installed
 ```sh
 python3 tests/prepare_media.py
 python3 tests/http_smoke.py
+python3 tests/greedy.py
+```
+
+With the server stopped, run the full-checkpoint tests serially to fit in VRAM:
+
+```sh
+cargo test --release --locked -- --ignored --test-threads=1
 ```
 
 Performance is measured with `tests/benchmark.py` against a running server and compared between commits; see [docs/benchmarking.md](docs/benchmarking.md) and the [optimization ledger](docs/optimization-ledger.md).

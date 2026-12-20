@@ -9,6 +9,11 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 2 | `cc0c922` | Parallelize attention over KV splits | 0 | kept | 31.8 tok/s at both lengths | Passed Torch comparisons including 32K and sliding wrap |
 | 3 | `e3ab048` | Batch prefill across 512 tokens | 0 | kept | Tool prefill 27.44 → 0.14 s | Single observation, 632 uncached tokens |
 | 4 | `e12a241` | Combine 2 and 3 | 0 | kept | Tool request 33.03 → 2.88 s | Six live checks passed with matching public answers |
+| 5 | `bda6be9` | Increase chunk to 1024 | 4 | kept | Prefill +35.8% at 768, +15.7% at 2304 | Three trials, 96 generated tokens. 2048-row runs showed variable decode, dropped |
+| 6 | `e21a609` | GPU greedy selection | 5 | kept | 33.3 tok/s at 536 | Skips full logits transfer and CPU softcap after first token |
+| 7 | `7f810d9` | Stage packed GEMV data in shared memory | 6 | kept | 56.3 tok/s at 536 | Opus microbenchmark reported bitwise agreement on head and all projection shapes |
+| 8 | `8babbdc` | Vectorize draft weight stores | 7 with DFlash2 | kept | 62 → 111 tok/s at 536 | Draft time fell from 47 to 6 ms per verification |
+| 9 | `2452396` | Reuse draft GEMM for short target projections | 8 | dropped | 111 → 97 tok/s at 536 | Faster target passes, but 16 instead of 11 passes for the same budget |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
@@ -20,6 +25,11 @@ Tool timings come from the sequential HTTP smoke suite. Local logs are
 functional decisions. Parallel reductions and batched projections change
 rounding, so private token counts and greedy completions can vary.
 Use the strict comparison below for changes expected to preserve outputs.
+
+The chunk sweep and final runs used `--lengths 256,768,2304 --warm-tokens 512 --trials 3 --max-tokens 96`.
+The 96-token runs spent their budget on private reasoning. They measure
+throughput only. The smoke and retrieval suites separately check public
+answers. The final runs use labels `finalnormal` and `finaldraft`.
 
 ## Recording an entry
 

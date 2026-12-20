@@ -2,7 +2,34 @@
 
 Validated on December 19, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
-## Optimization results
+## Final RTX 5090 results
+
+| Workload | Original | Optimized target | With DFlash2 |
+| --- | ---: | ---: | ---: |
+| 152 input, 64 generated (tokens/s) | 25.2 | 57.6 | 69.1 |
+| 536 input, 64 generated (tokens/s) | 16.8 | 57.4 | 111.2 |
+| Arithmetic (s) | 6.022 | 0.725 | 0.473 |
+| Streaming (s) | 1.364 | 0.516 | 0.402 |
+| Tool call (s) | 33.029 | 1.761 | 0.825 |
+| Tool result (s) | 7.507 | 0.503 | 0.399 |
+| Image (s) | 9.845 | 1.662 | 1.327 |
+| Video (s) | 11.497 | 1.421 | 0.861 |
+
+Decode rates are medians of three requests including private tokens. They
+exclude prefill. Wall times are individual end-to-end requests. Observed
+GPU process memory with vision loaded was 18,426 MiB and 20,392 MiB
+respectively. Both modes passed the functional checks. The video answer
+used a comma with speculation and a semicolon without it. Some output
+lengths also changed. These are functional comparisons, not token parity.
+
+The separate 96-token benchmark at ~2,312 input tokens measured 56.7 and
+76.1 decode tokens/s respectively across three trials. The target reused
+149 tokens and processed the remaining prompt at 6,141 tokens/s. DFlash2
+processed the entire prompt at 5,718 tokens/s. These requests exhausted
+their budgets before displaying public text. Draft acceptance varies by
+input, so the fixed-length measurements do not predict every workload.
+
+## Intermediate optimization results
 
 The combined build `e12a241` passed the same six live checks as the initial
 implementation. Both measurements below used a fresh server, low effort,

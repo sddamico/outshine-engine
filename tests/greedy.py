@@ -31,3 +31,5 @@ if __name__ == "__main__":
     text, reply = generate("Reply with exactly: alpha beta gamma delta", stop_sequences=[" gamma"])
     assert text == "alpha beta" and reply["stop_reason"] == "stop_sequence", reply
     assert reply["stop_sequence"] == " gamma"
+    text, reply = generate("What is 19 + 23? Reply with only the number.", temperature=0.7, top_k=1)
+    assert text == "42" and reply["stop_reason"] == "end_turn", reply

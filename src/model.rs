@@ -7,6 +7,7 @@ use serde::Deserialize;
 use std::{fs::File, path::Path};
 
 mod dflash;
+pub(crate) use dflash::TAPS;
 
 #[derive(Clone, Deserialize, Debug)]
 pub struct TextConfig {

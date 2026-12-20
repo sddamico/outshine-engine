@@ -156,6 +156,18 @@ for window in [0, 1]:
     torch.testing.assert_close(out, expected, atol=0.0078125, rtol=0.015625)
 lib.gl_destroy(ctx)
 
+levels = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], device=device)
+for n in (1, 15, 16, 57, 64):
+    m, k = 256, 6656
+    codes = torch.randint(16, (m, k), device=device, dtype=torch.uint8)
+    packed = codes[:, ::2] | (codes[:, 1::2] << 4)
+    scales = torch.randint(32, 65, (m, k // 16), dtype=torch.uint8, device=device)
+    dense = levels[codes.long()] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1) / 8
+    x = torch.randn(n, k, device=device, dtype=dtype)
+    out = torch.empty(n, m, device=device)
+    call("dr_gemm4", ptr(packed), ptr(scales), C.c_float(.125), ptr(x), ptr(out), m, n, k, 1)
+    torch.testing.assert_close(out, x.float() @ dense.T, atol=0.0005, rtol=0.0001)
+
 # Draft queries see future mask rows, but the left edge of the window moves
 # with each query. Fill the ring with unrelated values to expose stale reads.
 lib.dr_attention_workspace.restype = C.c_size_t

@@ -241,9 +241,17 @@ impl Draft {
             .context("reading DFlash2 config")?;
         let d = &c.dflash_config;
         let hidden = c.hidden_size;
-        let groups = hidden / d.conv_group_size;
         ensure!(
             hidden == model.config.hidden_size
+                && d.target_layer_ids == crate::model::TAPS
+                && c.vocab_size == model.config.vocab_size
+                && c.num_hidden_layers == 5
+                && c.num_attention_heads == 32
+                && c.num_key_value_heads == 8
+                && c.sliding_window == 2048
+                && d.conv_group_size == 16
+                && d.conv_kernel_size == 2
+                && d.selector_rank == 256
                 && c.head_dim == 128
                 && !c.is_causal
                 && c.layer_types.len() == c.num_hidden_layers
@@ -255,6 +263,7 @@ impl Draft {
                 && c.num_attention_heads * d.block_size <= 64 * c.num_key_value_heads,
             "unsupported DFlash2 drafter configuration"
         );
+        let groups = hidden / d.conv_group_size;
         let head = &model.head;
         ensure!(
             head.format == Format::Nvfp4

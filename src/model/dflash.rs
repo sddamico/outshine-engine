@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 
 /// Decoder layers whose post-residual output feeds the DFlash2 draft, from the
 /// assistant checkpoint's `dflash_config.target_layer_ids`.
-const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
+pub(crate) const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
 /// Draft block size: the anchor token plus 15 drafted tokens.
 const VERIFY_ROWS: usize = 16;
 
