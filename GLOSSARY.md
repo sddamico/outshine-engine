@@ -9,6 +9,7 @@
 - **Global attention**: causal attention over the full request, without rotary positions
 - **Split-KV**: CUDA blocks process disjoint ranges of keys and values for the same query, then combine their partial softmax results
 - **Prefill**: processing prompt tokens to populate the KV cache
+- **Prompt logits**: scores for the first generated token. An ordinary text request can reuse these when the complete previous prompt matches and its KV entries remain resident
 - **Prefill chunk**: a run of consecutive prompt tokens processed in one batched pass through every layer
 - **Decode**: generating one new token from the populated KV cache
 - **Messages**: the Anthropic-compatible HTTP request and streaming response contract

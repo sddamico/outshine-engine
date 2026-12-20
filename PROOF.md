@@ -1,6 +1,33 @@
 # Local validation
 
-Validated on December 19, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
+Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
+
+## Warp-level projections and verification at c7a2399
+
+Medians of three requests after warmup, using the [comparison script](docs/benchmarking.md#comparing-local-decode-against-llamacpp).
+The llama.cpp decode figures are from the earlier run below. Both complete
+answer timings were measured again on December 20.
+
+| Workload | Glimmer | llama.cpp |
+| --- | ---: | ---: |
+| 152 input, ordinary decode | 71.2 tok/s | 89.7 tok/s |
+| 536 input, ordinary decode | 70.7 tok/s | 83.5 tok/s |
+| 152 input, DFlash2 | 324.7 tok/s | 216.7 tok/s |
+| 536 input, DFlash2 | 161.8 tok/s | 211.2 tok/s |
+| 152 input, DFlash2 full answer | 0.974 s | 0.781 s |
+| 536 input, DFlash2 full answer | 1.047 s | 0.894 s |
+
+The 64-token decode samples include private reasoning. The complete answer
+check compared all 100 words in order. Both engines passed. The separate
+96-token benchmark (`neonverified`) measured 149.4 tok/s at 2312 input
+tokens, with no public output inside the budget.
+
+The single-token projections matched all reference BF16 outputs. The
+verification head matched the reference logits for all 202048 vocabulary
+entries at 1, 4, 8, 12 and 16 tokens. Compute Sanitizer reported zero
+memory errors and zero race hazards on the partial-tile tests.
+The release build, formatting, Clippy, 16 unit tests, 4 full-model GPU tests,
+CUDA self-test, Torch kernel suite, HTTP smoke and retrieval checks passed.
 
 ## SM120a verification at 7a1e86d
 
