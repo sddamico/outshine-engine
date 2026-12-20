@@ -32,7 +32,7 @@ __global__ void verify_projection(const uint8_t *w, const uint8_t *scales,
   constexpr int stride = Tile + 8;
   constexpr int warps = 4;
   __shared__ __align__(32) bf16 weights[warps][16][stride];
-  __shared__ __align__(32) bf16 inputs[warps][16][stride];
+  __shared__ __align__(32) bf16 inputs[16][stride];
   const int warp = threadIdx.x / 32;
   const int first = (blockIdx.x * warps + warp) * 16;
   const int lane = threadIdx.x % 32;
@@ -41,6 +41,11 @@ __global__ void verify_projection(const uint8_t *w, const uint8_t *scales,
   for (auto &fragment : acc)
     wmma::fill_fragment(fragment, 0.f);
   for (int k0 = split * Tile; k0 < K; k0 += Splits * Tile) {
+#pragma unroll
+    for (int idx = threadIdx.x; idx < 16 * Tile / 8; idx += warps * 32) {
+      int r = idx / (Tile / 8), c = idx % (Tile / 8) * 8;
+      *(uint4 *)&inputs[r][c] = *(const uint4 *)(x + r * K + k0 + c);
+    }
     int row = lane / 2;
     int col = (lane % 2) * 32;
 #pragma unroll
@@ -62,21 +67,19 @@ __global__ void verify_projection(const uint8_t *w, const uint8_t *scales,
               __floats2bfloat162_rn(q.x * s * global, q.y * s * global);
         }
         *(uint4 *)&weights[warp][row][col + j + i * 8] = group;
-        *(uint4 *)&inputs[warp][row][col + j + i * 8] =
-            *(const uint4 *)(x + row * K + k0 + col + j + i * 8);
       }
     }
-    __syncwarp();
+    __syncthreads();
 #pragma unroll
     for (int j = 0; j < Tile; j += 16) {
       wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
       wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> b;
-      wmma::load_matrix_sync(a, &inputs[warp][0][j], stride);
+      wmma::load_matrix_sync(a, &inputs[0][j], stride);
       wmma::load_matrix_sync(b, &weights[warp][0][j], stride);
       int group = Tile == 128 ? (j / 16) % 3 : 0;
       wmma::mma_sync(acc[group], a, b, acc[group]);
     }
-    __syncwarp();
+    __syncthreads();
   }
   if constexpr (Tile == 128) {
 #pragma unroll
