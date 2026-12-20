@@ -298,6 +298,7 @@ pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: String) -> Re
 }
 
 pub struct Output {
+    stream: bool,
     pub blocks: Vec<Value>,
     pub stop: Option<String>,
     header: String,
@@ -307,8 +308,9 @@ pub struct Output {
     opened: bool,
 }
 impl Output {
-    pub fn new() -> Self {
+    pub fn new(stream: bool) -> Self {
         Self {
+            stream,
             blocks: Vec::new(),
             stop: None,
             header: String::new(),
@@ -357,6 +359,11 @@ impl Output {
         }
         let recipient = self.recipient.as_deref().unwrap();
         if recipient == "user" || recipient == "commentary" {
+            // Decoding every growing prefix is quadratic. Only streaming
+            // clients and stop matching need text before the block ends.
+            if !self.stream && stops.is_empty() && !end {
+                return Ok(false);
+            }
             let decoded = p.decode(&self.body)?;
             let mut end_at = decoded.trim_end_matches('\u{fffd}').len();
             let matched = stops

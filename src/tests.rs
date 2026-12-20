@@ -24,7 +24,7 @@ fn template_escapes_user_control_tokens() {
 #[test]
 fn private_channel_is_never_emitted() {
     let p = prompt();
-    let mut out = Output::new();
+    let mut out = Output::new(true);
     let mut events = Vec::new();
     let tokens=p.encode(" to=self<|message|>PRIVATE_SENTINEL<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|>").unwrap();
     for id in tokens {
@@ -52,7 +52,7 @@ fn private_channel_is_never_emitted() {
 #[test]
 fn stop_sequence_is_withheld_across_token_boundaries() {
     let p = prompt();
-    let mut out = Output::new();
+    let mut out = Output::new(true);
     let stop = "STOP_MARKER".to_owned();
     let mut events = Vec::new();
     for id in p
@@ -122,7 +122,7 @@ fn reuse_requires_resident_kv_and_matching_logits_for_the_last_token() {
 #[test]
 fn incomplete_stop_prefix_is_flushed_at_token_limit() {
     let p = prompt();
-    let mut out = Output::new();
+    let mut out = Output::new(true);
     let mut events = Vec::new();
     for id in p.encode(" to=user<|message|>hello STO").unwrap() {
         out.feed(id, &p, &[], &["STOP".into()], &mut |e| {
@@ -137,4 +137,24 @@ fn incomplete_stop_prefix_is_flushed_at_token_limit() {
     })
     .unwrap();
     assert_eq!(out.blocks[0]["text"], "hello STO");
+}
+
+#[test]
+fn buffered_text_matches_streaming_at_block_and_budget_boundaries() {
+    let p = prompt();
+    for suffix in ["", "<|eot|>"] {
+        let ids = p.encode(&format!(" to=user<|message|>first 🌍<|eom|><|start|>assistant to=user<|message|>second 🦀{suffix}")).unwrap();
+        let render = |stream| {
+            let mut out = Output::new(stream);
+            for &id in &ids {
+                out.feed(id, &p, &[], &[], &mut |_| Ok(())).unwrap();
+            }
+            out.finish(&p, &mut |_| Ok(())).unwrap();
+            out.blocks
+        };
+        let blocks = render(false);
+        assert_eq!(blocks, render(true));
+        assert_eq!(blocks[0]["text"], "first 🌍");
+        assert_eq!(blocks[1]["text"], "second 🦀");
+    }
 }

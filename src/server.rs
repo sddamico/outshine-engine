@@ -333,7 +333,7 @@ impl Engine {
             } else {
                 &request.tools[..]
             };
-            let mut output = Output::new();
+            let mut output = Output::new(request.stream);
             let mut feed = |token| {
                 output.feed(
                     token,
