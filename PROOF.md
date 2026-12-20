@@ -2,6 +2,15 @@
 
 Validated on December 19, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## SM120a verification at 7a1e86d
+
+Eight warps per output tile reduced the time for each 16-row gate and up
+projection from 59.7 to 51.1 µs. A separate 32-row cuBLASLt reference
+verified both the 1-row and 16-row products on the two MLP shapes.
+The complete count medians were 0.994 and 1.068 seconds respectively.
+The 96-token benchmark (`mlpbatch`) measured 490.7, 142.4 and 146.0 tok/s
+at 256, 768 and 2304 target input tokens. All 96 tokens were private.
+
 ## SM120a single-token MLP at fb9caee
 
 The custom kernel reads the packed checkpoint weights directly. In a

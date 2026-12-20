@@ -26,6 +26,8 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 19 | local | 16-output SM120a MLP tile | 18, ordinary | superseded | 57.6 → 66.7 at 152 | 2 warps for gate/up and 4 for down |
 | 20 | `400287c` | Prepack weights and fuse gate/up | 18 | dropped | 143.5 µs per MLP | An extra 11.66 GB for the second layout would crowd out media and KV |
 | 21 | `fb9caee` | 8-output SM120a MLP tile and vectorized activation packing | 19 | kept | 67.6 at 152, 67.3 at 536 | 12 warps for gate/up and 4 for down. Batched projections stay on cuBLASLt |
+| 22 | `7a1e86d` | Feed 16 real activations into the SM120a tile for verification | 21 | kept | 1.020 → 0.994 s and 1.092 → 1.068 s for complete counts | 8 warps for gate/up. Down stayed on cuBLASLt |
+| 23 | local | Vary verification head rows and inner loop unrolling | 22 | dropped | Existing 4 rows and unroll 2 fastest at 2.74 ms | 9 configurations matched all 16 × 202048 BF16 logits |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
