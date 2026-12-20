@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#include <type_traits>
 
 using bf16 = __nv_bfloat16;
 static thread_local char error_text[512];
@@ -218,12 +219,114 @@ __global__ void rms_hidden(const bf16 *x, const bf16 *w, bf16 *y, float eps,
       next[start + 256 * i] = bf16(v[i] * inv * gain[i]);
   }
 }
+__device__ __forceinline__ float2 bf162_to_f2(uint32_t u) {
+  return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000u));
+}
+__device__ __forceinline__ uint32_t f2_to_bf162(float a, float b) {
+  __nv_bfloat162 h = __float22bfloat162_rn(make_float2(a, b));
+  return *reinterpret_cast<const uint32_t *>(&h);
+}
+// Four warps own two adjacent logical lanes each (128B coalesced BF162 loads)
+// and reproduce rms_hidden's 256-lane reduction tree with one barrier per norm.
+__device__ __forceinline__ float reduce_256_v2(float sq0, float sq1,
+                                               float smem[8]) {
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int delta = 8; delta; delta >>= 1) {
+    sq0 += __shfl_down_sync(0xffffffff, sq0, delta);
+    sq1 += __shfl_down_sync(0xffffffff, sq1, delta);
+  }
+  float wsum = sq0 + sq1;
+  if ((lane & 15) == 0)
+    smem[warp * 2 + (lane >> 4)] = wsum;
+  __syncthreads();
+  float e0 = smem[0] + smem[4], e1 = smem[1] + smem[5];
+  float e2 = smem[2] + smem[6], e3 = smem[3] + smem[7];
+  return (e0 + e2) + (e1 + e3);
+}
+// Bitwise equal to rms_hidden<true, true, true>. Preload issues every weight
+// and residual read before the first reduction, which wins for a single row.
+template <bool Preload>
+__global__ void __launch_bounds__(128)
+    residual_norm_v2(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
+                     bf16 *__restrict__ y, float eps,
+                     const bf16 *__restrict__ next_w, bf16 *__restrict__ next,
+                     float next_eps) {
+  release_dependents();
+  constexpr int width = 6656;
+  constexpr int slices = width / 256;
+  __shared__ float smem1[8], smem2[8];
+  int row = blockIdx.x, tid = threadIdx.x;
+  auto x1 = reinterpret_cast<const uint32_t *>(x + size_t(row) * width);
+  auto w1 = reinterpret_cast<const uint32_t *>(w);
+  auto y1 = reinterpret_cast<uint32_t *>(y + size_t(row) * width);
+  auto nw1 = reinterpret_cast<const uint32_t *>(next_w);
+
+  uint32_t vx[slices];
+#pragma unroll
+  for (int i = 0; i < slices; i++)
+    vx[i] = x1[tid + 128 * i];
+  uint32_t vw[Preload ? slices : 1], vy[Preload ? slices : 1];
+  if constexpr (Preload) {
+#pragma unroll
+    for (int i = 0; i < slices; i++) {
+      vw[i] = w1[tid + 128 * i];
+      vy[i] = y1[tid + 128 * i];
+    }
+  }
+  float sq0 = 0.f, sq1 = 0.f;
+#pragma unroll
+  for (int i = 0; i < slices; i++) {
+    float2 a = bf162_to_f2(vx[i]);
+    sq0 += a.x * a.x;
+    sq1 += a.y * a.y;
+  }
+  float r = rsqrtf(fmaxf(reduce_256_v2(sq0, sq1, smem1) / width, 0.f) + eps);
+
+  uint32_t vnw[Preload ? slices : 1];
+  if constexpr (Preload) {
+#pragma unroll
+    for (int i = 0; i < slices; i++)
+      vnw[i] = nw1[tid + 128 * i];
+  }
+  float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+  for (int i = 0; i < slices; i++) {
+    float2 xf = bf162_to_f2(vx[i]);
+    float2 wf = bf162_to_f2(Preload ? vw[i] : w1[tid + 128 * i]);
+    float2 yf = bf162_to_f2(Preload ? vy[i] : y1[tid + 128 * i]);
+    uint32_t norm =
+        f2_to_bf162((xf.x * r) * (wf.x + 1.f), (xf.y * r) * (wf.y + 1.f));
+    float2 nf = bf162_to_f2(norm);
+    uint32_t out = f2_to_bf162(yf.x + nf.x, yf.y + nf.y);
+    y1[tid + 128 * i] = out;
+    vx[i] = out;
+    float2 of = bf162_to_f2(out);
+    sum0 += of.x * of.x;
+    sum1 += of.y * of.y;
+  }
+  float inv =
+      rsqrtf(fmaxf(reduce_256_v2(sum0, sum1, smem2) / width, 0.f) + next_eps);
+  auto n1 = reinterpret_cast<uint32_t *>(next + size_t(row) * width);
+#pragma unroll
+  for (int i = 0; i < slices; i++) {
+    float2 of = bf162_to_f2(vx[i]);
+    float2 gf = bf162_to_f2(Preload ? vnw[i] : nw1[tid + 128 * i]);
+    n1[tid + 128 * i] =
+        f2_to_bf162((of.x * inv) * (1.f + gf.x), (of.y * inv) * (1.f + gf.y));
+  }
+}
 extern "C" int gl_residual_norm(const void *x, const void *w, void *residual,
                                 int rows, float eps, const void *next_w,
                                 void *next, float next_eps) {
-  rms_hidden<true, true, true><<<rows, 256>>>(
-      (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
-      (const bf16 *)next_w, (bf16 *)next, next_eps);
+  if (rows == 1)
+    residual_norm_v2<true><<<1, 128>>>(
+        (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
+        (const bf16 *)next_w, (bf16 *)next, next_eps);
+  else
+    rms_hidden<true, true, true><<<rows, 256>>>(
+        (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
+        (const bf16 *)next_w, (bf16 *)next, next_eps);
   CU(cudaGetLastError());
   return 0;
 }
@@ -580,6 +683,55 @@ __global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
   }
   ((uint2 *)packed)[b] = result;
 }
+// Bitwise equal to quant4, with Lanes threads sharing each 16-value scale so
+// a single row spreads over enough threads to hide load latency. Every thread
+// stays alive through the shuffles; the zero seed matches quant4's amax.
+template <int Lanes>
+__global__ void quant4_lanes(const bf16 *__restrict__ x,
+                             uint8_t *__restrict__ packed,
+                             uint8_t *__restrict__ scales, int threads,
+                             int blocks, float global) {
+  constexpr int pairs = 8 / Lanes;
+  using Load = std::conditional_t<pairs == 1, uint32_t,
+                                  std::conditional_t<pairs == 2, uint2, uint4>>;
+  release_dependents();
+  await_prerequisites();
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  bool live = t < threads;
+  Load data{};
+  if (live)
+    data = reinterpret_cast<const Load *>(x)[t];
+  float2 values[pairs];
+  float amax = 0;
+#pragma unroll
+  for (int i = 0; i < pairs; i++) {
+    values[i] = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(&data)[i]);
+    amax = fmaxf(amax, fmaxf(fabsf(values[i].x), fabsf(values[i].y)));
+  }
+#pragma unroll
+  for (int delta = Lanes / 2; delta; delta /= 2)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta, Lanes));
+  if (!live)
+    return;
+  __nv_fp8_e4m3 scale(fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+  float s = float(scale) * global;
+  int b = t / Lanes;
+  if (t % Lanes == 0)
+    scales[scale_idx(b / blocks, b % blocks, blocks)] = scale.__x;
+  uint32_t result = 0;
+#pragma unroll
+  for (int i = 0; i < pairs; i++)
+    result |= uint32_t(__nv_cvt_float2_to_fp4x2(
+                  make_float2(values[i].x / s, values[i].y / s), __NV_E2M1,
+                  cudaRoundNearest))
+              << (8 * i);
+  if constexpr (pairs == 1)
+    packed[t] = uint8_t(result);
+  else if constexpr (pairs == 2)
+    reinterpret_cast<uint16_t *>(packed)[t] = uint16_t(result);
+  else
+    reinterpret_cast<uint32_t *>(packed)[t] = result;
+}
 // Eight lanes share a scale. Round both SiLU and its product as in element().
 __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
                              uint8_t *scales, int pairs, int blocks, float global) {
@@ -609,6 +761,13 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
     quant_swiglu<<<(pairs + 63) / 64, 64>>>((const bf16 *)x, up, (uint8_t *)packed,
         (uint8_t *)scales, pairs, width / 16, global);
     CU(cudaGetLastError());
+    return 0;
+  }
+  if (rows == 1) {
+    int threads = width / 2;
+    CU(launch_after(quant4_lanes<8>, dim3((threads + 127) / 128), dim3(128),
+                    (const bf16 *)x, (uint8_t *)packed, (uint8_t *)scales,
+                    threads, width / 16, global));
     return 0;
   }
   quant4<<<(rows * (width / 16) + 255) / 256, 256>>>(
