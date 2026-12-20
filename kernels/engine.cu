@@ -559,8 +559,32 @@ __global__ void dequant(const uint8_t *w, const uint8_t *scales, bf16 *out,
     v = fp8(w[i]) * exp2f(float(scales[i / 32]) - 127);
   out[i] = bf16(v);
 }
+// A thread expands half a scale group, so the eight stores coalesce
+// into one aligned 128-bit write and share one scale conversion.
+__global__ void unpack_nvfp4(const uint32_t *w, const uint8_t *scales,
+                             uint4 *out, size_t groups, float global) {
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= groups)
+    return;
+  uint32_t word = w[i];
+  float scale = fp8(scales[i / 2]);
+  uint4 result;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    uint32_t code = word >> (4 * j);
+    float v = __uint_as_float(((code & 7) << 22) | ((code & 8) << 28)) * 0x1p126f;
+    ((bf16 *)&result)[j] = bf16(v * scale * global);
+  }
+  out[i] = result;
+}
 extern "C" int gl_dequant(const void *w, const void *scales, void *out,
                           size_t count, int width, int mode, float global) {
+  if (mode == 0 && count % 8 == 0) {
+    unpack_nvfp4<<<(count / 8 + 255) / 256, 256>>>(
+        (const uint32_t *)w, (const uint8_t *)scales, (uint4 *)out, count / 8, global);
+    CU(cudaGetLastError());
+    return 0;
+  }
   dequant<<<(count + 255) / 256, 256>>>((const uint8_t *)w,
                                         (const uint8_t *)scales, (bf16 *)out,
                                         count, width, mode, global);
