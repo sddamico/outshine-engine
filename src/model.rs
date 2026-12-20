@@ -183,8 +183,10 @@ impl Matrix {
                 self.global * input,
             );
         }
+        // cuBLAS uses the same K partitions for 9–16 rows. Smaller Q, gate
+        // and O batches need a different reduction order.
         if self.format == Format::Nvfp4
-            && n == 16
+            && ((9..=16).contains(&n) || (self.rows == 256 && n <= 8))
             && matches!(
                 (self.rows, self.cols),
                 (4096, 6656) | (6656, 4096) | (256, 6656)
@@ -197,7 +199,7 @@ impl Matrix {
                 x,
                 out,
                 self.rows,
-                n,
+                16,
                 self.cols,
             );
         }
@@ -414,11 +416,11 @@ impl Chunk {
             tokens: Buffer::new(rows * 4)?,
             x: Buffer::zeros(padded * c.hidden_size)?,
             normalized: Buffer::zeros(padded * c.hidden_size)?,
-            q: Buffer::zeros(rows * attn)?,
-            k: Buffer::zeros(rows * kv)?,
-            v: Buffer::zeros(rows * kv)?,
-            gate: Buffer::zeros(rows * attn)?,
-            attn: Buffer::zeros(rows * attn)?,
+            q: Buffer::zeros(padded * attn)?,
+            k: Buffer::zeros(padded * kv)?,
+            v: Buffer::zeros(padded * kv)?,
+            gate: Buffer::zeros(padded * attn)?,
+            attn: Buffer::zeros(padded * attn)?,
             projected: Buffer::zeros(padded * c.hidden_size)?,
             up: Buffer::zeros(padded * c.intermediate_size)?,
             mlp_gate: Buffer::zeros(padded * c.intermediate_size)?,

@@ -182,6 +182,16 @@ int main(int argc, char **argv) {
       printf("%d mismatched outputs\n", acc.total - acc.exact_matches);
       return 1;
     }
+    // Use the server's cuBLAS build here. PyTorch bundles a different
+    // version whose BF16 kernel can choose a different split-K order.
+    for (int n = s.m == 256 ? 1 : 9; n < s.n; ++n) {
+      GL(gl_matmul16(ctx, ddense, dx, dref, s.m, n, s.k));
+      CK(cudaMemcpy(href.data(), dref, n * s.m * sizeof(bf16), cudaMemcpyDeviceToHost));
+      if (memcmp(href.data(), hgot.data(), n * s.m * sizeof(bf16))) {
+        printf("%s mismatched at %d rows\n", s.name, n);
+        return 1;
+      }
+    }
     int iters = std::max(100, reps * s.copies);
     float us_deq = time_us(s.copies, iters, run_dequant);
     float us_blas = time_us(s.copies, iters, run_cublas);
