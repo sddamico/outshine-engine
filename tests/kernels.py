@@ -192,6 +192,24 @@ for theta in (0., 500000.):
         assert torch.equal(q[i], expected_q[i])
         assert torch.equal(kc[pos % 4], expected_k[i]) and torch.equal(vc[pos % 4], v[i])
 
+# Fused decode must match prepare_qk followed by attention bit for bit.
+qh, kvh, capacity = 32, 2, 2048
+workspace = attention_workspace(qh)
+gate = torch.randn(qh, dim, device=device, dtype=dtype)
+for pos in (0, 15, 300, 1000, 2100, 8000):
+    kc = torch.randn(capacity, kvh, dim, device=device, dtype=dtype)
+    vc = torch.randn_like(kc)
+    q = torch.randn(qh, dim, device=device, dtype=dtype)
+    k = torch.randn(kvh, dim, device=device, dtype=dtype)
+    v = torch.randn_like(k)
+    q2, kc2, vc2 = q.clone(), kc.clone(), vc.clone()
+    expected, out = torch.empty_like(q), torch.empty_like(q)
+    call("gl_prepare_qk", ptr(q2), ptr(k), ptr(v), ptr(kc2), ptr(vc2), 1, qh, kvh, pos, capacity, *args)
+    call("gl_attention", ptr(q2), ptr(kc2), ptr(vc2), ptr(expected), ptr(workspace), pos, capacity, qh, kvh, dim, ptr(gate))
+    call("gl_decode_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), ptr(workspace), ptr(gate),
+         pos, capacity, qh, kvh, dim, *args)
+    assert torch.equal(out, expected) and torch.equal(kc, kc2) and torch.equal(vc, vc2)
+
 vocab, width = 11, 6656
 weights = torch.randint(0, 256, (vocab, width // 2), device=device, dtype=torch.uint8)
 scales = torch.randint(0x20, 0x40, (vocab, width // 16), device=device, dtype=torch.uint8)

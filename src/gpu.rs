@@ -175,18 +175,23 @@ unsafe extern "C" {
         multiplier: f32,
     ) -> i32;
     fn gl_attention_workspace(qheads: i32) -> usize;
-    fn gl_attention(
+    fn gl_decode_attention(
         q: *const c_void,
-        kc: *const c_void,
-        vc: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        kc: *mut c_void,
+        vc: *mut c_void,
         out: *mut c_void,
         workspace: *mut c_void,
+        gate: *const c_void,
         pos: i32,
         capacity: i32,
         qheads: i32,
         kvheads: i32,
         dim: i32,
-        gate: *const c_void,
+        eps: f32,
+        theta: f32,
+        multiplier: f32,
     ) -> i32;
     fn gl_dequant(
         w: *const c_void,
@@ -796,11 +801,11 @@ impl Gpu {
         }
         check(unsafe { gl_element(a.p(), ptr(b), out.p(), n as _, mode, scale) })
     }
+    /// Normalizes and rotates prefill rows in place.
     pub fn prepare_qk(
         &self,
         q: &Buffer,
         k: &Buffer,
-        cache: Option<(&Buffer, &Buffer, &Buffer, usize)>,
         rows: usize,
         qh: usize,
         kvh: usize,
@@ -813,28 +818,18 @@ impl Gpu {
         ensure!(dim == 128, "unsupported rotary head size");
         q.fits(rows * qh * dim)?;
         k.fits(rows * kvh * dim)?;
-        // A chunk must attend to the old ring before replacing its entries.
-        let (v, kc, vc, capacity) = if let Some((v, kc, vc, capacity)) = cache {
-            ensure!(rows == 1 && capacity > 0, "invalid decode cache");
-            v.fits(kvh * dim)?;
-            kc.fits(capacity * kvh * dim)?;
-            vc.fits(capacity * kvh * dim)?;
-            (Some(v), Some(kc), Some(vc), capacity)
-        } else {
-            (None, None, None, 0)
-        };
         check(unsafe {
             gl_prepare_qk(
                 q.p(),
                 k.p(),
-                ptr(v),
-                ptr(kc).cast_mut(),
-                ptr(vc).cast_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 rows as _,
                 qh as _,
                 kvh as _,
                 pos as _,
-                capacity as _,
+                0,
                 eps,
                 theta,
                 multiplier,
@@ -844,19 +839,26 @@ impl Gpu {
     pub fn attention_workspace(qh: usize) -> usize {
         unsafe { gl_attention_workspace(qh as _) }
     }
-    pub fn attention(
+    /// Single-token decode from the raw projections: prepares q and k,
+    /// appends k and v to the cache ring and attends.
+    pub fn decode_attention(
         &self,
         q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
         kc: &Buffer,
         vc: &Buffer,
         out: &Buffer,
         workspace: &Buffer,
+        gate: &Buffer,
         pos: usize,
         cap: usize,
         qh: usize,
         kvh: usize,
         dim: usize,
-        gate: &Buffer,
+        eps: f32,
+        theta: f32,
+        multiplier: f32,
     ) -> Result<()> {
         ensure!(
             dim == 128 && cap > 0 && kvh > 0 && qh.is_multiple_of(kvh),
@@ -867,23 +869,30 @@ impl Gpu {
             "attention workspace too small"
         );
         q.fits(qh * dim)?;
+        k.fits(kvh * dim)?;
+        v.fits(kvh * dim)?;
         gate.fits(qh * dim)?;
         out.fits(qh * dim)?;
         kc.fits(cap * kvh * dim)?;
         vc.fits(cap * kvh * dim)?;
         check(unsafe {
-            gl_attention(
+            gl_decode_attention(
                 q.p(),
+                k.p(),
+                v.p(),
                 kc.p(),
                 vc.p(),
                 out.p(),
                 workspace.p(),
+                gate.p(),
                 pos as _,
                 cap as _,
                 qh as _,
                 kvh as _,
                 dim as _,
-                gate.p(),
+                eps,
+                theta,
+                multiplier,
             )
         })
     }

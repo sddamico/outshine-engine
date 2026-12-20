@@ -45,17 +45,24 @@ __device__ __forceinline__ void release_dependents() {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 template <typename... Params, typename... Args>
-static cudaError_t launch_after(void (*kernel)(Params...), dim3 grid,
-                                dim3 block, Args... args) {
-  cudaLaunchAttribute overlap{};
-  overlap.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  overlap.val.programmaticStreamSerializationAllowed = 1;
+static cudaError_t launch_kernel(void (*kernel)(Params...), dim3 grid,
+                                 dim3 block, size_t smem, bool overlap,
+                                 Args... args) {
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attribute.val.programmaticStreamSerializationAllowed = 1;
   cudaLaunchConfig_t config{};
   config.gridDim = grid;
   config.blockDim = block;
-  config.attrs = &overlap;
-  config.numAttrs = 1;
+  config.dynamicSmemBytes = smem;
+  config.attrs = &attribute;
+  config.numAttrs = overlap;
   return cudaLaunchKernelEx(&config, kernel, args...);
+}
+template <typename... Params, typename... Args>
+static cudaError_t launch_after(void (*kernel)(Params...), dim3 grid,
+                                dim3 block, Args... args) {
+  return launch_kernel(kernel, grid, block, 0, true, args...);
 }
 
 struct Context {
@@ -516,7 +523,7 @@ __device__ __forceinline__ float reduce_warp8_exact(float acc[8]) {
   return wsum;
 }
 
-template <int ROWS, int ITERS, int WPB>
+template <int ROWS, int ITERS, int WPB, bool RELEASE = false>
 __device__ __forceinline__ void
     gemv4_rows_warp(int block, const uint8_t *__restrict__ w,
                const uint8_t *__restrict__ scales, float g_scaled,
@@ -558,6 +565,8 @@ __device__ __forceinline__ void
   }
   if constexpr (ROWS == 1)
     await_prerequisites();
+  if constexpr (RELEASE)
+    release_dependents();
 
 #pragma unroll 1
   for (int p = 0; p < PAIRS; p++) {
@@ -618,7 +627,10 @@ __global__ void project_attention(const bf16 *x, Projection q, Projection gate,
   bool small = block >= 4096;
   int blocks = small ? 128 : 2048;
   Projection p = small ? (block < 4224 ? k : v) : (block < 2048 ? q : gate);
-  gemv4_rows_warp<1, 26, 2>(block % blocks, p.w, p.scales, p.global * 0x1p36f,
+  // Releasing only after the wait means everything before this kernel has
+  // finished, so decode attention may read older cache rows before its own
+  // wait.
+  gemv4_rows_warp<1, 26, 2, true>(block % blocks, p.w, p.scales, p.global * 0x1p36f,
                              x, p.out, blocks * 2);
 }
 extern "C" int gl_project_attention(const void *x, const Projection *p) {
@@ -923,6 +935,19 @@ extern "C" int gl_element(const void *a, const void *b, void *out, int count,
   CU(cudaGetLastError());
   return 0;
 }
+// Shared by prepare_qk and the fused decode kernel so both round identically.
+// Both roundings are visible to the rotary embedding.
+__device__ __forceinline__ float qk_normalized(float a, float r,
+                                               float multiplier) {
+  return float(bf16(float(bf16(a * r)) * multiplier));
+}
+__device__ __forceinline__ void rotate_pair(float lo, float hi, int position,
+                                            int j, float theta, bf16 *dst) {
+  float angle = theta > 0 ? position * powf(theta, -float(2 * j) / 128) : 0;
+  float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
+  dst[j] = bf16(lo * co - hi * si);
+  dst[j + 64] = bf16(hi * co + lo * si);
+}
 // One block per head. Four warps reproduce the generic RMS reduction
 // because the other four warps in the 256-thread version contribute zero.
 __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
@@ -935,8 +960,7 @@ __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
   float a = float(x[j]);
   float r = rsqrtf(sum_block(a * a) / 128 + eps);
   __shared__ float normalized[128];
-  // Both roundings are visible to the rotary embedding.
-  normalized[j] = float(bf16(float(bf16(a * r)) * (query ? multiplier : 1.f)));
+  normalized[j] = qk_normalized(a, r, query ? multiplier : 1.f);
   __syncthreads();
   bf16 *dst = x;
   if (!query && capacity) {
@@ -944,13 +968,8 @@ __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
     vc[slot + j] = v[offset + j];
     dst = kc + slot;
   }
-  if (j < 64) {
-    float angle = theta > 0 ? (pos + row) * powf(theta, -float(2 * j) / 128) : 0;
-    float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
-    float lo = normalized[j], hi = normalized[j + 64];
-    dst[j] = bf16(lo * co - hi * si);
-    dst[j + 64] = bf16(hi * co + lo * si);
-  }
+  if (j < 64)
+    rotate_pair(normalized[j], normalized[j + 64], pos + row, j, theta, dst);
 }
 extern "C" int gl_prepare_qk(void *q, void *k, const void *v, void *kc, void *vc,
                              int rows, int qh, int kvh, int pos, int capacity,
@@ -962,7 +981,8 @@ extern "C" int gl_prepare_qk(void *q, void *k, const void *v, void *kc, void *vc
   return 0;
 }
 constexpr int attention_dim = 128, attention_streams = 16,
-              attention_max_splits = 64, attention_min_chunk = 128;
+              attention_max_splits = 64, attention_min_chunk = 128,
+              attention_max_atomic_heads = 256;
 struct AttentionPlan {
   int start, tokens, splits, chunk;
 };
@@ -977,86 +997,146 @@ static AttentionPlan attention_plan(int pos, int capacity) {
   p.splits = (p.tokens + p.chunk - 1) / p.chunk;
   return p;
 }
-__device__ void load16(const bf16 *p, float *out) {
-  uint4 raw[2] = {reinterpret_cast<const uint4 *>(p)[0],
-                  reinterpret_cast<const uint4 *>(p)[1]};
-  const bf16 *h = reinterpret_cast<const bf16 *>(raw);
+struct Raw16 {
+  uint4 a, b;
+};
+__device__ __forceinline__ Raw16 load16_raw(const bf16 *__restrict__ p) {
+  const uint4 *u = reinterpret_cast<const uint4 *>(p);
+  return {__ldg(u), __ldg(u + 1)};
+}
+// Volatile so the load stays ahead of griddepcontrol.wait.
+__device__ __forceinline__ Raw16 load16_early(const bf16 *p) {
+  Raw16 r;
+  asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(r.a.x), "=r"(r.a.y), "=r"(r.a.z), "=r"(r.a.w)
+               : "l"(p));
+  asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4+16];"
+               : "=r"(r.b.x), "=r"(r.b.y), "=r"(r.b.z), "=r"(r.b.w)
+               : "l"(p));
+  return r;
+}
+__device__ __forceinline__ Raw16 load16_shared(const bf16 *p) {
+  const uint4 *u = reinterpret_cast<const uint4 *>(p);
+  return {u[0], u[1]};
+}
+__device__ __forceinline__ void prefetch_l2(const void *p) {
+  asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+}
+__device__ __forceinline__ void unpack_bf16x2(uint32_t w, float &lo,
+                                              float &hi) {
+  lo = __uint_as_float(w << 16);
+  hi = __uint_as_float(w & 0xffff0000u);
+}
+__device__ __forceinline__ void unpack16_scaled(const Raw16 &r, float scale,
+                                                float (&out)[16]) {
+  const uint32_t w[8] = {r.a.x, r.a.y, r.a.z, r.a.w,
+                         r.b.x, r.b.y, r.b.z, r.b.w};
 #pragma unroll
-  for (int i = 0; i < 16; i++)
-    out[i] = float(h[i]);
+  for (int i = 0; i < 8; i++) {
+    float f0, f1;
+    unpack_bf16x2(w[i], f0, f1);
+    out[2 * i] = f0 * scale;
+    out[2 * i + 1] = f1 * scale;
+  }
+}
+__device__ __forceinline__ float dot16_raw(const float (&q)[16],
+                                           const Raw16 &k) {
+  const uint32_t w[8] = {k.a.x, k.a.y, k.a.z, k.a.w,
+                         k.b.x, k.b.y, k.b.z, k.b.w};
+  float dot = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    float f0, f1;
+    unpack_bf16x2(w[i], f0, f1);
+    dot = fmaf(q[2 * i], f0, dot);
+    dot = fmaf(q[2 * i + 1], f1, dot);
+  }
+  return dot;
+}
+__device__ __forceinline__ void update_acc16_raw(float (&acc)[16], float old,
+                                                 float p, const Raw16 &v) {
+  const uint32_t w[8] = {v.a.x, v.a.y, v.a.z, v.a.w,
+                         v.b.x, v.b.y, v.b.z, v.b.w};
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    float f0, f1;
+    unpack_bf16x2(w[i], f0, f1);
+    acc[2 * i] = fmaf(acc[2 * i], old, p * f0);
+    acc[2 * i + 1] = fmaf(acc[2 * i + 1], old, p * f1);
+  }
+}
+// One online-softmax step of a token for G query heads sharing its key and
+// value; each stream visits its tokens in ascending order.
+template <int G>
+__device__ __forceinline__ void attend_token(const float (&query)[G][16],
+                                             float (&acc)[G][16],
+                                             float (&m)[G], float (&l)[G],
+                                             const Raw16 &key,
+                                             const Raw16 &value,
+                                             unsigned mask) {
+  float old[G], p[G];
+#pragma unroll
+  for (int g = 0; g < G; g++) {
+    float dot = dot16_raw(query[g], key);
+    for (int delta = 4; delta; delta >>= 1)
+      dot += __shfl_xor_sync(mask, dot, delta);
+    float next = fmaxf(m[g], dot);
+    old[g] = exp2f(m[g] - next);
+    p[g] = exp2f(dot - next);
+    l[g] = fmaf(l[g], old[g], p[g]);
+    m[g] = next;
+  }
+#pragma unroll
+  for (int g = 0; g < G; g++)
+    update_acc16_raw(acc[g], old[g], p[g], value);
+}
+__device__ __forceinline__ void
+store_stream_acc_swiz(float (*sacc)[attention_dim], int stream, int part,
+                      const float (&acc)[16]) {
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    int col = (j << 5) + ((part ^ (j << 1)) << 2);
+    *reinterpret_cast<float4 *>(&sacc[stream][col]) =
+        make_float4(acc[4 * j], acc[4 * j + 1], acc[4 * j + 2], acc[4 * j + 3]);
+  }
+}
+__device__ __forceinline__ void
+reduce_16_streams(const float *__restrict__ sm, const float *__restrict__ sl,
+                  const float (*sacc)[attention_dim], int d, float &block_m,
+                  float &block_l, float &block_acc) {
+  int lane = d & 31;
+  float my_m = sm[lane & 15];
+  float my_l = sl[lane & 15];
+  float bm = my_m;
+  bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, 8));
+  bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, 4));
+  bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, 2));
+  bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, 1));
+  // Streams past the end of a short range saw no tokens.
+  float my_w = (lane < 16 && my_m != -INFINITY) ? exp2f(my_m - bm) : 0.f;
+  int j = (d >> 2) & 3;
+  int part = d >> 4;
+  int elem = d & 3;
+  int r_idx = (j << 5) + ((part ^ (j << 1)) << 2) + elem;
+  float bl = 0.f, ba = 0.f;
+#pragma unroll
+  for (int s = 0; s < attention_streams; s++) {
+    float w = __shfl_sync(0xffffffff, my_w, s);
+    float ls = __shfl_sync(0xffffffff, my_l, s);
+    bl = fmaf(ls, w, bl);
+    ba = fmaf(sacc[s][r_idx], w, ba);
+  }
+  block_m = bm;
+  block_l = bl;
+  block_acc = ba;
 }
 __device__ inline bf16 gated_attention(bf16 x, const bf16 *gate, int offset) {
   if (!gate)
     return x;
-  return bf16(float(x) * float(bf16(1.f / (1.f + expf(-float(gate[offset]))))));
+  return bf16(float(x) *
+              float(bf16(1.f / (1.f + expf(-float(__ldg(gate + offset)))))));
 }
-__global__ void __launch_bounds__(128)
-    attention_split(const bf16 *q, const bf16 *kc, const bf16 *vc, bf16 *out,
-                    float *partial_ml, float *partial_acc, AttentionPlan plan,
-                    int capacity, int qheads, int kvheads, const bf16 *gate) {
-  constexpr int dim = attention_dim;
-  __shared__ float stream_m[attention_streams], stream_l[attention_streams],
-      stream_acc[attention_streams][dim];
-  int head = blockIdx.x, split = blockIdx.y, kh = head / (qheads / kvheads);
-  int lane = threadIdx.x % 32, slot = lane / 8, part = lane % 8,
-      stream = threadIdx.x / 32 * 4 + slot;
-  unsigned mask = 0xffu << (slot * 8);
-  float query[16], acc[16] = {}, m = -INFINITY, l = 0;
-  load16(q + head * dim + part * 16, query);
-  float scale = rsqrtf(float(dim)) * 1.4426950408889634f;
-#pragma unroll
-  for (int i = 0; i < 16; i++)
-    query[i] *= scale;
-  int first = split * plan.chunk, last = min(plan.tokens, first + plan.chunk);
-  for (int i = first + stream; i < last; i += attention_streams) {
-    size_t row = size_t((plan.start + i) % capacity) * kvheads * dim +
-                 kh * dim + part * 16;
-    float key[16], value[16];
-    load16(kc + row, key);
-    load16(vc + row, value);
-    float dot = 0;
-#pragma unroll
-    for (int d = 0; d < 16; d++)
-      dot += query[d] * key[d];
-    for (int delta = 4; delta; delta /= 2)
-      dot += __shfl_xor_sync(mask, dot, delta);
-    float next = fmaxf(m, dot), old = exp2f(m - next), p = exp2f(dot - next);
-    l = l * old + p;
-#pragma unroll
-    for (int d = 0; d < 16; d++)
-      acc[d] = acc[d] * old + p * value[d];
-    m = next;
-  }
-  if (part == 0) {
-    stream_m[stream] = m;
-    stream_l[stream] = l;
-  }
-#pragma unroll
-  for (int d = 0; d < 16; d++)
-    stream_acc[stream][part * 16 + d] = acc[d];
-  __syncthreads();
-  int d = threadIdx.x;
-  float block_m = -INFINITY;
-  for (int s = 0; s < attention_streams; s++)
-    block_m = fmaxf(block_m, stream_m[s]);
-  float block_l = 0, block_acc = 0;
-  for (int s = 0; s < attention_streams; s++) {
-    // Streams past the end of a short range saw no tokens.
-    float w = stream_m[s] == -INFINITY ? 0.f : exp2f(stream_m[s] - block_m);
-    block_l += stream_l[s] * w;
-    block_acc += stream_acc[s][d] * w;
-  }
-  if (gridDim.y == 1) {
-    out[head * dim + d] = gated_attention(bf16(block_acc / block_l), gate, head * dim + d);
-    return;
-  }
-  size_t index = size_t(head) * gridDim.y + split;
-  partial_acc[index * dim + d] = block_acc;
-  if (d == 0) {
-    partial_ml[index * 2] = block_m;
-    partial_ml[index * 2 + 1] = block_l;
-  }
-}
+// Merges split partials for prefill attention.
 __global__ void attention_combine(const float *partial_ml,
                                   const float *partial_acc, bf16 *out,
                                   int splits, const bf16 *gate = nullptr) {
@@ -1076,30 +1156,471 @@ __global__ void attention_combine(const float *partial_ml,
   }
   out[head * dim + d] = gated_attention(bf16(a / l), gate, head * dim + d);
 }
+struct DecodeAttention {
+  const bf16 *q, *k, *v, *gate;
+  bf16 *kc, *vc, *out;
+  float *partial_ml, *partial_acc;
+  AttentionPlan plan;
+  int start_mod, step, capacity, group, kvheads, pos;
+  float eps, theta, multiplier;
+};
+// Reproduces prepare_qk for the block's G query heads and, when the block
+// attends to the newest token, its key head. Results land in shared memory
+// so no block reads a cache row another block writes in the same launch.
+// Every thread of the block must call this.
+template <int G, int GROUPS>
+__device__ __forceinline__ void
+prepare_newest(const DecodeAttention &a, int head0, int kh, bool need_k,
+               bool writer, bf16 (*qn)[attention_dim], bf16 *kn, bf16 *vn,
+               float (*red)[4], float (*norm)[attention_dim]) {
+  int group_id = threadIdx.x >> 7, j = threadIdx.x & 127, lane = j & 31,
+      warp = j >> 5;
+  int jobs = G + need_k;
+  int slot = (a.pos % a.capacity * a.kvheads + kh) * 128;
+  for (int base = 0; base < jobs; base += GROUPS) {
+    int job = base + group_id;
+    bool active = job < jobs, query = job < G;
+    float x = 0.f;
+    if (active)
+      x = float(query ? a.q[(head0 + job) * 128 + j] : a.k[kh * 128 + j]);
+    float sq = x * x;
+    for (int delta = 16; delta; delta /= 2)
+      sq += __shfl_down_sync(0xffffffff, sq, delta);
+    if (active && lane == 0)
+      red[group_id][warp] = sq;
+    __syncthreads();
+    if (active) {
+      // sum_block's order for a 128-thread block.
+      const float *s = red[group_id];
+      float r = rsqrtf(((s[0] + s[2]) + (s[1] + s[3])) / 128 + a.eps);
+      norm[group_id][j] = qk_normalized(x, r, query ? a.multiplier : 1.f);
+    }
+    __syncthreads();
+    if (active && j < 64) {
+      bf16 *dst = query ? qn[job] : kn;
+      rotate_pair(norm[group_id][j], norm[group_id][j + 64], a.pos, j,
+                  a.theta, dst);
+      if (!query && writer) {
+        a.kc[slot + j] = dst[j];
+        a.kc[slot + j + 64] = dst[j + 64];
+      }
+    }
+  }
+  if (need_k && threadIdx.x < 128) {
+    bf16 value = a.v[kh * 128 + j];
+    vn[j] = value;
+    if (writer)
+      a.vc[slot + j] = value;
+  }
+  __syncthreads();
+}
+// Loads this thread's first ring row, and with PF >= 1 pulls all of its
+// older rows into L2, before waiting on the projections. Rows older than the
+// newest token were written by earlier decode steps, which finished before
+// project_attention released this kernel.
+template <int PF>
+__device__ __forceinline__ void
+stream_prologue(const bf16 *kbase, const bf16 *vbase, int i, int end,
+                int slot, int step, int capacity, size_t stride, int part,
+                Raw16 &key, Raw16 &value) {
+  if constexpr (PF >= 1) {
+    if ((part & 3) == 0)
+      for (int t = i, s = slot; t < end; t += attention_streams) {
+        prefetch_l2(kbase + size_t(s) * stride);
+        prefetch_l2(vbase + size_t(s) * stride);
+        s += step;
+        if (s >= capacity)
+          s -= capacity;
+      }
+  }
+  if constexpr (PF >= 2) {
+    if (i < end) {
+      key = load16_early(kbase + size_t(slot) * stride);
+      value = load16_early(vbase + size_t(slot) * stride);
+    }
+  }
+}
+template <int G>
+__device__ __forceinline__ void
+stream_tokens(const bf16 *kbase, const bf16 *vbase, int i, int end, int slot,
+              int step, int capacity, size_t stride, Raw16 key, Raw16 value,
+              const float (&query)[G][16], float (&acc)[G][16], float (&m)[G],
+              float (&l)[G], unsigned mask) {
+  while (i < end) {
+    int next_i = i + attention_streams;
+    Raw16 next_k, next_v;
+    if (next_i < end) {
+      slot += step;
+      if (slot >= capacity)
+        slot -= capacity;
+      next_k = load16_raw(kbase + size_t(slot) * stride);
+      next_v = load16_raw(vbase + size_t(slot) * stride);
+    }
+    attend_token<G>(query, acc, m, l, key, value, mask);
+    i = next_i;
+    key = next_k;
+    value = next_v;
+  }
+}
+template <int SPLITS, int G> struct FusedLayout {
+  static constexpr int acc = 0;
+  static constexpr int m = acc + SPLITS * attention_streams * attention_dim;
+  static constexpr int l = m + SPLITS * attention_streams;
+  static constexpr int split_acc = l + SPLITS * attention_streams;
+  static constexpr int split_m = split_acc + G * SPLITS * attention_dim;
+  static constexpr int split_l = split_m + G * SPLITS;
+  static constexpr int qn = (split_l + G * SPLITS + 3) & ~3;
+  static constexpr int kn = qn + G * attention_dim / 2;
+  static constexpr int vn = kn + attention_dim / 2;
+  static constexpr size_t bytes = (vn + attention_dim / 2) * sizeof(float);
+};
+// One block per G query heads of a KV head; each 128-thread group runs one
+// split and the first group combines them. With PREPARE the block also does
+// prepare_qk's work for the newest token.
+template <int SPLITS, int G, bool PREPARE, int PF>
+__global__ void __launch_bounds__(SPLITS * 128, 1)
+    attention_fused(DecodeAttention a) {
+  using L = FusedLayout<SPLITS, G>;
+  constexpr int dim = attention_dim;
+  extern __shared__ __align__(16) float smem[];
+  auto stream_acc = reinterpret_cast<float(*)[attention_streams][dim]>(smem);
+  auto stream_m = reinterpret_cast<float(*)[attention_streams]>(smem + L::m);
+  auto stream_l = reinterpret_cast<float(*)[attention_streams]>(smem + L::l);
+  auto split_acc = reinterpret_cast<float(*)[SPLITS][dim]>(smem + L::split_acc);
+  auto split_m = reinterpret_cast<float(*)[SPLITS]>(smem + L::split_m);
+  auto split_l = reinterpret_cast<float(*)[SPLITS]>(smem + L::split_l);
+  auto qn = reinterpret_cast<bf16(*)[dim]>(smem + L::qn);
+  bf16 *kn = reinterpret_cast<bf16 *>(smem + L::kn);
+  bf16 *vn = reinterpret_cast<bf16 *>(smem + L::vn);
+  release_dependents();
+
+  const AttentionPlan &plan = a.plan;
+  int kh = blockIdx.y, head0 = kh * a.group + blockIdx.x * G;
+  int split = threadIdx.x >> 7, ltid = threadIdx.x & 127, lane = ltid & 31;
+  int part = lane & 7, stream = ((ltid >> 5) << 2) + (lane >> 3);
+  unsigned mask = 0xffu << (lane & 24);
+  int first = split * plan.chunk, last = min(plan.tokens, first + plan.chunk);
+  int end = PREPARE ? min(last, plan.tokens - 1) : last;
+  int i = first + stream;
+  int slot = a.start_mod + i;
+  if (slot >= a.capacity)
+    slot -= a.capacity;
+  size_t stride = size_t(a.kvheads) * dim;
+  const bf16 *kbase = a.kc + size_t(kh) * dim + part * 16;
+  const bf16 *vbase = a.vc + size_t(kh) * dim + part * 16;
+  Raw16 key, value;
+  stream_prologue<PF>(kbase, vbase, i, end, slot, a.step, a.capacity, stride,
+                      part, key, value);
+  await_prerequisites();
+
+  float query[G][16], acc[G][16] = {}, m[G], l[G];
+  float scale = rsqrtf(float(dim)) * 1.4426950408889634f;
+  if constexpr (PREPARE) {
+    prepare_newest<G, SPLITS>(
+        a, head0, kh, true, blockIdx.x == 0, qn, kn, vn,
+        reinterpret_cast<float(*)[4]>(smem + L::m),
+        reinterpret_cast<float(*)[dim]>(smem));
+#pragma unroll
+    for (int g = 0; g < G; g++)
+      unpack16_scaled(load16_shared(qn[g] + part * 16), scale, query[g]);
+  } else {
+#pragma unroll
+    for (int g = 0; g < G; g++)
+      unpack16_scaled(load16_raw(a.q + (head0 + g) * dim + part * 16), scale,
+                      query[g]);
+  }
+#pragma unroll
+  for (int g = 0; g < G; g++) {
+    m[g] = -INFINITY;
+    l[g] = 0.f;
+  }
+  if (PF < 2 && i < end) {
+    key = load16_raw(kbase + size_t(slot) * stride);
+    value = load16_raw(vbase + size_t(slot) * stride);
+  }
+  stream_tokens<G>(kbase, vbase, i, end, slot, a.step, a.capacity, stride, key,
+                   value, query, acc, m, l, mask);
+  if (PREPARE && end < last && (end - first - stream) % attention_streams == 0 &&
+      end >= first + stream)
+    attend_token<G>(query, acc, m, l, load16_shared(kn + part * 16),
+                    load16_shared(vn + part * 16), mask);
+
+#pragma unroll
+  for (int g = 0; g < G; g++) {
+    if (g)
+      __syncthreads();
+    if (part == 0) {
+      stream_m[split][stream] = m[g];
+      stream_l[split][stream] = l[g];
+    }
+    store_stream_acc_swiz(stream_acc[split], stream, part, acc[g]);
+    __syncthreads();
+    float block_m, block_l, block_acc;
+    reduce_16_streams(stream_m[split], stream_l[split], stream_acc[split], ltid,
+                      block_m, block_l, block_acc);
+    int head = head0 + g;
+    if constexpr (SPLITS == 1) {
+      a.out[head * dim + ltid] = gated_attention(bf16(block_acc / block_l),
+                                                 a.gate, head * dim + ltid);
+    } else {
+      split_acc[g][split][ltid] = block_acc;
+      if (ltid == 0) {
+        split_m[g][split] = block_m;
+        split_l[g][split] = block_l;
+      }
+    }
+  }
+  if constexpr (SPLITS > 1) {
+    __syncthreads();
+    if (split != 0)
+      return;
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+      float fm = -INFINITY;
+#pragma unroll
+      for (int s = 0; s < SPLITS; s++)
+        fm = fmaxf(fm, split_m[g][s]);
+      float my_w = (lane < SPLITS) ? exp2f(split_m[g][lane] - fm) : 0.f;
+      float my_l = (lane < SPLITS) ? split_l[g][lane] : 0.f;
+      float fl = 0.f, fa = 0.f;
+#pragma unroll
+      for (int s = 0; s < SPLITS; s++) {
+        float w = __shfl_sync(0xffffffff, my_w, s);
+        float ls = __shfl_sync(0xffffffff, my_l, s);
+        fl = fmaf(ls, w, fl);
+        fa = fmaf(split_acc[g][s][ltid], w, fa);
+      }
+      int head = head0 + g;
+      a.out[head * dim + ltid] =
+          gated_attention(bf16(fa / fl), a.gate, head * dim + ltid);
+    }
+  }
+}
+static __device__ unsigned int attention_arrive_count[attention_max_atomic_heads];
+// One block per (query head, split) for contexts too long for one block;
+// the last split of a head to finish combines them.
+template <bool PREPARE, int PF>
+__global__ void __launch_bounds__(128) attention_atomic(DecodeAttention a) {
+  constexpr int dim = attention_dim;
+  __shared__ __align__(16) float stream_acc[attention_streams][dim];
+  __shared__ float stream_m[attention_streams], stream_l[attention_streams];
+  __shared__ __align__(16) bf16 qn[1][dim], kn[dim], vn[dim];
+  __shared__ int is_last;
+  release_dependents();
+
+  const AttentionPlan &plan = a.plan;
+  int kh = blockIdx.y, head = kh * a.group + blockIdx.x, split = blockIdx.z;
+  int d = threadIdx.x, lane = d & 31;
+  int part = lane & 7, stream = ((d >> 5) << 2) + (lane >> 3);
+  unsigned mask = 0xffu << (lane & 24);
+  int first = split * plan.chunk, last = min(plan.tokens, first + plan.chunk);
+  bool newest = PREPARE && last == plan.tokens;
+  int end = newest ? last - 1 : last;
+  int i = first + stream;
+  int slot = a.start_mod + i;
+  if (slot >= a.capacity)
+    slot -= a.capacity;
+  size_t stride = size_t(a.kvheads) * dim;
+  const bf16 *kbase = a.kc + size_t(kh) * dim + part * 16;
+  const bf16 *vbase = a.vc + size_t(kh) * dim + part * 16;
+  Raw16 key, value;
+  stream_prologue<PF>(kbase, vbase, i, end, slot, a.step, a.capacity, stride,
+                      part, key, value);
+  await_prerequisites();
+
+  float query[1][16], acc[1][16] = {}, m[1] = {-INFINITY}, l[1] = {0.f};
+  float scale = rsqrtf(float(dim)) * 1.4426950408889634f;
+  if constexpr (PREPARE) {
+    prepare_newest<1, 1>(a, head, kh, newest, newest && blockIdx.x == 0, qn,
+                         kn, vn, reinterpret_cast<float(*)[4]>(stream_m),
+                         stream_acc);
+    unpack16_scaled(load16_shared(qn[0] + part * 16), scale, query[0]);
+  } else {
+    unpack16_scaled(load16_raw(a.q + head * dim + part * 16), scale, query[0]);
+  }
+  if (PF < 2 && i < end) {
+    key = load16_raw(kbase + size_t(slot) * stride);
+    value = load16_raw(vbase + size_t(slot) * stride);
+  }
+  stream_tokens<1>(kbase, vbase, i, end, slot, a.step, a.capacity, stride, key,
+                   value, query, acc, m, l, mask);
+  if (newest && (end - first - stream) % attention_streams == 0 &&
+      end >= first + stream)
+    attend_token<1>(query, acc, m, l, load16_shared(kn + part * 16),
+                    load16_shared(vn + part * 16), mask);
+
+  if (part == 0) {
+    stream_m[stream] = m[0];
+    stream_l[stream] = l[0];
+  }
+  store_stream_acc_swiz(stream_acc, stream, part, acc[0]);
+  __syncthreads();
+  float block_m, block_l, block_acc;
+  reduce_16_streams(stream_m, stream_l, stream_acc, d, block_m, block_l,
+                    block_acc);
+  int splits = plan.splits;
+  size_t index = size_t(head) * splits + split;
+  a.partial_acc[index * dim + d] = block_acc;
+  if (d == 0) {
+    a.partial_ml[index * 2] = block_m;
+    a.partial_ml[index * 2 + 1] = block_l;
+  }
+  __threadfence();
+  __syncthreads();
+  if (d == 0) {
+    unsigned int done = atomicAdd(&attention_arrive_count[head], 1u) + 1u;
+    is_last = done == unsigned(splits);
+    if (is_last)
+      attention_arrive_count[head] = 0u;
+  }
+  __syncthreads();
+  if (!is_last)
+    return;
+  const float *ml = a.partial_ml + size_t(head) * splits * 2;
+  const float *pacc = a.partial_acc + size_t(head) * splits * dim;
+  float fm = -INFINITY;
+  for (int base = 0; base < splits; base += 32) {
+    int s = base + lane;
+    fm = fmaxf(fm, s < splits ? __ldcg(ml + s * 2) : -INFINITY);
+  }
+  for (int delta = 16; delta; delta >>= 1)
+    fm = fmaxf(fm, __shfl_xor_sync(0xffffffff, fm, delta));
+  float fl = 0.f, fa = 0.f;
+  for (int base = 0; base < splits; base += 32) {
+    int s = base + lane;
+    float my_w = 0.f, my_l = 0.f;
+    if (s < splits) {
+      float2 pair = __ldcg(reinterpret_cast<const float2 *>(ml) + s);
+      my_w = exp2f(pair.x - fm);
+      my_l = pair.y;
+    }
+    int count = min(32, splits - base);
+    for (int k = 0; k < count; k++) {
+      float w = __shfl_sync(0xffffffff, my_w, k);
+      float ls = __shfl_sync(0xffffffff, my_l, k);
+      fl = fmaf(ls, w, fl);
+      fa = fmaf(__ldcg(pacc + (base + k) * dim + d), w, fa);
+    }
+  }
+  a.out[head * dim + d] = gated_attention(bf16(fa / fl), a.gate, head * dim + d);
+}
+template <int SPLITS, int G, bool PREPARE, int PF>
+static cudaError_t launch_fused(const DecodeAttention &a, bool overlap) {
+  auto kernel = attention_fused<SPLITS, G, PREPARE, PF>;
+  size_t smem = FusedLayout<SPLITS, G>::bytes;
+  static bool configured = false;
+  if (!configured) {
+    cudaError_t e = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+    if (e != cudaSuccess)
+      return e;
+    configured = true;
+  }
+  return launch_kernel(kernel, dim3(a.group / G, a.kvheads), SPLITS * 128,
+                       smem, overlap, a);
+}
+template <int SPLITS, int G, bool PREPARE, int PF>
+static cudaError_t dispatch_fused(const DecodeAttention &a, bool overlap) {
+  if (a.plan.splits == SPLITS)
+    return launch_fused<SPLITS, G, PREPARE, PF>(a, overlap);
+  if constexpr (SPLITS > 1)
+    return dispatch_fused<SPLITS - 1, G, PREPARE, PF>(a, overlap);
+  return cudaErrorInvalidValue;
+}
+// G query heads per block share each key and value load. G > 1 runs up to
+// MAX_G splits and G = 1 up to MAX_FUSED, beyond which registers spill or
+// one block per split wins.
+template <int G, int MAX_G, int MAX_FUSED, int PF, bool PREPARE>
+static cudaError_t launch_attention(const DecodeAttention &a, bool overlap) {
+  int splits = a.plan.splits;
+  if constexpr (G > 1)
+    if (splits <= MAX_G && a.group % G == 0)
+      return dispatch_fused<MAX_G, G, PREPARE, PF>(a, overlap);
+  if (splits <= MAX_FUSED)
+    return dispatch_fused<MAX_FUSED, 1, PREPARE, PF>(a, overlap);
+  return launch_kernel(attention_atomic<PREPARE, PF>,
+                       dim3(a.group, a.kvheads, splits), 128, 0, overlap, a);
+}
+static DecodeAttention decode_attention_args(
+    const void *q, const void *k, const void *v, const void *kc,
+    const void *vc, void *out, void *workspace, const bf16 *gate, int pos,
+    int capacity, int qheads, int kvheads, float eps, float theta,
+    float multiplier) {
+  DecodeAttention a;
+  a.q = (const bf16 *)q;
+  a.k = (const bf16 *)k;
+  a.v = (const bf16 *)v;
+  a.gate = gate;
+  a.kc = (bf16 *)kc;
+  a.vc = (bf16 *)vc;
+  a.out = (bf16 *)out;
+  a.plan = attention_plan(pos, capacity);
+  a.partial_ml = (float *)workspace;
+  a.partial_acc = a.partial_ml + size_t(qheads) * a.plan.splits * 2;
+  a.start_mod = a.plan.start % capacity;
+  a.step = attention_streams % capacity;
+  a.capacity = capacity;
+  a.group = qheads / kvheads;
+  a.kvheads = kvheads;
+  a.pos = pos;
+  a.eps = eps;
+  a.theta = theta;
+  a.multiplier = multiplier;
+  return a;
+}
+constexpr int decode_attention_heads = 1, decode_attention_max_g = 1,
+              decode_attention_max_fused = 7, decode_attention_prefetch = 2;
 extern "C" size_t gl_attention_workspace(int qheads) {
   return size_t(qheads) * attention_max_splits * (attention_dim + 2) *
          sizeof(float);
 }
-extern "C" int gl_attention(const void *q, const void *kc, const void *vc,
-                            void *out, void *workspace, int pos, int capacity,
-                            int qheads, int kvheads, int dim, const bf16 *gate = nullptr) {
+static bool attention_shape_ok(int qheads, int dim) {
   if (dim != attention_dim) {
     snprintf(error_text, sizeof(error_text),
              "attention head dimension %d unsupported", dim);
+    return false;
+  }
+  if (qheads > attention_max_atomic_heads) {
+    snprintf(error_text, sizeof(error_text),
+             "attention supports at most %d query heads",
+             attention_max_atomic_heads);
+    return false;
+  }
+  return true;
+}
+// Attention over an already prepared query and cache.
+extern "C" int gl_attention(const void *q, const void *kc, const void *vc,
+                            void *out, void *workspace, int pos, int capacity,
+                            int qheads, int kvheads, int dim,
+                            const bf16 *gate = nullptr) {
+  if (!attention_shape_ok(qheads, dim))
     return -1;
-  }
-  AttentionPlan plan = attention_plan(pos, capacity);
-  float *partial_ml = (float *)workspace,
-        *partial_acc = partial_ml + size_t(qheads) * plan.splits * 2;
-  attention_split<<<dim3(qheads, plan.splits), 128>>>(
-      (const bf16 *)q, (const bf16 *)kc, (const bf16 *)vc, (bf16 *)out,
-      partial_ml, partial_acc, plan, capacity, qheads, kvheads, gate);
+  DecodeAttention a =
+      decode_attention_args(q, nullptr, nullptr, kc, vc, out, workspace, gate,
+                            pos, capacity, qheads, kvheads, 0.f, 0.f, 0.f);
+  CU((launch_attention<decode_attention_heads, decode_attention_max_g,
+                       decode_attention_max_fused, 0, false>(a, false)));
   CU(cudaGetLastError());
-  if (plan.splits > 1) {
-    attention_combine<<<qheads, attention_dim>>>(partial_ml, partial_acc,
-                                                 (bf16 *)out, plan.splits, gate);
-    CU(cudaGetLastError());
-  }
+  return 0;
+}
+// Single-token decode: prepare_qk on the raw projections, the cache write
+// and attention in one launch that overlaps project_attention and lets the
+// output projection start streaming weights early.
+extern "C" int gl_decode_attention(const void *q, const void *k,
+                                   const void *v, void *kc, void *vc,
+                                   void *out, void *workspace,
+                                   const bf16 *gate, int pos, int capacity,
+                                   int qheads, int kvheads, int dim, float eps,
+                                   float theta, float multiplier) {
+  if (!attention_shape_ok(qheads, dim))
+    return -1;
+  DecodeAttention a =
+      decode_attention_args(q, k, v, kc, vc, out, workspace, gate, pos,
+                            capacity, qheads, kvheads, eps, theta, multiplier);
+  CU((launch_attention<decode_attention_heads, decode_attention_max_g,
+                       decode_attention_max_fused, decode_attention_prefetch,
+                       true>(a, true)));
+  CU(cudaGetLastError());
   return 0;
 }
 __global__ void dequant(const uint8_t *w, const uint8_t *scales, bf16 *out,

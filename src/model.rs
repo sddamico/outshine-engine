@@ -622,31 +622,23 @@ impl Model {
                 [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)]
                     .map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), out, m.global)),
             )?;
-            g.prepare_qk(
+            g.decode_attention(
                 &a.q,
                 &a.k,
-                Some((&a.v, &l.kc, &l.vc, l.capacity)),
-                1,
-                c.num_attention_heads,
-                c.num_key_value_heads,
-                c.head_dim,
-                pos,
-                c.rms_norm_eps,
-                c.layer_rope_theta[i],
-                c.qk_scale_factor,
-            )?;
-            g.attention(
-                &a.q,
+                &a.v,
                 &l.kc,
                 &l.vc,
                 &a.attn,
                 &a.attn_partials,
+                &a.gate,
                 pos,
                 l.capacity,
                 c.num_attention_heads,
                 c.num_key_value_heads,
                 c.head_dim,
-                &a.gate,
+                c.rms_norm_eps,
+                c.layer_rope_theta[i],
+                c.qk_scale_factor,
             )?;
             l.o.forward(g, &a.attn, &a.projected, &a.scratch)?;
             g.post_norm(
@@ -838,7 +830,6 @@ impl Model {
             g.prepare_qk(
                 &a.q,
                 &a.k,
-                None,
                 n,
                 qh,
                 kvh,
