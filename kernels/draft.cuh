@@ -565,7 +565,7 @@ extern "C" int dr_conv(const void *x, const void *coeff, const void *base,
 // inside their sliding window. Each block of the grid holds one KV head with
 // its rows x grouped heads (at most 64) query rows over one key range; ranges
 // are merged by draft_attention_combine.
-constexpr int DA_DIM = 128, DA_ROWS = 64, DA_KEYS = 32, DA_THREADS = 256,
+constexpr int DA_DIM = 128, DA_ROWS = 64, DA_KEYS = 32, DA_THREADS = 64,
               DA_CHUNK = 128, DA_PAD = DA_DIM + 8;
 __global__ void __launch_bounds__(DA_THREADS)
     draft_attention_split(const bf16 *q, const bf16 *k, const bf16 *v,
@@ -575,7 +575,9 @@ __global__ void __launch_bounds__(DA_THREADS)
   __shared__ __align__(16) bf16 ks[DA_KEYS * DA_PAD];
   __shared__ __align__(16) bf16 vs[DA_KEYS * DA_PAD];
   int group = qheads / kvheads, kh = blockIdx.x, split = blockIdx.y;
-  int tid = threadIdx.x, r = tid / 4, part = tid % 4;
+  // Distribute query rows across SMs without changing the online softmax order.
+  int tid = threadIdx.x, part = tid % 4;
+  int r = (blockIdx.z * DA_THREADS + tid) / 4;
   int token = r / group, head = kh * group + r % group, width = kvheads * DA_DIM;
   bool active = token < rows;
   int query = pos + token, last = pos + rows - 1;
@@ -610,6 +612,7 @@ __global__ void __launch_bounds__(DA_THREADS)
     }
     __syncthreads();
     float score[DA_KEYS], tile_max = -INFINITY;
+#pragma unroll 4
     for (int j = 0; j < DA_KEYS; j++) {
       const bf16 *key = ks + j * DA_PAD + part * 32;
       float dot = 0;
@@ -629,6 +632,7 @@ __global__ void __launch_bounds__(DA_THREADS)
     denom *= old;
     for (int d = 0; d < 32; d++)
       acc[d] *= old;
+#pragma unroll 4
     for (int j = 0; j < DA_KEYS; j++) {
       if (score[j] == -INFINITY)
         continue;
@@ -689,7 +693,7 @@ extern "C" int dr_attention(const void *q, const void *k, const void *v,
   int splits = (pos + rows - first + DA_CHUNK - 1) / DA_CHUNK;
   float *partial_ml = (float *)workspace,
         *partial_acc = partial_ml + size_t(kvheads) * splits * DA_ROWS * 2;
-  draft_attention_split<<<dim3(kvheads, splits), DA_THREADS>>>(
+  draft_attention_split<<<dim3(kvheads, splits, DA_ROWS * 4 / DA_THREADS), DA_THREADS>>>(
       (const bf16 *)q, (const bf16 *)k, (const bf16 *)v, (const bf16 *)kc,
       (const bf16 *)vc, partial_ml, partial_acc, pos, rows, capacity, window,
       qheads, kvheads, first);
