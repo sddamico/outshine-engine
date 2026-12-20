@@ -2,7 +2,38 @@
 
 Validated on December 19, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
-## Final RTX 5090 results
+## RTX 5090 comparison at b41b6ac
+
+Median of three requests after a warmup, one server at a time. Both used
+8192 context slots and greedy decoding. The comparison uses the local
+ModelOpt export and llama.cpp build 13492 (`f405ec246`) with its NVFP4 GGUF.
+See [reproduction commands](docs/benchmarking.md#comparing-local-decode-against-llamacpp).
+
+| Workload | Glimmer | llama.cpp |
+| --- | ---: | ---: |
+| 152 input, ordinary decode | 56.7 tok/s | 89.7 tok/s |
+| 536 input, ordinary decode | 56.5 tok/s | 83.5 tok/s |
+| 152 input, DFlash2 | 305.2 tok/s | 216.7 tok/s |
+| 536 input, DFlash2 | 154.5 tok/s | 211.2 tok/s |
+| 152 input, DFlash2 full answer | 1.037 s | 0.756 s |
+| 536 input, DFlash2 full answer | 1.107 s | 0.873 s |
+
+The first four rows measure 63 decode intervals for a 64-token budget.
+Glimmer spent this budget on private reasoning. The full-answer rows
+include prefill and HTTP overhead. Both servers returned all 100 numbers
+in order. The short decode win did not translate into lower completion
+latency. Draft acceptance depends on the generated sequence and can change
+with floating-point reduction order.
+
+The 96-token benchmark at roughly 2312 input tokens increased from 76.1
+to 128.6 tok/s with DFlash2, using the server log convention below.
+The [ledger](docs/optimization-ledger.md) records the individual trials.
+All 16 Rust unit tests, four GPU tests, 11 Python benchmark tests, Torch
+kernel comparisons and the CUDA self-test passed. Live checks with and without DFlash2
+covered arithmetic, streaming, tool calls and results, image and MP4
+input, stopping, token budgets and retrieval across ring wraparound.
+
+## Earlier RTX 5090 baseline
 
 | Workload | Original | Optimized target | With DFlash2 |
 | --- | ---: | ---: | ---: |

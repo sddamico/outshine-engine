@@ -7,6 +7,7 @@
 - **MXFP8**: E4M3 vision weights with one E8M0 scale per 32 values
 - **SWA**: causal sliding-window attention over 2,048 tokens, with rotary positions
 - **Global attention**: causal attention over the full request, without rotary positions
+- **Split-KV**: CUDA blocks process disjoint ranges of keys and values for the same query, then combine their partial softmax results
 - **Prefill**: processing prompt tokens to populate the KV cache
 - **Prefill chunk**: a run of consecutive prompt tokens processed in one batched pass through every layer
 - **Decode**: generating one new token from the populated KV cache

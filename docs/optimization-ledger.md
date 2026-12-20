@@ -14,6 +14,15 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 7 | `7f810d9` | Stage packed GEMV data in shared memory | 6 | kept | 56.3 tok/s at 536 | Opus microbenchmark reported bitwise agreement on head and all projection shapes |
 | 8 | `8babbdc` | Vectorize draft weight stores | 7 with DFlash2 | kept | 62 → 111 tok/s at 536 | Draft time fell from 47 to 6 ms per verification |
 | 9 | `2452396` | Reuse draft GEMM for short target projections | 8 | dropped | 111 → 97 tok/s at 536 | Faster target passes, but 16 instead of 11 passes for the same budget |
+| 10 | `7119329` | Expand eight NVFP4 weights per aligned store | 8 | kept | 69 → 97 at 152, 111 → 152 at 536 | Exact BF16 comparison with Torch |
+| 11 | `5544fff` | Share verification activations across four vocabulary rows | 10 | kept | 97 → 112 at 152, 152 → 174 at 536 | Same reduction order as decode |
+| 12 | local | Third cuBLASLt heuristic for gate/up | 11 | dropped | 176 at 536 | Too little gain to depend on heuristic order |
+| 13 | local | Keep expanded attention weights resident | 11 | dropped | 171 at 536 | Consumed roughly 8 GiB more VRAM |
+| 14 | local | One token per attention block | 11 | dropped | 171 at 536 | More blocks but little work per warp |
+| 15 | local | Draft GEMM for large attention projections only | 11 | dropped | 133 at 536 | Needed 14 verifies instead of 11 |
+| 16 | local | Split short queries over 128 keys per block | 11 | dropped | 112 at 152, 153 at 536 | Faster verification, lower acceptance |
+| 17 | local | Split over 32 keys per block | 11 | dropped | 139 at 152, 157 at 536 | Natural exponent combine gave 138 at 536 |
+| 18 | `b41b6ac` | Split over roughly 64 keys, capped at 32 splits | 11 | kept | 308 at 152, 157 at 536 | Faster per pass, different greedy sequences. See full answers in PROOF.md |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
@@ -30,6 +39,16 @@ The chunk sweep and final runs used `--lengths 256,768,2304 --warm-tokens 512 --
 The 96-token runs spent their budget on private reasoning. They measure
 throughput only. The smoke and retrieval suites separately check public
 answers. The final runs use labels `finalnormal` and `finaldraft`.
+
+The 5090 follow-up used the same workloads. Local logs include `unpack`,
+`head4`, `splitpa`, `split32`, `splitexp` and `full64`. With DFlash2, the
+three-trial 96-token medians changed from 274 to 468 tok/s at 256, 87 to 137
+at 768, 76 to 129 at 2304 and 122 to 163 at 512 with a repeated prefix.
+Speculative requests reprocess the prefix. These runs include private
+reasoning only. The fixed 536-token run lost 10% against step 11 as draft
+acceptance changed, while still gaining 41% over step 8. These measurements
+use the server's full output count. The comparison script excludes the
+prefill token to match llama.cpp.
 
 ## Recording an entry
 

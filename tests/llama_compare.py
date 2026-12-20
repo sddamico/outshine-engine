@@ -1,0 +1,109 @@
+"""Replay the same fixed decode workload on llama-server or Glimmer."""
+import argparse
+import json
+import os
+import pathlib
+import re
+import signal
+import statistics
+import subprocess
+import time
+import urllib.request
+
+from jinja2 import Environment
+from tokenizers import Tokenizer
+
+
+def counting_answer():
+    words = ("one two three four five six seven eight nine ten eleven twelve thirteen "
+             "fourteen fifteen sixteen seventeen eighteen nineteen").split()
+    for tens in "twenty thirty forty fifty sixty seventy eighty ninety".split():
+        words.append(tens)
+        words.extend(f"{tens}-{unit}" for unit in words[:9])
+    return words + ["one hundred"]
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--engine", action="store_true", help="benchmark the Rust release binary")
+parser.add_argument("--draft", action="store_true", help="enable DFlash2")
+parser.add_argument("--complete", action="store_true", help="time full HTTP responses including prefill")
+options = parser.parse_args()
+budget = 1024 if options.complete else 64
+root = pathlib.Path(__file__).resolve().parents[2] / "Muse-Glimmer-1.5-30B-NVFP4"
+gguf = root.with_name(root.name + "-GGUF")
+tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+template = Environment(trim_blocks=True, lstrip_blocks=True).from_string(
+    (root / "chat_template.jinja").read_text().replace("{%- generation %}", "").replace("{%- endgeneration %}", ""))
+env = os.environ.copy()
+env.pop("GLIMMER_DFLASH_DIR", None)
+if options.engine:
+    args = ["target/release/glimmer-engine", "serve", root, "8012", "8192"]
+    if options.draft:
+        env["GLIMMER_DFLASH_DIR"] = str(root) + "-assistant"
+else:
+    args = ["llama-server", "-m", str(next(gguf.glob("Muse-*.gguf"))), "-ngl", "all", "-fa", "on",
+            "-c", "8192", "-np", "1", "--port", "8012"]
+    if options.draft:
+        args += ["--spec-type", "draft-dflash2", "-md", str(next((gguf / "dflash").glob("*.gguf"))),
+                 "--spec-draft-n-max", "15", "--spec-draft-ngl", "all"]
+url = "http://127.0.0.1:8012"
+name = ("engine" if options.engine else "llama") + ("-draft" if options.draft else "")
+log = pathlib.Path("artifacts") / (name + ("-complete" if options.complete else "") + ".log")
+log.parent.mkdir(exist_ok=True)
+rates = []
+with log.open("w") as out:
+    server = subprocess.Popen(args, stdout=out, stderr=out, env=env)
+    try:
+        for _ in range(240):
+            if server.poll() is not None:
+                raise RuntimeError(log.read_text()[-1200:])
+            try:
+                urllib.request.urlopen(url + "/health").close()
+                break
+            except OSError:
+                time.sleep(.5)
+        else:
+            raise TimeoutError()
+        for n in [0, 0, 0, 0, 384, 384, 384]:
+            text = "apple " * n + "Count from 1 to 100 in English words."
+            prompt = template.render(messages=[dict(role="user", content=text)], tools=None,
+                                     reasoning_effort="low", add_generation_prompt=True,
+                                     bos_token="<|begin_of_text|>", current_date=None)
+            ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+            assert len(ids) == 152 + n, len(ids)
+            body = dict(prompt=ids, temperature=0, n_predict=budget, cache_prompt=not options.complete)
+            endpoint = "/completion"
+            if options.engine:
+                endpoint = "/v1/messages"
+                body = dict(model="muse-glimmer-1.5", temperature=0, max_tokens=budget,
+                            output_config=dict(effort="low"), messages=[dict(role="user", content=text)])
+            request = urllib.request.Request(url + endpoint, json.dumps(body).encode(),
+                                             {"Content-Type": "application/json"})
+            start = time.monotonic()
+            with urllib.request.urlopen(request, timeout=120) as response:
+                result = json.load(response)
+            if options.complete:
+                rates.append(time.monotonic() - start)
+                if options.engine:
+                    assert result["stop_reason"] == "end_turn"
+                    answer = "".join(block["text"] for block in result["content"] if block["type"] == "text")
+                else:
+                    answer = result["content"].rsplit("<|message|>", 1)[-1]
+                assert answer.strip().lower().splitlines() == counting_answer(), "unexpected count"
+                continue
+            if options.engine:
+                assert result["usage"] == dict(input_tokens=len(ids), output_tokens=64)
+            else:
+                assert result["timings"]["predicted_n"] == 64
+                rates.append(result["timings"]["predicted_per_second"])
+    finally:
+        if server.poll() is None:
+            server.send_signal(signal.SIGINT)
+            server.wait(timeout=30)
+if options.engine and not options.complete:
+    # The first token comes from prefill. Glimmer includes it in the logged numerator.
+    rates = [float(rate) * 63 / 64 for rate in re.findall(
+        r"output_tokens=64 .*?decode_tokens_per_second=([0-9.]+)", log.read_text())]
+assert len(rates) == 7, rates
+for length, samples in [(152, rates[1:4]), (536, rates[4:])]:
+    print(name, length, round(statistics.median(samples), 3), "s" if options.complete else "tok/s", samples)

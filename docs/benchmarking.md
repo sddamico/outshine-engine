@@ -50,3 +50,30 @@ Raw JSON stores the public response text and its hash for the correctness check.
 5. Better by more than the band in a primary metric (`--primary`, default prefill rate, decode rate and public TTFT) accepts it; otherwise the result is NO-GAIN
 
 To check the noise band on its own, benchmark the baseline twice and compare the runs; the result should be NO-GAIN.
+## Comparing local decode against llama.cpp
+
+Run from the release checkout with the GPU free. The Python environment needs
+`jinja2` and `tokenizers`. Place the target, its `-assistant` sibling and its
+`-GGUF` sibling with a `dflash/` subdirectory next to the checkout.
+
+```sh
+python tests/llama_compare.py
+python tests/llama_compare.py --draft
+python tests/llama_compare.py --engine
+python tests/llama_compare.py --engine --draft
+python tests/llama_compare.py --draft --complete
+python tests/llama_compare.py --engine --draft --complete
+```
+
+Each invocation starts one server on loopback port 8012 with 8192 context
+slots, warms up once and measures three 64-token generations per prompt.
+The script uses the target chat template for llama.cpp and the Messages API
+for Glimmer. It checks the 152 and 536 token lengths and reports 63 decode
+intervals per generation, excluding the first token produced by prefill.
+Private reasoning counts toward the budget. Compare decode rates separately
+from end-to-end latency because prefix reuse differs. GGUF and ModelOpt
+can produce different tokens and different draft acceptance rates.
+
+With `--complete`, the script measures HTTP wall time, raises the output
+budget to 1024 and checks the entire count from one through one hundred.
+It disables llama.cpp prompt caching for this comparison with DFlash2.
