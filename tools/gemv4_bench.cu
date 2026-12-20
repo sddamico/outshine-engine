@@ -1,6 +1,6 @@
 // Times gl_gemv4 against the generic gemv4 kernel on the model's W4A16 shapes
 // and checks the outputs are bit-identical.
-// nvcc -std=c++17 -O3 -arch=sm_120 tools/gemv4_bench.cu -lcublasLt -lcublas \
+// nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/gemv4_bench.cu -lcublasLt -lcublas \
 //   -o gemv4_bench && ./gemv4_bench
 #include "../kernels/engine.cu"
 #include <cstdlib>

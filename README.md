@@ -2,7 +2,7 @@
 
 A Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5090. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
 
-The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use native NVFP4 Tensor Core multiplication through cuBLASLt; attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
+The official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use a custom SM120a NVFP4 Tensor Core kernel for single-token decode and cuBLASLt for batched prefill and verification. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
 
 Generation is single-request with an 8,192-token default context. Decode uses split-KV attention and staged W4A16 projections. Greedy decoding selects the next token on the GPU. DFlash2 is optional.
 
@@ -97,7 +97,7 @@ The numerical reference tests require PyTorch, NumPy, Pillow, and safetensors. T
 
 ```sh
 mkdir -p artifacts
-/opt/cuda/bin/nvcc -std=c++17 -O3 -arch=sm_120 -Xcompiler -fPIC -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/libglimmer_cuda.so
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a -Xcompiler -fPIC -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/libglimmer_cuda.so
 python3 tests/kernels.py
 ./target/release/glimmer-engine vision ../Muse-Glimmer-1.5-30B-NVFP4 artifacts/shapes.png
 python3 tests/vision_reference.py

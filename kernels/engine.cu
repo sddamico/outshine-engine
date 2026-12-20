@@ -41,8 +41,8 @@ extern "C" const char *gl_error() { return error_text; }
 extern "C" int gl_init(Context **result) {
   cudaDeviceProp prop;
   CU(cudaGetDeviceProperties(&prop, 0));
-  if (prop.major != 12) {
-    snprintf(error_text, sizeof(error_text), "Requires SM12x, found SM%d%d",
+  if (prop.major != 12 || prop.minor != 0) {
+    snprintf(error_text, sizeof(error_text), "Requires SM120, found SM%d%d",
              prop.major, prop.minor);
     return -1;
   }
@@ -287,19 +287,25 @@ __global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
   int b = blockIdx.x * blockDim.x + threadIdx.x, blocks = width / 16;
   if (b >= rows * blocks)
     return;
+  uint4 data[2] = {((const uint4 *)x)[2 * b], ((const uint4 *)x)[2 * b + 1]};
+  float2 values[8];
   float amax = 0;
-  for (int i = 0; i < 16; i++)
-    amax = fmaxf(amax, fabsf(float(x[b * 16 + i])));
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    values[i] = __bfloat1622float2(((const __nv_bfloat162 *)data)[i]);
+    amax = fmaxf(amax, fmaxf(fabsf(values[i].x), fabsf(values[i].y)));
+  }
   __nv_fp8_e4m3 scale(fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
   float s = float(scale) * global;
   scales[scale_idx(b / blocks, b % blocks, blocks)] = scale.__x;
+  uint2 result;
+#pragma unroll
   for (int i = 0; i < 8; i++) {
-    auto low = __nv_cvt_float_to_fp4(float(x[b * 16 + i * 2]) / s, __NV_E2M1,
-                                     cudaRoundNearest);
-    auto high = __nv_cvt_float_to_fp4(float(x[b * 16 + i * 2 + 1]) / s,
-                                      __NV_E2M1, cudaRoundNearest);
-    packed[b * 8 + i] = low | (high << 4);
+    float2 pair = make_float2(values[i].x / s, values[i].y / s);
+    ((uint8_t *)&result)[i] =
+        __nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
   }
+  ((uint2 *)packed)[b] = result;
 }
 extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
                          int width, float global) {
@@ -309,9 +315,29 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
   CU(cudaGetLastError());
   return 0;
 }
+#include "mlp.cuh"
 extern "C" int gl_matmul4(Context *c, const void *w, const void *ws,
                           const void *x, const void *xs, void *out, int m,
                           int n, int k, float alpha) {
+  if (n == 1) {
+    auto weights = static_cast<const unsigned *>(w);
+    auto scales = static_cast<const unsigned *>(ws);
+    auto input = static_cast<const unsigned *>(x);
+    auto input_scales = static_cast<const unsigned *>(xs);
+    if (k == 6656 && m == 19968)
+      mlp_decode<6656, 12><<<m / 8, 12 * 32>>>(
+          weights, scales, input, input_scales, (bf16 *)out, alpha);
+    else if (k == 19968 && m == 6656)
+      mlp_decode<19968, 4><<<m / 8, 4 * 32>>>(weights, scales, input,
+                                              input_scales, (bf16 *)out, alpha);
+    else {
+      snprintf(error_text, sizeof(error_text),
+               "unsupported NVFP4 decode shape %dx%d", m, k);
+      return -1;
+    }
+    CU(cudaGetLastError());
+    return 0;
+  }
   cublasLtMatmulDesc_t op;
   cublasLtMatrixLayout_t a, b, d;
   BL(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));

@@ -154,6 +154,42 @@ for window in [0, 1]:
     probs_ref = reference_scores.softmax(-1).to(dtype)
     expected = torch.einsum("hqk,khd->qhd", probs_ref.float(), v.float()).to(dtype)
     torch.testing.assert_close(out, expected, atol=0.0078125, rtol=0.015625)
+# Single-token decode uses the same packed weights and scale layout as
+# batched cuBLASLt. Compare against its first column for each actual MLP shape.
+def check_mlp(m, k):
+    u8 = dict(device=device, dtype=torch.uint8)
+    weights = torch.randint(256, (m, k // 2), **u8)
+    scales = torch.randint(20, 74, (m, k // 16), **u8)
+    swizzled = torch.empty_like(scales)
+    call("gl_swizzle", ptr(scales), ptr(swizzled), m, k // 16)
+    activations = torch.randn(16, k, device=device, dtype=dtype)
+    packed = torch.empty(16, k // 2, **u8)
+    xs = torch.zeros(128, k // 16, **u8)
+    call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 16, k, C.c_float(.125))
+
+    blocks = activations.float().view(-1, 16)
+    expected = (blocks.abs().amax(1) / .75).clamp(2**-9, 448).to(torch.float8_e4m3fn)
+    # Invert the 128-row cuBLASLt scale packing for the first 16 rows.
+    actual = xs.view(-1, 32, 4, 4)[:, :16, 0, :].transpose(0, 1).reshape(-1)
+    assert torch.equal(expected.view(torch.uint8), actual)
+    values = blocks / (expected.float().unsqueeze(1) * .125)
+    # E2M1 ties go to the even encoding.
+    thresholds = torch.tensor([.25, .75, 1.25, 1.75, 2.5, 3.5, 5.], device=device)
+    magnitudes = values.abs().unsqueeze(-1)
+    codes = ((magnitudes > thresholds).sum(-1)
+             + (magnitudes == thresholds[1::2]).sum(-1) + values.signbit() * 8)
+    assert torch.equal(packed, (codes[:, ::2] | (codes[:, 1::2] << 4)).view_as(packed))
+
+    ref = torch.empty(16, m, device=device, dtype=dtype)
+    single = torch.empty(m, device=device, dtype=dtype)
+    for rows, out in [(16, ref), (1, single)]:
+        call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
+             ptr(out), m, rows, k, C.c_float(.013))
+    torch.testing.assert_close(single, ref[0], rtol=.008, atol=.001)
+
+
+check_mlp(19968, 6656)
+check_mlp(6656, 19968)
 lib.gl_destroy(ctx)
 
 levels = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], device=device)
@@ -214,4 +250,4 @@ for i in range(steps):
     scores = values[i] + succ[ids[i]].float() @ (hidden[i] * pred[previous]).float()
     previous = ids[i, scores.argmax()].item()
     assert tokens[i].item() == previous
-print("PASS: norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and selection")
+print("PASS: NVFP4 MLP, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and selection")

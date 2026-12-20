@@ -104,7 +104,7 @@ impl Matrix {
     }
     pub fn forward(&self, gpu: &Gpu, x: &Buffer, out: &Buffer, scratch: &Scratch) -> Result<()> {
         if let Some(input) = self.input_scale {
-            gpu.quant4(x, &scratch.packed, &scratch.scales, 16, self.cols, input)?;
+            gpu.quant4(x, &scratch.packed, &scratch.scales, 1, self.cols, input)?;
             gpu.matmul4(
                 &self.weight,
                 self.swizzled.as_ref().unwrap(),
@@ -112,7 +112,7 @@ impl Matrix {
                 &scratch.scales,
                 out,
                 self.rows,
-                16,
+                1,
                 self.cols,
                 self.global * input,
             )
@@ -378,22 +378,22 @@ impl Model {
         let attn = c.num_attention_heads * c.head_dim;
         let kv = c.num_key_value_heads * c.head_dim;
         let a = Activations {
-            x: Buffer::zeros(hidden * 16)?,
-            normalized: Buffer::zeros(hidden * 16)?,
+            x: Buffer::zeros(hidden)?,
+            normalized: Buffer::zeros(hidden)?,
             q: Buffer::zeros(attn)?,
             k: Buffer::zeros(kv)?,
             v: Buffer::zeros(kv)?,
             gate: Buffer::zeros(attn)?,
-            attn: Buffer::zeros(attn * 16)?,
+            attn: Buffer::zeros(attn)?,
             attn_partials: Buffer::new(Gpu::attention_workspace(c.num_attention_heads))?,
-            projected: Buffer::zeros(hidden * 16)?,
-            up: Buffer::zeros(inter * 16)?,
-            mlp_gate: Buffer::zeros(inter * 16)?,
-            product: Buffer::zeros(inter * 16)?,
+            projected: Buffer::zeros(hidden)?,
+            up: Buffer::zeros(inter)?,
+            mlp_gate: Buffer::zeros(inter)?,
+            product: Buffer::zeros(inter)?,
             logits: Buffer::zeros(c.vocab_size)?,
             greedy_id: Buffer::new(4)?,
             scratch: Scratch {
-                packed: Buffer::new(16 * inter / 2)?,
+                packed: Buffer::new(inter / 2)?,
                 scales: Buffer::new(128 * (inter / 16))?,
             },
         };
