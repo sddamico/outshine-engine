@@ -11,8 +11,7 @@ import subprocess
 import time
 import urllib.request
 
-from jinja2 import Environment
-from tokenizers import Tokenizer
+from glimmer_prompt import ROOT as root, prompt_ids
 
 
 def counting_answer():
@@ -43,11 +42,7 @@ if options.records:
     conversion = ("Convert this CSV into a JSON array of [sku, quantity] pairs. "
                   "Preserve order. Use integer quantities. Output only the JSON.\nsku,quantity\n" + csv)
 budget = 2048 if options.records else 1024 if options.complete else 64
-root = pathlib.Path(__file__).resolve().parents[2] / "Muse-Glimmer-1.5-30B-NVFP4"
 gguf = root.with_name(root.name + "-GGUF")
-tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
-template = Environment(trim_blocks=True, lstrip_blocks=True).from_string(
-    (root / "chat_template.jinja").read_text().replace("{%- generation %}", "").replace("{%- endgeneration %}", ""))
 env = os.environ.copy()
 env.pop("GLIMMER_DFLASH_DIR", None)
 if options.engine:
@@ -82,10 +77,7 @@ with log.open("w") as out:
             raise TimeoutError()
         for n in padding:
             text = conversion if options.records else "apple " * n + "Count from 1 to 100 in English words."
-            prompt = template.render(messages=[dict(role="user", content=text)], tools=None,
-                                     reasoning_effort="low", add_generation_prompt=True,
-                                     bos_token="<|begin_of_text|>", current_date=None)
-            ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+            ids = prompt_ids([dict(role="user", content=text)])
             if not options.records:
                 assert len(ids) == 152 + n, len(ids)
             body = dict(prompt=ids, temperature=0, n_predict=budget, cache_prompt=not options.complete)

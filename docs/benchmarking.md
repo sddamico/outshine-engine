@@ -136,6 +136,29 @@ copies for Q/gate and O, and 120 copies for the smaller K/V matrices.
 ./artifacts/w4a16_proj_bench
 ```
 
+## Native context retrieval with llama.cpp
+
+Use the same synthetic source prompt as the [Glimmer test](../README.md#native-context-on-a-32-gib-rtx-5090).
+Run one server at a time on port 8012. Start with an empty slot. The
+following uses the local NVFP4 GGUF, DFlash2 and the desktop preset's
+per-layer cache types. The local llama.cpp build supports separate
+sliding-window K/V types.
+
+```sh
+llama-server -m ../Muse-Glimmer-1.5-30B-NVFP4-GGUF/Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  -ngl all -fa on -c 1048576 -np 1 --port 8012 --spec-type draft-dflash2 \
+  -md ../Muse-Glimmer-1.5-30B-NVFP4-GGUF/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  --spec-draft-n-max 15 --spec-draft-ngl all --cache-type-k q4_1 --cache-type-v q4_1 \
+  --cache-type-k-swa f16 --cache-type-v-swa f16 -b 2048 -ub 512 --timeout 14400 -t 8 -tb 16
+```
+
+In a second terminal run `python3 tests/native_context.py --llama`.
+The client uses the same Jinja2 template and tokenizer as
+`tests/llama_compare.py`. Client wall time includes local rendering and
+tokenization for llama.cpp. Glimmer accepts messages and does that work
+on the server. Check both answers and the reported prefix reuse before
+comparing follow-up latency. A fresh server is necessary for cold timing.
+
 ## Single-token MLP scale compression microbenchmark
 
 `tools/mlp_scale_bench.cu` verifies bit-identical BF16 output for both `n=1`
