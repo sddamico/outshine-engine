@@ -30,6 +30,33 @@ static thread_local char error_text[512];
       return -1;                                                               \
     }                                                                          \
   } while (0)
+// Programmatic dependent launch lets a kernel start while its predecessor in
+// the stream is still running. Decode spends most of its time streaming
+// weights that no predecessor writes, so dependents fetch those early and
+// only wait before touching activations. A dependent must call
+// await_prerequisites before reading earlier results or writing anything;
+// a predecessor calls release_dependents to let them start. Both are no-ops
+// for ordinary launches.
+__device__ __forceinline__ void await_prerequisites() {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+__device__ __forceinline__ void release_dependents() {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+template <typename... Params, typename... Args>
+static cudaError_t launch_after(void (*kernel)(Params...), dim3 grid,
+                                dim3 block, Args... args) {
+  cudaLaunchAttribute overlap{};
+  overlap.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  overlap.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = grid;
+  config.blockDim = block;
+  config.attrs = &overlap;
+  config.numAttrs = 1;
+  return cudaLaunchKernelEx(&config, kernel, args...);
+}
+
 struct Context {
   cublasLtHandle_t lt;
   cublasHandle_t blas;
@@ -522,6 +549,7 @@ extern "C" int gl_gemv4(const void *w, const void *scales, float global,
 }
 __global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
                        int rows, int width, float global) {
+  release_dependents();
   int b = blockIdx.x * blockDim.x + threadIdx.x, blocks = width / 16;
   if (b >= rows * blocks)
     return;
@@ -548,6 +576,7 @@ __global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
 // Eight lanes share a scale. Round both SiLU and its product as in element().
 __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
                              uint8_t *scales, int pairs, int blocks, float global) {
+  release_dependents();
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= pairs)
     return;
@@ -607,7 +636,9 @@ extern "C" int gl_matmul4_packed(const PackedMlp *p, const void *x,
   if (k == 6656 && m == 19968)
     mlp_mma_p5_single_6656<<<m / 8, 12 * 32>>>(*p, input, input_scales);
   else if (k == 19968 && m == 6656)
-    mlp_mma_p5_down_19968<<<m / 8, 4 * 32>>>(*p, input, input_scales);
+    {
+      CU(launch_after(mlp_mma_p5_down_19968, m / 8, 4 * 32, *p, input, input_scales));
+    }
   else {
     snprintf(error_text, sizeof(error_text),
              "unsupported packed NVFP4 decode shape %dx%d", m, k);
@@ -625,8 +656,8 @@ extern "C" int gl_mlp_gate_up_packed(const PackedMlp *p, const void *x,
   }
   auto input = static_cast<const unsigned *>(x);
   auto input_scales = static_cast<const unsigned *>(xs);
-  mlp_mma_p5_gate_up_6656<<<dim3(m / 8, 2), 12 * 32>>>(p[0], p[1], input,
-                                                       input_scales);
+  CU(launch_after(mlp_mma_p5_gate_up_6656, dim3(m / 8, 2), 12 * 32, p[0], p[1],
+                  input, input_scales));
   CU(cudaGetLastError());
   return 0;
 }

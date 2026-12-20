@@ -227,6 +227,7 @@ mlp_mma_p5_accum_d2(int blk, const unsigned *__restrict__ w,
   unsigned p4 = __ldcs(wp + 4);
   unsigned raw = (lane < 5) ? __ldcs(sp) : 0u;
 
+  await_prerequisites();
   int i = warp;
   for (; i + Warps < ITERS; i += Warps) {
     wp += Warps * 8;
@@ -316,6 +317,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
   p0[0] = __ldcs(wp);
   p4[0] = __ldcs(wp + 4);
   raw[0] = (lane < 5) ? __ldcs(sp) : 0u;
+  await_prerequisites();
   sx[0] = __ldg(xsp);
   wp += Warps * 8;
   sp += Warps * 5;
