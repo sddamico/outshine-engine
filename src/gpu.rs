@@ -369,17 +369,11 @@ impl Buffer {
         Self::new(elements * 2)
     }
     pub fn upload(data: &[u8]) -> Result<Self> {
-        let out = Self::new(data.len())?;
-        out.write(data)?;
-        Ok(out)
+        Self::upload_in(data, Storage::Device)
     }
-    pub fn lookup(data: &[u8], storage: Storage) -> Result<Self> {
-        if storage == Storage::Device {
-            return Self::upload(data);
-        }
+    pub fn upload_in(data: &[u8], storage: Storage) -> Result<Self> {
         let out = Self::allocate(data.len(), storage)?;
-        // This allocation is private until the immutable table is initialized.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), out.p().cast(), data.len()) };
+        out.write(data)?;
         Ok(out)
     }
     pub fn floats(data: &[f32]) -> Result<Self> {

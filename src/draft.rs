@@ -223,7 +223,7 @@ fn vector_in(
         info.dtype,
         info.shape
     );
-    Buffer::lookup(&ck.read(name)?, storage)
+    Buffer::upload_in(&ck.read(name)?, storage)
 }
 fn matrix(
     ck: &mut Checkpoint,

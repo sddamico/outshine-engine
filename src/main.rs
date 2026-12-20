@@ -27,6 +27,14 @@ fn dflash_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("GLIMMER_DFLASH_DIR").map(Into::into)
 }
 
+fn lookup_storage() -> anyhow::Result<gpu::Storage> {
+    match std::env::var("GLIMMER_LOW_VRAM").as_deref() {
+        Ok("1") => Ok(gpu::Storage::Mapped),
+        Err(std::env::VarError::NotPresent) | Ok("0") => Ok(gpu::Storage::Device),
+        _ => anyhow::bail!("GLIMMER_LOW_VRAM must be 0 or 1"),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
     let args: Vec<String> = std::env::args().collect();
@@ -73,6 +81,7 @@ fn main() -> anyhow::Result<()> {
                 port,
                 prefill_chunk()?,
                 dflash_dir(),
+                lookup_storage()?,
             ))
         }
         Some("generate") => {

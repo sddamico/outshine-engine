@@ -459,16 +459,12 @@ pub async fn serve(
     port: u16,
     prefill_chunk: usize,
     draft_root: Option<PathBuf>,
+    storage: crate::gpu::Storage,
 ) -> Result<()> {
     let (jobs, rx) = mpsc::sync_channel::<Job>(1);
     let (startup_tx, startup_rx) = oneshot::channel();
     std::thread::spawn(move || {
         let init = (|| -> Result<_> {
-            let storage = match std::env::var("GLIMMER_LOW_VRAM").as_deref() {
-                Ok("1") => crate::gpu::Storage::Mapped,
-                Err(std::env::VarError::NotPresent) | Ok("0") => crate::gpu::Storage::Device,
-                _ => anyhow::bail!("GLIMMER_LOW_VRAM must be 0 or 1"),
-            };
             let mut model = Model::load_with_storage(&root, context, prefill_chunk, storage)?;
             let draft = match draft_root {
                 Some(draft_root) => {
@@ -511,7 +507,13 @@ pub async fn serve(
         .route("/v1/models",get(||async{Json(json!({"data":[{"id":messages::MODEL,"type":"model","display_name":"Muse Glimmer 1.5"}],"has_more":false}))}))
         .layer(DefaultBodyLimit::max(64*1024*1024)).with_state(App{jobs});
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    tracing::info!(port, context, "Messages API ready");
+    tracing::info!(
+        port,
+        context,
+        prefill_chunk,
+        low_vram = storage == crate::gpu::Storage::Mapped,
+        "Messages API ready"
+    );
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

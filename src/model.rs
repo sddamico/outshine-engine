@@ -66,9 +66,9 @@ impl Matrix {
             x => anyhow::bail!("unsupported matrix dtype {x}"),
         };
         let cols = info.shape[1] * if format == Format::Nvfp4 { 2 } else { 1 };
-        let weight = Buffer::lookup(&ck.read(&format!("{name}.weight"))?, storage)?;
+        let weight = Buffer::upload_in(&ck.read(&format!("{name}.weight"))?, storage)?;
         let scales = if format != Format::Bf16 {
-            Some(Buffer::lookup(
+            Some(Buffer::upload_in(
                 &ck.read(&format!(
                     "{name}.{}",
                     if format == Format::Nvfp4 {

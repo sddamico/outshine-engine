@@ -114,11 +114,11 @@ extern "C" void gl_free_mapped(void *p) {
   cudaFreeHost(p);
 }
 extern "C" int gl_upload(void *dst, const void *src, size_t bytes) {
-  CU(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+  CU(cudaMemcpy(dst, src, bytes, cudaMemcpyDefault));
   return 0;
 }
 extern "C" int gl_download(void *dst, const void *src, size_t bytes) {
-  CU(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
+  CU(cudaMemcpy(dst, src, bytes, cudaMemcpyDefault));
   return 0;
 }
 extern "C" int gl_sync() {
