@@ -19,8 +19,8 @@
   } while (0)
 
 int main(int argc, char **argv) {
-  int rows = argc > 1 ? atoi(argv[1]) : 16;
-  int vocab = argc > 2 ? atoi(argv[2]) : 248320;
+  int rows = argc > 1 ? atoi(argv[1]) : 15;
+  int vocab = argc > 2 ? atoi(argv[2]) : 202048;
   constexpr int K = DT_MAX_K;
   size_t stride = vocab + 64, n = size_t(rows) * stride;
   std::vector<float> host(n);

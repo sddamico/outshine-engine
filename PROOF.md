@@ -2,6 +2,29 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## DFlash2 draft kernels at afe259f
+
+Three measured HTTP requests after warmup on the same RTX 5090. Each run
+verified the full public answer, including all rows and integer quantities
+in the CSV conversion. Counting baselines are from the preceding run below.
+
+| Complete response | Before | Padded tiles and single-pass top-k | llama.cpp |
+| --- | ---: | ---: | ---: |
+| Count, 152 input tokens | 0.974 s | 0.919 s | 0.781 s |
+| Count, 536 input tokens | 1.047 s | 0.986 s | 0.894 s |
+| CSV to JSON, 619 input tokens | 0.940 s | 0.894 s | 0.821 s |
+
+The CSV prompt used 31 verification passes for 488 generated tokens in
+both Glimmer builds. Draft time fell from 169 to 124 ms on the last
+request of the first paired runs. Verification still took 672 ms.
+The 96-token cold benchmark at 2312 input tokens rose from 149.4 to
+158.1 tok/s (`padtop`). That short budget produced only private reasoning.
+
+All 16 unit tests and four checkpoint tests passed, as did the CUDA
+self-test, PyTorch comparisons, greedy retrieval, stop sequences and HTTP
+checks for streaming, tools, images and base64 MP4. The separate top-k
+benchmark compared both the segment and final results byte for byte.
+
 ## Warp-level projections and verification at c7a2399
 
 Medians of three requests after warmup, using the [comparison script](docs/benchmarking.md#comparing-local-decode-against-llamacpp).

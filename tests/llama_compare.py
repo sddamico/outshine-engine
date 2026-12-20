@@ -101,7 +101,9 @@ with log.open("w") as out:
                     answer = result["content"].rsplit("<|message|>", 1)[-1]
                 if options.records:
                     data = answer.strip().removeprefix("```json").removesuffix("```")
-                    assert json.loads(data) == records, "incorrect SKU, quantity or row order"
+                    pairs = json.loads(data)
+                    assert pairs == records, "incorrect SKU, quantity or row order"
+                    assert all(type(qty) is int for _, qty in pairs), "non-integer quantity"
                     continue
                 assert answer.strip().lower().splitlines() == counting_answer(), "unexpected count"
                 continue

@@ -63,6 +63,8 @@ python tests/llama_compare.py --engine
 python tests/llama_compare.py --engine --draft
 python tests/llama_compare.py --draft --complete
 python tests/llama_compare.py --engine --draft --complete
+python tests/llama_compare.py --draft --records
+python tests/llama_compare.py --engine --draft --records
 ```
 
 Each invocation starts one server on loopback port 8012 with 8192 context
@@ -77,3 +79,10 @@ can produce different tokens and different draft acceptance rates.
 With `--complete`, the script measures HTTP wall time, raises the output
 budget to 1024 and checks the entire count from one through one hundred.
 It disables llama.cpp prompt caching for this comparison with DFlash2.
+
+With `--records`, the same wall clock includes prefill and generation for
+a 619-token CSV conversion prompt. The script checks all 64 JSON pairs
+against the source rows in order, including leading zeros in SKU strings.
+It allows 2048 output tokens, skips one warmup and reports the median of
+three complete requests. As with `--complete`, use DFlash2 on both servers
+to avoid measuring Glimmer's ordinary prompt cache.

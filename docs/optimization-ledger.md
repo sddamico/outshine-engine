@@ -33,6 +33,12 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 26 | `4959b90` | Stream 8 adjacent columns per lane for large projections | 25 | kept | Q/gate 15.9 → 10.8 µs, O 16.7 → 10.8 µs, head 583 → 449 µs | Adapted Neon `5667110`. Retained staged K/V because splitting took 3.85 vs 2.93 µs |
 | 27 | `76bd4cf` | Separate specialized output head | 26 | dropped | 449 µs | Neon candidate tied the shared implementation |
 | 28 | `c7a2399` | Reuse transposed activations across warp pairs in verification | 26 | kept | 16-token head 2.70 → 2.00 ms | Adapted Neon `0787d90` with paired barriers, including between passes. All tested logits matched |
+| 29 | local | Pairwise FP4 conversion alone | 28 | dropped | 1.409 → 1.412 ms | No gain with the original shared stride |
+| 30 | `00302b0` | Pad draft WMMA rows and use paired conversions | 28 | kept | Head 1.42 → 0.99 ms, 6656-square 16-row 56.6 → 30.8 µs | Strides 72, 80 and 88 tested. Used 88 for short batches and 72 for four tiles. Matched FP32 output exactly on four random shapes |
+| 31 | `afe259f` | Keep each thread's best draft logits in registers | 30 | kept | 44.4 → 30.8 µs including merge | Opus `1d278fd`, 15 × 202048, bit-identical indices and values. Combined with 30, full counts took 0.919 and 0.986 s |
+| 32 | `d48402d` | Reuse padded draft kernel in short target projections | 31 | dropped | 536-token fixed run fell from 177 to 144 tok/s | Smoke passed, complete count failed |
+| 33 | `0058257` | Neon direct W4A16 attention projections | 31 | dropped | Full 16-row blocks took 0.950 and 1.018 s for the counts | K/V exceeded numerical tolerance on 7 and 16 rows |
+| 34 | `59ed4a8` | Restrict direct 16-row projection to Q/gate and O | 31 | dropped | 32.3 → 15.6 µs and 31.9 → 14.3 µs in isolation | Full count failed, CSV took 0.975 s |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
