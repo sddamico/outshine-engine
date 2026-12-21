@@ -930,10 +930,70 @@ __global__ void draft_select(const bf16 *hidden, const int *candidates,
     __syncthreads();
   }
 }
+// Each possible predecessor has an independent winner. Preserve the
+// serial kernel's 16-lane dot product and strict score comparison so ties
+// still choose the earliest candidate.
+__global__ void draft_transitions(const bf16 *hidden, const int *candidates,
+                                  const float *unary, const bf16 *predecessor,
+                                  const bf16 *successor, int anchor, int *next) {
+  int s = blockIdx.x / 16, prev = blockIdx.x % 16;
+  int c = threadIdx.x / 16, lane = threadIdx.x % 16;
+  int previous = s ? candidates[(s - 1) * 16 + prev] : anchor;
+  int candidate = candidates[s * 16 + c];
+  const bf16 *p = predecessor + previous * 256;
+  const bf16 *h = hidden + s * 256;
+  const bf16 *n = successor + candidate * 256;
+  float sum = 0;
+#pragma unroll
+  for (int r = lane; r < 256; r += 16)
+    sum += float(bf16(float(p[r]) * float(h[r]))) * float(n[r]);
+  for (int delta = 8; delta; delta /= 2)
+    sum += __shfl_xor_sync(0xffffffff, sum, delta);
+  __shared__ float scores[16];
+  if (!lane)
+    scores[c] = unary[s * 16 + c] + sum;
+  __syncthreads();
+  if (!threadIdx.x) {
+    int best = 0;
+#pragma unroll
+    for (int i = 1; i < 16; i++)
+      if (scores[i] > scores[best])
+        best = i;
+    next[blockIdx.x] = best;
+  }
+}
+
+__global__ void draft_walk(const int *next, const int *candidates, int steps,
+                           int *tokens) {
+  // Stage the whole table before following the dependent indices.
+  __shared__ int table[16 * 16];
+  if (threadIdx.x < steps * 16)
+    table[threadIdx.x] = next[threadIdx.x];
+  __syncthreads();
+  if (!threadIdx.x) {
+    int best = 0;
+    for (int s = 0; s < steps; s++) {
+      best = table[s * 16 + best];
+      tokens[s] = candidates[s * 16 + best];
+    }
+  }
+}
+
 extern "C" int dr_select(const void *hidden, const void *candidates,
                          const void *unary, const void *predecessor,
                          const void *successor, int anchor, int steps,
-                         int top_k, int rank, void *tokens) {
+                         int top_k, int rank, void *tokens, void *workspace) {
+  if (workspace && top_k == 16 && rank == 256 && steps > 0 && steps <= 16) {
+    draft_transitions<<<steps * 16, 256>>>(
+        (const bf16 *)hidden, (const int *)candidates, (const float *)unary,
+        (const bf16 *)predecessor, (const bf16 *)successor, anchor,
+        (int *)workspace);
+    CU(cudaGetLastError());
+    draft_walk<<<1, 256>>>((const int *)workspace, (const int *)candidates,
+                           steps, (int *)tokens);
+    CU(cudaGetLastError());
+    return 0;
+  }
   if (top_k > DT_MAX_K || 256 % top_k || 256 / top_k > 32) {
     snprintf(error_text, sizeof(error_text), "unsupported selector top-k %d",
              top_k);

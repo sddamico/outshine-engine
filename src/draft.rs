@@ -15,7 +15,7 @@
 
 use crate::{
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, Projection},
+    gpu::{Buffer, Gpu, Projection, Storage},
     model::{Format, Matrix, Model},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -91,6 +91,7 @@ unsafe extern "C" {
         top_k: i32,
         rank: i32,
         tokens: *mut c_void,
+        workspace: *mut c_void,
     ) -> i32;
 }
 fn check(code: i32) -> Result<()> {
@@ -741,6 +742,12 @@ impl Draft {
                 top_k as _,
                 rank as _,
                 p(&b.draft),
+                // The parallel walk reads every predecessor. Avoid those
+                // extra PCIe reads when the codebooks live in host memory.
+                match g.lookup_storage {
+                    Storage::Device => p(&b.topk_workspace),
+                    Storage::Mapped => std::ptr::null_mut(),
+                },
             )
         })?;
         Ok(b.draft

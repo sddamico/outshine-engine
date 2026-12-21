@@ -501,9 +501,23 @@ succ = torch.randn_like(pred)
 tokens = torch.empty(steps, device=device, dtype=torch.int32)
 previous = 42
 call("dr_select", ptr(hidden), ptr(ids), ptr(values), ptr(pred), ptr(succ),
-     previous, steps, top, rank, ptr(tokens))
+     previous, steps, top, rank, ptr(tokens), ptr(work))
+serial = torch.empty_like(tokens)
+call("dr_select", ptr(hidden), ptr(ids), ptr(values), ptr(pred), ptr(succ),
+     previous, steps, top, rank, ptr(serial), None)
+assert torch.equal(tokens, serial)
 for i in range(steps):
     scores = values[i] + succ[ids[i]].float() @ (hidden[i] * pred[previous]).float()
     previous = ids[i, scores.argmax()].item()
     assert tokens[i].item() == previous
+for length in range(1, steps + 1):
+    for tied in [False, True]:
+        h = torch.zeros_like(hidden) if tied else torch.randn_like(hidden)
+        scores = torch.zeros_like(values) if tied else torch.randn_like(values)
+        for out, scratch in [(serial, None), (tokens, work)]:
+            call("dr_select", ptr(h), ptr(ids), ptr(scores), ptr(pred), ptr(succ),
+                 previous, length, top, rank, ptr(out), ptr(scratch))
+        assert torch.equal(tokens[:length], serial[:length])
+        if tied:
+            assert torch.equal(tokens[:length], ids[:length, 0])
 print("PASS: NVFP4 MLP, verification head, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and selection")
