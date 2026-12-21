@@ -165,8 +165,9 @@ comparing follow-up latency. A fresh server is necessary for cold timing.
 normalization through the tiled down projection. It rotates eight sets
 of synthetic weights and KV caches to keep the working set larger than
 L2. At positions 152 and 536 it compares the BF16 buffers after 32 steps
-with both weight prefetches enabled and disabled. Timing uses seven rounds
-in alternating order with a 32-layer warm-up. The optional argument sets
+for the five-bit baseline, five-bit with weight prefetch, and four-bit
+gate/up scales with prefetch. Timing rotates the three cases over seven
+rounds with a 32-layer warm-up. The optional argument sets
 the number of timed layer calls per round. This excludes the output head,
 host work and request handling.
 

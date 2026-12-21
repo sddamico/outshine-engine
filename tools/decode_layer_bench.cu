@@ -54,8 +54,10 @@ __global__ void randomize_scales(unsigned char *u, int n, unsigned seed) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
     unsigned v = mix(i + seed);
-    u[i] = uint8_t(88 + (v & 15) - ((v >> 4) & 15) +
-                   ((v & 65535) == 65535 ? 18 : 0));
+    // Gate and up scales mostly fit a 15-code window. Exercise both
+    // the inline and spilled exception paths without making every tile spill.
+    u[i] = uint8_t(88 + (v & 7) - ((v >> 4) & 7) +
+                   ((v >> 24) < 3 ? 11 : 0) + ((v & 65535) == 65535 ? 18 : 0));
   }
 }
 static bf16 *bf(int count, int seed = 0, float sigma = 1) {
@@ -78,6 +80,7 @@ static uint8_t *scales(int bytes, int seed) {
 struct Layer {
   Projection p[4], o;
   PackedMlp gu[2], down;
+  NibbleMlp nibble[2];
   bf16 *kc, *vc, *norm[4];
 };
 struct Buffers {
@@ -110,8 +113,16 @@ struct Buffers {
     l.p[2] = p(KV, H, k);
     l.p[3] = p(KV, H, v);
     l.o = p(H, Q, proj);
-    l.gu[0] = packed(M, H, gate);
-    l.gu[1] = packed(M, H, up);
+    l.gu[0] = packed(M, H, up);
+    l.gu[1] = packed(M, H, gate);
+    for (int r = 0; r < 2; r++) {
+      const auto &matrix = l.gu[r];
+      auto body = alloc<unsigned short>(M * nibble::Iters);
+      auto side = alloc<unsigned>(M / 8 * nibble::Words);
+      GL(gl_pack_nibble_scales(matrix.ws_swizzled, body, side, M));
+      l.nibble[r] = {matrix.w, body, side, matrix.ws_swizzled, matrix.out,
+                     matrix.alpha};
+    }
     l.down = packed(H, M, proj);
     unsigned *tiles = alloc<unsigned>(W / 4);
     GL(gl_tile_down(l.down.w, tiles));
@@ -122,9 +133,9 @@ struct Buffers {
     for (int j = 0; j < 4; j++)
       l.norm[j] = bf(H, seed + 3 + j, 0.1f);
   }
-  void norm(Layer &l, int i) {
+  void norm(Layer &l, int i, const uint8_t *weights = nullptr) {
     GL(gl_residual_norm(proj, l.norm[i], res, 1, eps, l.norm[i + 1], normed,
-                        eps));
+                        eps, weights));
   }
   void qkv(Layer &l) { GL(gl_project_attention(normed, l.p)); }
   void attention(Layer &l, int pos) {
@@ -137,7 +148,8 @@ struct Buffers {
   void quant() { GL(gl_quant4(normed, x, xs, 1, H, 0.001f)); }
   void gu(Layer &l) { GL(gl_mlp_gate_up_packed(l.gu, x, xs, M, 1, H)); }
   void down(Layer &l) { GL(gl_tiled_down(&l.down, x, xs)); }
-  void step(Layer &l, Layer &next, int pos, bool prefetch) {
+  void step(Layer &l, Layer &next, int pos, int mode) {
+    bool prefetch = mode != 0, use_nibble = mode == 2;
     norm(l, 0);
     qkv(l);
     attention(l, pos);
@@ -145,9 +157,12 @@ struct Buffers {
       GL(gl_decode_output(att, &l.o, l.gu[0].w, l.gu[1].w));
     else
       output(l);
-    norm(l, 2);
+    norm(l, 2, use_nibble ? (const uint8_t *)l.gu[0].w : nullptr);
     quant();
-    gu(l);
+    if (use_nibble)
+      GL(gl_mlp_gate_up_nibble(l.nibble, x, xs, M));
+    else
+      gu(l);
     GL(gl_quant4(gate, x, xs, 1, M, 0.001f, up,
                  prefetch ? (const uint8_t *)l.down.w : nullptr));
     if (prefetch)
@@ -220,27 +235,27 @@ int main(int argc, char **argv) {
   for (int i = 0; i < depth; i++)
     buf.init(layers[i], i);
   for (int pos : {152, 536}) {
-    auto full = [&](int i, bool prefetch) {
-      buf.step(layers[i % depth], layers[(i + 1) % depth], pos, prefetch);
+    auto full = [&](int i, int mode) {
+      buf.step(layers[i % depth], layers[(i + 1) % depth], pos, mode);
     };
     // Decode overwrites the current KV slot. Only the two residual inputs
     // carry state into the next run at the same position.
-    auto check = [&](bool prefetch) {
+    auto check = [&](int mode) {
       buf.reset();
       for (int i = 0; i < 4 * depth; i++)
-        full(i, prefetch);
+        full(i, mode);
       return buf.snapshot();
     };
-    auto reference = check(false);
-    if (check(true) != reference) {
-      fprintf(stderr, "prefetch changed output bits at position %d\n", pos);
+    auto reference = check(0);
+    if (check(1) != reference || check(2) != reference) {
+      fprintf(stderr, "decode changed output bits at position %d\n", pos);
       return 2;
     }
-    std::vector<float> times[2];
+    std::vector<float> times[3];
     constexpr int rounds = 7;
     for (int r = 0; r < rounds; r++) {
-      for (int j = 0; j < 2; j++) {
-        int kind = (r + j) % 2;
+      for (int j = 0; j < 3; j++) {
+        int kind = (r + j) % 3;
         buf.reset();
         times[kind].push_back(timed([&](int i) { full(i, kind); }, reps));
       }
@@ -248,8 +263,8 @@ int main(int argc, char **argv) {
     for (auto &samples : times)
       std::sort(samples.begin(), samples.end());
     printf("position %d: %zu BF16 values exact, median of %d x %d layers, "
-           "baseline %.3f us, prefetch %.3f us\n",
+           "baseline %.3f us, prefetch %.3f us, nibble %.3f us\n",
            pos, reference.size(), rounds, reps, times[0][rounds / 2],
-           times[1][rounds / 2]);
+           times[1][rounds / 2], times[2][rounds / 2]);
   }
 }
