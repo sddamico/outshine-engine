@@ -31,7 +31,7 @@
 - **Anchor**: the last emitted token, not yet in the KV cache, that a drafted block continues from
 - **Accepted drafts**: the leading drafts that match the target's greedy choices; the target's prediction after the last of them is the bonus token, which becomes the next anchor
 - **Observe**: feeding the draft the target's hidden features for rows kept in the KV cache
-- **Decode weight prefetch** issues asynchronous L2 hints for upcoming up and gate weights during the output projection, and the next layer’s query weights during the tiled down projection
+- **Decode weight prefetch** issues asynchronous L2 hints for upcoming up and gate weights during the output projection, tiled down weights during SwiGLU packing, and the next layer’s query weights during the down projection
 - **Packed scales**: lossless 5-bit per-row delta-encoded NVFP4 weight scales stored as 20-byte coalesced 8×4 MMA tiles alongside a per-row base byte for `n=1` decode, falling back on sentinel `0xFFFFF` to the swizzled prefill scales
 - **Nibble scales** encode each NVFP4 gate or up weight scale as a four-bit delta from a row base. Delta 15 refers to an exception in a 64-byte record shared by eight rows, with the original swizzled scales as a fallback
 - **Mapped storage** means pinned system memory visible to CUDA. Low VRAM mode uses it for sparse lookups and the prefix snapshot while attention reads active K/V from GPU memory

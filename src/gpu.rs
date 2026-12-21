@@ -120,6 +120,7 @@ unsafe extern "C" {
         width: i32,
         global: f32,
         up: *const c_void,
+        tiled_down: *const c_void,
     ) -> i32;
     fn gl_matmul4(
         ctx: *mut c_void,
@@ -772,7 +773,7 @@ impl Gpu {
     pub fn quant4(
         &self,
         x: &Buffer,
-        up: Option<&Buffer>,
+        swiglu: Option<(&Buffer, Option<&Buffer>)>,
         packed: &Buffer,
         s: &Buffer,
         n: usize,
@@ -789,10 +790,28 @@ impl Gpu {
                 && s.bytes >= n.div_ceil(128) * 128 * (k / 16).div_ceil(4) * 4,
             "activation buffers too small"
         );
-        if let Some(up) = up {
+        let (up, tiled_down) = if let Some((up, down)) = swiglu {
             up.fits(n * k)?;
-        }
-        check(unsafe { gl_quant4(x.p(), packed.p(), s.p(), n as _, k as _, g, ptr(up)) })
+            ensure!(
+                down.is_none_or(|w| n == 1 && k == 19968 && w.bytes == 6656 * k / 2),
+                "invalid tiled SwiGLU prefetch"
+            );
+            (Some(up), down)
+        } else {
+            (None, None)
+        };
+        check(unsafe {
+            gl_quant4(
+                x.p(),
+                packed.p(),
+                s.p(),
+                n as _,
+                k as _,
+                g,
+                ptr(up),
+                ptr(tiled_down),
+            )
+        })
     }
     pub fn matmul4(
         &self,

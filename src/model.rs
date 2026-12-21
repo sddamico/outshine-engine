@@ -292,7 +292,7 @@ impl Layer {
             .context("expected NVFP4 down activation scale")?;
         gpu.quant4(
             gate,
-            Some(up),
+            Some((up, self.tiled_down.as_ref().filter(|_| rows == 1))),
             &scratch.packed,
             &scratch.scales,
             rows,

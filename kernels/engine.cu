@@ -799,10 +799,26 @@ __global__ void quant4_lanes(const bf16 *__restrict__ x,
   else
     reinterpret_cast<uint32_t *>(packed)[t] = result;
 }
+#include "mlp.cuh"
 // Eight lanes share a scale. Round both SiLU and its product as in element().
+template <bool Prefetch = false>
 __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
-                             uint8_t *scales, int pairs, int blocks, float global) {
+                             uint8_t *scales, int pairs, int blocks, float global,
+                             const uint8_t *down = nullptr) {
   release_dependents();
+  if constexpr (Prefetch) {
+    // The tiled down grid starts all 13 groups in parallel. Issue three
+    // 512 KiB requests per group to cover the first 96 of 312 slices.
+    constexpr int groups = down_rows / (8 * down_group);
+    constexpr int stride = down_group * 8 * down_width / 2;
+    constexpr int bytes = 512 * 1024;
+    static_assert(3 * bytes <= stride);
+    if (blockIdx.x < 3 * groups && threadIdx.x == 0) {
+      auto src = down + blockIdx.x % groups * stride + blockIdx.x / groups * bytes;
+      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                   :: "l"(src), "r"(bytes));
+    }
+  }
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= pairs)
     return;
@@ -822,11 +838,18 @@ __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
                                         cudaRoundNearest);
 }
 extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
-                         int width, float global, const bf16 *up = nullptr) {
+                         int width, float global, const bf16 *up = nullptr,
+                         const uint8_t *down = nullptr) {
   if (up) {
     int pairs = rows * width / 2;
-    quant_swiglu<<<(pairs + 63) / 64, 64>>>((const bf16 *)x, up, (uint8_t *)packed,
-        (uint8_t *)scales, pairs, width / 16, global);
+    if (down)
+      quant_swiglu<true><<<(pairs + 63) / 64, 64>>>(
+          (const bf16 *)x, up, (uint8_t *)packed, (uint8_t *)scales, pairs,
+          width / 16, global, down);
+    else
+      quant_swiglu<false><<<(pairs + 63) / 64, 64>>>(
+          (const bf16 *)x, up, (uint8_t *)packed, (uint8_t *)scales, pairs,
+          width / 16, global);
     CU(cudaGetLastError());
     return 0;
   }
@@ -843,7 +866,6 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
   CU(cudaGetLastError());
   return 0;
 }
-#include "mlp.cuh"
 #include "mlp_nibble.cuh"
 extern "C" int gl_pack_scales5(const void *src, void *packed, void *bases,
                                int rows, int k) {

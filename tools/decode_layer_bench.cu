@@ -136,7 +136,6 @@ struct Buffers {
   }
   void quant() { GL(gl_quant4(normed, x, xs, 1, H, 0.001f)); }
   void gu(Layer &l) { GL(gl_mlp_gate_up_packed(l.gu, x, xs, M, 1, H)); }
-  void swiglu() { GL(gl_quant4(gate, x, xs, 1, M, 0.001f, up)); }
   void down(Layer &l) { GL(gl_tiled_down(&l.down, x, xs)); }
   void step(Layer &l, Layer &next, int pos, bool prefetch) {
     norm(l, 0);
@@ -149,7 +148,8 @@ struct Buffers {
     norm(l, 2);
     quant();
     gu(l);
-    swiglu();
+    GL(gl_quant4(gate, x, xs, 1, M, 0.001f, up,
+                 prefetch ? (const uint8_t *)l.down.w : nullptr));
     if (prefetch)
       GL(gl_tiled_down(&l.down, x, xs, next.p[0].w));
     else

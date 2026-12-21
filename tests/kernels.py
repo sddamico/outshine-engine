@@ -71,8 +71,8 @@ for rows in (1, 16, 144):
     scales = torch.zeros((rows + 127) // 128 * 128, width // 16, device=device, dtype=torch.uint8)
     fused, fused_scales = torch.empty_like(packed), torch.zeros_like(scales)
     scale = C.c_float(0.0137)
-    call("gl_quant4", ptr(product), ptr(packed), ptr(scales), rows, width, scale, None)
-    call("gl_quant4", ptr(gate), ptr(fused), ptr(fused_scales), rows, width, scale, ptr(up))
+    call("gl_quant4", ptr(product), ptr(packed), ptr(scales), rows, width, scale, None, None)
+    call("gl_quant4", ptr(gate), ptr(fused), ptr(fused_scales), rows, width, scale, ptr(up), None)
     assert torch.equal(fused, packed) and torch.equal(fused_scales, scales)
 
 class Projection(C.Structure):
@@ -369,13 +369,13 @@ def check_mlp(m, k):
     activations = torch.randn(32, k, device=device, dtype=dtype)
     packed = torch.empty(32, k // 2, **u8)
     xs = torch.zeros(128, k // 16, **u8)
-    call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 32, k, C.c_float(.125), None)
+    call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 32, k, C.c_float(.125), None, None)
 
     for rows in (1, 16):
         short = torch.empty_like(packed[:rows])
         short_scales = torch.zeros_like(xs)
         call("gl_quant4", ptr(activations), ptr(short), ptr(short_scales),
-             rows, k, C.c_float(.125), None)
+             rows, k, C.c_float(.125), None, None)
         assert torch.equal(short, packed[:rows])
         assert torch.equal(short_scales.view(-1, 32, 4, 4)[:, :rows],
                            xs.view(-1, 32, 4, 4)[:, :rows])
@@ -416,7 +416,8 @@ def check_mlp(m, k):
         # Keep the SwiGLU producer adjacent to its consumer. Precomputed inputs
         # hide stale activation reads during overlapping CUDA launches.
         for i, (gate, up) in enumerate(zip(activations[::2], activations[1::2])):
-            call("gl_quant4", ptr(gate), ptr(packed), ptr(xs), 1, k, C.c_float(.125), ptr(up))
+            call("gl_quant4", ptr(gate), ptr(packed), ptr(xs), 1, k, C.c_float(.125), ptr(up),
+                 ptr(tiled) if i % 2 else None)
             call("gl_tiled_down", C.byref(tile_proj), ptr(packed), ptr(xs),
                  ptr(weights) if i % 2 else None)
             call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
@@ -559,7 +560,7 @@ def check_nibble_gate_up():
         # Stale reads from before the dependency wait must differ from the current row.
         packed.zero_()
         xs.zero_()
-        call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 1, k, C.c_float(.125), None)
+        call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 1, k, C.c_float(.125), None, None)
         call(name, *args)
 
     class Matrix:
