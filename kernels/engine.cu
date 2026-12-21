@@ -862,8 +862,10 @@ extern "C" int gl_pack_scales5(const void *src, void *packed, void *bases,
   CU(cudaGetLastError());
   return 0;
 }
-extern "C" int gl_tiled_down(const PackedMlp *p, const unsigned *x, const unsigned *xs) {
-  CU(launch_after(mlp_mma_p5_down_19968<true>, down_rows / 8, 128, *p, x, xs));
+extern "C" int gl_tiled_down(const PackedMlp *p, const unsigned *x,
+                              const unsigned *xs, const uint8_t *next_q = nullptr) {
+  CU(launch_after(mlp_mma_p5_down_19968<true>, down_rows / 8, 128, *p, x, xs,
+                  next_q));
   CU(cudaGetLastError());
   return 0;
 }
@@ -880,7 +882,7 @@ extern "C" int gl_matmul4_packed(const PackedMlp *p, const void *x,
     mlp_mma_p5_single_6656<<<m / 8, 12 * 32>>>(*p, input, input_scales);
   else if (k == 19968 && m == 6656) {
     CU(launch_after(mlp_mma_p5_down_19968<false>, m / 8, 4 * 32, *p, input,
-                    input_scales));
+                    input_scales, static_cast<const uint8_t *>(nullptr)));
   } else {
     snprintf(error_text, sizeof(error_text),
              "unsupported packed NVFP4 decode shape %dx%d", m, k);

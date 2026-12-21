@@ -415,9 +415,10 @@ def check_mlp(m, k):
                               ptr(swizzled), ptr(single_p5), C.c_float(.013))
         # Keep the SwiGLU producer adjacent to its consumer. Precomputed inputs
         # hide stale activation reads during overlapping CUDA launches.
-        for gate, up in zip(activations[::2], activations[1::2]):
+        for i, (gate, up) in enumerate(zip(activations[::2], activations[1::2])):
             call("gl_quant4", ptr(gate), ptr(packed), ptr(xs), 1, k, C.c_float(.125), ptr(up))
-            call("gl_tiled_down", C.byref(tile_proj), ptr(packed), ptr(xs))
+            call("gl_tiled_down", C.byref(tile_proj), ptr(packed), ptr(xs),
+                 ptr(weights) if i % 2 else None)
             call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
                  ptr(single), m, 1, k, C.c_float(.013))
             assert torch.equal(single_p5, single), "tiled down differs after SwiGLU"

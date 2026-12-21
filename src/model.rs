@@ -278,8 +278,8 @@ impl Layer {
     fn down(
         &self,
         gpu: &Gpu,
-        gate: &Buffer,
-        up: &Buffer,
+        [gate, up]: [&Buffer; 2],
+        next_q: Option<&Buffer>,
         out: &Buffer,
         rows: usize,
         scratch: &Scratch,
@@ -303,6 +303,7 @@ impl Layer {
             return gpu.matmul4_packed(
                 &m.weight,
                 self.tiled_down.as_ref(),
+                next_q,
                 packed,
                 m.swizzled.as_ref().unwrap(),
                 &scratch.packed,
@@ -736,12 +737,20 @@ impl Model {
                 c.post_norm_eps,
             )?;
             l.gate_up(g, &a.normalized, &a.up, &a.mlp_gate, 1, &a.scratch)?;
-            l.down(g, &a.mlp_gate, &a.up, &a.projected, 1, &a.scratch)?;
+            let next = self.layers.get(i + 1);
+            l.down(
+                g,
+                [&a.mlp_gate, &a.up],
+                next.map(|l| &l.q.weight),
+                &a.projected,
+                1,
+                &a.scratch,
+            )?;
             g.post_norm(
                 &a.projected,
                 &l.post_ffn_norm,
                 &a.x,
-                self.layers.get(i + 1).map(|l| &l.input_norm),
+                next.map(|l| &l.input_norm),
                 &a.normalized,
                 c.rms_norm_eps,
                 1,
@@ -961,8 +970,8 @@ impl Model {
             )?;
             l.down(
                 g,
-                &a.mlp_gate,
-                &a.up,
+                [&a.mlp_gate, &a.up],
+                None,
                 &a.projected,
                 n.next_multiple_of(16),
                 &a.scratch,

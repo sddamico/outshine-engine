@@ -329,7 +329,7 @@ __device__ __forceinline__ unsigned down_activation(const unsigned *p) {
 template <bool Tiled = false>
 __global__ void __launch_bounds__(4 * 32, 5)
     mlp_mma_p5_down_19968(PackedMlp m, const unsigned *__restrict__ x,
-                          const unsigned *__restrict__ xs) {
+                          const unsigned *__restrict__ xs, const uint8_t *next_q) {
   constexpr int K = down_width;
   constexpr int Warps = 4;
   constexpr int ITERS = K / 64;
@@ -449,6 +449,14 @@ __global__ void __launch_bounds__(4 * 32, 5)
     unsigned sw = decode_scales5(raw[2], bit_pos, base_byte, m.ws_swizzled,
                                  abs_row, i, BLOCKS);
     mma_n1_step(a, b, c, d, v0, v4, p0[2], p4[2], sx[2], sw);
+  }
+  if constexpr (Tiled) {
+    // Seed L2 with the next layer's first query rows during the reduction.
+    constexpr int bytes = 64 * 1024;
+    if (blk < 96 && threadIdx.x == 0 && next_q) {
+      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                   :: "l"(next_q + blk * bytes), "r"(bytes));
+    }
   }
   mlp_mma_n1_reduce<Warps>(blk, a, b, m.out, m.alpha);
 }

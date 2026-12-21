@@ -442,7 +442,12 @@ fn ptr(x: Option<&Buffer>) -> *const c_void {
 
 unsafe extern "C" {
     fn gl_free_bytes(available: *mut usize) -> i32;
-    fn gl_tiled_down(p: *const PackedMlp, x: *const c_void, xs: *const c_void) -> i32;
+    fn gl_tiled_down(
+        p: *const PackedMlp,
+        x: *const c_void,
+        xs: *const c_void,
+        next_q: *const c_void,
+    ) -> i32;
     fn gl_tile_down(w: *const c_void, out: *mut c_void) -> i32;
 }
 impl Gpu {
@@ -736,6 +741,7 @@ impl Gpu {
         &self,
         w: &Buffer,
         tiled: Option<&Buffer>,
+        next_q: Option<&Buffer>,
         packed: &PackedScales,
         swizzled: &Buffer,
         x: &Buffer,
@@ -779,7 +785,11 @@ impl Gpu {
                 weight: tile.p(),
                 ..proj
             };
-            return check(unsafe { gl_tiled_down(&tiled_proj, x.p(), xs.p()) });
+            ensure!(
+                next_q.is_none_or(|q| q.bytes >= 96 * 64 * 1024),
+                "query matrix too small for prefetch"
+            );
+            return check(unsafe { gl_tiled_down(&tiled_proj, x.p(), xs.p(), ptr(next_q)) });
         }
         check(unsafe { gl_matmul4_packed(&proj, x.p(), xs.p(), m as _, k as _) })
     }
