@@ -1,6 +1,41 @@
 # Local validation
 
-Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
+Validated on December 19–21, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
+
+## Gate and up scales and tiled down prefetch at `36cc176`
+
+Six measured requests per workload in two passes in opposite order.
+Both DFlash2 rates and all three completion latencies meet the 10% goal.
+Ordinary decode still needs 112.26 and 111.32 tok/s.
+
+| Workload | Baseline (`c13194a`) | Previous (`5faabe5`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 107.42 tok/s | 108.30 tok/s | 6.12% |
+| Ordinary 536 | 101.20 tok/s | 106.40 tok/s | 106.71 tok/s | 5.44% |
+| DFlash2 152 | 526.78 tok/s | 617.22 tok/s | 611.92 tok/s | 16.16% |
+| DFlash2 536 | 260.37 tok/s | 296.25 tok/s | 293.85 tok/s | 12.86% |
+| Count 152 | 597.16 ms | 531.18 ms | 531.45 ms | 11.00% |
+| Count 536 | 656.56 ms | 588.07 ms | 589.33 ms | 10.24% |
+| CSV to JSON 619 | 605.56 ms | 533.71 ms | 534.90 ms | 11.67% |
+
+The new layout stores four-bit scale deltas and records exceptions
+separately. It preserves the original E4M3 codes. The GPU packer matched
+the host encoder byte for byte, and gate and up outputs matched the
+five-bit kernel on all 52 checkpoint layers. Rotating 12 layers for nine
+rounds of 192 launches reduced median gate/up time from 87.59 to 87.03 µs.
+An independent ABBA BAAB comparison with 12 requests per build and length
+improved ordinary decode from 107.62 to 108.09 and 106.34 to 106.76 tok/s.
+
+The scale cache costs 448,561,152 bytes, allocated only in device mode
+without a draft model if 1 GiB of headroom remains. The first media request
+releases both optional caches. When tiled down weights are resident,
+SwiGLU also prefetches the first 96 slices in each row group.
+
+All 5,373 generated IDs and draft, verification and acceptance counts
+matched the reference across 25 requests. All 17 regular and five GPU
+Rust tests, 11 Python benchmark tests, kernel comparisons, formatting,
+Clippy and both HTTP smoke and greedy suites passed. The layer benchmark
+matched 72,704 BF16 values per position with prefetch enabled and disabled.
 
 ## Query prefetch at `5faabe5`
 
