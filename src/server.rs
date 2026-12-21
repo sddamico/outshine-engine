@@ -40,7 +40,7 @@ pub fn next_id() -> String {
     )
 }
 struct Job {
-    request: Request,
+    prepared: messages::Prepared,
     count_only: bool,
     ready: oneshot::Sender<std::result::Result<(), String>>,
     events: async_mpsc::Sender<Value>,
@@ -48,6 +48,7 @@ struct Job {
 #[derive(Clone)]
 struct App {
     jobs: mpsc::SyncSender<Job>,
+    default_temperature: f32,
 }
 fn error(status: StatusCode, message: impl ToString) -> Response {
     (status,Json(json!({"type":"error","error":{"type":if status==StatusCode::BAD_REQUEST{"invalid_request_error"}else{"api_error"},"message":message.to_string()}}))).into_response()
@@ -62,16 +63,17 @@ async fn submit(
         Ok(Json(r)) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
     };
-    if let Err(e) = request.prepare() {
-        return error(StatusCode::BAD_REQUEST, e);
-    }
-    let stream = request.stream && !count_only;
+    let prepared = match request.prepare(app.default_temperature) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let stream = prepared.generation.stream && !count_only;
     let (tx, mut rx) = async_mpsc::channel(64);
     let (ready_tx, ready_rx) = oneshot::channel();
     if app
         .jobs
         .try_send(Job {
-            request,
+            prepared,
             count_only,
             ready: ready_tx,
             events: tx,
@@ -204,14 +206,13 @@ impl Engine {
     }
     fn execute(&mut self, job: Job) -> Result<()> {
         let Job {
-            request,
+            prepared,
             ready,
             events,
             count_only,
         } = job;
         let started = Instant::now();
         let prepare = (|| -> Result<_> {
-            let prepared = request.prepare()?;
             let mut rendered =
                 self.prompt
                     .render(&prepared.messages, &prepared.tools, &prepared.effort)?;
@@ -233,7 +234,11 @@ impl Engine {
             let ids = self.prompt.encode(&rendered)?;
             ensure!(
                 ids.len()
-                    .checked_add(if count_only { 0 } else { request.max_tokens })
+                    .checked_add(if count_only {
+                        0
+                    } else {
+                        prepared.generation.max_tokens
+                    })
                     .is_some_and(|n| n <= self.model.max_context),
                 "prompt plus max_tokens exceeds context limit {}",
                 self.model.max_context
@@ -261,14 +266,16 @@ impl Engine {
         emit(
             json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","content":[],"model":messages::MODEL,"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":ids.len(),"output_tokens":0}}}),
         )?;
-        let speculative = self.draft.is_some() && request.temperature == Some(0.);
+        let request = prepared.generation;
+        let temperature = request.temperature;
+        let speculative = self.draft.is_some() && temperature == 0.;
         let run = (|| -> Result<_> {
             let cacheable = !speculative && features.is_empty();
             let checkpoint = speculative && features.is_empty();
             if !checkpoint {
                 self.draft_prefix.invalidate();
             }
-            let reuse = if checkpoint && request.messages.len() > 1 {
+            let reuse = if checkpoint && prepared.multi_turn {
                 self.draft_prefix
                     .restore(&self.model, self.draft.as_mut().unwrap(), &ids)?
             } else if cacheable && self.model.position == self.cached_tokens.len() {
@@ -336,20 +343,14 @@ impl Engine {
                 std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
                 bytes
             }) | 1;
-            let temperature = request.temperature.unwrap_or(1.);
-            let top_p = request.top_p.unwrap_or(0.95);
-            let top_k = request.top_k.unwrap_or(64);
-            let tools = if request.tool_choice["type"] == "none" {
-                &[]
-            } else {
-                &request.tools[..]
-            };
+            let top_p = request.top_p;
+            let top_k = request.top_k;
             let mut output = Output::new(request.stream);
             let mut feed = |token| {
                 output.feed(
                     token,
                     &self.prompt,
-                    tools,
+                    &request.tools,
                     &request.stop_sequences,
                     &mut emit,
                 )
@@ -476,6 +477,7 @@ pub async fn serve(
     prefill_chunk: usize,
     draft_root: Option<PathBuf>,
     memory_mode: crate::model::MemoryMode,
+    default_temperature: f32,
 ) -> Result<()> {
     let (jobs, rx) = mpsc::sync_channel::<Job>(1);
     let (startup_tx, startup_rx) = oneshot::channel();
@@ -528,13 +530,14 @@ pub async fn serve(
     let router=Router::new().route("/v1/messages",post(messages)).route("/v1/messages/count_tokens",post(count))
         .route("/health",get(||async{Json(json!({"status":"ok","model":messages::MODEL}))}))
         .route("/v1/models",get(||async{Json(json!({"data":[{"id":messages::MODEL,"type":"model","display_name":"Muse Glimmer 1.5"}],"has_more":false}))}))
-        .layer(DefaultBodyLimit::max(64*1024*1024)).with_state(App{jobs});
+        .layer(DefaultBodyLimit::max(64*1024*1024)).with_state(App{jobs, default_temperature});
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(
         port,
         context,
         prefill_chunk,
         ?memory_mode,
+        default_temperature,
         "Messages API ready"
     );
     axum::serve(listener, router)

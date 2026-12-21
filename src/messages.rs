@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -30,9 +30,17 @@ pub struct Request {
     #[serde(default)]
     pub output_config: Value,
 }
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    System,
+    Developer,
+}
 #[derive(Clone, Deserialize)]
 pub struct Message {
-    pub role: String,
+    pub role: Role,
     pub content: Content,
 }
 #[derive(Clone, Deserialize)]
@@ -87,6 +95,24 @@ pub struct Prepared {
     pub tools: Value,
     pub media: Vec<(bool, Source)>,
     pub effort: String,
+    pub multi_turn: bool,
+    pub generation: Generation,
+}
+pub struct Generation {
+    pub stream: bool,
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub stop_sequences: Vec<String>,
+    pub tools: Vec<Tool>,
+}
+pub fn validate_temperature(t: f32) -> Result<f32> {
+    ensure!(
+        (0.0..=1.0).contains(&t),
+        "temperature must be between 0 and 1"
+    );
+    Ok(t)
 }
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -116,15 +142,11 @@ fn text_content(v: &Value) -> Result<String> {
     Ok(out)
 }
 impl Request {
-    pub fn prepare(&self) -> Result<Prepared> {
+    pub fn prepare(self, default_temperature: f32) -> Result<Prepared> {
         ensure!(self.model == MODEL, "unknown model; use {MODEL}");
         ensure!(!self.messages.is_empty(), "messages cannot be empty");
         ensure!(self.max_tokens > 0, "max_tokens must be positive");
-        ensure!(
-            self.temperature
-                .is_none_or(|t| t.is_finite() && (0.0..=1.0).contains(&t)),
-            "temperature must be between 0 and 1"
-        );
+        let temperature = validate_temperature(self.temperature.unwrap_or(default_temperature))?;
         ensure!(
             self.top_p
                 .is_none_or(|p| p.is_finite() && p > 0. && p <= 1.),
@@ -174,14 +196,11 @@ impl Request {
         }
         let mut media = Vec::new();
         let mut calls = BTreeMap::<String, String>::new();
-        for message in &self.messages {
-            ensure!(
-                ["user", "assistant"].contains(&message.role.as_str()),
-                "role must be user or assistant"
-            );
-            let blocks = match &message.content {
-                Content::Text(t) => vec![Block::Text { text: t.clone() }],
-                Content::Blocks(b) => b.clone(),
+        let multi_turn = self.messages.len() > 1;
+        for message in self.messages {
+            let blocks = match message.content {
+                Content::Text(text) => vec![Block::Text { text }],
+                Content::Blocks(b) => b,
             };
             let mut content = Vec::new();
             let mut tool_calls = Vec::new();
@@ -191,7 +210,7 @@ impl Request {
                 match block {
                     Block::Text { text } => content.push(json!({"type":"text","text":text})),
                     Block::Image { source } | Block::Video { source } => {
-                        ensure!(message.role == "user", "media requires a user message");
+                        ensure!(message.role == Role::User, "media requires a user message");
                         ensure!(source.r#type == "base64", "media source must use base64");
                         ensure!(
                             if video {
@@ -207,7 +226,9 @@ impl Request {
                     }
                     Block::ToolUse { id, name, input } => {
                         ensure!(
-                            message.role == "assistant" && valid_name(&name) && input.is_object(),
+                            message.role == Role::Assistant
+                                && valid_name(&name)
+                                && input.is_object(),
                             "invalid tool_use"
                         );
                         ensure!(
@@ -221,7 +242,7 @@ impl Request {
                         content: result,
                         is_error,
                     } => {
-                        ensure!(message.role == "user", "tool_result requires user role");
+                        ensure!(message.role == Role::User, "tool_result requires user role");
                         let name = calls
                             .remove(&tool_use_id)
                             .context("tool_result has no preceding tool_use")?;
@@ -235,7 +256,7 @@ impl Request {
                     }
                     Block::Thinking { thinking } => {
                         ensure!(
-                            message.role == "assistant",
+                            message.role == Role::Assistant,
                             "thinking requires assistant role"
                         );
                         reasoning.push_str(&thinking);
@@ -251,6 +272,20 @@ impl Request {
             tools,
             media,
             effort: effort.into(),
+            multi_turn,
+            generation: Generation {
+                stream: self.stream,
+                max_tokens: self.max_tokens,
+                temperature,
+                top_p: self.top_p.unwrap_or(0.95),
+                top_k: self.top_k.unwrap_or(64),
+                stop_sequences: self.stop_sequences,
+                tools: if choice == "none" {
+                    Vec::new()
+                } else {
+                    self.tools
+                },
+            },
         })
     }
 }

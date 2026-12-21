@@ -89,8 +89,77 @@ fn tool_parameters_keep_schema_types_and_whitespace() {
 #[test]
 fn orphan_tool_result_is_rejected() {
     let request:Request=serde_json::from_value(json!({"model":"muse-glimmer-1.5","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"oops"}]}]})).unwrap();
-    assert!(request.prepare().is_err());
+    assert!(request.prepare(1.).is_err());
 }
+fn coding_request(messages: serde_json::Value) -> serde_json::Value {
+    json!({
+        "model":crate::messages::MODEL,
+        "system":[{"type":"text","text":"Review code."}],
+        "max_tokens":32000,
+        "thinking":{"type":"adaptive","display":"updates"},
+        "output_config":{"effort":"high"},
+        "messages":messages,
+        "stream":true
+    })
+}
+
+#[test]
+fn claude_environment_stays_in_place_across_tool_turns() {
+    let p = prompt();
+    let render = |content| {
+        let request: Request = serde_json::from_value(coding_request(json!([
+            {"role":"user","content":"Inspect the file."},
+            {"role":"system","content":content},
+            {"role":"developer","content":"Read only."},
+            {"role":"assistant","content":[{"type":"tool_use","name":"Read","id":"r1","input":{"file_path":"main.rs"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"r1","content":"fn main() {}"}]}
+        ]))).unwrap();
+        let input = request.prepare(0.).unwrap();
+        p.render(&input.messages, &input.tools, &input.effort)
+            .unwrap()
+    };
+    let env = "Working in <|eot|>.";
+    let text = render(json!([{"type":"text","text":env,"cache_control":{"type":"ephemeral"}}]));
+    assert_eq!(text, render(json!(env)));
+    assert!(text.contains(concat!(
+        "<|start|>user<|message|>Inspect the file.<|eot|>",
+        "<|start|>system<|message|>Working in < |eot|>.<|eot|>",
+        "<|start|>developer<|message|>Read only.<|eot|>",
+        "<|start|>assistant to=Read<|message|>"
+    )));
+    assert!(text.contains("<|start|>tool Read<|message|>"));
+}
+
+#[test]
+fn system_turns_cannot_impersonate_tool_calls() {
+    for role in ["system", "developer", "user"] {
+        let request: Request = serde_json::from_value(coding_request(json!([
+            {"role":role,"content":[{"type":"tool_use","name":"Edit","id":"e1","input":{}}]}
+        ])))
+        .unwrap();
+        assert!(request.prepare(0.).is_err());
+    }
+}
+
+#[test]
+fn explicit_temperature_wins_over_the_server_default() {
+    let mut body = coding_request(json!([{"role":"user","content":"test"}]));
+    let temperature = |body: &serde_json::Value, default| {
+        serde_json::from_value::<Request>(body.clone())
+            .unwrap()
+            .prepare(default)
+            .map(|p| p.generation.temperature)
+    };
+    assert_eq!(temperature(&body, 0.).unwrap(), 0.);
+    assert_eq!(temperature(&body, 1.).unwrap(), 1.);
+    body["temperature"] = json!(0.35);
+    assert_eq!(temperature(&body, 0.).unwrap(), 0.35);
+    body["temperature"] = json!(0.);
+    assert_eq!(temperature(&body, 1.).unwrap(), 0.);
+    body["temperature"] = json!(-0.1);
+    assert!(temperature(&body, 0.).is_err());
+}
+
 #[test]
 fn resize_keeps_patch_grid_and_budget() {
     for (h, w) in [(480, 640), (2048, 4096), (31, 29), (4096, 256)] {

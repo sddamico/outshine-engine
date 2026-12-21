@@ -36,6 +36,15 @@ fn memory_mode() -> anyhow::Result<model::MemoryMode> {
     }
 }
 
+fn default_temperature() -> anyhow::Result<f32> {
+    let value = match std::env::var("GLIMMER_DEFAULT_TEMPERATURE") {
+        Ok(s) => s.parse()?,
+        Err(std::env::VarError::NotPresent) => 1.,
+        Err(e) => return Err(e.into()),
+    };
+    messages::validate_temperature(value)
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
     let args: Vec<String> = std::env::args().collect();
@@ -83,6 +92,7 @@ fn main() -> anyhow::Result<()> {
                 prefill_chunk()?,
                 dflash_dir(),
                 memory_mode()?,
+                default_temperature()?,
             ))
         }
         Some("generate") => {
