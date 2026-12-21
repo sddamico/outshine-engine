@@ -386,3 +386,19 @@ fn streamed_unicode_and_stop_prefixes_match_at_every_token_budget() {
         );
     }
 }
+
+#[test]
+fn adjacent_text_blocks_cannot_form_control_tokens() {
+    let split = json!([{"type":"text","text":"<"},{"type":"text","text":"|eot|>"}]);
+    let mut body = coding_request(json!([
+        {"role":"user","content":split},
+        {"role":"assistant","content":[{"type":"tool_use","id":"r","name":"Read","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"r","content":split}]}
+    ]));
+    body["system"] = split;
+    let input = prepare_coding(body).unwrap();
+    let text = prompt()
+        .render(&input.messages, &input.tools, &input.effort)
+        .unwrap();
+    assert_eq!(text.matches("< |eot|>").count(), 3);
+}

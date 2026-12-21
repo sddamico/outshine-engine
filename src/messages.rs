@@ -233,7 +233,25 @@ impl Tools {
     }
 }
 
-fn media_part(media: &mut Vec<(bool, Source)>, source: Source, video: bool) -> Result<Value> {
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum PromptPart {
+    Text { text: String },
+    Image,
+    Video,
+}
+
+// The template escapes each part separately. Join adjacent text first so
+// a control token split across two parts is escaped as a single string.
+fn append_text(parts: &mut Vec<PromptPart>, text: String) {
+    if let Some(PromptPart::Text { text: previous }) = parts.last_mut() {
+        previous.push_str(&text);
+    } else {
+        parts.push(PromptPart::Text { text });
+    }
+}
+
+fn media_part(media: &mut Vec<(bool, Source)>, source: Source, video: bool) -> Result<PromptPart> {
     ensure!(source.r#type == "base64", "media source must use base64");
     ensure!(
         if video {
@@ -245,7 +263,11 @@ fn media_part(media: &mut Vec<(bool, Source)>, source: Source, video: bool) -> R
         "unsupported media type"
     );
     media.push((video, source));
-    Ok(json!({"type":if video{"video"}else{"image"}}))
+    Ok(if video {
+        PromptPart::Video
+    } else {
+        PromptPart::Image
+    })
 }
 
 fn tool_result(
@@ -253,10 +275,10 @@ fn tool_result(
     is_error: bool,
     tools: &mut Tools,
     media: &mut Vec<(bool, Source)>,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<PromptPart>> {
     let mut body = Vec::new();
     if is_error {
-        body.push(json!({"type":"text","text":"Tool error: "}));
+        append_text(&mut body, "Tool error: ".into());
     }
     let parts = match result {
         None => return Ok(body),
@@ -264,15 +286,13 @@ fn tool_result(
         Some(Content::Blocks(parts)) => parts,
     };
     for part in parts {
-        body.push(match part {
-            ResultPart::Text { text } => json!({"type":"text","text":text}),
-            ResultPart::Image { source } => media_part(media, source, false)?,
+        match part {
+            ResultPart::Text { text } => append_text(&mut body, text),
+            ResultPart::Image { source } => body.push(media_part(media, source, false)?),
             ResultPart::ToolReference { tool_name } => {
-                let tool = tools.load(&tool_name)?;
-                let text = tool.search_result();
-                json!({"type":"text","text":text})
+                append_text(&mut body, tools.load(&tool_name)?.search_result());
             }
-        });
+        }
     }
     Ok(body)
 }
@@ -328,7 +348,7 @@ impl Request {
             for block in blocks {
                 let video = matches!(&block, Block::Video { .. });
                 match block {
-                    Block::Text { text } => content.push(json!({"type":"text","text":text})),
+                    Block::Text { text } => append_text(&mut content, text),
                     Block::Image { source } | Block::Video { source } => {
                         ensure!(message.role == Role::User, "media requires a user message");
                         content.push(media_part(&mut media, source, video)?);
@@ -338,7 +358,7 @@ impl Request {
                             matches!(message.role, Role::System | Role::Developer),
                             "tool_addition requires a system or developer message"
                         );
-                        content.push(json!({"type":"text","text":tools.announce(tool)?}));
+                        append_text(&mut content, tools.announce(tool)?);
                     }
                     Block::ToolUse { id, name, input } => {
                         ensure!(
