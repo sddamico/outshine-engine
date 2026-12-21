@@ -2,6 +2,50 @@
 
 Validated on December 19–21, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Lossless gate, up and vocabulary caches at `3be6fb3`
+
+Six measured requests per workload in two passes in opposite order.
+The four ordinary-decode caches were active. DFlash2 used its usual
+paths. Both speculative rates and all three completion latencies clear
+10%. Ordinary decode needs another 2.6% at 152 and 3.1% at 536.
+
+| Workload | Baseline (`c13194a`) | Previous (`36cc176`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 108.30 tok/s | 109.42 tok/s | 7.22% |
+| Ordinary 536 | 101.20 tok/s | 106.71 tok/s | 107.97 tok/s | 6.69% |
+| DFlash2 152 | 526.78 tok/s | 611.92 tok/s | 617.57 tok/s | 17.24% |
+| DFlash2 536 | 260.37 tok/s | 293.85 tok/s | 297.53 tok/s | 14.27% |
+| Count 152 | 597.16 ms | 531.45 ms | 531.68 ms | 10.97% |
+| Count 536 | 656.56 ms | 589.33 ms | 590.04 ms | 10.13% |
+| CSV to JSON 619 | 605.56 ms | 534.90 ms | 534.23 ms | 11.78% |
+
+The checkpoint has fifteen E2M1 codes in the gate and up weights. Packing
+each group of sixteen codes into 63 bits saves 107,986,944 bytes of reads
+per token. Startup verifies every group against the original words before
+using the cache. A failed round trip leaves the original layout active.
+The four optional caches together cost 10.02 GiB on the pinned checkpoint.
+They require another 1 GiB free and are released before loading vision.
+
+Separate ABBA BAAB runs used twelve requests per build per length.
+Refreshing 2 MiB of up weights during normalization and moving the
+output projection's prefetch window raised ordinary decode from 108.22
+to 108.45 and from 107.00 to 107.46 tok/s. Compressed vocabulary scales
+alone raised it from 108.02 to 108.54 and from 106.82 to 107.20 tok/s.
+Adding radix-15 weights to the new prefetch schedule raised it from
+108.67 to 109.10 and from 107.30 to 107.69 tok/s.
+
+The [layer benchmark](tools/decode_layer_bench.cu) at `dadc1d9` matched
+72,704 BF16 values per position for all four paths. Seven rounds of 128
+layers gave 165.69 → 164.99 µs and 168.11 → 167.57 µs when adding radix-15
+to four-bit scales. All 202,048 head logits matched on checkpoint weights.
+A full-model replay matched hidden states and logits before caching, with
+the caches and after release.
+
+All 5,373 token IDs across 25 requests matched the reference. Draft,
+verification and acceptance counts matched. All 17 regular and seven
+GPU Rust tests, 11 benchmark tests, both CUDA comparison suites, formatting,
+Clippy and HTTP smoke and greedy suites in both modes passed.
+
 ## Gate and up scales and tiled down prefetch at `36cc176`
 
 Six measured requests per workload in two passes in opposite order.
