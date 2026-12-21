@@ -719,17 +719,14 @@ static void launch_gemv4(const uint8_t *w, const uint8_t *scales, float global,
 __global__ void __launch_bounds__(64)
     decode_output(const bf16 *x, Projection p, const uint8_t *up,
                   const uint8_t *gate) {
-  // The first half of the grid can stream MLP weights into L2 while
-  // attention is finishing. The MLP grid consumes up before gate.
+  // Alternating up and gate requests lets both streams make progress
+  // while attention is finishing. Each pair covers the same offset.
   constexpr int bytes = 64 * 1024;
-  constexpr int chunks = 6656 / 8;
-  constexpr int skip = 4 * 1024 * 1024;
-  static_assert(skip + chunks * bytes <= 19968 * 6656 / 2 / 64 * 63);
-  up += skip;
-  gate += skip;
+  constexpr int chunks = 56 * 1024 * 1024 / bytes;
+  static_assert(chunks * bytes <= 19968 * 6656 / 2 / 64 * 63);
   int i = blockIdx.x;
   if (i < 2 * chunks && threadIdx.x == 0) {
-    const uint8_t *src = i < chunks ? up + i * bytes : gate + (i - chunks) * bytes;
+    const uint8_t *src = (i % 2 ? gate : up) + i / 2 * bytes;
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
                  :: "l"(src), "r"(bytes));
   }
