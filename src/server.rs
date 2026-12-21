@@ -479,6 +479,7 @@ pub async fn serve(
             if draft.is_none() && matches!(memory_mode, crate::model::MemoryMode::Device) {
                 model.cache_down_weights()?;
                 model.cache_gate_up_scales()?;
+                model.cache_head_scales()?;
             }
             Ok(Engine {
                 model,

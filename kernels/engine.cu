@@ -889,6 +889,7 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
   return 0;
 }
 #include "mlp_nibble.cuh"
+#include "head_f4e.cuh"
 extern "C" int gl_pack_scales5(const void *src, void *packed, void *bases,
                                int rows, int k) {
   if (rows <= 0 || rows % 8 != 0 || k <= 0 || k % 64 != 0) {

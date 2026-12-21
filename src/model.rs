@@ -1,6 +1,6 @@
 use crate::{
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, NibbleScales, PackedScales, Storage},
+    gpu::{Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, Storage},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -486,6 +486,7 @@ pub struct Model {
     pub config: TextConfig,
     pub(crate) embed: Matrix,
     pub(crate) head: Matrix,
+    compressed_head: Option<CompressedHeadScales>,
     final_norm: Buffer,
     layers: Vec<Layer>,
     a: Activations,
@@ -540,12 +541,40 @@ impl Model {
         Ok(())
     }
 
-    /// Frees the tiled down weights and nibble gate/up scales.
+    pub fn cache_head_scales(&mut self) -> Result<()> {
+        let head = &self.head;
+        let Some(scales) = &head.scales else {
+            return Ok(());
+        };
+        if head.format != Format::Nvfp4
+            || head.cols != CompressedHeadScales::K
+            || head.rows < CompressedHeadScales::MIN_ROWS
+            || self.gpu.free_bytes()?
+                < CompressedHeadScales::packing_bytes(head.rows) + DECODE_CACHE_HEADROOM
+        {
+            return Ok(());
+        }
+        let compressed = self.gpu.pack_head_scales(scales, head.rows)?;
+        // The packer discovers the exception table size on the GPU.
+        if self.gpu.free_bytes()? < DECODE_CACHE_HEADROOM {
+            return Ok(());
+        }
+        tracing::info!(
+            bytes = compressed.bytes(),
+            exception_lanes = compressed.exception_lanes,
+            "cached compressed head scales"
+        );
+        self.compressed_head = Some(compressed);
+        Ok(())
+    }
+
+    /// Make room for the vision encoder before its first use.
     pub fn release_decode_caches(&mut self) {
         for layer in &mut self.layers {
             layer.tiled_down = None;
             layer.gate_up_nibble = None;
         }
+        self.compressed_head = None;
     }
 
     /// `prefill_chunk` is the number of prompt tokens processed per batched
@@ -687,6 +716,7 @@ impl Model {
             config: c,
             embed,
             head,
+            compressed_head: None,
             final_norm,
             layers,
             a,
@@ -831,8 +861,16 @@ impl Model {
             c.rms_norm_eps,
             0,
         )?;
-        self.head.forward(g, &a.normalized, &a.logits, &a.scratch)?;
-        Ok(())
+        match &self.compressed_head {
+            Some(scales) => g.head_f4e(
+                &self.head.weight,
+                scales,
+                self.head.global,
+                &a.normalized,
+                &a.logits,
+            ),
+            None => self.head.forward(g, &a.normalized, &a.logits, &a.scratch),
+        }
     }
     pub fn greedy_step(&mut self, token: u32) -> Result<u32> {
         self.step(token, None, false)?;
@@ -1054,5 +1092,7 @@ impl Model {
     }
 }
 
+#[cfg(test)]
+mod head_scales_test;
 #[cfg(test)]
 mod rollback_test;

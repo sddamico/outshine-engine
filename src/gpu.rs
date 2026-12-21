@@ -566,6 +566,110 @@ impl Gpu {
     }
 }
 
+unsafe extern "C" {
+    fn gl_pack_head_scales(
+        raw: *const c_void,
+        words: *mut c_void,
+        counts: *mut c_void,
+        rows: i32,
+        exceptions: *mut u32,
+    ) -> i32;
+    fn gl_fill_head_exceptions(
+        raw: *const c_void,
+        words: *mut c_void,
+        offsets: *const c_void,
+        table: *mut c_void,
+        rows: i32,
+    ) -> i32;
+    fn gl_head_f4e(
+        w: *const c_void,
+        words: *const c_void,
+        table: *const c_void,
+        global: f32,
+        x: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+    ) -> i32;
+}
+/// F4E layout of the vocabulary head's E4M3 scales for `n=1` decode,
+/// described in `kernels/head_f4e.cuh`.
+pub struct CompressedHeadScales {
+    rows: usize,
+    words: Buffer,
+    table: Buffer,
+    pub exception_lanes: usize,
+}
+impl CompressedHeadScales {
+    pub const K: usize = 6656;
+    /// `gl_gemv4` takes the two-row warp kernel this layout reproduces from
+    /// here up.
+    pub const MIN_ROWS: usize = 32768;
+    const EXCEPTION_BYTES: usize = 16;
+
+    fn word_bytes(rows: usize) -> usize {
+        rows * 32 * 8
+    }
+    /// Peak bytes while packing, before the exception table.
+    pub fn packing_bytes(rows: usize) -> usize {
+        Self::word_bytes(rows) + (rows + 1) * 4
+    }
+    pub fn bytes(&self) -> usize {
+        self.words.bytes + self.table.bytes
+    }
+}
+impl Gpu {
+    pub fn pack_head_scales(&self, raw: &Buffer, rows: usize) -> Result<CompressedHeadScales> {
+        let k = CompressedHeadScales::K;
+        ensure!(
+            rows >= CompressedHeadScales::MIN_ROWS && raw.bytes >= rows * (k / 16),
+            "invalid head scales for {rows} rows"
+        );
+        let words = Buffer::new(CompressedHeadScales::word_bytes(rows))?;
+        let offsets = Buffer::new((rows + 1) * 4)?;
+        let mut exceptions = 0u32;
+        check(unsafe {
+            gl_pack_head_scales(raw.p(), words.p(), offsets.p(), rows as _, &mut exceptions)
+        })?;
+        let exception_lanes = exceptions as usize;
+        let table = Buffer::new(exception_lanes.max(1) * CompressedHeadScales::EXCEPTION_BYTES)?;
+        check(unsafe {
+            gl_fill_head_exceptions(raw.p(), words.p(), offsets.p(), table.p(), rows as _)
+        })?;
+        Ok(CompressedHeadScales {
+            rows,
+            words,
+            table,
+            exception_lanes,
+        })
+    }
+    /// Single-token vocabulary head. Bit-identical to `gemv4` on the raw
+    /// scales.
+    pub fn head_f4e(
+        &self,
+        w: &Buffer,
+        scales: &CompressedHeadScales,
+        global: f32,
+        x: &Buffer,
+        out: &Buffer,
+    ) -> Result<()> {
+        let (rows, k) = (scales.rows, CompressedHeadScales::K);
+        x.fits(k)?;
+        out.fits(rows)?;
+        ensure!(w.bytes >= rows * k / 2, "invalid NVFP4 head");
+        check(unsafe {
+            gl_head_f4e(
+                w.p(),
+                scales.words.p(),
+                scales.table.p(),
+                global,
+                x.p(),
+                out.p(),
+                rows as _,
+            )
+        })
+    }
+}
+
 pub struct Gpu {
     pub lookup_storage: Storage,
     ctx: NonNull<c_void>,
