@@ -33,6 +33,27 @@ synchronization and compute time. Cache hits can reduce VRAM reads.
 DFlash2 verifies multiple rows in one pass, so the table applies only
 to ordinary decode. The million-token retrieval in this report used DFlash2.
 
+### What 8-bit KV would change
+
+For the same one-read estimate, INT8 or FP8 halves the KV payload before
+scale metadata. These are modeled ordinary decode rates at peak bandwidth.
+The current implementation uses BF16 KV.
+
+| Context | BF16 KV | 8-bit KV | Relative increase |
+| ---: | ---: | ---: | ---: |
+| 536 | 124.0 tok/s | 124.1 tok/s | 0.10% |
+| 8,192 | 122.6 tok/s | 123.4 tok/s | 0.66% |
+| 131,072 | 110.3 tok/s | 116.8 tok/s | 5.95% |
+| 262,144 | 99.6 tok/s | 110.5 tok/s | 11.02% |
+| 1,048,576 | 63.0 tok/s | 83.6 tok/s | 32.74% |
+
+At 234,660 positions, KV bytes equal 2/9 of the weight traffic and
+halving KV raises the modeled rate by 10%. Quantizing only the 13
+full-attention layers at native capacity would save 6.5 GiB before
+scales. The 39 sliding caches together occupy 78 MiB. Conversion costs,
+cache reuse and compute can change actual rates. Neither format guarantees
+exact BF16 outputs. This estimate does not predict cold prefill time.
+
 ## Parallel draft selection and fused convolution at `c6e9fe0`
 
 The isolated two-pass run measured six samples per workload. All five
