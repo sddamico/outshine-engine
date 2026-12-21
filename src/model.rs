@@ -786,6 +786,7 @@ impl Model {
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
+                l.gate_up_nibble.as_ref().map(|_| &l.up.weight),
             )?;
             l.gate_up(g, &a.normalized, &a.up, &a.mlp_gate, 1, &a.scratch)?;
             let next = self.layers.get(i + 1);
@@ -807,6 +808,7 @@ impl Model {
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
+                None,
             )?;
         }
         self.position += 1;
@@ -1010,6 +1012,7 @@ impl Model {
                 n,
                 hidden,
                 c.post_norm_eps,
+                None,
             )?;
             l.gate_up(
                 g,
@@ -1037,6 +1040,7 @@ impl Model {
                 n,
                 hidden,
                 c.post_norm_eps,
+                None,
             )?;
             if let Some(d) = &self.dflash {
                 d.capture(g, i, &a.x, n, hidden)?;

@@ -143,6 +143,7 @@ unsafe extern "C" {
         next_w: *const c_void,
         next: *mut c_void,
         next_eps: f32,
+        up: *const c_void,
     ) -> i32;
     fn gl_post_norm(
         x: *const c_void,
@@ -958,8 +959,13 @@ impl Gpu {
         rows: usize,
         width: usize,
         eps: f32,
+        up: Option<&Buffer>,
     ) -> Result<()> {
         ensure!(width == 6656, "unsupported hidden width");
+        ensure!(
+            up.is_none_or(|w| rows == 1 && w.bytes == 19968 * width / 2),
+            "invalid up projection prefetch"
+        );
         x.fits(rows * width)?;
         w.fits(width)?;
         residual.fits(rows * width)?;
@@ -976,6 +982,7 @@ impl Gpu {
                     gain.p(),
                     next.p(),
                     next_eps,
+                    ptr(up),
                 )
             });
         }

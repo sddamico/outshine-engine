@@ -262,13 +262,27 @@ __device__ __forceinline__ float reduce_256_v2(float sq0, float sq1,
 }
 // Bitwise equal to rms_hidden<true, true, true>. Preload issues every weight
 // and residual read before the first reduction, which wins for a single row.
-template <bool Preload>
+template <bool Preload, bool Prefetch = false>
 __global__ void __launch_bounds__(128)
     residual_norm_v2(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
                      bf16 *__restrict__ y, float eps,
                      const bf16 *__restrict__ next_w, bf16 *__restrict__ next,
-                     float next_eps) {
+                     float next_eps, const uint8_t *up = nullptr) {
   release_dependents();
+  if constexpr (Prefetch) {
+    // Only block zero owns the residual. Other blocks use idle SMs
+    // during the two reductions to refresh a later window of up weights.
+    if (blockIdx.x != 0) {
+      constexpr int offset = 48 * 1024 * 1024, bytes = 64 * 1024;
+      static_assert(offset + 32 * bytes <= 19968 * 6656 / 2);
+      if (threadIdx.x == 0) {
+        auto src = up + offset + (blockIdx.x - 1) * bytes;
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                     :: "l"(src), "r"(bytes));
+      }
+      return;
+    }
+  }
   constexpr int width = 6656;
   constexpr int slices = width / 256;
   __shared__ float smem1[8], smem2[8];
@@ -334,8 +348,13 @@ __global__ void __launch_bounds__(128)
 }
 extern "C" int gl_residual_norm(const void *x, const void *w, void *residual,
                                 int rows, float eps, const void *next_w,
-                                void *next, float next_eps) {
-  if (rows == 1 || rows == 16)
+                                void *next, float next_eps,
+                                const uint8_t *up = nullptr) {
+  if (rows == 1 && up)
+    residual_norm_v2<true, true><<<33, 128>>>(
+        (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
+        (const bf16 *)next_w, (bf16 *)next, next_eps, up);
+  else if (rows == 1 || rows == 16)
     residual_norm_v2<true><<<rows, 128>>>(
         (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
         (const bf16 *)next_w, (bf16 *)next, next_eps);
@@ -691,7 +710,10 @@ __global__ void __launch_bounds__(64)
   // attention is finishing. The MLP grid consumes up before gate.
   constexpr int bytes = 64 * 1024;
   constexpr int chunks = 6656 / 8;
-  static_assert(chunks * bytes <= 19968 * 6656 / 2);
+  constexpr int skip = 4 * 1024 * 1024;
+  static_assert(skip + chunks * bytes <= 19968 * 6656 / 2);
+  up += skip;
+  gate += skip;
   int i = blockIdx.x;
   if (i < 2 * chunks && threadIdx.x == 0) {
     const uint8_t *src = i < chunks ? up + i * bytes : gate + (i - chunks) * bytes;
