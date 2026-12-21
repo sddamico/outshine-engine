@@ -776,6 +776,28 @@ __device__ Pick best_block(Pick p) {
   __syncthreads();
   return scratch[0];
 }
+__device__ __forceinline__ Pick warp_winner(Pick p) {
+  // Ordered integer keys let REDUX find the largest score, then the
+  // earliest index with that score. Preserve the winning zero's sign.
+  int bits = __float_as_int(p.value);
+  int key = p.value == 0.f ? 0 : bits ^ ((bits >> 31) & INT_MAX);
+  int best = __reduce_max_sync(0xffffffff, key);
+  int index = __reduce_min_sync(0xffffffff, key == best ? p.index : INT_MAX);
+  unsigned owners = __ballot_sync(0xffffffff, p.index == index);
+  return {__shfl_sync(0xffffffff, p.value, __ffs(owners) - 1), index};
+}
+
+__device__ __forceinline__ Pick block_winner(Pick p) {
+  __shared__ Pick winners[32];
+  int lane = threadIdx.x % 32;
+  p = warp_winner(p);
+  __syncthreads();
+  if (lane == 0)
+    winners[threadIdx.x / 32] = p;
+  __syncthreads();
+  return warp_winner(lane < blockDim.x / 32 ? winners[lane]
+                                            : Pick{-INFINITY, INT_MAX});
+}
 constexpr int DT_SEGMENTS = 64, DT_MAX_K = 16;
 __global__ void draft_topk_segments(const float *logits, size_t stride,
                                     int vocab, int top_k, float *values,
@@ -829,7 +851,7 @@ __global__ void draft_topk_segments_listed(const float *logits, size_t stride,
       }
   }
   for (int round = 0; round < K; round++) {
-    Pick best = best_block(list[0]);
+    Pick best = block_winner(list[0]);
     if (threadIdx.x == 0) {
       size_t out = (size_t(row) * DT_SEGMENTS + segment) * K + round;
       values[out] = best.value;
@@ -843,6 +865,7 @@ __global__ void draft_topk_segments_listed(const float *logits, size_t stride,
     }
   }
 }
+template <bool Fast = true>
 __global__ void draft_topk_merge(const float *values, const int *indices,
                                  int top_k, float *out_values,
                                  int *out_indices) {
@@ -854,7 +877,7 @@ __global__ void draft_topk_merge(const float *values, const int *indices,
   Pick previous = {INFINITY, -1};
   for (int round = 0; round < top_k; round++) {
     Pick p = pick_before(previous, mine) ? mine : Pick{-INFINITY, INT_MAX};
-    Pick best = best_block(p);
+    Pick best = Fast ? block_winner(p) : best_block(p);
     if (threadIdx.x == 0) {
       out_values[row * top_k + round] = best.value;
       out_indices[row * top_k + round] = best.index;

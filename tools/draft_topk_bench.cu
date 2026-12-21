@@ -58,8 +58,12 @@ int main(int argc, char **argv) {
     else
       draft_topk_segments<<<dim3(rows, DT_SEGMENTS), 256>>>(
           logits, stride, vocab, K, values[v], indices[v]);
-    draft_topk_merge<<<rows, DT_SEGMENTS * DT_MAX_K>>>(
-        values[v], indices[v], K, out_values[v], out_indices[v]);
+    if (v)
+      draft_topk_merge<<<rows, DT_SEGMENTS * DT_MAX_K>>>(
+          values[v], indices[v], K, out_values[v], out_indices[v]);
+    else
+      draft_topk_merge<false><<<rows, DT_SEGMENTS * DT_MAX_K>>>(
+          values[v], indices[v], K, out_values[v], out_indices[v]);
   };
   const char *names[2] = {"rounds", "listed"};
   float ms[2];
