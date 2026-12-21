@@ -83,7 +83,7 @@ static uint8_t *scales(int bytes, int seed) {
 
 struct Layer {
   Projection p[4], o;
-  PackedMlp gu[2], down;
+  PackedMlp gu[2], down, radix_down;
   NibbleMlp nibble[2], radix[2];
   bf16 *kc, *vc, *norm[4];
 };
@@ -132,6 +132,11 @@ struct Buffers {
       l.radix[r] = l.nibble[r];
       l.radix[r].w = stream;
     }
+    l.down = packed(H, M, proj);
+    auto stream = alloc<unsigned>(W / 4 / 64 * 63);
+    GL(gl_pack_down_radix15(l.down.w, stream, invalid));
+    l.radix_down = l.down;
+    l.radix_down.w = stream;
     unsigned failed;
     CK(cudaMemcpy(&failed, invalid, sizeof(failed), cudaMemcpyDeviceToHost));
     CK(cudaFree(invalid));
@@ -139,7 +144,6 @@ struct Buffers {
       fprintf(stderr, "packed weights failed round trip\n");
       exit(2);
     }
-    l.down = packed(H, M, proj);
     unsigned *tiles = alloc<unsigned>(W / 4);
     GL(gl_tile_down(l.down.w, tiles));
     CK(cudaFree((void *)l.down.w));
@@ -165,7 +169,7 @@ struct Buffers {
   void gu(Layer &l) { GL(gl_mlp_gate_up_packed(l.gu, x, xs, M, 1, H)); }
   void down(Layer &l) { GL(gl_tiled_down(&l.down, x, xs)); }
   void step(Layer &l, Layer &next, int pos, int mode) {
-    bool prefetch = mode != 0, use_nibble = mode >= 2, use_radix = mode == 3;
+    bool prefetch = mode != 0, use_nibble = mode >= 2, use_radix = mode >= 3;
     const auto *matrices = use_radix ? l.radix : l.nibble;
     norm(l, 0);
     qkv(l);
@@ -182,6 +186,12 @@ struct Buffers {
       GL(gl_mlp_gate_up_nibble(l.nibble, x, xs, M));
     else
       gu(l);
+    if (mode == 4) {
+      GL(gl_swiglu_radix15(gate, up, (uint8_t *)x, (uint8_t *)xs, 0.001f,
+                           (const uint8_t *)l.radix_down.w));
+      GL(gl_down_radix15(&l.radix_down, x, xs, next.p[0].w));
+      return;
+    }
     GL(gl_quant4(gate, x, xs, 1, M, 0.001f, up,
                  prefetch ? (const uint8_t *)l.down.w : nullptr));
     if (prefetch)
@@ -266,12 +276,13 @@ int main(int argc, char **argv) {
       return buf.snapshot();
     };
     auto reference = check(0);
-    if (check(1) != reference || check(2) != reference ||
-        check(3) != reference) {
-      fprintf(stderr, "decode changed output bits at position %d\n", pos);
-      return 2;
+    constexpr int variants = 5;
+    for (int mode = 1; mode < variants; ++mode) {
+      if (check(mode) != reference) {
+        fprintf(stderr, "mode %d changed output bits at position %d\n", mode, pos);
+        return 2;
+      }
     }
-    constexpr int variants = 4;
     std::vector<float> times[variants];
     constexpr int rounds = 7;
     for (int r = 0; r < rounds; r++) {
@@ -285,8 +296,10 @@ int main(int argc, char **argv) {
       std::sort(samples.begin(), samples.end());
     printf(
         "position %d: %zu BF16 values exact, median of %d x %d layers, "
-        "baseline %.3f us, prefetch %.3f us, nibble %.3f us, radix %.3f us\n",
+        "baseline %.3f us, prefetch %.3f us, nibble %.3f us, "
+        "radix gate/up %.3f us, radix all %.3f us\n",
         pos, reference.size(), rounds, reps, times[0][rounds / 2],
-        times[1][rounds / 2], times[2][rounds / 2], times[3][rounds / 2]);
+        times[1][rounds / 2], times[2][rounds / 2], times[3][rounds / 2],
+        times[4][rounds / 2]);
   }
 }

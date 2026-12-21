@@ -1,6 +1,9 @@
 use crate::{
     checkpoint::Checkpoint,
-    gpu::{Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, RadixWeights, Storage},
+    gpu::{
+        Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, RadixWeights, Storage,
+        TiledDown,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -265,7 +268,7 @@ struct Layer {
     up: Matrix,
     mlp_gate: Matrix,
     down: Matrix,
-    tiled_down: Option<Buffer>,
+    tiled_down: Option<TiledDown>,
     /// Up then gate.
     gate_up_nibble: Option<[NibbleScales; 2]>,
     gate_up_radix: Option<RadixWeights>,
@@ -522,10 +525,19 @@ impl Model {
         {
             return Ok(());
         }
+        let invalid = Buffer::upload(&[0; 4])?;
         for layer in &mut self.layers {
-            layer.tiled_down = Some(self.gpu.tile_down(&layer.down.weight)?);
+            layer.tiled_down = Some(self.gpu.pack_down_radix15(&layer.down.weight, &invalid)?);
         }
-        tracing::info!(bytes, "cached tiled decode weights");
+        if invalid.read(4)? != [0; 4] {
+            for layer in &mut self.layers {
+                layer.tiled_down = None;
+                layer.tiled_down = Some(self.gpu.tile_down(&layer.down.weight)?);
+            }
+            tracing::info!(bytes, "cached tiled decode weights");
+        } else {
+            tracing::info!(bytes = bytes / 64 * 63, "cached radix-15 down weights");
+        }
         Ok(())
     }
 

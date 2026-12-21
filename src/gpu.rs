@@ -451,7 +451,45 @@ unsafe extern "C" {
         next_q: *const c_void,
     ) -> i32;
     fn gl_tile_down(w: *const c_void, out: *mut c_void) -> i32;
+    fn gl_pack_down_radix15(w: *const c_void, out: *mut c_void, invalid: *mut c_void) -> i32;
+    fn gl_swiglu_radix15(
+        gate: *const c_void,
+        up: *const c_void,
+        packed: *mut c_void,
+        scales: *mut c_void,
+        global: f32,
+        down: *const c_void,
+    ) -> i32;
+    fn gl_down_radix15(
+        p: *const PackedMlp,
+        x: *const c_void,
+        xs: *const c_void,
+        next_q: *const c_void,
+    ) -> i32;
 }
+pub enum TiledDown {
+    Plain(Buffer),
+    Radix15(Buffer),
+}
+impl TiledDown {
+    pub fn weights(&self) -> &Buffer {
+        match self {
+            Self::Plain(w) | Self::Radix15(w) => w,
+        }
+    }
+    fn validate(&self) -> Result<()> {
+        let bytes = match self {
+            Self::Plain(_) => RadixWeights::RAW,
+            Self::Radix15(_) => RadixWeights::PACKED,
+        };
+        ensure!(
+            self.weights().bytes == bytes,
+            "invalid down projection layout"
+        );
+        Ok(())
+    }
+}
+
 impl Gpu {
     pub fn free_bytes(&self) -> Result<usize> {
         let mut bytes = 0;
@@ -459,11 +497,21 @@ impl Gpu {
         Ok(bytes)
     }
 
-    pub fn tile_down(&self, w: &Buffer) -> Result<Buffer> {
-        ensure!(w.bytes == 6656 * 19968 / 2, "invalid down projection size");
+    pub fn pack_down_radix15(&self, w: &Buffer, invalid: &Buffer) -> Result<TiledDown> {
+        ensure!(
+            w.bytes == RadixWeights::RAW && invalid.bytes == 4,
+            "invalid down pack buffers"
+        );
+        let out = Buffer::new(RadixWeights::PACKED)?;
+        check(unsafe { gl_pack_down_radix15(w.p(), out.p(), invalid.p()) })?;
+        Ok(TiledDown::Radix15(out))
+    }
+
+    pub fn tile_down(&self, w: &Buffer) -> Result<TiledDown> {
+        ensure!(w.bytes == RadixWeights::RAW, "invalid down projection size");
         let out = Buffer::new(w.bytes)?;
         check(unsafe { gl_tile_down(w.p(), out.p()) })?;
-        Ok(out)
+        Ok(TiledDown::Plain(out))
     }
 }
 pub struct PackedScales {
@@ -921,7 +969,7 @@ impl Gpu {
     pub fn quant4(
         &self,
         x: &Buffer,
-        swiglu: Option<(&Buffer, Option<&Buffer>)>,
+        swiglu: Option<(&Buffer, Option<&TiledDown>)>,
         packed: &Buffer,
         s: &Buffer,
         n: usize,
@@ -940,11 +988,16 @@ impl Gpu {
         );
         let (up, tiled_down) = if let Some((up, down)) = swiglu {
             up.fits(n * k)?;
-            ensure!(
-                down.is_none_or(|w| n == 1 && k == 19968 && w.bytes == 6656 * k / 2),
-                "invalid tiled SwiGLU prefetch"
-            );
-            (Some(up), down)
+            if let Some(tile) = down {
+                ensure!(n == 1 && k == 19968, "invalid tiled SwiGLU prefetch");
+                tile.validate()?;
+                if let TiledDown::Radix15(w) = tile {
+                    return check(unsafe {
+                        gl_swiglu_radix15(x.p(), up.p(), packed.p(), s.p(), g, w.p())
+                    });
+                }
+            }
+            (Some(up), down.map(TiledDown::weights))
         } else {
             (None, None)
         };
@@ -1002,7 +1055,7 @@ impl Gpu {
     pub fn matmul4_packed(
         &self,
         w: &Buffer,
-        tiled: Option<&Buffer>,
+        tiled: Option<&TiledDown>,
         next_q: Option<&Buffer>,
         packed: &PackedScales,
         swizzled: &Buffer,
@@ -1039,19 +1092,21 @@ impl Gpu {
             alpha,
         };
         if let Some(tile) = tiled {
-            ensure!(
-                (m, k) == (6656, 19968) && tile.bytes == w.bytes,
-                "invalid tiled down projection"
-            );
+            ensure!((m, k) == (6656, 19968), "invalid tiled down projection");
+            tile.validate()?;
             let tiled_proj = PackedMlp {
-                weight: tile.p(),
+                weight: tile.weights().p(),
                 ..proj
             };
             ensure!(
-                next_q.is_none_or(|q| q.bytes >= 96 * 64 * 1024),
+                next_q.is_none_or(|q| q.bytes >= 4096 * 6656 / 2),
                 "query matrix too small for prefetch"
             );
-            return check(unsafe { gl_tiled_down(&tiled_proj, x.p(), xs.p(), ptr(next_q)) });
+            let launch = match tile {
+                TiledDown::Plain(_) => gl_tiled_down,
+                TiledDown::Radix15(_) => gl_down_radix15,
+            };
+            return check(unsafe { launch(&tiled_proj, x.p(), xs.p(), ptr(next_q)) });
         }
         check(unsafe { gl_matmul4_packed(&proj, x.p(), xs.p(), m as _, k as _) })
     }

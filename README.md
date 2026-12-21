@@ -10,12 +10,12 @@ The ordinary text server builds optional GPU caches for single-token decode in t
 
 | Cache | Extra VRAM on this checkpoint |
 | --- | ---: |
-| Tiled down weights | 3.22 GiB |
+| Radix-15 tiled down weights | 3.17 GiB |
 | Four-bit gate and up scales | 428 MiB |
 | Compressed vocabulary head scales | 49.5 MiB |
 | Radix-15 gate and up weights | 6.34 GiB |
 
-The model keeps its original weights for prefill. During loading, the radix-15 packer decodes every word and compares it with the checkpoint. Any mismatch disables that cache. The other caches remain available.
+The model keeps its original weights for prefill. During loading, the radix-15 packer decodes every word and compares it with the checkpoint. If the checkpoint uses both zero codes, down falls back to the 3.22 GiB tiled layout and gate and up can use the original weights. Each cache is validated independently.
 
 Prefill runs in chunks of 1,024 prompt tokens. Each chunk does one batched pass per layer. A dedicated CUDA kernel computes causal sliding and global attention. At 9–16 rows, including full DFlash2 blocks, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Key and value projections also use this path for 1–8 rows of batched prefill. Other batched attention projections expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
 

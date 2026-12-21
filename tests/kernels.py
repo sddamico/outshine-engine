@@ -347,6 +347,12 @@ class PackedMlp(C.Structure):
     ]
 
 
+def fill_radix_weights(w):
+    # The checkpoint uses every E2M1 code except negative zero.
+    w.random_(15).bitwise_xor_(7)
+    w.bitwise_or_((torch.randint_like(w, 15) ^ 7) << 4)
+
+
 # Single-token decode uses the same packed weights and scale layout as
 # batched cuBLASLt. Compare against its first column for each actual MLP shape,
 # and verify 5-bit packed scales match the swizzled n=1 kernel bit for bit.
@@ -423,6 +429,28 @@ def check_mlp(m, k):
             call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
                  ptr(single), m, 1, k, C.c_float(.013))
             assert torch.equal(single_p5, single), "tiled down differs after SwiGLU"
+
+        stream = torch.empty(weights.numel() // 64 * 63, **u8)
+        invalid = torch.zeros(1, device=device, dtype=torch.int32)
+        call("gl_pack_down_radix15", ptr(weights), ptr(stream), ptr(invalid))
+        assert invalid.item() == 1, "random down weights include negative zero"
+        invalid.zero_()
+        fill_radix_weights(weights)
+        call("gl_pack_down_radix15", ptr(weights), ptr(stream), ptr(invalid))
+        assert invalid.item() == 0, "valid radix-15 down weights rejected"
+        tile_proj.w = ptr(stream)
+        for i, (gate, up) in enumerate(zip(activations[::2], activations[1::2])):
+            packed.zero_()
+            xs.zero_()
+            call("gl_swiglu_radix15", ptr(gate), ptr(up), ptr(packed), ptr(xs),
+                 C.c_float(.125), ptr(stream))
+            call("gl_down_radix15", C.byref(tile_proj), ptr(packed), ptr(xs),
+                 ptr(weights) if i % 2 else None)
+            call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
+                 ptr(single), m, 1, k, C.c_float(.013))
+            assert torch.equal(single_p5.view(torch.int16), single.view(torch.int16)), (
+                f"radix-15 down differs after SwiGLU at pair {i}"
+            )
 
     if (m, k) == (19968, 6656):
         weights2 = torch.randint(256, (m, k // 2), **u8)
@@ -556,9 +584,7 @@ def check_nibble_gate_up(radix=False):
         invalid = torch.zeros(1, dtype=torch.int32, device=device)
         streams = []
         for w in weights:
-            # The checkpoint uses every E2M1 code except negative zero.
-            w.random_(15).bitwise_xor_(7)
-            w.bitwise_or_((torch.randint_like(w, 15) ^ 7) << 4)
+            fill_radix_weights(w)
             stream = torch.empty(w.numel() // 64 * 63, **u8)
             call("gl_pack_radix15", ptr(w), ptr(stream), ptr(invalid))
             streams.append(stream)

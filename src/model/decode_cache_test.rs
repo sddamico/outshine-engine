@@ -62,9 +62,14 @@ fn decode_caches_preserve_hidden_states_and_logits() -> Result<()> {
     };
     let reference = replay(&mut model)?;
     model.cache_decode_weights()?;
-    assert!(model.layers.iter().all(|l| l.tiled_down.is_some()
-        && l.gate_up_nibble.is_some()
-        && l.gate_up_radix.is_some()));
+    assert!(
+        model
+            .layers
+            .iter()
+            .all(|l| matches!(l.tiled_down, Some(TiledDown::Radix15(_)))
+                && l.gate_up_nibble.is_some()
+                && l.gate_up_radix.is_some())
+    );
     assert!(model.compressed_head.is_some());
     assert!(
         replay(&mut model)? == reference,

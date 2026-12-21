@@ -326,6 +326,17 @@ __device__ __forceinline__ unsigned down_activation(const unsigned *p) {
   return value;
 }
 
+template <int Chunks = 96>
+__device__ __forceinline__ void prefetch_next_query(int blk, const uint8_t *next_q) {
+  // Seed L2 with the next layer's first query rows during the reduction.
+  constexpr int bytes = 64 * 1024;
+  static_assert(Chunks * bytes <= 4096 * 6656 / 2);
+  if (blk < Chunks && threadIdx.x == 0 && next_q) {
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                 :: "l"(next_q + blk * bytes), "r"(bytes));
+  }
+}
+
 template <bool Tiled = false>
 __global__ void __launch_bounds__(4 * 32, 5)
     mlp_mma_p5_down_19968(PackedMlp m, const unsigned *__restrict__ x,
@@ -451,12 +462,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
     mma_n1_step(a, b, c, d, v0, v4, p0[2], p4[2], sx[2], sw);
   }
   if constexpr (Tiled) {
-    // Seed L2 with the next layer's first query rows during the reduction.
-    constexpr int bytes = 64 * 1024;
-    if (blk < 96 && threadIdx.x == 0 && next_q) {
-      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
-                   :: "l"(next_q + blk * bytes), "r"(bytes));
-    }
+    prefetch_next_query(blk, next_q);
   }
   mlp_mma_n1_reduce<Warps>(blk, a, b, m.out, m.alpha);
 }

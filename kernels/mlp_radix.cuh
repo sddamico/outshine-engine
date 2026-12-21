@@ -48,15 +48,30 @@ __device__ __forceinline__ uint2 unpack(unsigned a, unsigned b) {
                     (q2 ^ 0x7777u) | ((b << 1) & 0xffff0000u));
 }
 
-// Adjacent CTAs consume the same 64 columns of eight neighboring tiles.
-__device__ int tile_index(int block, int k) {
-  return (block / 8 * Steps + k) * 8 + block % 8;
+// Adjacent CTAs consume the same 64 columns of neighboring tiles.
+template <int Count, int Group> __device__ int tile_index(int block, int k) {
+  return (block / Group * Count + k) * Group + block % Group;
 }
-
+template <int Count, int Group>
+__device__ __forceinline__ uint2 load_tile(const unsigned *w, int block, int k,
+                                           int lane) {
+  int offset = tile_index<Count, Group>(block, k) * 63 + lane;
+  unsigned lo = __ldcs(w + offset);
+  unsigned hi = lane < 31 ? __ldcs(w + offset + 32) : 0;
+  return make_uint2(lo, hi);
+}
+__device__ __forceinline__ uint2 decode_tile(uint2 w, int lane) {
+  unsigned bits = __ballot_sync(nibble::full, w.y >> 31);
+  if (lane == 31)
+    w.y = bits;
+  return unpack(w.x, w.y);
+}
+template <int Width, int Group>
 __global__ void encode(const unsigned *w, unsigned *out, unsigned *invalid) {
+  constexpr int Count = Width / 64;
   int t = blockIdx.x * blockDim.x + threadIdx.x;
-  int lane = t % 32, block = t / 32 / Steps, k = t / 32 % Steps;
-  int idx = (block * 8 + lane / 4) * (K / 8) + k * 8 + lane % 4;
+  int lane = t % 32, block = t / 32 / Count, k = t / 32 % Count;
+  int idx = (block * 8 + lane / 4) * (Width / 8) + k * 8 + lane % 4;
   unsigned lo = w[idx], hi = w[idx + 4];
   uint2 p = pack(lo, hi);
   uint2 check = unpack(p.x, p.y);
@@ -65,7 +80,7 @@ __global__ void encode(const unsigned *w, unsigned *out, unsigned *invalid) {
   // Each lane has one spare bit. Scatter lane 31's upper word into
   // those bits so that the warp reads 63 words per MMA instead of 64.
   unsigned carry = __shfl_sync(nibble::full, p.y, 31);
-  int base = tile_index(block, k) * 63 + lane;
+  int base = tile_index<Count, Group>(block, k) * 63 + lane;
   out[base] = p.x;
   if (lane < 31)
     out[base + 32] = p.y | (((carry >> lane) & 1u) << 31);
@@ -82,12 +97,7 @@ __global__ void __launch_bounds__(nibble::Warps * 32, 4)
   Decoder scales;
   scales.side =
       lane < Words ? __ldg(m.side + size_t(block) * Words + lane) : 0u;
-  auto load = [&](int i) {
-    int offset = tile_index(block, i) * 63 + lane;
-    unsigned lo = __ldcs(m.w + offset);
-    unsigned hi = lane < 31 ? __ldcs(m.w + offset + 32) : 0;
-    return make_uint2(lo, hi);
-  };
+  auto load = [&](int i) { return load_tile<Steps, 8>(m.w, block, i, lane); };
   auto scale = [&](int i) {
     return __ldcs(m.body + (block * Steps + i) * 8 + row);
   };
@@ -108,10 +118,7 @@ __global__ void __launch_bounds__(nibble::Warps * 32, 4)
     }
     unsigned v0 = __ldg(x + i * 8 + col), v4 = __ldg(x + i * 8 + col + 4);
     unsigned sx = __ldg(xs + i * 128);
-    unsigned bits = __ballot_sync(full, w.y >> 31);
-    if (lane == 31)
-      w.y = bits;
-    auto q = unpack(w.x, w.y);
+    auto q = decode_tile(w, lane);
     Tile tile = scales.decode(u, swz, i, lane, col);
     mma_n1_step(a, b, c, d, v0, v4, q.x, q.y, sx, tile.word());
     w = next;
@@ -119,12 +126,71 @@ __global__ void __launch_bounds__(nibble::Warps * 32, 4)
   }
   mlp_mma_n1_reduce<Warps>(block, a, b, m.out, m.alpha);
 }
+
+// Four warps must accumulate the same 78 terms in order as the five-bit
+// down kernel. Six in-flight weight tiles hide the radix conversion without
+// reducing residency below five blocks per SM on the 5090.
+__global__ void __launch_bounds__(128, 5)
+    down(PackedMlp m, const unsigned *__restrict__ x,
+         const unsigned *__restrict__ xs, const uint8_t *next_q) {
+  constexpr int Warps = 4, Count = down_width / 64, Iterations = Count / Warps,
+                Depth = 6;
+  static_assert(Iterations % Depth == 0);
+  int block = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  int row = lane / 4, col = lane % 4, abs_row = block * 8 + row;
+  unsigned base = __ldg(m.ws_bases + abs_row);
+  float a = 0, b = 0, c = 0, d = 0;
+  uint2 weights[Depth];
+  unsigned raw[Depth], sx[Depth] = {};
+  auto fetch = [&](int j, int step) {
+    int i = warp + step * Warps;
+    weights[j] = load_tile<Count, down_group>(m.w, block, i, lane);
+    raw[j] =
+        lane < 5 ? __ldcs(m.ws_packed + (block * Count + i) * 5 + lane) : 0;
+  };
+  auto activation_scale = [&](int step) {
+    return down_activation<true>(xs + (warp + step * Warps) * 128);
+  };
+  auto accumulate = [&](int j, int step) {
+    int i = warp + step * Warps;
+    uint2 q = decode_tile(weights[j], lane);
+    unsigned sw = decode_scales5(raw[j], row * 20, base, m.ws_swizzled, abs_row,
+                                 i, down_width / 16);
+    unsigned v0 = down_activation<true>(x + i * 8 + col),
+             v4 = down_activation<true>(x + i * 8 + col + 4);
+    mma_n1_step(a, b, c, d, v0, v4, q.x, q.y, sx[j], sw);
+  };
+#pragma unroll
+  for (int i = 0; i < Depth - 1; i++)
+    fetch(i, i);
+  await_prerequisites();
+#pragma unroll
+  for (int i = 0; i < Depth - 1; i++)
+    sx[i] = activation_scale(i);
+#pragma unroll 1
+  for (int i = 0; i < Iterations - Depth; i += Depth) {
+#pragma unroll
+    for (int j = 0; j < Depth; j++) {
+      int next = i + j + Depth - 1, slot = (j + Depth - 1) % Depth;
+      fetch(slot, next);
+      sx[slot] = activation_scale(next);
+      accumulate(j, i + j);
+    }
+  }
+  fetch(Depth - 1, Iterations - 1);
+  sx[Depth - 1] = activation_scale(Iterations - 1);
+  prefetch_next_query<144>(block, next_q);
+#pragma unroll
+  for (int j = 0; j < Depth; j++)
+    accumulate(j, Iterations - Depth + j);
+  mlp_mma_n1_reduce<Warps>(block, a, b, m.out, m.alpha);
+}
 } // namespace radix15
 
 extern "C" int gl_pack_radix15(const unsigned *w, unsigned *out,
                                unsigned *invalid) {
   static_assert(radix15::Tiles % 8 == 0);
-  radix15::encode<<<radix15::Tiles / 8, 256>>>(w, out, invalid);
+  radix15::encode<radix15::K, 8><<<radix15::Tiles / 8, 256>>>(w, out, invalid);
   CU(cudaGetLastError());
   return 0;
 }
@@ -133,5 +199,20 @@ extern "C" int gl_mlp_gate_up_radix15(const NibbleMlp *p, const unsigned *x,
                                       const unsigned *xs) {
   CU(launch_after(radix15::gate_up, dim3(radix15::Rows / 8, 2),
                   nibble::Warps * 32, p[0], p[1], x, xs));
+  return 0;
+}
+
+extern "C" int gl_pack_down_radix15(const unsigned *w, unsigned *out,
+                                    unsigned *invalid) {
+  static_assert(radix15::Rows == down_width && radix15::K == down_rows);
+  radix15::encode<down_width, down_group>
+      <<<radix15::Tiles / 8, 256>>>(w, out, invalid);
+  CU(cudaGetLastError());
+  return 0;
+}
+
+extern "C" int gl_down_radix15(const PackedMlp *p, const unsigned *x,
+                               const unsigned *xs, const uint8_t *next_q) {
+  CU(launch_after(radix15::down, down_rows / 8, 128, *p, x, xs, next_q));
   return 0;
 }

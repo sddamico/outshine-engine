@@ -823,16 +823,16 @@ __global__ void quant4_lanes(const bf16 *__restrict__ x,
 }
 #include "mlp.cuh"
 // Eight lanes share a scale. Round both SiLU and its product as in element().
-template <bool Prefetch = false>
+template <bool Prefetch = false, bool Radix = false>
 __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
                              uint8_t *scales, int pairs, int blocks, float global,
                              const uint8_t *down = nullptr) {
   release_dependents();
   if constexpr (Prefetch) {
     // The tiled down grid starts all 13 groups in parallel. Issue three
-    // 512 KiB requests per group to cover the first 96 of 312 slices.
+    // 512 KiB requests per group to cover at least the first 96 slices.
     constexpr int groups = down_rows / (8 * down_group);
-    constexpr int stride = down_group * 8 * down_width / 2;
+    constexpr int stride = down_group * (down_width / 64) * (Radix ? 252 : 256);
     constexpr int bytes = 512 * 1024;
     static_assert(3 * bytes <= stride);
     if (blockIdx.x < 3 * groups && threadIdx.x == 0) {
@@ -859,6 +859,15 @@ __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
   packed[i] = __nv_cvt_float2_to_fp4x2(make_float2(x / s, y / s), __NV_E2M1,
                                         cudaRoundNearest);
 }
+extern "C" int gl_swiglu_radix15(const bf16 *gate, const bf16 *up,
+                                  uint8_t *packed, uint8_t *scales, float global,
+                                  const uint8_t *down) {
+  quant_swiglu<true, true><<<down_width / 128, 64>>>(
+      gate, up, packed, scales, down_width / 2, down_width / 16, global, down);
+  CU(cudaGetLastError());
+  return 0;
+}
+
 extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
                          int width, float global, const bf16 *up = nullptr,
                          const uint8_t *down = nullptr) {
