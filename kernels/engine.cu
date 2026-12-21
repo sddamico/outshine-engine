@@ -1345,7 +1345,7 @@ template <int SPLITS, int G> struct FusedLayout {
 // One block per G query heads of a KV head; each 128-thread group runs one
 // split and the first group combines them. With PREPARE the block also does
 // prepare_qk's work for the newest token.
-template <int SPLITS, int G, bool PREPARE, int PF>
+template <int SPLITS, int G, bool PREPARE, int PF, bool Linear = false>
 __global__ void __launch_bounds__(SPLITS * 128, 1)
     attention_fused(DecodeAttention a) {
   using L = FusedLayout<SPLITS, G>;
@@ -1377,8 +1377,20 @@ __global__ void __launch_bounds__(SPLITS * 128, 1)
   const bf16 *kbase = a.kc + size_t(kh) * dim + part * 16;
   const bf16 *vbase = a.vc + size_t(kh) * dim + part * 16;
   Raw16 key, value;
-  stream_prologue<PF>(kbase, vbase, i, end, slot, a.step, a.capacity, stride,
-                      part, key, value);
+  if constexpr (Linear) {
+    if (i < end) {
+      key = load16_early(kbase + size_t(i) * stride);
+      value = load16_early(vbase + size_t(i) * stride);
+    }
+    if ((part & 3) == 0)
+      for (int t = i + attention_streams; t < end; t += attention_streams) {
+        prefetch_l2(kbase + size_t(t) * stride);
+        prefetch_l2(vbase + size_t(t) * stride);
+      }
+  } else {
+    stream_prologue<PF>(kbase, vbase, i, end, slot, a.step, a.capacity, stride,
+                        part, key, value);
+  }
   await_prerequisites();
 
   float query[G][16], acc[G][16] = {}, m[G], l[G];
@@ -1406,8 +1418,28 @@ __global__ void __launch_bounds__(SPLITS * 128, 1)
     key = load16_raw(kbase + size_t(slot) * stride);
     value = load16_raw(vbase + size_t(slot) * stride);
   }
-  stream_tokens<G>(kbase, vbase, i, end, slot, a.step, a.capacity, stride, key,
-                   value, query, acc, m, l, mask);
+  if constexpr (Linear) {
+    // The fused path handles fewer splits than the plan's cap, so each
+    // stream visits at most eight old tokens in ascending position order.
+    static_assert(SPLITS < attention_max_splits);
+#pragma unroll
+    for (int t = 0; t < attention_min_chunk; t += attention_streams) {
+      if (i + t < end) {
+        Raw16 next_k, next_v;
+        int next = i + t + attention_streams;
+        if (next < end) {
+          next_k = load16_raw(kbase + size_t(next) * stride);
+          next_v = load16_raw(vbase + size_t(next) * stride);
+        }
+        attend_token<G>(query, acc, m, l, key, value, mask);
+        key = next_k;
+        value = next_v;
+      }
+    }
+  } else {
+    stream_tokens<G>(kbase, vbase, i, end, slot, a.step, a.capacity, stride,
+                     key, value, query, acc, m, l, mask);
+  }
   if (PREPARE && end < last && (end - first - stream) % attention_streams == 0 &&
       end >= first + stream)
     attend_token<G>(query, acc, m, l, load16_shared(kn + part * 16),
@@ -1572,9 +1604,9 @@ __global__ void __launch_bounds__(128) attention_atomic(DecodeAttention a) {
   }
   a.out[head * dim + d] = gated_attention(bf16(fa / fl), a.gate, head * dim + d);
 }
-template <int SPLITS, int G, bool PREPARE, int PF>
+template <int SPLITS, int G, bool PREPARE, int PF, bool Linear = false>
 static cudaError_t launch_fused(const DecodeAttention &a, bool overlap) {
-  auto kernel = attention_fused<SPLITS, G, PREPARE, PF>;
+  auto kernel = attention_fused<SPLITS, G, PREPARE, PF, Linear>;
   size_t smem = FusedLayout<SPLITS, G>::bytes;
   static bool configured = false;
   if (!configured) {
@@ -1589,8 +1621,12 @@ static cudaError_t launch_fused(const DecodeAttention &a, bool overlap) {
 }
 template <int SPLITS, int G, bool PREPARE, int PF>
 static cudaError_t dispatch_fused(const DecodeAttention &a, bool overlap) {
-  if (a.plan.splits == SPLITS)
+  if (a.plan.splits == SPLITS) {
+    if constexpr (PREPARE && G == 1 && PF == 2)
+      if (a.plan.start == 0)
+        return launch_fused<SPLITS, G, PREPARE, PF, true>(a, overlap);
     return launch_fused<SPLITS, G, PREPARE, PF>(a, overlap);
+  }
   if constexpr (SPLITS > 1)
     return dispatch_fused<SPLITS - 1, G, PREPARE, PF>(a, overlap);
   return cudaErrorInvalidValue;
