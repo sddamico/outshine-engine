@@ -2,6 +2,40 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Ordered activation loads at `6108293`
+
+With 12 measured requests per input length and build in ABBA BAAB order,
+overlapping tiled weight reads with SwiGLU improved ordinary decode from
+104.99 to 105.43 tok/s at 152 and from 103.42 to 103.95 tok/s at 536.
+The tiled kernel now uses explicit activation loads after the dependency
+wait. DFlash2 skips this path.
+
+The isolated two-pass run below used six measured requests per workload.
+Four cleared 10% against `c13194a`. Ordinary decode needs 112.26 and
+111.32 tok/s. The 536-token count crossed back over its 590.91 ms
+threshold, missing by 2.84 ms.
+
+| Workload | Baseline | Previous (`4b84a69`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 104.88 tok/s | 105.34 tok/s | 3.22% |
+| Ordinary 536 | 101.20 tok/s | 103.53 tok/s | 103.67 tok/s | 2.44% |
+| DFlash2 152 | 526.78 tok/s | 612.02 tok/s | 610.81 tok/s | 15.95% |
+| DFlash2 536 | 260.37 tok/s | 293.06 tok/s | 294.91 tok/s | 13.27% |
+| Count 152 | 597.16 ms | 534.07 ms | 536.36 ms | 10.18% |
+| Count 536 | 656.56 ms | 589.91 ms | 593.74 ms | 9.57% |
+| CSV to JSON 619 | 605.56 ms | 536.10 ms | 538.29 ms | 11.11% |
+
+The [CUDA benchmark](tools/mlp_scale_bench.cu) alternates two inputs
+over 128 consecutive SwiGLU and down-projection launches. It compares
+851,968 BF16 values against synchronized row-major projections.
+Reinstating the original overlapping loads failed at trial 1, row 0.
+The ordered loads passed, including all four standalone scale regimes.
+
+All 5,373 generated token IDs across 25 requests matched the reference.
+The 17 unit tests, five GPU checkpoint tests, 11 benchmark tests, CUDA
+suite, formatting, Clippy and both modes of HTTP smoke and greedy tests
+passed.
+
 ## Tiled ordinary decode at `4b84a69`
 
 The isolated two-pass run used six measured requests per workload and
