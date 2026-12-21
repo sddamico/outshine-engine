@@ -101,6 +101,8 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 94 | `5181a0b` | Score all predecessor choices in parallel for resident codebooks | 93 | kept | 56.5–61.9 → 7.9–8.9 µs per block | Same choices on 1,024 randomized blocks |
 | 95 | `85e060e` | Use warp reductions for top-k scores and indices | 94 | kept | 30.79 → 24.84 µs | Identical segment and merged picks |
 | 96 | `c6e9fe0` | Specialize the two-tap convolution and fuse the residual | 95 | kept | Output pair 4.57–5.24 → 2.00–2.42 µs | Combined count at 536 reached 588.74 ms. All 5,373 IDs matched |
+| 97 | `098e6ab` | Read the whole output projection row before attention completes | 96 | rejected | Apparent 35.94 → 32.73 µs at 152 | Failed dependent-launch equivalence at 536 and 1,000. Kept the regression test |
+| 98 | `9bcc886`, `bf7f326` | Unroll short contiguous attention streams and rotate benchmark weights | 96 | kept | Paired 105.35 → 105.56 and 103.82 → 103.92 tok/s | 1,046 checks and 5,373 generated IDs matched |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

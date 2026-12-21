@@ -2,6 +2,40 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Short-context attention at `9bcc886`
+
+The isolated two-pass run used six measured requests per workload. Five
+medians cleared 10% against `c13194a`. Ordinary decode still needs
+112.26 and 111.32 tok/s. DFlash2 bypasses this single-token change.
+
+| Workload | Baseline | Previous (`7831ee2`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 105.43 tok/s | 105.62 tok/s | 3.50% |
+| Ordinary 536 | 101.20 tok/s | 103.71 tok/s | 103.90 tok/s | 2.67% |
+| DFlash2 152 | 526.78 tok/s | 612.30 tok/s | 617.48 tok/s | 17.22% |
+| DFlash2 536 | 260.37 tok/s | 295.37 tok/s | 295.35 tok/s | 13.43% |
+| Count 152 | 597.16 ms | 532.71 ms | 532.36 ms | 10.85% |
+| Count 536 | 656.56 ms | 588.74 ms | 589.55 ms | 10.21% |
+| CSV to JSON 619 | 605.56 ms | 534.59 ms | 536.07 ms | 11.48% |
+
+In a separate ABBA BAAB comparison with 12 samples per build per length,
+ordinary decode moved from 105.35 to 105.56 and 103.82 to 103.92 tok/s.
+The difference is small relative to individual request variation.
+
+For a contiguous cache, each stream in a fused split reads at most
+eight tokens. The unrolled path keeps the original token order.
+The [attention benchmark](tools/decode_attention_bench.cu) with
+`--rotate 152 536` cycles eight projection weight sets and runs the
+fused residual norm. The chain took 35.66 and 37.81 µs per layer.
+All 1,046 comparisons passed. An alternative that preloaded the entire
+output projection row failed the new bitwise test with dependent launches
+and was discarded.
+
+All 5,373 generated IDs matched across 25 requests, as did draft,
+acceptance and verification counts on the 18 speculative requests.
+The 17 unit tests, five GPU tests, 11 benchmark tests, standalone CUDA
+checks, formatting, Clippy and HTTP and greedy suites in both modes passed.
+
 ## Ordinary decode bandwidth estimate
 
 [NVIDIA rates the RTX 5090](https://www.nvidia.com/en-us/geforce/news/rtx-50-series-graphics-cards-gpu-laptop-announcements/)
