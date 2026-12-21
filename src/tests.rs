@@ -77,6 +77,7 @@ fn stop_sequence_is_withheld_across_token_boundaries() {
 fn tool_parameters_keep_schema_types_and_whitespace() {
     let tool = Tool {
         name: "lookup".into(),
+        defer_loading: false,
         description: String::new(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"},"count":{"type":"integer"},"options":{"type":"object"}},"required":["code","count"]}),
     };
@@ -158,6 +159,103 @@ fn explicit_temperature_wins_over_the_server_default() {
     assert_eq!(temperature(&body, 1.).unwrap(), 0.);
     body["temperature"] = json!(-0.1);
     assert!(temperature(&body, 0.).is_err());
+}
+
+fn prepare_coding(body: serde_json::Value) -> anyhow::Result<crate::messages::Prepared> {
+    serde_json::from_value::<Request>(body)?.prepare(0.)
+}
+
+#[test]
+fn tool_search_loads_only_the_referenced_schema_at_the_result() {
+    let p = prompt();
+    let mut request = coding_request(json!([
+        {"role":"user","content":"Stop the job."},
+        {"role":"system","content":"Find deferred tools with ToolSearch."}
+    ]));
+    request["tools"] = json!([
+        {"name":"ToolSearch","input_schema":{"type":"object"}},
+        {"name":"DeferredToolPlaceholder","defer_loading":true,"input_schema":{"type":"object"}}
+    ]);
+    let before = prepare_coding(request.clone()).unwrap();
+    assert_eq!(before.generation.tools.len(), 1);
+    let prefix = p
+        .render(&before.messages, &before.tools, &before.effort)
+        .unwrap();
+    request["tools"].as_array_mut().unwrap().insert(0,json!({
+        "name":"TaskStop","defer_loading":true,
+        "input_schema":{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}
+    }));
+    request["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[{"type":"tool_use","id":"s","name":"ToolSearch","input":{"query":"select:TaskStop"}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"s","content":[{"type":"tool_reference","tool_name":"TaskStop"}]}]})
+    ]);
+    let after = prepare_coding(request.clone()).unwrap();
+    let text = p
+        .render(&after.messages, &after.tools, &after.effort)
+        .unwrap();
+    assert!(text.starts_with(&prefix));
+    let (_, result) = text
+        .split_once("<|start|>tool ToolSearch<|message|>")
+        .unwrap();
+    assert!(result.contains("<function>") && result.contains("task_id"));
+    assert!(!text.contains("DeferredToolPlaceholder"));
+    let call = tool_block(
+        r#"<atem:invoke name="TaskStop"><atem:parameter name="task_id">001</atem:parameter></atem:invoke>"#,
+        "TaskStop", &after.generation.tools, "last".into()
+    ).unwrap();
+    assert_eq!(call["input"], json!({"task_id":"001"}));
+    request["tool_choice"] = json!({"type":"none"});
+    let disabled = prepare_coding(request.clone()).unwrap();
+    assert!(disabled.tools.is_null() && disabled.generation.tools.is_empty());
+    request["messages"][3]["content"][0]["content"][0]["tool_name"] = json!("Undeclared");
+    assert!(prepare_coding(request).is_err());
+}
+
+#[test]
+fn only_instructions_can_add_tools() {
+    let addition = json!({"type":"tool_addition","tool":{"type":"tool_definition",
+        "definition":{"name":"mcp__docs__lookup","input_schema":{"type":"object"}}}});
+    let mut request = coding_request(json!([
+        {"role":"user","content":"Look it up."},
+        {"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__docs__lookup"}}]}
+    ]));
+    request["system"] = json!([addition]);
+    let input = prepare_coding(request.clone()).unwrap();
+    assert_eq!(input.generation.tools.len(), 1);
+    assert_eq!(input.tools[0]["function"]["name"], "mcp__docs__lookup");
+    request["messages"][0]["content"] = request["system"].take();
+    assert!(prepare_coding(request).is_err());
+}
+
+#[test]
+fn read_image_result_preserves_text_and_media_order() {
+    let image = |data: &str| json!({"type":"image","source":{"type":"base64","data":data,"media_type":"image/png"}});
+    let mut request = coding_request(json!([
+        {"role":"assistant","content":[{"type":"tool_use","name":"Read","id":"r","input":{}}]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"r","content":[{"type":"text","text":"a.png"},image("YQ==")]},
+            {"type":"text","text":"compare"},image("Yg==")
+        ]}
+    ]));
+    let input = prepare_coding(request.clone()).unwrap();
+    let text = prompt()
+        .render(&input.messages, &input.tools, &input.effort)
+        .unwrap();
+    assert!(
+        text.contains(
+            "a.png<|patch|>\n</tool_output><|eot|><|start|>user<|message|>compare<|patch|>"
+        )
+    );
+    assert_eq!(
+        input
+            .media
+            .iter()
+            .map(|(_, s)| s.data.as_str())
+            .collect::<Vec<_>>(),
+        ["YQ==", "Yg=="]
+    );
+    request["messages"][1]["content"][0]["content"][1]["source"]["type"] = json!("url");
+    assert!(prepare_coding(request).is_err());
 }
 
 #[test]

@@ -4,13 +4,13 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub const MODEL: &str = "muse-glimmer-1.5";
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 pub struct Request {
     pub model: String,
     pub messages: Vec<Message>,
     pub max_tokens: usize,
     #[serde(default)]
-    pub system: Value,
+    pub system: Option<Content>,
     #[serde(default)]
     pub tools: Vec<Tool>,
     #[serde(default)]
@@ -38,18 +38,18 @@ pub enum Role {
     System,
     Developer,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: Content,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
-pub enum Content {
+pub enum Content<B = Block> {
     Text(String),
-    Blocks(Vec<Block>),
+    Blocks(Vec<B>),
 }
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
     Text {
@@ -61,6 +61,9 @@ pub enum Block {
     Video {
         source: Source,
     },
+    ToolAddition {
+        tool: ToolAddition,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -69,13 +72,26 @@ pub enum Block {
     ToolResult {
         tool_use_id: String,
         #[serde(default)]
-        content: Value,
+        content: Option<Content<ResultPart>>,
         #[serde(default)]
         is_error: bool,
     },
     Thinking {
         thinking: String,
     },
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResultPart {
+    Text { text: String },
+    Image { source: Source },
+    ToolReference { tool_name: String },
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolAddition {
+    ToolReference { name: String },
+    ToolDefinition { definition: Tool },
 }
 #[derive(Clone, Deserialize)]
 pub struct Source {
@@ -89,6 +105,8 @@ pub struct Tool {
     #[serde(default)]
     pub description: String,
     pub input_schema: Value,
+    #[serde(default)]
+    pub defer_loading: bool,
 }
 pub struct Prepared {
     pub messages: Value,
@@ -121,25 +139,142 @@ fn valid_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
-fn text_content(v: &Value) -> Result<String> {
-    if v.is_null() {
-        return Ok(String::new());
-    }
-    if let Some(s) = v.as_str() {
-        return Ok(s.to_owned());
-    }
-    let blocks = v
-        .as_array()
-        .context("content must be text or text blocks")?;
-    let mut out = String::new();
-    for b in blocks {
+impl Tool {
+    fn validate(&self) -> Result<()> {
+        ensure!(valid_name(&self.name), "invalid tool name");
         ensure!(
-            b["type"] == "text",
-            "only text is supported in system/tool-result content"
+            self.input_schema["type"] == "object",
+            "tool input schema must be an object"
         );
-        out.push_str(b["text"].as_str().context("missing text")?);
+        Ok(())
     }
-    Ok(out)
+    fn search_result(&self) -> String {
+        format!(
+            "<functions>\n<function>{}</function>\n</functions>",
+            self.function()
+        )
+    }
+    fn function(&self) -> Value {
+        json!({"name":self.name, "description":self.description, "parameters":self.input_schema})
+    }
+}
+
+// Claude Code sends newly discovered schemas back in the top-level tools
+// array. Expand them at ToolSearch's result to keep the prompt prefix stable.
+struct Tools {
+    available: Vec<Tool>,
+    deferred: BTreeMap<String, Tool>,
+}
+
+impl Tools {
+    fn new(tools: Vec<Tool>) -> Result<Self> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut available = Vec::new();
+        let mut deferred = BTreeMap::new();
+        for tool in tools {
+            tool.validate()?;
+            ensure!(names.insert(tool.name.clone()), "duplicate tool name");
+            if tool.defer_loading {
+                deferred.insert(tool.name.clone(), tool);
+            } else {
+                available.push(tool);
+            }
+        }
+        Ok(Self {
+            available,
+            deferred,
+        })
+    }
+
+    fn definitions(&self) -> Value {
+        let definitions: Vec<_> = self
+            .available
+            .iter()
+            .filter(|tool| !tool.defer_loading)
+            .map(|tool| json!({"type":"function","function":tool.function()}))
+            .collect();
+        if definitions.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(definitions)
+        }
+    }
+
+    fn load(&mut self, name: &str) -> Result<&Tool> {
+        if let Some(tool) = self.deferred.remove(name) {
+            self.available.push(tool);
+        }
+        self.available
+            .iter()
+            .find(|t| t.name == name)
+            .context("tool reference has no matching definition")
+    }
+
+    fn announce(&mut self, addition: ToolAddition) -> Result<String> {
+        let name = match addition {
+            ToolAddition::ToolReference { name } => name,
+            ToolAddition::ToolDefinition { definition } => {
+                definition.validate()?;
+                let name = definition.name.clone();
+                if !self.deferred.contains_key(&name)
+                    && !self.available.iter().any(|t| t.name == name)
+                {
+                    self.available.push(definition);
+                }
+                name
+            }
+        };
+        let tool = self.load(&name)?;
+        Ok(if tool.defer_loading {
+            tool.search_result()
+        } else {
+            format!("Tool available: {name}")
+        })
+    }
+}
+
+fn media_part(media: &mut Vec<(bool, Source)>, source: Source, video: bool) -> Result<Value> {
+    ensure!(source.r#type == "base64", "media source must use base64");
+    ensure!(
+        if video {
+            source.media_type == "video/mp4"
+        } else {
+            ["image/png", "image/jpeg", "image/webp", "image/gif"]
+                .contains(&source.media_type.as_str())
+        },
+        "unsupported media type"
+    );
+    media.push((video, source));
+    Ok(json!({"type":if video{"video"}else{"image"}}))
+}
+
+fn tool_result(
+    result: Option<Content<ResultPart>>,
+    is_error: bool,
+    tools: &mut Tools,
+    media: &mut Vec<(bool, Source)>,
+) -> Result<Vec<Value>> {
+    let mut body = Vec::new();
+    if is_error {
+        body.push(json!({"type":"text","text":"Tool error: "}));
+    }
+    let parts = match result {
+        None => return Ok(body),
+        Some(Content::Text(text)) => vec![ResultPart::Text { text }],
+        Some(Content::Blocks(parts)) => parts,
+    };
+    for part in parts {
+        body.push(match part {
+            ResultPart::Text { text } => json!({"type":"text","text":text}),
+            ResultPart::Image { source } => media_part(media, source, false)?,
+            ResultPart::ToolReference { tool_name } => {
+                let tool = tools.load(&tool_name)?;
+                let text = tool.search_result();
+                json!({"type":"text","text":text})
+            }
+        });
+    }
+    Ok(body)
 }
 impl Request {
     pub fn prepare(self, default_temperature: f32) -> Result<Prepared> {
@@ -173,31 +308,16 @@ impl Request {
             ["low", "medium", "high", "xhigh"].contains(&effort),
             "effort must be low, medium, high, or xhigh"
         );
-        let mut names = std::collections::BTreeSet::new();
-        for t in &self.tools {
-            ensure!(
-                valid_name(&t.name) && names.insert(&t.name),
-                "invalid or duplicate tool name"
-            );
-            ensure!(
-                t.input_schema["type"] == "object",
-                "tool input schema must be an object"
-            );
-        }
-        let tools = if choice == "none" || self.tools.is_empty() {
-            Value::Null
-        } else {
-            Value::Array(self.tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.input_schema}})).collect())
-        };
+        let mut tools = Tools::new(self.tools)?;
         let mut messages = Vec::new();
-        let system = text_content(&self.system)?;
-        if !system.is_empty() {
-            messages.push(json!({"role":"system","content":system}));
-        }
         let mut media = Vec::new();
         let mut calls = BTreeMap::<String, String>::new();
         let multi_turn = self.messages.len() > 1;
-        for message in self.messages {
+        let system = self.system.into_iter().map(|content| Message {
+            role: Role::System,
+            content,
+        });
+        for message in system.chain(self.messages) {
             let blocks = match message.content {
                 Content::Text(text) => vec![Block::Text { text }],
                 Content::Blocks(b) => b,
@@ -211,18 +331,14 @@ impl Request {
                     Block::Text { text } => content.push(json!({"type":"text","text":text})),
                     Block::Image { source } | Block::Video { source } => {
                         ensure!(message.role == Role::User, "media requires a user message");
-                        ensure!(source.r#type == "base64", "media source must use base64");
+                        content.push(media_part(&mut media, source, video)?);
+                    }
+                    Block::ToolAddition { tool } => {
                         ensure!(
-                            if video {
-                                source.media_type == "video/mp4"
-                            } else {
-                                ["image/png", "image/jpeg", "image/webp", "image/gif"]
-                                    .contains(&source.media_type.as_str())
-                            },
-                            "unsupported media type"
+                            matches!(message.role, Role::System | Role::Developer),
+                            "tool_addition requires a system or developer message"
                         );
-                        content.push(json!({"type":if video{"video"}else{"image"}}));
-                        media.push((video, source));
+                        content.push(json!({"type":"text","text":tools.announce(tool)?}));
                     }
                     Block::ToolUse { id, name, input } => {
                         ensure!(
@@ -251,8 +367,8 @@ impl Request {
                                 json!({"role":"user","content":std::mem::take(&mut content)}),
                             );
                         }
-                        let body = text_content(&result)?;
-                        messages.push(json!({"role":"tool","tool_call_id":tool_use_id,"name":name,"content":if is_error{format!("Tool error: {body}")}else{body}}));
+                        let body = tool_result(result, is_error, &mut tools, &mut media)?;
+                        messages.push(json!({"role":"tool","tool_call_id":tool_use_id,"name":name,"content":body}));
                     }
                     Block::Thinking { thinking } => {
                         ensure!(
@@ -269,7 +385,11 @@ impl Request {
         }
         Ok(Prepared {
             messages: Value::Array(messages),
-            tools,
+            tools: if choice == "none" {
+                Value::Null
+            } else {
+                tools.definitions()
+            },
             media,
             effort: effort.into(),
             multi_turn,
@@ -283,7 +403,7 @@ impl Request {
                 tools: if choice == "none" {
                     Vec::new()
                 } else {
-                    self.tools
+                    tools.available
                 },
             },
         })
