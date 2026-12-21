@@ -290,6 +290,7 @@ using Run = int (*)(Context *, const uint8_t *, const uint8_t *, float, const bf
 struct Candidate {
   const char *name;
   Run run;
+  bool cached = false;
 };
 
 static uint16_t to_bf16(float f) {
@@ -306,6 +307,7 @@ int main(int argc, char **argv) {
   // The first entry is what gl_greedy_rows dispatches.
   Candidate candidates[] = {
       {"engine", nullptr},
+      {"cached", nullptr, true},
       {"r4w16c2s8", variant<4, 16, 2, 8>},
       {"r4w16c2s12", variant<4, 16, 2, 12>},
       {"r4w16c13s2", variant<4, 16, 13, 2>},
@@ -335,10 +337,11 @@ int main(int argc, char **argv) {
     v = r == 0 ? 0x0000 : r == 1 ? 0x8000 : to_bf16(nd(rng));
   }
   float global = 3.1f / (448 * 6);
-  uint8_t *dw, *ds;
+  uint8_t *dw, *ds, *packed;
   bf16 *dx, *dref, *dout;
   int *dids;
   CK(cudaMalloc(&dw, wbytes));
+  CK(cudaMalloc(&packed, gl_verify_head_bytes(vocab)));
   CK(cudaMalloc(&ds, sbytes));
   CK(cudaMalloc(&dx, hx.size() * 2));
   CK(cudaMalloc(&dref, size_t(verify_rows) * vocab * 2));
@@ -348,10 +351,16 @@ int main(int argc, char **argv) {
   CK(cudaMemcpy(ds, hs.data(), sbytes, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
 
+  if (gl_pack_verify_head(dw, ds, vocab, packed))
+    printf("pack: %s\n", gl_error()), exit(1);
   auto launch = [&](const Candidate &c, bf16 *out, int rows, int n) {
-    int rc = c.run ? c.run(ctx, dw, ds, global, dx, out, rows, n)
-                   : gl_greedy_rows(ctx, dw, ds, global, dx, out, dids, rows,
-                                    width, n);
+    int rc;
+    if (c.cached && n >= 13)
+      rc = gl_verify_packed(ctx, packed, global, dx, out, dids, rows, n);
+    else if (c.run)
+      rc = c.run(ctx, dw, ds, global, dx, out, rows, n);
+    else
+      rc = gl_greedy_rows(ctx, dw, ds, global, dx, out, dids, rows, width, n);
     if (rc)
       printf("%s: %s\n", c.name, gl_error()), exit(1);
   };
@@ -408,7 +417,7 @@ int main(int argc, char **argv) {
     CK(cudaEventElapsedTime(&ms, a, b));
     return ms / reps;
   };
-  printf("\nms per call, %d x %d head, %d reps (engine includes argmax)\n",
+  printf("\nms per call, %d x %d head, %d reps (engine and cached include argmax)\n",
          vocab, width, reps);
   printf("%3s %9s", "n", "d279f36");
   for (auto &c : candidates)

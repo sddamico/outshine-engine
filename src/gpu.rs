@@ -265,6 +265,23 @@ unsafe extern "C" {
         id: *mut std::ffi::c_void,
         width: i32,
     ) -> i32;
+    fn gl_verify_head_bytes(rows: i32) -> usize;
+    fn gl_pack_verify_head(
+        w: *const c_void,
+        scales: *const c_void,
+        rows: i32,
+        packed: *mut c_void,
+    ) -> i32;
+    fn gl_verify_packed(
+        ctx: *mut c_void,
+        packed: *const c_void,
+        global: f32,
+        x: *const c_void,
+        logits: *mut c_void,
+        ids: *mut c_void,
+        rows: i32,
+        n: i32,
+    ) -> i32;
     fn gl_greedy_rows(
         ctx: *mut c_void,
         w: *const c_void,
@@ -468,9 +485,36 @@ unsafe extern "C" {
         next_q: *const c_void,
     ) -> i32;
 }
+
 pub enum UpPrefetch<'a> {
     BeforeAttention(&'a Buffer),
     BeforeMlp(&'a Buffer),
+}
+
+pub struct VerifyHead {
+    rows: usize,
+    packed: Buffer,
+}
+
+impl VerifyHead {
+    pub const K: usize = 6656;
+
+    pub fn bytes(rows: usize) -> usize {
+        unsafe { gl_verify_head_bytes(rows as _) }
+    }
+
+    pub fn pack(w: &Buffer, scales: &Buffer, rows: usize) -> Result<Self> {
+        ensure!(
+            rows > 0
+                && rows.is_multiple_of(4)
+                && w.bytes == rows * Self::K / 2
+                && scales.bytes == rows * Self::K / 16,
+            "invalid verification head dimensions"
+        );
+        let packed = Buffer::new(Self::bytes(rows))?;
+        check(unsafe { gl_pack_verify_head(w.p(), scales.p(), rows as _, packed.p()) })?;
+        Ok(Self { rows, packed })
+    }
 }
 
 pub enum TiledDown {
@@ -1504,8 +1548,6 @@ impl Gpu {
             )
         })
     }
-    /// Greedy next id for each of `n` activation rows through a W4A16 head of
-    /// `m` rows, using `logits` as `[n, m]` scratch. `ids` receives `n` i32.
     pub fn argmax(&self, logits: &Buffer, id: &Buffer, width: usize) -> Result<u32> {
         logits.fits(width)?;
         ensure!(id.bytes >= 4, "token buffer too small");
@@ -1516,6 +1558,7 @@ impl Gpu {
     }
     pub fn greedy_rows(
         &self,
+        cached: Option<&VerifyHead>,
         w: &Buffer,
         s: &Buffer,
         g: f32,
@@ -1533,6 +1576,26 @@ impl Gpu {
             w.bytes >= m * k / 2 && s.bytes >= m * k / 16,
             "invalid NVFP4 matrix"
         );
+        if n >= 13
+            && let Some(head) = cached
+        {
+            ensure!(
+                head.rows == m && k == VerifyHead::K,
+                "mismatched verification cache"
+            );
+            return check(unsafe {
+                gl_verify_packed(
+                    self.ctx.as_ptr(),
+                    head.packed.p(),
+                    g,
+                    x.p(),
+                    logits.p(),
+                    ids.p(),
+                    m as _,
+                    n as _,
+                )
+            });
+        }
         check(unsafe {
             gl_greedy_rows(
                 self.ctx.as_ptr(),

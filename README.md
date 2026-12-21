@@ -17,6 +17,8 @@ The ordinary text server builds optional GPU caches for single-token decode in t
 
 The model keeps its original weights for prefill. During loading, the radix-15 packer decodes every word and compares it with the checkpoint. If the checkpoint uses both zero codes, down falls back to the 3.22 GiB tiled layout and gate and up can use the original weights. Each cache is validated independently.
 
+DFlash2 can instead cache the vocabulary head in CUDA lane order for 13–16 verification rows. The cache uses 801.6 MiB on this checkpoint. The server builds it after loading the assistant when at least 1 GiB would remain free. Smaller batches and mapped-memory modes use the original head. Loading the vision encoder releases this cache too.
+
 Prefill runs in chunks of 1,024 prompt tokens. Each chunk does one batched pass per layer. A dedicated CUDA kernel computes causal sliding and global attention. At 9–16 rows, including full DFlash2 blocks, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Key and value projections also use this path for 1–8 rows of batched prefill. Other batched attention projections expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
 
 ## Build and run

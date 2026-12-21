@@ -36,4 +36,5 @@
 - **Nibble scales** encode each NVFP4 gate or up weight scale as a four-bit delta from a row base. Delta 15 refers to an exception in a 64-byte record shared by eight rows, with the original swizzled scales as a fallback
 - **Radix-15 weights** encode 16 E2M1 gate, up or down values in 63 bits for single-token decode. Startup checks the 15-code assumption by unpacking every word. A mismatch selects the uncompressed tiled layout for down or the checkpoint layout for gate and up
 - **Compressed head scales (F4E)** store the 13 NVFP4 scales read by a vocabulary projection lane as four-bit deltas and one optional escape in eight bytes. A separate table stores the original codes for lanes outside this range
+- **Verification head cache** stores original FP4 weights and scales in the order CUDA lanes read them when scoring a DFlash2 block. This changes the load layout while preserving the order of each logit’s arithmetic
 - **Mapped storage** means pinned system memory visible to CUDA. Low VRAM mode uses it for sparse lookups and the prefix snapshot while attention reads active K/V from GPU memory

@@ -7,6 +7,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 lib = C.CDLL(str(ROOT / "artifacts/libglimmer_cuda.so"))
 lib.gl_error.restype = C.c_char_p
 lib.gl_attention_workspace.restype = C.c_size_t
+lib.gl_verify_head_bytes.restype = C.c_size_t
 
 def call(name, *args):
     status = getattr(lib, name)(*args)
@@ -146,7 +147,9 @@ ids = torch.empty(16, dtype=torch.int32, device=device)
 scale = C.c_float(.00171)
 for x, row in zip(inputs, reference):
     call("gl_gemv4", ptr(packed), ptr(scales), scale, ptr(x), ptr(row), vocab, width)
-for n in (1, 2, 4, 5, 8, 9, 15, 16):
+cached_head = torch.empty(lib.gl_verify_head_bytes(vocab), dtype=torch.uint8, device=device)
+call("gl_pack_verify_head", ptr(packed), ptr(scales), vocab, ptr(cached_head))
+for n in (1, 2, 4, 5, 8, 9, 12, 13, 14, 15, 16):
     logits.fill_(float("nan"))
     call("gl_greedy_rows", ctx, ptr(packed), ptr(scales), scale, ptr(inputs), ptr(logits),
          ptr(ids), vocab, width, n)
@@ -155,6 +158,14 @@ for n in (1, 2, 4, 5, 8, 9, 15, 16):
     # Ties go to the largest id.
     expected = vocab - 1 - reference[:n].flip(1).argmax(1)
     assert torch.equal(ids[:n], expected)
+    if n >= 13:
+        logits.fill_(float("nan"))
+        ids.fill_(-1)
+        call("gl_verify_packed", ctx, ptr(cached_head), scale, ptr(inputs), ptr(logits),
+             ptr(ids), vocab, n)
+        assert torch.equal(logits[:n].view(torch.int16), reference[:n].view(torch.int16))
+        assert torch.equal(ids[:n], expected)
+        assert logits[n:].isnan().all() and (ids[n:] == -1).all()
 
 
 def check_gated_attention(name, out, *args):

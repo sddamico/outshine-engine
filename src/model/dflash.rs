@@ -2,7 +2,7 @@
 //! batched greedy verification with KV rollback.
 
 use super::{Model, TextConfig};
-use crate::gpu::{Buffer, Gpu};
+use crate::gpu::{Buffer, Gpu, VerifyHead};
 use anyhow::{Context, Result, ensure};
 
 /// Decoder layers whose post-residual output feeds the DFlash2 draft, from the
@@ -19,6 +19,7 @@ pub(super) struct Target {
     /// Per ring layer, its sliding-window slots overwritten by the pending
     /// verify pass, `[2, VERIFY_ROWS, kv width]`.
     backups: Vec<Option<Buffer>>,
+    pub(super) cached_head: Option<VerifyHead>,
     logits: Buffer,
     ids: Buffer,
     pending: Option<Pending>,
@@ -80,6 +81,25 @@ impl Model {
         tokens.saturating_sub(1) / rows * rows
     }
 
+    pub fn cache_verify_head(&mut self) -> Result<()> {
+        let d = self.dflash.as_mut().context("DFlash not enabled")?;
+        let head = &self.head;
+        let bytes = VerifyHead::bytes(head.rows);
+        if head.cols == VerifyHead::K
+            && self.gpu.free_bytes()? >= bytes + super::DECODE_CACHE_HEADROOM
+        {
+            d.cached_head = Some(VerifyHead::pack(
+                &head.weight,
+                head.scales
+                    .as_ref()
+                    .context("missing verification head scales")?,
+                head.rows,
+            )?);
+            tracing::info!(bytes, "cached DFlash2 verification head");
+        }
+        Ok(())
+    }
+
     pub fn enable_dflash(&mut self) -> Result<()> {
         if self.dflash.is_some() {
             return Ok(());
@@ -113,6 +133,7 @@ impl Model {
             features: Buffer::zeros(rows * TAPS.len() * c.hidden_size)?,
             rows: 0,
             backups,
+            cached_head: None,
             logits: Buffer::zeros(VERIFY_ROWS * c.vocab_size)?,
             ids: Buffer::new(VERIFY_ROWS * 4)?,
             pending: None,
@@ -167,6 +188,7 @@ impl Model {
             0,
         )?;
         self.gpu.greedy_rows(
+            d.cached_head.as_ref(),
             &self.head.weight,
             self.head.scales.as_ref().unwrap(),
             self.head.global,
@@ -230,6 +252,39 @@ mod tests {
             Model::load_with_storage(std::path::Path::new(&root), 4096, 512, storage).unwrap();
         m.enable_dflash().unwrap();
         m
+    }
+
+    #[test]
+    #[ignore = "needs exclusive GPU access and the target checkpoint"]
+    fn cached_verification_preserves_every_logit() -> Result<()> {
+        let mut m = model();
+        let tokens = prompt();
+        let replay = |m: &mut Model, n: usize| -> Result<(Vec<u32>, Vec<u8>)> {
+            let ids = m.verify(&tokens[..n])?;
+            let logits = m
+                .dflash
+                .as_ref()
+                .unwrap()
+                .logits
+                .read(n * m.config.vocab_size * 2)?;
+            m.rollback(0)?;
+            Ok((ids, logits))
+        };
+        let mut reference = Vec::new();
+        for n in 12..=VERIFY_ROWS {
+            reference.push(replay(&mut m, n)?);
+        }
+        m.cache_verify_head()?;
+        assert!(m.dflash.as_ref().unwrap().cached_head.is_some());
+        for (n, expected) in (12..=VERIFY_ROWS).zip(&reference) {
+            let actual = replay(&mut m, n)?;
+            assert_eq!(actual.0, expected.0);
+            assert!(actual.1 == expected.1, "cached logits differ at {n} rows");
+        }
+        m.release_decode_caches();
+        assert!(m.dflash.as_ref().unwrap().cached_head.is_none());
+        assert!(replay(&mut m, VERIFY_ROWS)? == *reference.last().unwrap());
+        Ok(())
     }
 
     #[test]

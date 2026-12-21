@@ -623,6 +623,9 @@ impl Model {
             layer.gate_up_radix = None;
         }
         self.compressed_head = None;
+        if let Some(d) = &mut self.dflash {
+            d.cached_head = None;
+        }
     }
 
     /// `prefill_chunk` is the number of prompt tokens processed per batched

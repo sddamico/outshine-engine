@@ -2424,6 +2424,28 @@ static int select_rows(Context *ctx, const bf16 *logits, int *ids, int width, in
   return 0;
 }
 
+#include "verify_lane.cuh"
+
+extern "C" size_t gl_verify_head_bytes(int rows) {
+  return verify_lane::LaneLayout::bytes(rows);
+}
+extern "C" int gl_pack_verify_head(const uint8_t *w, const uint8_t *scales,
+                                    int rows, uint8_t *packed) {
+  return verify_lane::pack(w, scales, rows, packed);
+}
+extern "C" int gl_verify_packed(Context *ctx, const uint8_t *packed, float global,
+                                const bf16 *x, bf16 *logits, int *ids, int rows,
+                                int n) {
+  if (rows <= 0 || rows % head_tile || n < 13 || n > verify_rows) {
+    snprintf(error_text, sizeof(error_text), "invalid packed verification dimensions");
+    return -1;
+  }
+  if (verify_lane::launch_lane(packed, global, x, logits, rows, n,
+                               (float *)ctx->workspace))
+    return -1;
+  return select_rows<128>(ctx, logits, ids, rows, n);
+}
+
 extern "C" int gl_greedy_rows(Context *ctx, const void *w, const void *scales, float global,
                               const void *x, void *logits, void *ids, int rows,
                               int width, int n) {

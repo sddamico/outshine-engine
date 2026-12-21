@@ -476,8 +476,12 @@ pub async fn serve(
                 }
                 None => None,
             };
-            if draft.is_none() && matches!(memory_mode, crate::model::MemoryMode::Device) {
-                model.cache_decode_weights()?;
+            if matches!(memory_mode, crate::model::MemoryMode::Device) {
+                if draft.is_some() {
+                    model.cache_verify_head()?;
+                } else {
+                    model.cache_decode_weights()?;
+                }
             }
             Ok(Engine {
                 model,
