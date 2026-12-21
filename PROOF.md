@@ -35,6 +35,30 @@ draft and verification counts. All 17 regular and five GPU Rust tests,
 11 Python benchmark tests, CUDA comparisons, formatting, Clippy and both
 ordinary and DFlash2 HTTP smoke runs passed, including image and video.
 
+### Gate scheduling experiments after `cae3d15`
+
+The rotating attention benchmark measured the chain from residual
+normalization through the output projection on the 5090. Times are
+individual runs in µs per layer. These isolated experiments did not
+advance to full-model validation.
+
+| Schedule | 152 | 536 |
+| --- | ---: | ---: |
+| Current, one grid for Q/K/V and gate | 35.62 | 37.82 |
+| Separate gate, 8 warps per block | 36.43 | 39.05 |
+| Separate gate, preload 8 weight pairs | 37.50 | 40.26 |
+| Separate only the last 1,024 gate rows | 37.55 | 37.84 |
+| One grid with per-head readiness counters, 2 warps | 35.79 | 38.50 |
+
+The 1,024-row split cut the incremental cost of attention at 536
+from 5.37 to 1.09 µs. The rest of the chain rose from 32.45 to
+36.76 µs, consuming the entire saving. The counter variant placed
+K/V first and checked each head before waiting for the whole grid.
+Increasing the block size to 4, 8 or 16 warps took at least 39.17 µs
+at 536 on repeat runs. Individual timings varied, including a 39.75 µs
+baseline sample at 152. All variants passed 1,046 standalone attention
+checks. Those checks alone cannot establish ordering across launches.
+
 ## Short-context attention at `9bcc886`
 
 The isolated two-pass run used six measured requests per workload. Five
