@@ -7,7 +7,9 @@
 // nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a \
 //   tools/decode_attention_bench.cu -lcublasLt -lcublas \
 //   -o target/decode_attention_bench
-// ./target/decode_attention_bench [positions...]
+// ./target/decode_attention_bench [--rotate] [positions...]
+// --rotate cycles eight sets of weights and runs both residual norms
+// so the timed chain sees successive layers instead of L2-resident weights.
 //   (default: 1 100 152 256 384 536 600 768 1024 2047 4096)
 #include "../kernels/engine.cu"
 #include <algorithm>
@@ -284,7 +286,8 @@ static bool same(const void *a, const void *b, size_t bytes) {
 
 int main(int argc, char **argv) {
   std::vector<int> positions;
-  for (int i = 1; i < argc; i++)
+  bool rotate = argc > 1 && std::string(argv[1]) == "--rotate";
+  for (int i = rotate ? 2 : 1; i < argc; i++)
     positions.push_back(atoi(argv[i]));
   if (positions.empty())
     positions = {1, 100, 152, 256, 384, 536, 600, 768, 1024, 2047, 4096};
@@ -439,7 +442,11 @@ int main(int argc, char **argv) {
     p.out = dst;
     p.global = 1e-3f;
   };
-  Projection proj[4], o;
+  struct Layer {
+    Projection proj[4], o;
+  };
+  std::vector<Layer> layers(rotate ? 8 : 1);
+  size_t layer = 0;
   bf16 *x, *normalized, *residual, *norm_w, *projected;
   CK(cudaMalloc(&x, HIDDEN * 2));
   CK(cudaMalloc(&normalized, HIDDEN * 2));
@@ -450,11 +457,14 @@ int main(int argc, char **argv) {
   fill_normal(normalized, HIDDEN, 1.f, rng);
   fill_normal(residual, HIDDEN, 1.f, rng);
   fill_normal(norm_w, HIDDEN, 0.1f, rng);
-  weights(QH * attention_dim, HIDDEN, proj[0], q[1]);
-  weights(QH * attention_dim, HIDDEN, proj[1], gate);
-  weights(KVH * attention_dim, HIDDEN, proj[2], k[1]);
-  weights(KVH * attention_dim, HIDDEN, proj[3], v[1]);
-  weights(HIDDEN, QH * attention_dim, o, projected);
+  for (auto &l : layers) {
+    weights(QH * attention_dim, HIDDEN, l.proj[0], q[1]);
+    weights(QH * attention_dim, HIDDEN, l.proj[1], gate);
+    weights(KVH * attention_dim, HIDDEN, l.proj[2], k[1]);
+    weights(KVH * attention_dim, HIDDEN, l.proj[3], v[1]);
+    weights(HIDDEN, QH * attention_dim, l.o, projected);
+  }
+  CK(cudaMemset(projected, 0, HIDDEN * 2));
 
   size_t flush_bytes = 256 << 20;
   void *flush;
@@ -492,9 +502,14 @@ int main(int argc, char **argv) {
     return samples[samples.size() / 2];
   };
   auto post_norm = [&] {
-    GL(gl_post_norm(projected, norm_w, residual, 1, 1e-6f));
+    if (rotate)
+      GL(gl_residual_norm(projected, norm_w, residual, 1, 1e-6f, norm_w,
+                          normalized, 1e-6f));
+    else
+      GL(gl_post_norm(projected, norm_w, residual, 1, 1e-6f));
   };
   auto project = [&](bool released) {
+    auto &proj = layers[layer].proj;
     if (released)
       GL(gl_project_attention(normalized, proj));
     else
@@ -503,9 +518,13 @@ int main(int argc, char **argv) {
                       proj[3]));
   };
   auto output = [&] {
+    auto &o = layers[layer].o;
+    layer = (layer + 1) % layers.size();
     GL(gl_gemv4(o.w, o.scales, o.global, out[1], projected, HIDDEN,
                 QH * attention_dim));
   };
+  printf("Projection weight sets: %zu, fused residual norm: %s\n",
+         layers.size(), rotate ? "yes" : "no");
   // Without attention, the chain's remainder for the effective-cost column.
   float base = hot([&] {
     post_norm();
