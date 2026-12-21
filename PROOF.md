@@ -36,6 +36,20 @@ acceptance and verification counts on the 18 speculative requests.
 The 17 unit tests, five GPU tests, 11 benchmark tests, standalone CUDA
 checks, formatting, Clippy and HTTP and greedy suites in both modes passed.
 
+### Paired rotary preparation experiment
+
+The isolated `sd-rope` build (`559bf03`) evaluated angles while the
+projections ran and combined the two rotary halves before the block
+barrier. It passed the CUDA suite and all 1,046 attention comparisons.
+The rotating chain improved from 35.64 to 35.52 µs at 152 and 37.82 to
+37.76 µs at 536. Full-model medians over 12 samples per build per
+length in ABBA BAAB order were mixed, so the change stayed on its branch.
+
+| Ordinary decode | `3ec6a4e` | `559bf03` | Change |
+| --- | ---: | ---: | ---: |
+| 152 | 105.45 tok/s | 105.64 tok/s | +0.18% |
+| 536 | 104.25 tok/s | 104.02 tok/s | −0.22% |
+
 ## Ordinary decode bandwidth estimate
 
 [NVIDIA rates the RTX 5090](https://www.nvidia.com/en-us/geforce/news/rtx-50-series-graphics-cards-gpu-laptop-announcements/)
