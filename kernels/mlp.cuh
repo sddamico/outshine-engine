@@ -308,6 +308,17 @@ extern "C" int gl_tile_down(const unsigned *w, unsigned *out) {
 }
 // Down projection (6656x19968) has 832 blocks (~5 per SM on RTX 5090), leaving
 // ample register headroom for a 3-deep ring-buffered pipeline including xs.
+template <bool Tiled>
+__device__ __forceinline__ unsigned down_activation(const unsigned *p) {
+  if constexpr (!Tiled)
+    return __ldg(p);
+  // The tiled kernel overlaps SwiGLU. Keep activation reads after the
+  // grid dependency wait even when weight reads are scheduled earlier.
+  unsigned value;
+  asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(value) : "l"(p) : "memory");
+  return value;
+}
+
 template <bool Tiled = false>
 __global__ void __launch_bounds__(4 * 32, 5)
     mlp_mma_p5_down_19968(PackedMlp m, const unsigned *__restrict__ x,
@@ -342,7 +353,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
   p4[0] = __ldcs(wp + 4);
   raw[0] = (lane < 5) ? __ldcs(sp) : 0u;
   await_prerequisites();
-  sx[0] = __ldg(xsp);
+  sx[0] = down_activation<Tiled>(xsp);
   wp += stride;
   sp += Warps * 5;
   xsp += Warps * 128;
@@ -350,7 +361,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
   p0[1] = __ldcs(wp);
   p4[1] = __ldcs(wp + 4);
   raw[1] = (lane < 5) ? __ldcs(sp) : 0u;
-  sx[1] = __ldg(xsp);
+  sx[1] = down_activation<Tiled>(xsp);
 
   int i = warp;
 #pragma unroll 1
@@ -361,9 +372,9 @@ __global__ void __launch_bounds__(4 * 32, 5)
     p0[2] = __ldcs(wp);
     p4[2] = __ldcs(wp + 4);
     raw[2] = (lane < 5) ? __ldcs(sp) : 0u;
-    sx[2] = __ldg(xsp);
+    sx[2] = down_activation<Tiled>(xsp);
     {
-      unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+      unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
       vp += Warps * 8;
       unsigned sw = decode_scales5(raw[0], bit_pos, base_byte, m.ws_swizzled,
                                    abs_row, i, BLOCKS);
@@ -377,9 +388,9 @@ __global__ void __launch_bounds__(4 * 32, 5)
     p0[0] = __ldcs(wp);
     p4[0] = __ldcs(wp + 4);
     raw[0] = (lane < 5) ? __ldcs(sp) : 0u;
-    sx[0] = __ldg(xsp);
+    sx[0] = down_activation<Tiled>(xsp);
     {
-      unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+      unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
       vp += Warps * 8;
       unsigned sw = decode_scales5(raw[1], bit_pos, base_byte, m.ws_swizzled,
                                    abs_row, i, BLOCKS);
@@ -393,9 +404,9 @@ __global__ void __launch_bounds__(4 * 32, 5)
     p0[1] = __ldcs(wp);
     p4[1] = __ldcs(wp + 4);
     raw[1] = (lane < 5) ? __ldcs(sp) : 0u;
-    sx[1] = __ldg(xsp);
+    sx[1] = down_activation<Tiled>(xsp);
     {
-      unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+      unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
       vp += Warps * 8;
       unsigned sw = decode_scales5(raw[2], bit_pos, base_byte, m.ws_swizzled,
                                    abs_row, i, BLOCKS);
@@ -410,8 +421,8 @@ __global__ void __launch_bounds__(4 * 32, 5)
     p0[2] = __ldcs(wp);
     p4[2] = __ldcs(wp + 4);
     raw[2] = (lane < 5) ? __ldcs(sp) : 0u;
-    sx[2] = __ldg(xsp);
-    unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+    sx[2] = down_activation<Tiled>(xsp);
+    unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
     vp += Warps * 8;
     unsigned sw = decode_scales5(raw[0], bit_pos, base_byte, m.ws_swizzled,
                                  abs_row, i, BLOCKS);
@@ -419,7 +430,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
     i += Warps;
   }
   {
-    unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+    unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
     vp += Warps * 8;
     unsigned sw = decode_scales5(raw[1], bit_pos, base_byte, m.ws_swizzled,
                                  abs_row, i, BLOCKS);
@@ -427,7 +438,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
     i += Warps;
   }
   {
-    unsigned v0 = __ldg(vp), v4 = __ldg(vp + 4);
+    unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
     unsigned sw = decode_scales5(raw[2], bit_pos, base_byte, m.ws_swizzled,
                                  abs_row, i, BLOCKS);
     mma_n1_step(a, b, c, d, v0, v4, p0[2], p4[2], sx[2], sw);

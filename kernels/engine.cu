@@ -840,7 +840,7 @@ extern "C" int gl_pack_scales5(const void *src, void *packed, void *bases,
   return 0;
 }
 extern "C" int gl_tiled_down(const PackedMlp *p, const unsigned *x, const unsigned *xs) {
-  mlp_mma_p5_down_19968<true><<<down_rows / 8, 128>>>(*p, x, xs);
+  CU(launch_after(mlp_mma_p5_down_19968<true>, down_rows / 8, 128, *p, x, xs));
   CU(cudaGetLastError());
   return 0;
 }
