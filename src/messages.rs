@@ -466,7 +466,8 @@ pub struct Output {
     header: String,
     recipient: Option<String>,
     body: Vec<u32>,
-    sent: usize,
+    decoded_bytes: usize,
+    pending: String,
     opened: bool,
 }
 impl Output {
@@ -478,7 +479,8 @@ impl Output {
             header: String::new(),
             recipient: None,
             body: Vec::new(),
-            sent: 0,
+            decoded_bytes: 0,
+            pending: String::new(),
             opened: false,
         }
     }
@@ -504,7 +506,8 @@ impl Output {
                     .to_owned(),
             );
             self.body.clear();
-            self.sent = 0;
+            self.decoded_bytes = 0;
+            self.pending.clear();
             self.opened = false;
             return Ok(false);
         }
@@ -516,53 +519,13 @@ impl Output {
             self.header.push_str(&p.decode(&[id])?);
             return Ok(false);
         }
-        if !end {
+        let recipient = self.recipient.as_deref().unwrap();
+        if !end && recipient != "self" {
             self.body.push(id);
         }
-        let recipient = self.recipient.as_deref().unwrap();
-        if recipient == "user" || recipient == "commentary" {
-            // Decoding every growing prefix is quadratic. Only streaming
-            // clients and stop matching need text before the block ends.
-            if !self.stream && stops.is_empty() && !end {
-                return Ok(false);
-            }
-            let decoded = p.decode(&self.body)?;
-            let mut end_at = decoded.trim_end_matches('\u{fffd}').len();
-            let matched = stops
-                .iter()
-                .filter_map(|s| decoded.find(s).map(|i| (i, s)))
-                .min_by_key(|(i, _)| *i);
-            if let Some((i, s)) = matched {
-                end_at = i;
-                self.stop = Some(s.clone());
-            } else if !end {
-                for s in stops {
-                    for (i, _) in decoded.char_indices() {
-                        if s.starts_with(&decoded[i..]) {
-                            end_at = end_at.min(i);
-                        }
-                    }
-                }
-            }
-            if end_at > self.sent {
-                let index = if self.opened {
-                    self.blocks.len() - 1
-                } else {
-                    let index = self.blocks.len();
-                    self.blocks.push(json!({"type":"text","text":""}));
-                    emit(
-                        json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}),
-                    )?;
-                    self.opened = true;
-                    index
-                };
-                let delta = &decoded[self.sent..end_at];
-                let text = self.blocks[index]["text"].as_str().unwrap().to_owned() + delta;
-                self.blocks[index]["text"] = json!(text);
-                emit(
-                    json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":delta}}),
-                )?;
-                self.sent = end_at;
+        if matches!(recipient, "user" | "commentary") {
+            if self.stream || !stops.is_empty() || end {
+                self.flush_text(p, stops, end, emit)?;
             }
         } else if recipient != "self" && end {
             let index = self.blocks.len();
@@ -582,14 +545,78 @@ impl Output {
             self.opened = true;
         }
         if end || self.stop.is_some() {
-            if self.opened {
-                emit(json!({"type":"content_block_stop","index":self.blocks.len()-1}))?;
-                self.opened = false;
-            }
+            self.close_block(emit)?;
             self.recipient = None;
             self.header.clear();
         }
         Ok(self.stop.is_some() || id == p.token("<|eot|>")? || id == 200001)
+    }
+    fn flush_text(
+        &mut self,
+        p: &crate::prompt::Prompt,
+        stops: &[String],
+        end: bool,
+        emit: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        // Glimmer's byte-level tokens can end in the middle of a code point.
+        // Decode that tail again with the next token, but publish its valid prefix once.
+        if !self.body.is_empty() {
+            let decoded = p.decode(&self.body)?;
+            let valid = decoded.trim_end_matches('\u{fffd}');
+            self.pending.push_str(&valid[self.decoded_bytes..]);
+            if valid.len() == decoded.len() || end {
+                self.body.clear();
+                self.decoded_bytes = 0;
+            } else {
+                self.decoded_bytes = valid.len();
+            }
+        }
+        let mut until = self.pending.len();
+        if let Some((i, s)) = stops
+            .iter()
+            .filter_map(|s| self.pending.find(s).map(|i| (i, s)))
+            .min_by_key(|(i, _)| *i)
+        {
+            until = i;
+            self.stop = Some(s.clone());
+        } else if !end && !stops.is_empty() {
+            // Withhold any suffix that could still complete a stop sequence.
+            for (i, _) in self.pending.char_indices() {
+                if stops.iter().any(|s| s.starts_with(&self.pending[i..])) {
+                    until = i;
+                    break;
+                }
+            }
+        }
+        if until == 0 {
+            return Ok(());
+        }
+        if !self.opened {
+            let block = json!({"type":"text","text":""});
+            emit(
+                json!({"type":"content_block_start","index":self.blocks.len(),"content_block":block}),
+            )?;
+            self.blocks.push(block);
+            self.opened = true;
+        }
+        let index = self.blocks.len() - 1;
+        let Value::String(text) = &mut self.blocks[index]["text"] else {
+            anyhow::bail!("expected an open text block");
+        };
+        let delta = &self.pending[..until];
+        text.push_str(delta);
+        emit(
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":delta}}),
+        )?;
+        self.pending.drain(..until);
+        Ok(())
+    }
+    fn close_block(&mut self, emit: &mut impl FnMut(Value) -> Result<()>) -> Result<()> {
+        if self.opened {
+            emit(json!({"type":"content_block_stop","index":self.blocks.len()-1}))?;
+            self.opened = false;
+        }
+        Ok(())
     }
     pub fn finish(
         &mut self,
@@ -597,33 +624,9 @@ impl Output {
         emit: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
         if self.stop.is_none() && matches!(self.recipient.as_deref(), Some("user" | "commentary")) {
-            let text = p.decode(&self.body)?;
-            let text = text.trim_end_matches('\u{fffd}');
-            if text.len() > self.sent {
-                let index = if self.opened {
-                    self.blocks.len() - 1
-                } else {
-                    let i = self.blocks.len();
-                    self.blocks.push(json!({"type":"text","text":""}));
-                    emit(
-                        json!({"type":"content_block_start","index":i,"content_block":{"type":"text","text":""}}),
-                    )?;
-                    self.opened = true;
-                    i
-                };
-                let delta = &text[self.sent..];
-                self.blocks[index]["text"] =
-                    json!(self.blocks[index]["text"].as_str().unwrap().to_owned() + delta);
-                emit(
-                    json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":delta}}),
-                )?;
-            }
+            self.flush_text(p, &[], true, emit)?;
         }
-        if self.opened {
-            emit(json!({"type":"content_block_stop","index":self.blocks.len()-1}))?;
-            self.opened = false;
-        }
-        Ok(())
+        self.close_block(emit)
     }
 }
 

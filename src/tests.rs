@@ -348,3 +348,41 @@ fn buffered_text_matches_streaming_at_block_and_budget_boundaries() {
         assert_eq!(blocks[1]["text"], "second 🦀");
     }
 }
+
+#[test]
+fn streamed_unicode_and_stop_prefixes_match_at_every_token_budget() {
+    let p = prompt();
+    let start = p.encode(" to=user<|message|>").unwrap();
+    let body = p
+        .encode("let crab = \"🦀\"; // 🛑maybe 👩🏽‍💻\n🛑end ignored")
+        .unwrap();
+    let stops = ["🛑end".to_string(), "👩🏽‍💻!".to_string()];
+    for n in 0..=body.len() {
+        let full = p.decode(&body[..n]).unwrap();
+        let valid = full.trim_end_matches('\u{fffd}');
+        let expected = valid.split(&stops[0]).next().unwrap();
+        let mut out = Output::new(true);
+        let mut streamed = String::new();
+        let mut emit = |e: serde_json::Value| {
+            if let Some(delta) = e["delta"]["text"].as_str() {
+                streamed.push_str(delta);
+            }
+            Ok(())
+        };
+        for &id in start.iter().chain(&body[..n]) {
+            if out.feed(id, &p, &[], &stops, &mut emit).unwrap() {
+                break;
+            }
+        }
+        out.finish(&p, &mut emit).unwrap();
+        assert_eq!(streamed, expected, "budget {n}");
+        assert_eq!(out.stop.is_some(), valid.contains(&stops[0]));
+        assert_eq!(
+            out.blocks
+                .first()
+                .and_then(|b| b["text"].as_str())
+                .unwrap_or_default(),
+            expected
+        );
+    }
+}
