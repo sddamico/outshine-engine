@@ -2,6 +2,39 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Coalesced gate and up weight reads at `cae3d15`
+
+Six measured requests per workload across two passes in opposite order.
+Five workloads cleared 10% against `c13194a`. Ordinary decode still needs
+112.26 and 111.32 tok/s.
+
+| Workload | Baseline | Previous (`9bcc886`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 105.62 tok/s | 106.00 tok/s | 3.86% |
+| Ordinary 536 | 101.20 tok/s | 103.90 tok/s | 104.39 tok/s | 3.15% |
+| DFlash2 152 | 526.78 tok/s | 617.48 tok/s | 617.01 tok/s | 17.13% |
+| DFlash2 536 | 260.37 tok/s | 295.35 tok/s | 295.32 tok/s | 13.42% |
+| Count 152 | 597.16 ms | 532.36 ms | 533.83 ms | 10.61% |
+| Count 536 | 656.56 ms | 589.55 ms | 588.22 ms | 10.41% |
+| CSV to JSON 619 | 605.56 ms | 536.07 ms | 534.91 ms | 11.67% |
+
+In a separate ABBA BAAB comparison with 12 measured requests per length
+per build, ordinary decode improved from 105.62 to 105.88 and from
+104.22 to 104.52 tok/s. The change is small relative to request variation.
+Each warp reads four full 32-byte sectors per instruction and exchanges
+words between lanes eight apart to restore tensor core operand order.
+The checkpoint layout and accumulation order are unchanged.
+
+The [MLP benchmark](tools/mlp_scale_bench.cu) now times the tiled down
+projection separately. Splitting each tile into two contiguous halves
+slowed it from 44.84–44.85 to 45.04–45.07 µs in the paired trials with
+the selected gate/up mapping. The down layout stayed unchanged.
+
+All 5,373 output IDs across 25 requests matched the reference, along with
+draft and verification counts. All 17 regular and five GPU Rust tests,
+11 Python benchmark tests, CUDA comparisons, formatting, Clippy and both
+ordinary and DFlash2 HTTP smoke runs passed, including image and video.
+
 ## Short-context attention at `9bcc886`
 
 The isolated two-pass run used six measured requests per workload. Five

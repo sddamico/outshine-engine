@@ -104,6 +104,7 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 97 | `098e6ab` | Read the whole output projection row before attention completes | 96 | rejected | Apparent 35.94 → 32.73 µs at 152 | Failed dependent-launch equivalence at 536 and 1,000. Kept the regression test |
 | 98 | `9bcc886`, `bf7f326` | Unroll short contiguous attention streams and rotate benchmark weights | 96 | kept | Paired 105.35 → 105.56 and 103.82 → 103.92 tok/s | 1,046 checks and 5,373 generated IDs matched |
 | 99 | `559bf03` | Overlap rotary angles with projections and reduce paired rotary halves | 98 | rejected | Paired ordinary medians 105.45 → 105.64 and 104.25 → 104.02 tok/s | All 1,046 attention checks passed. The isolated gain did not carry through at 536 |
+| 100 | `2f7df70`, `cae3d15` | Load full sectors across paired gate/up rows and restore MMA operands with a warp shuffle | 98 | kept | Paired ordinary medians 105.62 → 105.88 and 104.22 → 104.52 tok/s | All 5,373 IDs matched. Timing the tiled down kernel separately ruled out a layout change there |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
