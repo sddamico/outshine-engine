@@ -1,6 +1,6 @@
 use crate::{
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, PackedScales, Storage},
+    gpu::{Buffer, Gpu, NibbleScales, PackedScales, Storage},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -266,6 +266,8 @@ struct Layer {
     mlp_gate: Matrix,
     down: Matrix,
     tiled_down: Option<Buffer>,
+    /// Up then gate.
+    gate_up_nibble: Option<[NibbleScales; 2]>,
     input_norm: Buffer,
     post_attn_norm: Buffer,
     pre_ffn_norm: Buffer,
@@ -345,6 +347,30 @@ impl Layer {
             self.up.cols,
             input,
         )?;
+        if rows == 1
+            && let Some([up_nibble, gate_nibble]) = &self.gate_up_nibble
+        {
+            return gpu.mlp_gate_up_nibble(
+                [
+                    (
+                        &self.up.weight,
+                        up_nibble,
+                        self.up.swizzled.as_ref().unwrap(),
+                        up,
+                        self.up.global * input,
+                    ),
+                    (
+                        &self.mlp_gate.weight,
+                        gate_nibble,
+                        self.mlp_gate.swizzled.as_ref().unwrap(),
+                        gate,
+                        self.mlp_gate.global * input,
+                    ),
+                ],
+                &scratch.packed,
+                &scratch.scales,
+            );
+        }
         if matches!(rows, 1 | 16)
             && let (Some(up_packed), Some(gate_packed)) =
                 (&self.up.packed_scales, &self.mlp_gate.packed_scales)
@@ -468,10 +494,11 @@ pub struct Model {
     pub position: usize,
     pub max_context: usize,
 }
+/// Free VRAM that optional decode caches leave for lazy CUDA allocations
+/// after warmup.
+const DECODE_CACHE_HEADROOM: usize = 1 << 30;
 impl Model {
     pub fn cache_down_weights(&mut self) -> Result<()> {
-        // Keep space for lazy CUDA allocations after warmup.
-        const HEADROOM: usize = 1 << 30;
         let bytes = self
             .layers
             .iter()
@@ -481,7 +508,7 @@ impl Model {
             .layers
             .iter()
             .any(|l| (l.down.rows, l.down.cols) != (6656, 19968) || l.down.packed_scales.is_none())
-            || self.gpu.free_bytes()? < bytes + HEADROOM
+            || self.gpu.free_bytes()? < bytes + DECODE_CACHE_HEADROOM
         {
             return Ok(());
         }
@@ -492,9 +519,32 @@ impl Model {
         Ok(())
     }
 
-    pub fn release_down_weights(&mut self) {
+    pub fn cache_gate_up_scales(&mut self) -> Result<()> {
+        let matrices = || self.layers.iter().flat_map(|l| [&l.up, &l.mlp_gate]);
+        let bytes = matrices()
+            .map(|m| NibbleScales::bytes(m.rows))
+            .sum::<usize>();
+        if matrices().any(|m| (m.rows, m.cols) != (19968, NibbleScales::K) || m.swizzled.is_none())
+            || self.gpu.free_bytes()? < bytes + DECODE_CACHE_HEADROOM
+        {
+            return Ok(());
+        }
+        for layer in &mut self.layers {
+            let [up, gate] = [&layer.up, &layer.mlp_gate].map(|m| {
+                self.gpu
+                    .pack_nibble_scales(m.swizzled.as_ref().unwrap(), m.rows)
+            });
+            layer.gate_up_nibble = Some([up?, gate?]);
+        }
+        tracing::info!(bytes, "cached nibble gate/up scales");
+        Ok(())
+    }
+
+    /// Frees the tiled down weights and nibble gate/up scales.
+    pub fn release_decode_caches(&mut self) {
         for layer in &mut self.layers {
             layer.tiled_down = None;
+            layer.gate_up_nibble = None;
         }
     }
 
@@ -578,6 +628,7 @@ impl Model {
                 mlp_gate,
                 down,
                 tiled_down: None,
+                gate_up_nibble: None,
                 input_norm,
                 post_attn_norm,
                 pre_ffn_norm,

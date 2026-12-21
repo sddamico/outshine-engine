@@ -464,6 +464,145 @@ def check_mlp(m, k):
 
 check_mlp(19968, 6656)
 check_mlp(6656, 19968)
+
+
+class NibbleMlp(C.Structure):
+    _fields_ = [
+        ("w", C.c_void_p),
+        ("body", C.c_void_p),
+        ("side", C.c_void_p),
+        ("swizzled", C.c_void_p),
+        ("out", C.c_void_p),
+        ("alpha", C.c_float),
+    ]
+
+
+# Warp w of the gate/up kernel owns tiles w, w + 12, ..., and the side record
+# lists escapes in that order.
+NIBBLE_ORDER = sorted(range(104), key=lambda i: (i % 12, i // 12))
+
+
+def nibble_reference(scales):
+    """Pack [rows, 416] scales into the nibble layout from its specification."""
+    rows = scales.shape[0]
+    blocks = rows // 8
+    s = scales.long()
+    counts = torch.zeros(rows, 257, dtype=torch.long, device=device)
+    counts[:, 1:].scatter_add_(1, s, torch.ones_like(s))
+    below = counts.cumsum(1)
+    # Codes in [b, b + 15) for b in 0..240; argmax returns the lowest base.
+    base = (below[:, 15:256] - below[:, :241]).argmax(1)
+    d = s - base[:, None]
+    escape = (d < 0) | (d >= 15)
+    nibbles = torch.where(escape, 15, d).view(blocks, 8, 104, 4)
+    body = (nibbles << torch.tensor([0, 4, 8, 12], device=device)).sum(-1).transpose(1, 2)
+    x = torch.full_like(d, 15)
+    low, high = (d >= -6) & (d < 0), (d >= 15) & (d < 24)
+    x[low], x[high] = d[low] + 6, d[high] - 9
+
+    def escape_order(t):
+        return t.view(blocks, 8, 104, 4).transpose(1, 2)[:, NIBBLE_ORDER].reshape(blocks, -1)
+
+    esc, x = escape_order(escape).long(), escape_order(x)
+    index = esc.cumsum(1) - esc
+    side = torch.zeros(blocks, 64, dtype=torch.long, device=device)
+    side[:, :8] = base.view(blocks, 8)
+    starts = index[:, [NIBBLE_ORDER.index(w) * 32 for w in range(12)]]
+    side[:, 8:20] = starts.clamp(max=255)
+    blk, pos = (esc.bool() & (index < 88)).nonzero(as_tuple=True)
+    e = index[blk, pos]
+    side.index_put_((blk, 20 + e // 2), x[blk, pos] << (4 * (e % 2)), accumulate=True)
+    stats = dict(escapes=esc.sum(1), starts=starts, base=base,
+                 far=int((esc.bool() & (x == 15)).sum()))
+    return body, side, stats
+
+
+def nibble_regimes(rows, blocks):
+    u8 = dict(device=device, dtype=torch.uint8)
+    shape = (rows, blocks)
+    row = torch.arange(rows, device=device)[:, None]
+    # Keeps window - 7 through window + 25 inside the finite codes 0..126.
+    window = 7 + row % 95
+    narrow = window + torch.randint(15, shape, device=device)
+
+    def sprinkle(codes, values, rate):
+        return torch.where(torch.rand(shape, device=device) < rate, values, codes).to(torch.uint8)
+
+    # Every boundary of the window and of both escape ranges.
+    offsets = torch.tensor([-7, -6, -1, 14, 15, 23, 24, 25], device=device)
+    edges = window + offsets[torch.randint(8, shape, device=device)]
+    near = window + torch.randint(15, 24, shape, device=device)
+    alternating = torch.tensor([20, 110], **u8).repeat(blocks // 2).expand(rows, -1)
+    yield "narrow", narrow.to(torch.uint8), lambda s: not s["escapes"].any()
+    yield "outliers", sprinkle(narrow, torch.randint(127, shape, **u8), .01), lambda s: s["far"] > 0
+    yield "edges", sprinkle(narrow, edges, .015), lambda s: s["far"] > 0 and s["escapes"].max() <= 88
+    yield "spill", sprinkle(narrow, near, .06), lambda s: (s["escapes"] > 88).any()
+    yield "wide", torch.randint(127, shape, **u8), lambda s: (s["starts"] > 255).any()
+    yield "tie", alternating.contiguous(), lambda s: (s["base"] == 6).all()
+    # Codes past 126 are not finite E4M3 scales, so only bit patterns compare.
+    yield "highbase", torch.randint(230, 256, shape, **u8), lambda s: (s["base"] == 240).any()
+
+
+# The nibble gate/up kernel must reproduce the packed 5-bit and swizzled n=1
+# kernels bit for bit, including escapes decoded from the side record, escapes
+# spilled past its capacity, and far outliers read from the swizzled scales.
+def check_nibble_gate_up():
+    m, k = 19968, 6656
+    u8 = dict(device=device, dtype=torch.uint8)
+    alphas = (C.c_float(.013), C.c_float(.019))
+    weights = [torch.randint(256, (m, k // 2), **u8) for _ in alphas]
+    activations = torch.randn(k, device=device, dtype=dtype)
+    packed = torch.empty(k // 2, **u8)
+    xs = torch.zeros(128, k // 16, **u8)
+
+    def after_quant(name, *args):
+        # Stale reads from before the dependency wait must differ from the current row.
+        packed.zero_()
+        xs.zero_()
+        call("gl_quant4", ptr(activations), ptr(packed), ptr(xs), 1, k, C.c_float(.125), None)
+        call(name, *args)
+
+    class Matrix:
+        """One projection's scale layouts, its swizzled-scale reference output
+        and the output slots of both packed kernels."""
+
+        def __init__(self, name, w, scales, alpha):
+            self.swizzled = torch.empty_like(scales)
+            call("gl_swizzle", ptr(scales), ptr(self.swizzled), m, k // 16)
+            self.p5 = torch.empty((m // 8) * (k // 64) * 20, **u8)
+            self.bases = torch.empty(m, **u8)
+            call("gl_pack_scales5", ptr(scales), ptr(self.p5), ptr(self.bases), m, k)
+            self.body = torch.empty(m * (k // 64), device=device, dtype=torch.int16)
+            self.side = torch.empty(m // 8 * 64, **u8)
+            call("gl_pack_nibble_scales", ptr(self.swizzled), ptr(self.body), ptr(self.side), m)
+            ref_body, ref_side, self.stats = nibble_reference(scales)
+            assert torch.equal(self.body.view(-1, 104, 8).int() & 0xFFFF, ref_body.int()), f"nibble body {name}"
+            assert torch.equal(self.side.view(-1, 64), ref_side.to(torch.uint8)), f"nibble side {name}"
+            self.out = {kind: torch.full((m,), float("nan"), device=device, dtype=dtype)
+                        for kind in ("ref", "p5", "nibble")}
+            after_quant("gl_matmul4", ctx, ptr(w), ptr(self.swizzled), ptr(packed), ptr(xs),
+                        ptr(self.out["ref"]), m, 1, k, alpha)
+            self.packed5 = PackedMlp(ptr(w), ptr(self.p5), ptr(self.bases), ptr(self.swizzled),
+                                     ptr(self.out["p5"]), alpha)
+            self.nibble = NibbleMlp(ptr(w), ptr(self.body), ptr(self.side), ptr(self.swizzled),
+                                    ptr(self.out["nibble"]), alpha)
+
+    regimes = list(nibble_regimes(m, k // 16))
+    # Up takes each regime in turn and gate the next one.
+    for (name, up_scales, expect), (_, gate_scales, _) in zip(regimes, regimes[1:] + regimes[:1]):
+        up, gate = (Matrix(name, w, s, a) for w, s, a in zip(weights, (up_scales, gate_scales), alphas))
+        assert expect(up.stats), f"regime {name} misses its case"
+        after_quant("gl_mlp_gate_up_packed", (PackedMlp * 2)(up.packed5, gate.packed5),
+                    ptr(packed), ptr(xs), m, 1, k)
+        after_quant("gl_mlp_gate_up_nibble", (NibbleMlp * 2)(up.nibble, gate.nibble),
+                    ptr(packed), ptr(xs), m)
+        for matrix in (up, gate):
+            ref = matrix.out["ref"].view(torch.int16)
+            assert torch.equal(matrix.out["p5"].view(torch.int16), ref), f"packed5 gate/up differs for {name}"
+            assert torch.equal(matrix.out["nibble"].view(torch.int16), ref), f"nibble gate/up differs for {name}"
+
+
+check_nibble_gate_up()
 lib.gl_destroy(ctx)
 
 levels = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], device=device)

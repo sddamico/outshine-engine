@@ -469,6 +469,101 @@ pub struct PackedScales {
     pub bases: Buffer,
 }
 
+#[repr(C)]
+struct NibbleMlp {
+    weight: *const c_void,
+    body: *const c_void,
+    side: *const c_void,
+    swizzled_scales: *const c_void,
+    out: *mut c_void,
+    alpha: f32,
+}
+unsafe extern "C" {
+    fn gl_pack_nibble_scales(
+        swizzled: *const c_void,
+        body: *mut c_void,
+        side: *mut c_void,
+        rows: i32,
+    ) -> i32;
+    fn gl_mlp_gate_up_nibble(
+        p: *const NibbleMlp,
+        x: *const c_void,
+        xs: *const c_void,
+        rows: i32,
+    ) -> i32;
+}
+/// Second layout of a gate or up matrix's NVFP4 scales for `n=1` decode,
+/// described in `kernels/mlp_nibble.cuh`. The swizzled scales stay the
+/// authority for outliers.
+pub struct NibbleScales {
+    rows: usize,
+    body: Buffer,
+    side: Buffer,
+}
+impl NibbleScales {
+    pub const K: usize = 6656;
+    const SIDE_BYTES: usize = 64;
+
+    fn body_bytes(rows: usize) -> usize {
+        rows * (Self::K / 64) * 2
+    }
+    fn side_bytes(rows: usize) -> usize {
+        rows / 8 * Self::SIDE_BYTES
+    }
+    pub fn bytes(rows: usize) -> usize {
+        Self::body_bytes(rows) + Self::side_bytes(rows)
+    }
+}
+impl Gpu {
+    pub fn pack_nibble_scales(&self, swizzled: &Buffer, rows: usize) -> Result<NibbleScales> {
+        ensure!(
+            rows > 0 && rows.is_multiple_of(8),
+            "invalid nibble scale rows {rows}"
+        );
+        ensure!(
+            swizzled.bytes >= rows.div_ceil(128) * 128 * (NibbleScales::K / 16),
+            "NVFP4 scales exceed buffer"
+        );
+        let body = Buffer::new(NibbleScales::body_bytes(rows))?;
+        let side = Buffer::new(NibbleScales::side_bytes(rows))?;
+        check(unsafe { gl_pack_nibble_scales(swizzled.p(), body.p(), side.p(), rows as _) })?;
+        Ok(NibbleScales { rows, body, side })
+    }
+    /// Single-token gate and up products. Bit-identical to
+    /// `mlp_gate_up_packed` with `n=1`.
+    pub fn mlp_gate_up_nibble(
+        &self,
+        matrices: [(&Buffer, &NibbleScales, &Buffer, &Buffer, f32); 2],
+        x: &Buffer,
+        xs: &Buffer,
+    ) -> Result<()> {
+        let k = NibbleScales::K;
+        let rows = matrices[0].1.rows;
+        ensure!(
+            x.bytes >= k / 2 && xs.bytes >= 128 * (k / 16),
+            "invalid FP4 activation buffers"
+        );
+        for (w, scales, swizzled, out, _) in &matrices {
+            out.fits(rows)?;
+            ensure!(
+                scales.rows == rows
+                    && w.bytes >= rows * k / 2
+                    && swizzled.bytes >= rows.div_ceil(128) * 128 * (k / 16),
+                "invalid nibble gate/up buffers"
+            );
+        }
+        let projs = matrices.map(|(w, scales, swizzled, out, alpha)| NibbleMlp {
+            weight: w.p(),
+            body: scales.body.p(),
+            side: scales.side.p(),
+            swizzled_scales: swizzled.p(),
+            out: out.p(),
+            alpha,
+        });
+        check(unsafe { gl_mlp_gate_up_nibble(projs.as_ptr(), x.p(), xs.p(), rows as _) })
+    }
+}
+
 pub struct Gpu {
     pub lookup_storage: Storage,
     ctx: NonNull<c_void>,
