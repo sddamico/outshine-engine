@@ -42,8 +42,12 @@ __device__ unsigned mix(unsigned v) {
 }
 __global__ void randomize(unsigned *u, int n, unsigned seed) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n)
-    u[i] = mix(i + seed);
+  if (i < n) {
+    // As in the checkpoint, all FP4 zeroes use the positive encoding.
+    unsigned v = mix(i + seed);
+    unsigned low = v & 0x77777777u;
+    u[i] = v & (((low + 0x77777777u) & 0x88888888u) | 0x77777777u);
+  }
 }
 __global__ void randomize_bf(bf16 *u, int n, unsigned seed, float sigma) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -56,8 +60,8 @@ __global__ void randomize_scales(unsigned char *u, int n, unsigned seed) {
     unsigned v = mix(i + seed);
     // Gate and up scales mostly fit a 15-code window. Exercise both
     // the inline and spilled exception paths without making every tile spill.
-    u[i] = uint8_t(88 + (v & 7) - ((v >> 4) & 7) +
-                   ((v >> 24) < 3 ? 11 : 0) + ((v & 65535) == 65535 ? 18 : 0));
+    u[i] = uint8_t(88 + (v & 7) - ((v >> 4) & 7) + ((v >> 24) < 3 ? 11 : 0) +
+                   ((v & 65535) == 65535 ? 18 : 0));
   }
 }
 static bf16 *bf(int count, int seed = 0, float sigma = 1) {
@@ -80,7 +84,7 @@ static uint8_t *scales(int bytes, int seed) {
 struct Layer {
   Projection p[4], o;
   PackedMlp gu[2], down;
-  NibbleMlp nibble[2];
+  NibbleMlp nibble[2], radix[2];
   bf16 *kc, *vc, *norm[4];
 };
 struct Buffers {
@@ -115,13 +119,25 @@ struct Buffers {
     l.o = p(H, Q, proj);
     l.gu[0] = packed(M, H, up);
     l.gu[1] = packed(M, H, gate);
+    unsigned *invalid = alloc<unsigned>(1);
     for (int r = 0; r < 2; r++) {
       const auto &matrix = l.gu[r];
       auto body = alloc<unsigned short>(M * nibble::Iters);
       auto side = alloc<unsigned>(M / 8 * nibble::Words);
       GL(gl_pack_nibble_scales(matrix.ws_swizzled, body, side, M));
-      l.nibble[r] = {matrix.w, body, side, matrix.ws_swizzled, matrix.out,
-                     matrix.alpha};
+      l.nibble[r] = {matrix.w,           body,       side,
+                     matrix.ws_swizzled, matrix.out, matrix.alpha};
+      auto stream = alloc<unsigned>(W / 4 / 64 * 63);
+      GL(gl_pack_radix15(matrix.w, stream, invalid));
+      l.radix[r] = l.nibble[r];
+      l.radix[r].w = stream;
+    }
+    unsigned failed;
+    CK(cudaMemcpy(&failed, invalid, sizeof(failed), cudaMemcpyDeviceToHost));
+    CK(cudaFree(invalid));
+    if (failed) {
+      fprintf(stderr, "packed weights failed round trip\n");
+      exit(2);
     }
     l.down = packed(H, M, proj);
     unsigned *tiles = alloc<unsigned>(W / 4);
@@ -149,17 +165,20 @@ struct Buffers {
   void gu(Layer &l) { GL(gl_mlp_gate_up_packed(l.gu, x, xs, M, 1, H)); }
   void down(Layer &l) { GL(gl_tiled_down(&l.down, x, xs)); }
   void step(Layer &l, Layer &next, int pos, int mode) {
-    bool prefetch = mode != 0, use_nibble = mode == 2;
+    bool prefetch = mode != 0, use_nibble = mode >= 2, use_radix = mode == 3;
+    const auto *matrices = use_radix ? l.radix : l.nibble;
     norm(l, 0);
     qkv(l);
     attention(l, pos);
     if (prefetch)
-      GL(gl_decode_output(att, &l.o, l.gu[0].w, l.gu[1].w));
+      GL(gl_decode_output(att, &l.o, matrices[0].w, matrices[1].w));
     else
       output(l);
-    norm(l, 2, use_nibble ? (const uint8_t *)l.gu[0].w : nullptr);
+    norm(l, 2, use_nibble ? (const uint8_t *)matrices[0].w : nullptr);
     quant();
-    if (use_nibble)
+    if (use_radix)
+      GL(gl_mlp_gate_up_radix15(l.radix, x, xs));
+    else if (use_nibble)
       GL(gl_mlp_gate_up_nibble(l.nibble, x, xs, M));
     else
       gu(l);
@@ -247,24 +266,27 @@ int main(int argc, char **argv) {
       return buf.snapshot();
     };
     auto reference = check(0);
-    if (check(1) != reference || check(2) != reference) {
+    if (check(1) != reference || check(2) != reference ||
+        check(3) != reference) {
       fprintf(stderr, "decode changed output bits at position %d\n", pos);
       return 2;
     }
-    std::vector<float> times[3];
+    constexpr int variants = 4;
+    std::vector<float> times[variants];
     constexpr int rounds = 7;
     for (int r = 0; r < rounds; r++) {
-      for (int j = 0; j < 3; j++) {
-        int kind = (r + j) % 3;
+      for (int j = 0; j < variants; j++) {
+        int kind = (r + j) % variants;
         buf.reset();
         times[kind].push_back(timed([&](int i) { full(i, kind); }, reps));
       }
     }
     for (auto &samples : times)
       std::sort(samples.begin(), samples.end());
-    printf("position %d: %zu BF16 values exact, median of %d x %d layers, "
-           "baseline %.3f us, prefetch %.3f us, nibble %.3f us\n",
-           pos, reference.size(), rounds, reps, times[0][rounds / 2],
-           times[1][rounds / 2], times[2][rounds / 2]);
+    printf(
+        "position %d: %zu BF16 values exact, median of %d x %d layers, "
+        "baseline %.3f us, prefetch %.3f us, nibble %.3f us, radix %.3f us\n",
+        pos, reference.size(), rounds, reps, times[0][rounds / 2],
+        times[1][rounds / 2], times[2][rounds / 2], times[3][rounds / 2]);
   }
 }
