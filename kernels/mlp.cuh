@@ -213,7 +213,10 @@ mlp_mma_p5_accum_d2(int blk, const unsigned *__restrict__ w,
   unsigned base_byte = unsigned(__ldg(ws_bases + abs_row));
   int bit_pos = row * 20;
 
-  const unsigned *wp = w + size_t(abs_row) * (K / 8) + warp * 8 + col;
+  // Read four full sectors per instruction. Rows two apart share a
+  // sector's worth of lanes, then exchange halves for the MMA layout.
+  const unsigned *wp = w + size_t(abs_row & ~2) * (K / 8) + warp * 8 +
+                       col + ((row & 2) ? 4 : 0);
   const unsigned *sp =
       ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
   const unsigned *vp = x + warp * 8 + col;
@@ -224,7 +227,7 @@ mlp_mma_p5_accum_d2(int blk, const unsigned *__restrict__ w,
   float c = 0, d = 0;
 
   unsigned p0 = __ldcs(wp);
-  unsigned p4 = __ldcs(wp + 4);
+  unsigned p4 = __ldcs(wp + 2 * (K / 8));
   unsigned raw = (lane < 5) ? __ldcs(sp) : 0u;
 
   await_prerequisites();
@@ -233,7 +236,7 @@ mlp_mma_p5_accum_d2(int blk, const unsigned *__restrict__ w,
     wp += Warps * 8;
     sp += Warps * 5;
     unsigned np0 = __ldcs(wp);
-    unsigned np4 = __ldcs(wp + 4);
+    unsigned np4 = __ldcs(wp + 2 * (K / 8));
     unsigned nraw = (lane < 5) ? __ldcs(sp) : 0u;
 
     unsigned v0 = __ldg(vp);
@@ -244,7 +247,9 @@ mlp_mma_p5_accum_d2(int blk, const unsigned *__restrict__ w,
 
     unsigned sw = decode_scales5(raw, bit_pos, base_byte, ws_swizzled, abs_row,
                                  i, BLOCKS);
-    mma_n1_step(a, b, c, d, v0, v4, p0, p4, sx, sw);
+    unsigned exchanged = __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
+    mma_n1_step(a, b, c, d, v0, v4, (lane & 8) ? exchanged : p0,
+                (lane & 8) ? p4 : exchanged, sx, sw);
 
     p0 = np0;
     p4 = np4;
@@ -256,7 +261,9 @@ mlp_mma_p5_accum_d2(int blk, const unsigned *__restrict__ w,
     unsigned sx = __ldg(xsp);
     unsigned sw = decode_scales5(raw, bit_pos, base_byte, ws_swizzled, abs_row,
                                  i, BLOCKS);
-    mma_n1_step(a, b, c, d, v0, v4, p0, p4, sx, sw);
+    unsigned exchanged = __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
+    mma_n1_step(a, b, c, d, v0, v4, (lane & 8) ? exchanged : p0,
+                (lane & 8) ? p4 : exchanged, sx, sw);
   }
 }
 
