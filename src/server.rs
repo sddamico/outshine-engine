@@ -370,6 +370,26 @@ impl Engine {
                     )?;
                     (decoded.tokens, decoded.done)
                 }
+                None if temperature == 0. => {
+                    let mut count = 0;
+                    let mut done = false;
+                    for next in self.model.greedy_tokens(token, request.max_tokens) {
+                        ensure!(!events.is_closed(), "client disconnected");
+                        let token = next?;
+                        count += 1;
+                        if cacheable {
+                            self.cached_tokens.push(token);
+                        }
+                        if feed(token)? {
+                            done = true;
+                            break;
+                        }
+                    }
+                    // The final id only participates in KV if its forward
+                    // pass was queued before a stop sequence or end turn.
+                    self.cached_tokens.truncate(self.model.position);
+                    (count, done)
+                }
                 None => {
                     let mut count = 0;
                     loop {
@@ -381,16 +401,11 @@ impl Engine {
                         if count == request.max_tokens {
                             break (count, false);
                         }
-                        let next = if temperature == 0. {
-                            self.model.greedy_step(token)?
-                        } else {
-                            let logits = self.model.step(token, None, true)?.unwrap();
-                            messages::sample(&logits, temperature, top_p, top_k, &mut state)?
-                        };
-                        if features.is_empty() {
+                        let logits = self.model.step(token, None, true)?.unwrap();
+                        if cacheable {
                             self.cached_tokens.push(token);
                         }
-                        token = next;
+                        token = messages::sample(&logits, temperature, top_p, top_k, &mut state)?;
                     }
                 }
             };

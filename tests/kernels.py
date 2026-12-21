@@ -306,8 +306,16 @@ for width in (103, 202752):
     scores = torch.full((width,), -float("inf"), device=device, dtype=dtype)
     for maximum in (-float("inf"), -0.5, 1.0):
         scores[7] = scores[width - 3] = maximum
-        call("gl_argmax", ctx, ptr(scores), ptr(ids), width)
-        assert ids[0].item() == width - 1 - scores.flip(0).argmax().item()
+        expected = width - 1 - scores.flip(0).argmax().item()
+        call("gl_argmax", ctx, ptr(scores), ptr(ids), width, 0)
+        scores[5] = 2
+        call("gl_argmax", ctx, ptr(scores), ptr(ids), width, 1)
+        first, second = C.c_int(), C.c_int()
+        call("gl_wait_argmax", ctx, 0, C.byref(first))
+        call("gl_wait_argmax", ctx, 1, C.byref(second))
+        assert first.value == expected
+        assert second.value == ids[0].item() == 5
+        scores[5] = -float("inf")
 for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100]), (517, [512, 16, 1, 7])]:
     total = sum(chunks)
     q_all = torch.randn(total, qh, dim, device=device, dtype=dtype)

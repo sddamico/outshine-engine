@@ -71,6 +71,8 @@ struct Context {
   void *workspace;
   size_t workspace_bytes = 32 << 20;
   int sms;
+  int *host_ids;
+  cudaEvent_t ready[2];
 };
 
 extern "C" const char *gl_error() { return error_text; }
@@ -87,12 +89,18 @@ extern "C" int gl_init(Context **result) {
   BL(cublasLtCreate(&c->lt));
   BL(cublasCreate(&c->blas));
   CU(cudaMalloc(&c->workspace, c->workspace_bytes));
+  CU(cudaHostAlloc(&c->host_ids, 2 * sizeof(int), cudaHostAllocMapped));
+  for (auto &event : c->ready)
+    CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
   *result = c;
   return 0;
 }
 extern "C" void gl_destroy(Context *c) {
   if (c) {
     cudaFree(c->workspace);
+    for (auto event : c->ready)
+      cudaEventDestroy(event);
+    cudaFreeHost(c->host_ids);
     cublasDestroy(c->blas);
     cublasLtDestroy(c->lt);
     delete c;
@@ -2004,7 +2012,8 @@ __global__ void embed_rows(const uint8_t *w, const uint8_t *scales,
   int j = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
   if (j >= width)
     return;
-  size_t idx = size_t(tokens[row]) * width + j;
+  // An all-NaN row yields -1. The host rejects it after the next launch.
+  size_t idx = size_t(max(0, tokens[row])) * width + j;
   out[size_t(row) * width + j] =
       bf16(fp4((w[idx / 2] >> (4 * (idx % 2))) & 15) * fp8(scales[idx / 16]) *
            global);
@@ -2365,7 +2374,7 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
 // host-side greedy sampler.
 template <bool Partition>
 __global__ void argmax_rows(const bf16 *logits, int *ids, int width,
-                            const int *candidates = nullptr) {
+                            const int *candidates = nullptr, int *host_id = nullptr) {
   __shared__ float best_v[32];
   __shared__ int best_i[32];
   const bf16 *x = logits + size_t(blockIdx.y) * width;
@@ -2409,17 +2418,21 @@ __global__ void argmax_rows(const bf16 *logits, int *ids, int width,
         i = oi;
       }
     }
-    if (lane == 0)
+    if (lane == 0) {
       ids[blockIdx.y * gridDim.x + blockIdx.x] = i;
+      if (!Partition && host_id)
+        *host_id = i;
+    }
   }
 }
 
 template <int Partitions>
-static int select_rows(Context *ctx, const bf16 *logits, int *ids, int width, int n) {
+static int select_rows(Context *ctx, const bf16 *logits, int *ids, int width,
+                       int n, int *host_id = nullptr) {
   int *winners = (int *)ctx->workspace;
   argmax_rows<true><<<dim3(Partitions, n), 256>>>(logits, winners, width);
   CU(cudaGetLastError());
-  argmax_rows<false><<<dim3(1, n), Partitions>>>(logits, ids, width, winners);
+  argmax_rows<false><<<dim3(1, n), Partitions>>>(logits, ids, width, winners, host_id);
   CU(cudaGetLastError());
   return 0;
 }
@@ -2512,8 +2525,18 @@ extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
   return 0;
 }
 
-extern "C" int gl_argmax(Context *ctx, const void *logits, void *ids, int width) {
-  return select_rows<256>(ctx, (const bf16 *)logits, (int *)ids, width, 1);
+extern "C" int gl_argmax(Context *ctx, const void *logits, void *ids, int width,
+                         int slot) {
+  if (select_rows<256>(ctx, (const bf16 *)logits, (int *)ids, width, 1,
+                       ctx->host_ids + slot))
+    return -1;
+  CU(cudaEventRecord(ctx->ready[slot]));
+  return 0;
+}
+extern "C" int gl_wait_argmax(Context *ctx, int slot, int *id) {
+  CU(cudaEventSynchronize(ctx->ready[slot]));
+  *id = ctx->host_ids[slot];
+  return 0;
 }
 #include "w4a16_gemm.cuh"
 #include "draft.cuh"

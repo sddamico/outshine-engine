@@ -486,6 +486,11 @@ impl Chunk {
         })
     }
 }
+enum StepToken {
+    Known(u32),
+    Selected,
+}
+
 pub struct Model {
     pub gpu: Gpu,
     pub config: TextConfig,
@@ -784,12 +789,19 @@ impl Model {
         feature: Option<&[f32]>,
         logits: bool,
     ) -> Result<Option<Vec<f32>>> {
+        ensure!(
+            (token as usize) < self.config.vocab_size,
+            "token out of range"
+        );
+        self.forward_token(StepToken::Known(token), feature)?;
+        logits.then(|| self.logits()).transpose()
+    }
+    fn forward_token(&mut self, token: StepToken, feature: Option<&[f32]>) -> Result<()> {
         let c = &self.config;
         let a = &self.a;
         let g = &self.gpu;
         let pos = self.position;
         ensure!(pos < self.max_context, "context limit reached");
-        ensure!((token as usize) < c.vocab_size, "token out of range");
         if let Some(feature) = feature {
             ensure!(feature.len() == c.hidden_size, "invalid media embedding");
             a.x.write(
@@ -799,14 +811,26 @@ impl Model {
                     .collect::<Vec<_>>(),
             )?;
         } else {
-            g.embed(
-                &self.embed.weight,
-                self.embed.scales.as_ref().unwrap(),
-                self.embed.global,
-                &a.x,
-                token as usize,
-                c.hidden_size,
-            )?;
+            let scales = self.embed.scales.as_ref().unwrap();
+            match token {
+                StepToken::Known(id) => g.embed(
+                    &self.embed.weight,
+                    scales,
+                    self.embed.global,
+                    &a.x,
+                    id as usize,
+                    c.hidden_size,
+                )?,
+                StepToken::Selected => g.embed_rows(
+                    &self.embed.weight,
+                    scales,
+                    self.embed.global,
+                    &a.x,
+                    &a.greedy_id,
+                    1,
+                    c.hidden_size,
+                )?,
+            }
             g.norm(&a.x, None, None, &a.x, 1, c.hidden_size, c.rms_norm_eps, 0)?;
         }
         g.norm(
@@ -901,10 +925,7 @@ impl Model {
             )?;
         }
         self.position += 1;
-        if !logits {
-            return Ok(None);
-        }
-        self.logits().map(Some)
+        Ok(())
     }
     fn project_logits(&self) -> Result<()> {
         let c = &self.config;
@@ -931,11 +952,36 @@ impl Model {
             None => self.head.forward(g, &a.normalized, &a.logits, &a.scratch),
         }
     }
-    pub fn greedy_step(&mut self, token: u32) -> Result<u32> {
-        self.step(token, None, false)?;
+    fn queue_greedy(&mut self, token: StepToken, step: usize) -> Result<()> {
+        self.forward_token(token, None)?;
         self.project_logits()?;
-        self.gpu
-            .argmax(&self.a.logits, &self.a.greedy_id, self.config.vocab_size)
+        self.gpu.queue_argmax(
+            &self.a.logits,
+            &self.a.greedy_id,
+            self.config.vocab_size,
+            step,
+        )
+    }
+    /// The prompt supplies the first id. Queue the next embedding from the
+    /// device id before the CPU waits on the current result. On early stop
+    /// the last emitted token can already be in KV, reflected in position.
+    pub fn greedy_tokens(&mut self, first: u32, limit: usize) -> impl Iterator<Item = Result<u32>> {
+        (0..limit).map(move |step| {
+            if step == 0 {
+                ensure!(
+                    (first as usize) < self.config.vocab_size,
+                    "token out of range"
+                );
+                return Ok(first);
+            }
+            if step == 1 {
+                self.queue_greedy(StepToken::Known(first), step)?;
+            }
+            if step + 1 < limit {
+                self.queue_greedy(StepToken::Selected, step + 1)?;
+            }
+            self.gpu.wait_argmax(step, self.config.vocab_size)
+        })
     }
     fn logits(&self) -> Result<Vec<f32>> {
         self.project_logits()?;

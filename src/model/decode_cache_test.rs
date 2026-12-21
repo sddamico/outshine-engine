@@ -8,6 +8,45 @@ fn head_logits(model: &Model) -> Result<Vec<u8>> {
 
 #[test]
 #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
+fn queued_greedy_matches_synchronous_logits_across_stops() -> Result<()> {
+    let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+    let mut model = Model::load(root, 256, 1)?;
+    let mut expected = vec![12345];
+    let mut states = Vec::new();
+    for i in 0..12 {
+        model.step(expected[i], None, false)?;
+        model.project_logits()?;
+        let logits = model.a.logits.to_floats(model.config.vocab_size)?;
+        let id = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+            .unwrap()
+            .0;
+        expected.push(id as u32);
+        states.push(model.a.x.read(model.config.hidden_size * 2)?);
+    }
+    for (limit, take) in [(1, 1), (2, 2), (13, 4), (13, 1), (13, 13)] {
+        model.position = 0;
+        let actual = model
+            .greedy_tokens(expected[0], limit)
+            .take(take)
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(actual, expected[..take]);
+        let committed = if take == 1 { 0 } else { take.min(limit - 1) };
+        assert_eq!(model.position, committed);
+        if committed != 0 {
+            assert!(
+                model.a.x.read(model.config.hidden_size * 2)? == states[committed - 1],
+                "hidden state after {take} of {limit} tokens"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the 30B checkpoint and exclusive GPU access"]
 fn compressed_head_scales_reproduce_raw_logits() -> Result<()> {
     let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
     let mut model = Model::load(root, 256, 1)?;

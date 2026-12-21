@@ -264,6 +264,7 @@ unsafe extern "C" {
         logits: *const std::ffi::c_void,
         id: *mut std::ffi::c_void,
         width: i32,
+        slot: i32,
     ) -> i32;
     fn gl_verify_head_bytes(rows: i32) -> usize;
     fn gl_pack_verify_head(
@@ -282,6 +283,7 @@ unsafe extern "C" {
         rows: i32,
         n: i32,
     ) -> i32;
+    fn gl_wait_argmax(ctx: *mut c_void, slot: i32, id: *mut u32) -> i32;
     fn gl_greedy_rows(
         ctx: *mut c_void,
         w: *const c_void,
@@ -1548,14 +1550,33 @@ impl Gpu {
             )
         })
     }
-    pub fn argmax(&self, logits: &Buffer, id: &Buffer, width: usize) -> Result<u32> {
+    pub fn queue_argmax(
+        &self,
+        logits: &Buffer,
+        id: &Buffer,
+        width: usize,
+        step: usize,
+    ) -> Result<()> {
         logits.fits(width)?;
         ensure!(id.bytes >= 4, "token buffer too small");
-        check(unsafe { gl_argmax(self.ctx.as_ptr(), logits.p(), id.p(), width as _) })?;
-        let token = u32::from_le_bytes(id.read(4)?.try_into().unwrap());
+        check(unsafe {
+            gl_argmax(
+                self.ctx.as_ptr(),
+                logits.p(),
+                id.p(),
+                width as _,
+                (step % 2) as _,
+            )
+        })
+    }
+    pub fn wait_argmax(&self, step: usize, width: usize) -> Result<u32> {
+        let mut token = 0;
+        check(unsafe { gl_wait_argmax(self.ctx.as_ptr(), (step % 2) as _, &mut token) })?;
         ensure!((token as usize) < width, "invalid greedy token");
         Ok(token)
     }
+    /// Greedy next id for each of `n` activation rows through a W4A16 head of
+    /// `m` rows, using `logits` as `[n, m]` scratch. `ids` receives `n` i32.
     pub fn greedy_rows(
         &self,
         cached: Option<&VerifyHead>,
