@@ -159,6 +159,22 @@ tokenization for llama.cpp. Glimmer accepts messages and does that work
 on the server. Check both answers and the reported prefix reuse before
 comparing follow-up latency. A fresh server is necessary for cold timing.
 
+## Single-token decode layer
+
+`tools/decode_layer_bench.cu` measures a complete layer from residual
+normalization through the tiled down projection. It rotates eight sets
+of synthetic weights and KV caches to keep the working set larger than
+L2. At positions 152 and 536 it compares the BF16 buffers after 32 steps
+with both weight prefetches enabled and disabled. Timing uses seven rounds
+in alternating order with a 32-layer warm-up. The optional argument sets
+the number of timed layer calls per round. This excludes the output head,
+host work and request handling.
+
+```sh
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/decode_layer_bench.cu -lcublasLt -lcublas -o target/decode_layer_bench
+./target/decode_layer_bench 128
+```
+
 ## Single-token MLP scale compression microbenchmark
 
 `tools/mlp_scale_bench.cu` verifies bit-identical BF16 output for both `n=1`
