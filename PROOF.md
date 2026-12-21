@@ -2,6 +2,37 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Ordinary decode bandwidth estimate
+
+[NVIDIA rates the RTX 5090](https://www.nvidia.com/en-us/geforce/news/rtx-50-series-graphics-cards-gpu-laptop-announcements/)
+at 1,792 GB/s. The local 2 GiB read sweep below peaked at 1,691 GB/s.
+For one request and one generated token per pass, divide bandwidth by
+bytes read per token. The model uses decimal GB in this calculation.
+
+| Data | Bytes per token |
+| --- | ---: |
+| MLP weights and packed scales, 52 × 3 × 6,656 × 19,968 × 69/128 | 11,176,648,704 |
+| Attention weights and scales, 52 × 6,656 × (3 × 4,096 + 512) × 72/128 | 2,492,006,400 |
+| Vocabulary head, 202,048 × 6,656 × 72/128 | 756,467,712 |
+| Total before KV | 14,425,122,816 |
+
+Assume one read of each weight, scale and active K/V entry from VRAM.
+At context length N, BF16 K/V adds 1,024 × (13N + 39 × min(N, 2,048))
+bytes. This assumes perfect sharing of K/V between query heads.
+
+| Context | GB per token | At 1,792 GB/s | At 1,691 GB/s |
+| ---: | ---: | ---: | ---: |
+| 152 | 14.433 | 124.2 tok/s | 117.2 tok/s |
+| 536 | 14.454 | 124.0 tok/s | 117.0 tok/s |
+| 8,192 | 14.616 | 122.6 tok/s | 115.7 tok/s |
+| 131,072 | 16.252 | 110.3 tok/s | 104.1 tok/s |
+| 1,048,576 | 28.466 | 63.0 tok/s | 59.4 tok/s |
+
+These estimates omit scale bases and exceptions, intermediates, writes,
+synchronization and compute time. Cache hits can reduce VRAM reads.
+DFlash2 verifies multiple rows in one pass, so the table applies only
+to ordinary decode. The million-token retrieval in this report used DFlash2.
+
 ## Parallel draft selection and fused convolution at `c6e9fe0`
 
 The isolated two-pass run measured six samples per workload. All five
