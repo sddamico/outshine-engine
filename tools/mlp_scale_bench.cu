@@ -426,6 +426,21 @@ int main(int argc, char **argv) {
              us_fused, 2.0 * mb_pack / us_fused * 1e3, us_base2 / us_fused);
       gate_up_res = {us_base, us_pack, us_fused};
     } else {
+      unsigned *tile;
+      CK(cudaMalloc(&tile, wbytes));
+      GL(gl_tile_down((const unsigned *)dw, tile));
+      for (int c = 0; c < copies; ++c)
+        CK(cudaMemcpy(dw + wbytes * c, tile, wbytes, cudaMemcpyDeviceToDevice));
+      CK(cudaFree(tile));
+      float us_tiled = time_us(copies, iters, [&](int step) {
+        int c = step % copies;
+        PackedMlp pm{(const unsigned *)(dw + wbytes * c),
+                     ds_pack + (pbytes / 4) * c, ds_bases + bbytes * c,
+                     (const unsigned *)(ds_swiz + sbytes * c), dout0, alpha};
+        GL(gl_tiled_down(&pm, (const unsigned *)dxp, (const unsigned *)dxs));
+      });
+      printf("down tiled %6.2f us (%6.1f GB/s)  %.3fx vs packed5\n",
+             us_tiled, mb_pack / us_tiled * 1e3, us_pack / us_tiled);
       down_res = {us_base, us_pack, 0.f};
     }
 
