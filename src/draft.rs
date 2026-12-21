@@ -46,10 +46,6 @@ unsafe extern "C" {
         base: *const c_void,
         out: *mut c_void,
         rows: i32,
-        width: i32,
-        group: i32,
-        taps: i32,
-        block: i32,
         side: i32,
     ) -> i32;
     fn dr_attention_workspace(kvheads: i32, window: i32, rows: i32) -> usize;
@@ -174,7 +170,6 @@ struct Block {
     attn: Buffer,
     attn_workspace: Buffer,
     projected: Buffer,
-    mixed: Buffer,
     gate: Buffer,
     up: Buffer,
     product: Buffer,
@@ -483,7 +478,6 @@ impl Draft {
                 dr_attention_workspace(kvh as _, capacity as _, rows as _)
             })?,
             projected: Buffer::zeros(rows * hidden)?,
-            mixed: Buffer::zeros(rows * hidden)?,
             gate: Buffer::zeros(rows * inter)?,
             up: Buffer::zeros(rows * inter)?,
             product: Buffer::zeros(rows * inter)?,
@@ -673,7 +667,6 @@ impl Draft {
             })?;
             self.nvfp4(&l.o, p(&b.attn), &b.projected, rows, false)?;
             self.conv_out(&l.attn_conv, &b.projected, rows)?;
-            g.element(&b.x, Some(&b.mixed), &b.x, rows * hidden, 0, 1.)?;
             g.norm(
                 &b.x,
                 Some(&l.post_attn_norm),
@@ -691,7 +684,6 @@ impl Draft {
             g.element(&b.gate, Some(&b.up), &b.product, rows * inter, 1, 1.)?;
             self.nvfp4(&l.down, p(&b.product), &b.projected, rows, false)?;
             self.conv_out(&l.mlp_conv, &b.projected, rows)?;
-            g.element(&b.x, Some(&b.mixed), &b.x, rows * hidden, 0, 1.)?;
         }
         g.norm(
             &b.x,
@@ -808,10 +800,8 @@ impl Draft {
         )?;
         self.convolve(conv, x, &b.convolved, rows, 0)
     }
-    /// Convolves a sublayer output into `block.mixed` with the deltas
-    /// `conv_in` projected.
     fn conv_out(&self, conv: &Conv, x: &Buffer, rows: usize) -> Result<()> {
-        self.convolve(conv, x, &self.block.mixed, rows, 1)
+        self.convolve(conv, x, &self.block.x, rows, 1)
     }
     fn convolve(
         &self,
@@ -821,7 +811,6 @@ impl Draft {
         rows: usize,
         side: i32,
     ) -> Result<()> {
-        let d = &self.config.dflash_config;
         let p = Buffer::p;
         check(unsafe {
             dr_conv(
@@ -830,10 +819,6 @@ impl Draft {
                 p(&conv.base),
                 p(out),
                 rows as _,
-                self.config.hidden_size as _,
-                d.conv_group_size as _,
-                d.conv_kernel_size as _,
-                d.block_size as _,
                 side,
             )
         })

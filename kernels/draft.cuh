@@ -569,30 +569,26 @@ extern "C" int dr_kv(const Projection *p, int count, const void *x, int n) {
 // Grouped dynamic convolution along the block. Tap t mixes in the row t
 // positions earlier in the same block, weighted by the shared base kernel plus
 // the row's projected per-group delta; taps before the block start add nothing.
+template <bool Residual>
 __global__ void draft_conv(const bf16 *x, const bf16 *coeff, const bf16 *base,
-                           bf16 *out, int rows, int width, int group, int taps,
-                           int block, int side) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * width)
-    return;
-  int row = i / width, c = i % width, groups = width / group;
-  int position = row % block;
-  const bf16 *delta = coeff + size_t(row) * 2 * taps * groups;
-  float acc = 0;
-  for (int tap = 0; tap < taps && tap <= position; tap++) {
-    int slot = side * taps + tap;
-    float weight =
-        float(base[size_t(slot) * width + c]) + float(delta[slot * groups + c / group]);
-    acc += weight * float(x[size_t(row - tap) * width + c]);
-  }
-  out[i] = bf16(acc);
+                           bf16 *out) {
+  constexpr int width = 6656, groups = width / 16, side = Residual ? 2 : 0;
+  int row = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+  int i = row * width + c;
+  const bf16 *delta = coeff + (row * 4 + side) * groups + c / 16;
+  const bf16 *kernel = base + side * width + c;
+  float acc = (float(kernel[0]) + float(delta[0])) * float(x[i]);
+  if (row)
+    acc += (float(kernel[width]) + float(delta[groups])) * float(x[i - width]);
+  // Match the BF16 intermediate consumed by the residual addition.
+  bf16 mixed = bf16(acc);
+  out[i] = Residual ? bf16(float(out[i]) + float(mixed)) : mixed;
 }
 extern "C" int dr_conv(const void *x, const void *coeff, const void *base,
-                       void *out, int rows, int width, int group, int taps,
-                       int block, int side) {
-  draft_conv<<<(rows * width + 255) / 256, 256>>>(
-      (const bf16 *)x, (const bf16 *)coeff, (const bf16 *)base, (bf16 *)out,
-      rows, width, group, taps, block, side);
+                       void *out, int rows, int side) {
+  auto kernel = side ? draft_conv<true> : draft_conv<false>;
+  kernel<<<dim3(6656 / 256, rows), 256>>>(
+      (const bf16 *)x, (const bf16 *)coeff, (const bf16 *)base, (bf16 *)out);
   CU(cudaGetLastError());
   return 0;
 }

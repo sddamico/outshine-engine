@@ -486,6 +486,22 @@ for pos in [0, 2045, 4123]:
     expected = torch.einsum("rht,thd->rhd", scores.softmax(-1), vals).to(dtype)
     torch.testing.assert_close(out, expected, atol=0.001, rtol=0.015625)
 
+for rows in [1, 7, 16]:
+    width, groups = 6656, 416
+    x = torch.randn(rows, width, device=device, dtype=dtype)
+    base = torch.randn(2, 2, width, device=device, dtype=dtype)
+    delta = torch.randn(rows, 2, 2, groups, device=device, dtype=dtype)
+    for side in [0, 1]:
+        out = torch.randn_like(x)
+        weights = base[side].float() + delta[:, side].float().repeat_interleave(16, dim=-1)
+        acc = weights[:, 0] * x.float()
+        acc[1:].addcmul_(weights[1:, 1], x[:-1].float())
+        expected = acc.to(dtype)
+        if side:
+            expected = out + expected
+        call("dr_conv", ptr(x), ptr(delta), ptr(base), ptr(out), rows, side)
+        assert torch.equal(out, expected), f"draft convolution {rows=} {side=}"
+
 lib.dr_topk_workspace.restype = C.c_size_t
 steps, vocab, rank, top = 15, 8192, 256, 16
 logits = torch.randn(steps, vocab, device=device)
