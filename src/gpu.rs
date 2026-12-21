@@ -97,6 +97,12 @@ unsafe extern "C" {
         token: i32,
         width: i32,
     ) -> i32;
+    fn gl_decode_output(
+        x: *const c_void,
+        projection: *const Projection,
+        up: *const c_void,
+        gate: *const c_void,
+    ) -> i32;
     fn gl_gemv4(
         w: *const c_void,
         scales: *const c_void,
@@ -617,6 +623,33 @@ impl Gpu {
             global,
         });
         check(unsafe { gl_project_attention(x.p(), p.as_ptr()) })
+    }
+    pub fn decode_output(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        scales: &Buffer,
+        global: f32,
+        out: &Buffer,
+        [up, gate]: [&Buffer; 2],
+    ) -> Result<()> {
+        x.fits(4096)?;
+        out.fits(6656)?;
+        ensure!(
+            w.bytes == 6656 * 4096 / 2 && scales.bytes == 6656 * 4096 / 16,
+            "invalid attention output weights"
+        );
+        ensure!(
+            up.bytes == 19968 * 6656 / 2 && gate.bytes == up.bytes,
+            "invalid MLP prefetch size"
+        );
+        let projection = Projection {
+            weight: w.p(),
+            scales: scales.p(),
+            out: out.p(),
+            global,
+        };
+        check(unsafe { gl_decode_output(x.p(), &projection, up.p(), gate.p()) })
     }
     pub fn gemv4(
         &self,

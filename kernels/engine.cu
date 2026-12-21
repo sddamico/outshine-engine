@@ -684,6 +684,29 @@ static void launch_gemv4(const uint8_t *w, const uint8_t *scales, float global,
     gemv4_warp<1, ITERS, 2>
         <<<(rows + 1) / 2, 64>>>(w, scales, global * 0x1p36f, x, out, rows);
 }
+__global__ void __launch_bounds__(64)
+    decode_output(const bf16 *x, Projection p, const uint8_t *up,
+                  const uint8_t *gate) {
+  // The first half of the grid can stream MLP weights into L2 while
+  // attention is finishing. The MLP grid consumes up before gate.
+  constexpr int bytes = 64 * 1024;
+  constexpr int chunks = 6656 / 8;
+  static_assert(chunks * bytes <= 19968 * 6656 / 2);
+  int i = blockIdx.x;
+  if (i < 2 * chunks && threadIdx.x == 0) {
+    const uint8_t *src = i < chunks ? up + i * bytes : gate + (i - chunks) * bytes;
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
+                 :: "l"(src), "r"(bytes));
+  }
+  gemv4_rows_warp<1, 16, 2>(blockIdx.x, p.w, p.scales, p.global * 0x1p36f,
+                           x, p.out, 6656);
+}
+extern "C" int gl_decode_output(const void *x, const Projection *p,
+                                const void *up, const void *gate) {
+  CU(launch_after(decode_output, 6656 / 2, 64, (const bf16 *)x, *p,
+                  (const uint8_t *)up, (const uint8_t *)gate));
+  return 0;
+}
 extern "C" int gl_gemv4(const void *w, const void *scales, float global,
                         const void *x, void *out, int rows, int width) {
   auto wp = (const uint8_t *)w, sp = (const uint8_t *)scales;

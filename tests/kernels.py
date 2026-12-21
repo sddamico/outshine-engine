@@ -249,6 +249,8 @@ out_s = torch.randint(127, (6657, 256), device=device, dtype=torch.uint8)
 out_scale = C.c_float(.00017)
 projected = torch.empty(6656, device=device, dtype=dtype)
 reference = torch.empty(6657, device=device, dtype=dtype)
+mlp_weights = torch.zeros((2, 19968, 3328), device=device, dtype=torch.uint8)
+projection = Projection(ptr(out_w), ptr(out_s), ptr(projected), out_scale)
 for pos in (0, 15, 152, 300, 536, 1000, 2100, 8000):
     kc = torch.randn(capacity, kvh, dim, device=device, dtype=dtype)
     vc = torch.randn_like(kc)
@@ -259,12 +261,17 @@ for pos in (0, 15, 152, 300, 536, 1000, 2100, 8000):
     expected, out = torch.empty_like(q), torch.empty_like(q)
     call("gl_prepare_qk", ptr(q2), ptr(k2), ptr(v), ptr(kc2), ptr(vc2), 1, qh, kvh, pos, capacity, *args)
     call("gl_attention", ptr(q2), ptr(kc2), ptr(vc2), ptr(expected), ptr(workspace), pos, capacity, qh, kvh, dim, ptr(gate))
-    call("gl_decode_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), ptr(workspace), ptr(gate),
-         pos, capacity, qh, kvh, dim, *args)
-    call("gl_gemv4", ptr(out_w), ptr(out_s), out_scale, ptr(out), ptr(projected), 6656, 4096)
     call("gl_gemv4", ptr(out_w), ptr(out_s), out_scale, ptr(expected), ptr(reference), 6657, 4096)
-    assert torch.equal(projected, reference[:-1]), f"output projection differs at {pos=}"
-    assert torch.equal(out, expected) and torch.equal(kc, kc2) and torch.equal(vc, vc2)
+    for prefetch in (False, True):
+        out.fill_(float("nan"))
+        call("gl_decode_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), ptr(workspace), ptr(gate),
+             pos, capacity, qh, kvh, dim, *args)
+        if prefetch:
+            call("gl_decode_output", ptr(out), C.byref(projection), ptr(mlp_weights[0]), ptr(mlp_weights[1]))
+        else:
+            call("gl_gemv4", ptr(out_w), ptr(out_s), out_scale, ptr(out), ptr(projected), 6656, 4096)
+        assert torch.equal(projected, reference[:-1]), f"output projection differs at {pos=} {prefetch=}"
+        assert torch.equal(out, expected) and torch.equal(kc, kc2) and torch.equal(vc, vc2)
 
 vocab, width = 11, 6656
 weights = torch.randint(0, 256, (vocab, width // 2), device=device, dtype=torch.uint8)

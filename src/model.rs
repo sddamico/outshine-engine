@@ -709,7 +709,21 @@ impl Model {
                 c.layer_rope_theta[i],
                 c.qk_scale_factor,
             )?;
-            l.o.forward(g, &a.attn, &a.projected, &a.scratch)?;
+            if let Some(scales) = &l.o.scales
+                && l.o.format == Format::Nvfp4
+                && l.up.packed_scales.is_some()
+            {
+                g.decode_output(
+                    &a.attn,
+                    &l.o.weight,
+                    scales,
+                    l.o.global,
+                    &a.projected,
+                    [&l.up.weight, &l.mlp_gate.weight],
+                )?;
+            } else {
+                l.o.forward(g, &a.attn, &a.projected, &a.scratch)?;
+            }
             g.post_norm(
                 &a.projected,
                 &l.post_attn_norm,
