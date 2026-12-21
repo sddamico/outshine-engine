@@ -98,6 +98,9 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 91 | `1364f87` | Specialize contiguous verification and unroll split reductions | 89 | kept | Hot attention 9.88 → 8.46 µs at 536, count completion 593.41 → 589.54 ms | All 121 CUDA comparisons and 5,373 token IDs matched |
 | 92 | `4b84a69` | Group adjacent down-projection blocks by 64-column slice | 91 | kept | Paired ordinary decode 104.31 → 104.95 and 102.68 → 103.60 tok/s | Overlap with SwiGLU failed HTTP and exactness. Serial launch passed both. Requires 3.22 GiB spare plus 1 GiB headroom |
 | 93 | `6108293` | Overlap tiled weight reads with SwiGLU and enforce activation load ordering | 92 | kept | Ordinary decode 104.99 → 105.43 and 103.42 → 103.95 tok/s | 851,968 BF16 comparisons and 5,373 generated IDs matched. The original overlapping loads failed the new test |
+| 94 | `5181a0b` | Score all predecessor choices in parallel for resident codebooks | 93 | kept | 56.5–61.9 → 7.9–8.9 µs per block | Same choices on 1,024 randomized blocks |
+| 95 | `85e060e` | Use warp reductions for top-k scores and indices | 94 | kept | 30.79 → 24.84 µs | Identical segment and merged picks |
+| 96 | `c6e9fe0` | Specialize the two-tap convolution and fuse the residual | 95 | kept | Output pair 4.57–5.24 → 2.00–2.42 µs | Combined count at 536 reached 588.74 ms. All 5,373 IDs matched |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

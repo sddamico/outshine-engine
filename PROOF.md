@@ -2,6 +2,43 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Parallel draft selection and fused convolution at `c6e9fe0`
+
+The isolated two-pass run measured six samples per workload. All five
+DFlash2 medians cleared 10% against `c13194a`. The 536-token count
+finished 2.17 ms inside the threshold. These changes only affect the
+drafter. Ordinary decode still needs 112.26 and 111.32 tok/s.
+
+| Workload | Baseline | Previous (`6108293`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 105.34 tok/s | 105.43 tok/s | 3.31% |
+| Ordinary 536 | 101.20 tok/s | 103.67 tok/s | 103.71 tok/s | 2.48% |
+| DFlash2 152 | 526.78 tok/s | 610.81 tok/s | 612.30 tok/s | 16.24% |
+| DFlash2 536 | 260.37 tok/s | 294.91 tok/s | 295.37 tok/s | 13.44% |
+| Count 152 | 597.16 ms | 536.36 ms | 532.71 ms | 10.79% |
+| Count 536 | 656.56 ms | 593.74 ms | 588.74 ms | 10.33% |
+| CSV to JSON 619 | 605.56 ms | 538.29 ms | 534.59 ms | 11.72% |
+
+The selector scores possible predecessors concurrently, then follows
+the same greedy path. It retained the original 16-lane sums and earliest
+winner for ties. On 1,024 randomized blocks with GPU-resident codebooks,
+the original took 56.5–61.9 µs per block and the parallel walk took
+7.9–8.9 µs. Mapped codebooks retain the serial walk to limit PCIe reads.
+
+The [top-k benchmark](tools/draft_topk_bench.cu) took 24.84 µs versus
+30.79 µs for 15 rows of 202,048 logits, matching every segment and
+merged value and index. Output convolution now rounds to BF16 before
+adding the residual in the same kernel. The pair dropped from 4.57–5.24
+to 2.00–2.42 µs for 16 rows.
+
+All 5,373 generated IDs matched the reference across 25 requests.
+Drafted tokens, accepted tokens and verification counts matched on all
+18 speculative requests. The standalone CUDA suite now checks selector
+ties and serial equivalence at lengths 1–15, plus both convolution sides
+at 1, 7 and 16 rows. It passed along with 17 unit tests, five GPU tests,
+11 benchmark tests, formatting, Clippy and both server modes' HTTP and
+greedy suites.
+
 ## Ordered activation loads at `6108293`
 
 With 12 measured requests per input length and build in ABBA BAAB order,
