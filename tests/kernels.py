@@ -36,7 +36,7 @@ for mode in [0, 1, 3]:
         next_x, ref = torch.empty_like(x), torch.empty_like(x)
         call("gl_norm", ptr(residual), ptr(gain), None, ptr(ref), 7, 6656, C.c_float(1e-6), 1)
         call("gl_residual_norm", ptr(x), ptr(w), ptr(fused), 7, C.c_float(eps),
-             ptr(gain), ptr(next_x), C.c_float(1e-6), None)
+             ptr(gain), ptr(next_x), C.c_float(1e-6), None, False)
         assert torch.equal(residual, fused) and torch.equal(next_x, ref)
     xf = x.float()
     if mode == 3:
@@ -57,9 +57,16 @@ for rows in (1, 16):
     ref, actual = torch.empty_like(x), torch.empty_like(x)
     call("gl_post_norm", ptr(x), ptr(w), ptr(residual), rows, C.c_float(1e-5))
     call("gl_norm", ptr(residual), ptr(gain), None, ptr(ref), rows, 6656, C.c_float(1e-6), 1)
-    call("gl_residual_norm", ptr(x), ptr(w), ptr(fused), rows, C.c_float(1e-5),
-         ptr(gain), ptr(actual), C.c_float(1e-6), None)
-    assert torch.equal(fused, residual) and torch.equal(actual, ref)
+    hints = [(None, False)]
+    if rows == 1:
+        weights = torch.empty(6656 * 19968 // 2 // 64 * 63, device=device, dtype=torch.uint8)
+        hints += [(ptr(weights), False), (ptr(weights), True)]
+    for weight, early in hints:
+        y = fused.clone()
+        actual.fill_(float("nan"))
+        call("gl_residual_norm", ptr(x), ptr(w), ptr(y), rows, C.c_float(1e-5),
+             ptr(gain), ptr(actual), C.c_float(1e-6), weight, early)
+        assert torch.equal(y, residual) and torch.equal(actual, ref)
 
 for rows in (1, 16, 144):
     width = 19968

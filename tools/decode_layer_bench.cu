@@ -153,9 +153,10 @@ struct Buffers {
     for (int j = 0; j < 4; j++)
       l.norm[j] = bf(H, seed + 3 + j, 0.1f);
   }
-  void norm(Layer &l, int i, const uint8_t *weights = nullptr) {
+  void norm(Layer &l, int i, const uint8_t *weights = nullptr,
+            bool before_attention = false) {
     GL(gl_residual_norm(proj, l.norm[i], res, 1, eps, l.norm[i + 1], normed,
-                        eps, weights));
+                        eps, weights, before_attention));
   }
   void qkv(Layer &l) { GL(gl_project_attention(normed, l.p)); }
   void attention(Layer &l, int pos) {
@@ -171,7 +172,7 @@ struct Buffers {
   void step(Layer &l, Layer &next, int pos, int mode) {
     bool prefetch = mode != 0, use_nibble = mode >= 2, use_radix = mode >= 3;
     const auto *matrices = use_radix ? l.radix : l.nibble;
-    norm(l, 0);
+    norm(l, 0, mode >= 5 ? (const uint8_t *)matrices[0].w : nullptr, true);
     qkv(l);
     attention(l, pos);
     if (prefetch)
@@ -186,7 +187,7 @@ struct Buffers {
       GL(gl_mlp_gate_up_nibble(l.nibble, x, xs, M));
     else
       gu(l);
-    if (mode == 4) {
+    if (mode >= 4) {
       GL(gl_swiglu_radix15(gate, up, (uint8_t *)x, (uint8_t *)xs, 0.001f,
                            (const uint8_t *)l.radix_down.w));
       GL(gl_down_radix15(&l.radix_down, x, xs, next.p[0].w));
@@ -276,7 +277,7 @@ int main(int argc, char **argv) {
       return buf.snapshot();
     };
     auto reference = check(0);
-    constexpr int variants = 5;
+    constexpr int variants = 6;
     for (int mode = 1; mode < variants; ++mode) {
       if (check(mode) != reference) {
         fprintf(stderr, "mode %d changed output bits at position %d\n", mode, pos);
@@ -297,9 +298,9 @@ int main(int argc, char **argv) {
     printf(
         "position %d: %zu BF16 values exact, median of %d x %d layers, "
         "baseline %.3f us, prefetch %.3f us, nibble %.3f us, "
-        "radix gate/up %.3f us, radix all %.3f us\n",
+        "radix gate/up %.3f us, radix all %.3f us, early up %.3f us\n",
         pos, reference.size(), rounds, reps, times[0][rounds / 2],
         times[1][rounds / 2], times[2][rounds / 2], times[3][rounds / 2],
-        times[4][rounds / 2]);
+        times[4][rounds / 2], times[5][rounds / 2]);
   }
 }

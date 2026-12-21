@@ -2,7 +2,7 @@ use crate::{
     checkpoint::Checkpoint,
     gpu::{
         Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, RadixWeights, Storage,
-        TiledDown,
+        TiledDown, UpPrefetch,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -869,7 +869,9 @@ impl Model {
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
-                l.gate_up_nibble.as_ref().map(|_| gate_up[0]),
+                l.gate_up_nibble
+                    .as_ref()
+                    .map(|_| UpPrefetch::BeforeMlp(gate_up[0])),
             )?;
             l.gate_up(g, &a.normalized, &a.up, &a.mlp_gate, 1, &a.scratch)?;
             let next = self.layers.get(i + 1);
@@ -891,7 +893,8 @@ impl Model {
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
-                None,
+                next.and_then(|l| l.gate_up_radix.as_ref())
+                    .map(|weights| UpPrefetch::BeforeAttention(weights.buffers()[0])),
             )?;
         }
         self.position += 1;

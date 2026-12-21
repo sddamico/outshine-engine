@@ -144,6 +144,7 @@ unsafe extern "C" {
         next: *mut c_void,
         next_eps: f32,
         up: *const c_void,
+        before_attention: bool,
     ) -> i32;
     fn gl_post_norm(
         x: *const c_void,
@@ -467,6 +468,11 @@ unsafe extern "C" {
         next_q: *const c_void,
     ) -> i32;
 }
+pub enum UpPrefetch<'a> {
+    BeforeAttention(&'a Buffer),
+    BeforeMlp(&'a Buffer),
+}
+
 pub enum TiledDown {
     Plain(Buffer),
     Radix15(Buffer),
@@ -1161,9 +1167,14 @@ impl Gpu {
         rows: usize,
         width: usize,
         eps: f32,
-        up: Option<&Buffer>,
+        prefetch: Option<UpPrefetch<'_>>,
     ) -> Result<()> {
         ensure!(width == 6656, "unsupported hidden width");
+        let (up, before_attention) = match prefetch {
+            Some(UpPrefetch::BeforeAttention(w)) => (Some(w), true),
+            Some(UpPrefetch::BeforeMlp(w)) => (Some(w), false),
+            None => (None, false),
+        };
         ensure!(
             up.is_none_or(|w| rows == 1 && RadixWeights::valid_prefetch(w.bytes)),
             "invalid up projection prefetch"
@@ -1185,6 +1196,7 @@ impl Gpu {
                     next.p(),
                     next_eps,
                     ptr(up),
+                    before_attention,
                 )
             });
         }
