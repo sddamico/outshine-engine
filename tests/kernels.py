@@ -391,6 +391,20 @@ def check_mlp(m, k):
     call("gl_matmul4_packed", C.byref(proj), ptr(packed), ptr(xs), m, k)
     assert torch.equal(single_p5, single), f"packed5 single differs for {m}x{k}"
 
+    if (m, k) == (6656, 19968):
+        tiled = torch.empty_like(weights)
+        call("gl_tile_down", ptr(weights), ptr(tiled))
+        tile_proj = PackedMlp(ptr(tiled), ptr(packed_scales), ptr(scale_bases),
+                              ptr(swizzled), ptr(single_p5), C.c_float(.013))
+        # Keep the SwiGLU producer adjacent to its consumer. Precomputed inputs
+        # hide stale activation reads during overlapping CUDA launches.
+        for gate, up in zip(activations[::2], activations[1::2]):
+            call("gl_quant4", ptr(gate), ptr(packed), ptr(xs), 1, k, C.c_float(.125), ptr(up))
+            call("gl_tiled_down", C.byref(tile_proj), ptr(packed), ptr(xs))
+            call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
+                 ptr(single), m, 1, k, C.c_float(.013))
+            assert torch.equal(single_p5, single), "tiled down differs after SwiGLU"
+
     if (m, k) == (19968, 6656):
         weights2 = torch.randint(256, (m, k // 2), **u8)
         scales2 = torch.randint(62, 127, (m, k // 16), **u8)

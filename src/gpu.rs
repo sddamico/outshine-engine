@@ -434,6 +434,25 @@ fn ptr(x: Option<&Buffer>) -> *const c_void {
     x.map_or(std::ptr::null(), |b| b.p())
 }
 
+unsafe extern "C" {
+    fn gl_free_bytes(available: *mut usize) -> i32;
+    fn gl_tiled_down(p: *const PackedMlp, x: *const c_void, xs: *const c_void) -> i32;
+    fn gl_tile_down(w: *const c_void, out: *mut c_void) -> i32;
+}
+impl Gpu {
+    pub fn free_bytes(&self) -> Result<usize> {
+        let mut bytes = 0;
+        check(unsafe { gl_free_bytes(&mut bytes) })?;
+        Ok(bytes)
+    }
+
+    pub fn tile_down(&self, w: &Buffer) -> Result<Buffer> {
+        ensure!(w.bytes == 6656 * 19968 / 2, "invalid down projection size");
+        let out = Buffer::new(w.bytes)?;
+        check(unsafe { gl_tile_down(w.p(), out.p()) })?;
+        Ok(out)
+    }
+}
 pub struct PackedScales {
     pub data: Buffer,
     pub bases: Buffer,
@@ -683,6 +702,7 @@ impl Gpu {
     pub fn matmul4_packed(
         &self,
         w: &Buffer,
+        tiled: Option<&Buffer>,
         packed: &PackedScales,
         swizzled: &Buffer,
         x: &Buffer,
@@ -717,6 +737,17 @@ impl Gpu {
             out: out.p(),
             alpha,
         };
+        if let Some(tile) = tiled {
+            ensure!(
+                (m, k) == (6656, 19968) && tile.bytes == w.bytes,
+                "invalid tiled down projection"
+            );
+            let tiled_proj = PackedMlp {
+                weight: tile.p(),
+                ..proj
+            };
+            return check(unsafe { gl_tiled_down(&tiled_proj, x.p(), xs.p()) });
+        }
         check(unsafe { gl_matmul4_packed(&proj, x.p(), xs.p(), m as _, k as _) })
     }
     pub fn mlp_gate_up_packed(

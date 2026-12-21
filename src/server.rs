@@ -189,6 +189,7 @@ impl Engine {
                 .decode(&source.data)
                 .context("invalid media base64")?;
             if self.vision.is_none() {
+                self.model.release_down_weights();
                 tracing::info!("loading vision encoder");
                 self.vision = Some(Vision::load(&self.root, &self.model.gpu)?);
             }
@@ -475,6 +476,9 @@ pub async fn serve(
                 }
                 None => None,
             };
+            if draft.is_none() && matches!(memory_mode, crate::model::MemoryMode::Device) {
+                model.cache_down_weights()?;
+            }
             Ok(Engine {
                 model,
                 prompt: Prompt::load(&root)?,

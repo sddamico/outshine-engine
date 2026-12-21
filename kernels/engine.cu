@@ -839,6 +839,16 @@ extern "C" int gl_pack_scales5(const void *src, void *packed, void *bases,
   CU(cudaGetLastError());
   return 0;
 }
+extern "C" int gl_tiled_down(const PackedMlp *p, const unsigned *x, const unsigned *xs) {
+  mlp_mma_p5_down_19968<true><<<down_rows / 8, 128>>>(*p, x, xs);
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_free_bytes(size_t *available) {
+  size_t total;
+  CU(cudaMemGetInfo(available, &total));
+  return 0;
+}
 extern "C" int gl_matmul4_packed(const PackedMlp *p, const void *x,
                                  const void *xs, int m, int k) {
   auto input = static_cast<const unsigned *>(x);
@@ -846,7 +856,7 @@ extern "C" int gl_matmul4_packed(const PackedMlp *p, const void *x,
   if (k == 6656 && m == 19968)
     mlp_mma_p5_single_6656<<<m / 8, 12 * 32>>>(*p, input, input_scales);
   else if (k == 19968 && m == 6656) {
-    CU(launch_after(mlp_mma_p5_down_19968, m / 8, 4 * 32, *p, input,
+    CU(launch_after(mlp_mma_p5_down_19968<false>, m / 8, 4 * 32, *p, input,
                     input_scales));
   } else {
     snprintf(error_text, sizeof(error_text),

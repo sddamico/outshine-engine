@@ -146,6 +146,20 @@ static void check_regime(Context *ctx, const char *label, int m, int k,
   for (int i = 0; i < m; i++)
     bad += href[i] != hgot[i];
 
+  int tiled_bad = 0;
+  if (m == down_rows && k == down_width) {
+    unsigned *tiled;
+    CK(cudaMalloc(&tiled, size_t(m) * k / 2));
+    GL(gl_tile_down(pm.w, tiled));
+    pm.w = tiled;
+    CK(cudaMemset(dgot, 0, size_t(m) * 2));
+    GL(gl_tiled_down(&pm, (const unsigned *)dxp, (const unsigned *)dxs));
+    CK(cudaMemcpy(hgot.data(), dgot, size_t(m) * 2, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < m; i++)
+      tiled_bad += href[i] != hgot[i];
+    CK(cudaFree(tiled));
+  }
+
   int fused_bad = 0;
   if (check_fused) {
     CK(cudaMalloc(&dref2, size_t(m) * 2));
@@ -178,11 +192,11 @@ static void check_regime(Context *ctx, const char *label, int m, int k,
   size_t sentinels = count_sentinels(hpack, m, k);
   size_t total_sw = size_t(m) * (k / 64);
 
-  printf("  check %-14s %5dx%-5d  single_bad=%d/%d  fused_bad=%d  "
+  printf("  check %-14s %5dx%-5d  single_bad=%d/%d  fused_bad=%d  tiled_bad=%d  "
          "fallback=%.4f%% (%zu/%zu)\n",
-         label, m, k, bad, m, fused_bad, 100.0 * sentinels / total_sw,
+         label, m, k, bad, m, fused_bad, tiled_bad, 100.0 * sentinels / total_sw,
          sentinels, total_sw);
-  if (bad != 0 || fused_bad != 0) {
+  if (bad != 0 || fused_bad != 0 || tiled_bad != 0) {
     printf("FAIL: bitwise mismatch detected!\n");
     exit(1);
   }

@@ -265,6 +265,7 @@ struct Layer {
     up: Matrix,
     mlp_gate: Matrix,
     down: Matrix,
+    tiled_down: Option<Buffer>,
     input_norm: Buffer,
     post_attn_norm: Buffer,
     pre_ffn_norm: Buffer,
@@ -301,6 +302,7 @@ impl Layer {
         {
             return gpu.matmul4_packed(
                 &m.weight,
+                self.tiled_down.as_ref(),
                 packed,
                 m.swizzled.as_ref().unwrap(),
                 &scratch.packed,
@@ -466,6 +468,35 @@ pub struct Model {
     pub max_context: usize,
 }
 impl Model {
+    pub fn cache_down_weights(&mut self) -> Result<()> {
+        // Keep space for lazy CUDA allocations after warmup.
+        const HEADROOM: usize = 1 << 30;
+        let bytes = self
+            .layers
+            .iter()
+            .map(|l| l.down.weight.byte_len())
+            .sum::<usize>();
+        if self
+            .layers
+            .iter()
+            .any(|l| (l.down.rows, l.down.cols) != (6656, 19968) || l.down.packed_scales.is_none())
+            || self.gpu.free_bytes()? < bytes + HEADROOM
+        {
+            return Ok(());
+        }
+        for layer in &mut self.layers {
+            layer.tiled_down = Some(self.gpu.tile_down(&layer.down.weight)?);
+        }
+        tracing::info!(bytes, "cached tiled decode weights");
+        Ok(())
+    }
+
+    pub fn release_down_weights(&mut self) {
+        for layer in &mut self.layers {
+            layer.tiled_down = None;
+        }
+    }
+
     /// `prefill_chunk` is the number of prompt tokens processed per batched
     /// pass; 1 selects token-by-token prefill through the decode path.
     pub fn load(root: &Path, max_context: usize, prefill_chunk: usize) -> Result<Self> {
@@ -545,6 +576,7 @@ impl Model {
                 up,
                 mlp_gate,
                 down,
+                tiled_down: None,
                 input_norm,
                 post_attn_norm,
                 pre_ffn_norm,

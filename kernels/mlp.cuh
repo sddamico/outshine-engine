@@ -285,12 +285,34 @@ __global__ void __launch_bounds__(12 * 32, 4)
   }
 }
 
+// Neighboring blocks read the same 64-column slice from consecutive
+// eight-row tiles. cuBLASLt still needs the checkpoint layout for prefill.
+constexpr int down_width = 19968, down_rows = 6656, down_group = 64;
+constexpr int down_tile_words = 8 * 64 / 8;
+__device__ int down_tile(int b, int k, int row, int col) {
+  int slice = (b / down_group) * (down_width / 64) + k;
+  return (slice * down_group + b % down_group) * down_tile_words + row * 8 + col;
+}
+__global__ void tile_down(const unsigned *w, unsigned *out) {
+  int b = blockIdx.x, k = blockIdx.y * 4 + (threadIdx.x >> 5);
+  int r = (threadIdx.x >> 2) & 7, c = threadIdx.x & 3;
+  int idx = (b * 8 + r) * (down_width / 8) + k * 8 + c;
+  int t = down_tile(b, k, r, c);
+  out[t] = w[idx];
+  out[t + 4] = w[idx + 4];
+}
+extern "C" int gl_tile_down(const unsigned *w, unsigned *out) {
+  tile_down<<<dim3(down_rows / 8, down_width / (64 * 4)), 128>>>(w, out);
+  CU(cudaGetLastError());
+  return 0;
+}
 // Down projection (6656x19968) has 832 blocks (~5 per SM on RTX 5090), leaving
 // ample register headroom for a 3-deep ring-buffered pipeline including xs.
+template <bool Tiled = false>
 __global__ void __launch_bounds__(4 * 32, 5)
     mlp_mma_p5_down_19968(PackedMlp m, const unsigned *__restrict__ x,
                           const unsigned *__restrict__ xs) {
-  constexpr int K = 19968;
+  constexpr int K = down_width;
   constexpr int Warps = 4;
   constexpr int ITERS = K / 64;
   constexpr int BLOCKS = K / 16;
@@ -305,7 +327,9 @@ __global__ void __launch_bounds__(4 * 32, 5)
   unsigned base_byte = unsigned(__ldg(m.ws_bases + abs_row));
   int bit_pos = row * 20;
 
-  const unsigned *wp = m.w + size_t(abs_row) * (K / 8) + warp * 8 + col;
+  constexpr int stride = Warps * (Tiled ? down_group * down_tile_words : 8);
+  const unsigned *wp = m.w + (Tiled ? down_tile(blk, warp, row, col)
+                                    : abs_row * (K / 8) + warp * 8 + col);
   const unsigned *sp =
       m.ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
   const unsigned *vp = x + warp * 8 + col;
@@ -319,7 +343,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
   raw[0] = (lane < 5) ? __ldcs(sp) : 0u;
   await_prerequisites();
   sx[0] = __ldg(xsp);
-  wp += Warps * 8;
+  wp += stride;
   sp += Warps * 5;
   xsp += Warps * 128;
 
@@ -331,7 +355,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
   int i = warp;
 #pragma unroll 1
   for (int s = 0; s < (STEPS / 3) - 1; s++) {
-    wp += Warps * 8;
+    wp += stride;
     sp += Warps * 5;
     xsp += Warps * 128;
     p0[2] = __ldcs(wp);
@@ -347,7 +371,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
       i += Warps;
     }
 
-    wp += Warps * 8;
+    wp += stride;
     sp += Warps * 5;
     xsp += Warps * 128;
     p0[0] = __ldcs(wp);
@@ -363,7 +387,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
       i += Warps;
     }
 
-    wp += Warps * 8;
+    wp += stride;
     sp += Warps * 5;
     xsp += Warps * 128;
     p0[1] = __ldcs(wp);
@@ -380,7 +404,7 @@ __global__ void __launch_bounds__(4 * 32, 5)
     }
   }
   {
-    wp += Warps * 8;
+    wp += stride;
     sp += Warps * 5;
     xsp += Warps * 128;
     p0[2] = __ldcs(wp);
