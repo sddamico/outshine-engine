@@ -36,7 +36,7 @@ for mode in [0, 1, 3]:
         next_x, ref = torch.empty_like(x), torch.empty_like(x)
         call("gl_norm", ptr(residual), ptr(gain), None, ptr(ref), 7, 6656, C.c_float(1e-6), 1)
         call("gl_residual_norm", ptr(x), ptr(w), ptr(fused), 7, C.c_float(eps),
-             ptr(gain), ptr(next_x), C.c_float(1e-6))
+             ptr(gain), ptr(next_x), C.c_float(1e-6), None)
         assert torch.equal(residual, fused) and torch.equal(next_x, ref)
     xf = x.float()
     if mode == 3:
@@ -58,7 +58,7 @@ for rows in (1, 16):
     call("gl_post_norm", ptr(x), ptr(w), ptr(residual), rows, C.c_float(1e-5))
     call("gl_norm", ptr(residual), ptr(gain), None, ptr(ref), rows, 6656, C.c_float(1e-6), 1)
     call("gl_residual_norm", ptr(x), ptr(w), ptr(fused), rows, C.c_float(1e-5),
-         ptr(gain), ptr(actual), C.c_float(1e-6))
+         ptr(gain), ptr(actual), C.c_float(1e-6), None)
     assert torch.equal(fused, residual) and torch.equal(actual, ref)
 
 for rows in (1, 16, 144):
@@ -547,11 +547,22 @@ def nibble_regimes(rows, blocks):
 # The nibble gate/up kernel must reproduce the packed 5-bit and swizzled n=1
 # kernels bit for bit, including escapes decoded from the side record, escapes
 # spilled past its capacity, and far outliers read from the swizzled scales.
-def check_nibble_gate_up():
+def check_nibble_gate_up(radix=False):
     m, k = 19968, 6656
     u8 = dict(device=device, dtype=torch.uint8)
     alphas = (C.c_float(.013), C.c_float(.019))
     weights = [torch.randint(256, (m, k // 2), **u8) for _ in alphas]
+    if radix:
+        invalid = torch.zeros(1, dtype=torch.int32, device=device)
+        streams = []
+        for w in weights:
+            # The checkpoint uses every E2M1 code except negative zero.
+            w.random_(15).bitwise_xor_(7)
+            w.bitwise_or_((torch.randint_like(w, 15) ^ 7) << 4)
+            stream = torch.empty(w.numel() // 64 * 63, **u8)
+            call("gl_pack_radix15", ptr(w), ptr(stream), ptr(invalid))
+            streams.append(stream)
+        assert invalid.item() == 0, "valid radix-15 weights rejected"
     activations = torch.randn(k, device=device, dtype=dtype)
     packed = torch.empty(k // 2, **u8)
     xs = torch.zeros(128, k // 16, **u8)
@@ -595,15 +606,26 @@ def check_nibble_gate_up():
         assert expect(up.stats), f"regime {name} misses its case"
         after_quant("gl_mlp_gate_up_packed", (PackedMlp * 2)(up.packed5, gate.packed5),
                     ptr(packed), ptr(xs), m, 1, k)
-        after_quant("gl_mlp_gate_up_nibble", (NibbleMlp * 2)(up.nibble, gate.nibble),
-                    ptr(packed), ptr(xs), m)
+        if radix:
+            for matrix, stream in zip((up, gate), streams):
+                matrix.nibble.w = ptr(stream)
+            after_quant("gl_mlp_gate_up_radix15", (NibbleMlp * 2)(up.nibble, gate.nibble),
+                        ptr(packed), ptr(xs))
+        else:
+            after_quant("gl_mlp_gate_up_nibble", (NibbleMlp * 2)(up.nibble, gate.nibble),
+                        ptr(packed), ptr(xs), m)
         for matrix in (up, gate):
             ref = matrix.out["ref"].view(torch.int16)
             assert torch.equal(matrix.out["p5"].view(torch.int16), ref), f"packed5 gate/up differs for {name}"
             assert torch.equal(matrix.out["nibble"].view(torch.int16), ref), f"nibble gate/up differs for {name}"
+    if radix:
+        weights[0][0, 0] = 0x08
+        call("gl_pack_radix15", ptr(weights[0]), ptr(streams[0]), ptr(invalid))
+        assert invalid.item() == 1, "radix-15 must reject a non-round-tripping code"
 
 
 check_nibble_gate_up()
+check_nibble_gate_up(radix=True)
 lib.gl_destroy(ctx)
 
 levels = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], device=device)

@@ -481,6 +481,8 @@ struct NibbleMlp {
     alpha: f32,
 }
 unsafe extern "C" {
+    fn gl_pack_radix15(w: *const c_void, out: *mut c_void, invalid: *mut c_void) -> i32;
+    fn gl_mlp_gate_up_radix15(p: *const NibbleMlp, x: *const c_void, xs: *const c_void) -> i32;
     fn gl_pack_nibble_scales(
         swizzled: *const c_void,
         body: *mut c_void,
@@ -516,7 +518,40 @@ impl NibbleScales {
         Self::body_bytes(rows) + Self::side_bytes(rows)
     }
 }
+/// The two single-token MLP weight streams in up, gate order. An encoded
+/// pair always has the fixed shape consumed by the radix-15 kernel.
+pub struct RadixWeights([Buffer; 2]);
+
+impl RadixWeights {
+    const ROWS: usize = 19968;
+    const RAW: usize = Self::ROWS * NibbleScales::K / 2;
+    const PACKED: usize = Self::RAW / 64 * 63;
+    pub const BYTES: usize = 2 * Self::PACKED;
+
+    pub fn buffers(&self) -> [&Buffer; 2] {
+        [&self.0[0], &self.0[1]]
+    }
+
+    fn valid_prefetch(bytes: usize) -> bool {
+        matches!(bytes, Self::RAW | Self::PACKED)
+    }
+}
+
 impl Gpu {
+    pub fn pack_radix15(&self, weights: [&Buffer; 2], invalid: &Buffer) -> Result<RadixWeights> {
+        ensure!(invalid.bytes == 4, "invalid radix-15 flag");
+        let [up, gate] = weights.map(|w| -> Result<Buffer> {
+            ensure!(
+                w.bytes == RadixWeights::RAW,
+                "invalid gate/up projection size"
+            );
+            let packed = Buffer::new(RadixWeights::PACKED)?;
+            check(unsafe { gl_pack_radix15(w.p(), packed.p(), invalid.p()) })?;
+            Ok(packed)
+        });
+        Ok(RadixWeights([up?, gate?]))
+    }
+
     pub fn pack_nibble_scales(&self, swizzled: &Buffer, rows: usize) -> Result<NibbleScales> {
         ensure!(
             rows > 0 && rows.is_multiple_of(8),
@@ -536,6 +571,7 @@ impl Gpu {
     pub fn mlp_gate_up_nibble(
         &self,
         matrices: [(&Buffer, &NibbleScales, &Buffer, &Buffer, f32); 2],
+        radix: Option<&RadixWeights>,
         x: &Buffer,
         xs: &Buffer,
     ) -> Result<()> {
@@ -554,7 +590,7 @@ impl Gpu {
                 "invalid nibble gate/up buffers"
             );
         }
-        let projs = matrices.map(|(w, scales, swizzled, out, alpha)| NibbleMlp {
+        let mut projs = matrices.map(|(w, scales, swizzled, out, alpha)| NibbleMlp {
             weight: w.p(),
             body: scales.body.p(),
             side: scales.side.p(),
@@ -562,6 +598,13 @@ impl Gpu {
             out: out.p(),
             alpha,
         });
+        if let Some(pair) = radix {
+            ensure!(rows == RadixWeights::ROWS, "invalid radix-15 row count");
+            for (proj, weight) in projs.iter_mut().zip(pair.buffers()) {
+                proj.weight = weight.p();
+            }
+            return check(unsafe { gl_mlp_gate_up_radix15(projs.as_ptr(), x.p(), xs.p()) });
+        }
         check(unsafe { gl_mlp_gate_up_nibble(projs.as_ptr(), x.p(), xs.p(), rows as _) })
     }
 }
@@ -846,7 +889,7 @@ impl Gpu {
             "invalid attention output weights"
         );
         ensure!(
-            up.bytes == 19968 * 6656 / 2 && gate.bytes == up.bytes,
+            RadixWeights::valid_prefetch(up.bytes) && gate.bytes == up.bytes,
             "invalid MLP prefetch size"
         );
         let projection = Projection {
@@ -1067,7 +1110,7 @@ impl Gpu {
     ) -> Result<()> {
         ensure!(width == 6656, "unsupported hidden width");
         ensure!(
-            up.is_none_or(|w| rows == 1 && w.bytes == 19968 * width / 2),
+            up.is_none_or(|w| rows == 1 && RadixWeights::valid_prefetch(w.bytes)),
             "invalid up projection prefetch"
         );
         x.fits(rows * width)?;

@@ -39,6 +39,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/engine.cu");
     println!("cargo:rerun-if-changed=kernels/mlp.cuh");
     println!("cargo:rerun-if-changed=kernels/mlp_nibble.cuh");
+    println!("cargo:rerun-if-changed=kernels/mlp_radix.cuh");
     println!("cargo:rerun-if-changed=kernels/head_f4e.cuh");
     println!("cargo:rerun-if-changed=kernels/verify.cuh");
     println!("cargo:rerun-if-changed=kernels/w4a16_gemm.cuh");

@@ -1,6 +1,6 @@
 use crate::{
     checkpoint::Checkpoint,
-    gpu::{Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, Storage},
+    gpu::{Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, RadixWeights, Storage},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -268,6 +268,7 @@ struct Layer {
     tiled_down: Option<Buffer>,
     /// Up then gate.
     gate_up_nibble: Option<[NibbleScales; 2]>,
+    gate_up_radix: Option<RadixWeights>,
     input_norm: Buffer,
     post_attn_norm: Buffer,
     pre_ffn_norm: Buffer,
@@ -367,6 +368,7 @@ impl Layer {
                         self.mlp_gate.global * input,
                     ),
                 ],
+                self.gate_up_radix.as_ref(),
                 &scratch.packed,
                 &scratch.scales,
             );
@@ -499,7 +501,14 @@ pub struct Model {
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
 impl Model {
-    pub fn cache_down_weights(&mut self) -> Result<()> {
+    pub fn cache_decode_weights(&mut self) -> Result<()> {
+        self.cache_down_weights()?;
+        self.cache_gate_up_scales()?;
+        self.cache_head_scales()?;
+        self.cache_gate_up_weights()
+    }
+
+    fn cache_down_weights(&mut self) -> Result<()> {
         let bytes = self
             .layers
             .iter()
@@ -520,7 +529,7 @@ impl Model {
         Ok(())
     }
 
-    pub fn cache_gate_up_scales(&mut self) -> Result<()> {
+    fn cache_gate_up_scales(&mut self) -> Result<()> {
         let matrices = || self.layers.iter().flat_map(|l| [&l.up, &l.mlp_gate]);
         let bytes = matrices()
             .map(|m| NibbleScales::bytes(m.rows))
@@ -541,7 +550,33 @@ impl Model {
         Ok(())
     }
 
-    pub fn cache_head_scales(&mut self) -> Result<()> {
+    fn cache_gate_up_weights(&mut self) -> Result<()> {
+        let bytes = self.layers.len() * RadixWeights::BYTES;
+        if self.layers.iter().any(|l| l.gate_up_nibble.is_none())
+            || self.gpu.free_bytes()? < bytes + DECODE_CACHE_HEADROOM
+        {
+            return Ok(());
+        }
+        // One check after packing all layers avoids synchronizing per matrix.
+        let invalid = Buffer::upload(&[0; 4])?;
+        for layer in &mut self.layers {
+            layer.gate_up_radix = Some(
+                self.gpu
+                    .pack_radix15([&layer.up.weight, &layer.mlp_gate.weight], &invalid)?,
+            );
+        }
+        if invalid.read(4)? != [0; 4] || self.gpu.free_bytes()? < DECODE_CACHE_HEADROOM {
+            for layer in &mut self.layers {
+                layer.gate_up_radix = None;
+            }
+            tracing::info!("retained checkpoint gate/up weights for decode");
+            return Ok(());
+        }
+        tracing::info!(bytes, "cached radix-15 gate/up weights");
+        Ok(())
+    }
+
+    fn cache_head_scales(&mut self) -> Result<()> {
         let head = &self.head;
         let Some(scales) = &head.scales else {
             return Ok(());
@@ -573,6 +608,7 @@ impl Model {
         for layer in &mut self.layers {
             layer.tiled_down = None;
             layer.gate_up_nibble = None;
+            layer.gate_up_radix = None;
         }
         self.compressed_head = None;
     }
@@ -658,6 +694,7 @@ impl Model {
                 down,
                 tiled_down: None,
                 gate_up_nibble: None,
+                gate_up_radix: None,
                 input_norm,
                 post_attn_norm,
                 pre_ffn_norm,
@@ -791,6 +828,10 @@ impl Model {
                 c.layer_rope_theta[i],
                 c.qk_scale_factor,
             )?;
+            let gate_up = l
+                .gate_up_radix
+                .as_ref()
+                .map_or([&l.up.weight, &l.mlp_gate.weight], RadixWeights::buffers);
             if let Some(scales) = &l.o.scales
                 && l.o.format == Format::Nvfp4
                 && l.up.packed_scales.is_some()
@@ -801,7 +842,7 @@ impl Model {
                     scales,
                     l.o.global,
                     &a.projected,
-                    [&l.up.weight, &l.mlp_gate.weight],
+                    gate_up,
                 )?;
             } else {
                 l.o.forward(g, &a.attn, &a.projected, &a.scratch)?;
@@ -816,7 +857,7 @@ impl Model {
                 1,
                 c.hidden_size,
                 c.post_norm_eps,
-                l.gate_up_nibble.as_ref().map(|_| &l.up.weight),
+                l.gate_up_nibble.as_ref().map(|_| gate_up[0]),
             )?;
             l.gate_up(g, &a.normalized, &a.up, &a.mlp_gate, 1, &a.scratch)?;
             let next = self.layers.get(i + 1);
@@ -1093,6 +1134,6 @@ impl Model {
 }
 
 #[cfg(test)]
-mod head_scales_test;
+mod decode_cache_test;
 #[cfg(test)]
 mod rollback_test;

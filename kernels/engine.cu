@@ -711,7 +711,7 @@ __global__ void __launch_bounds__(64)
   constexpr int bytes = 64 * 1024;
   constexpr int chunks = 6656 / 8;
   constexpr int skip = 4 * 1024 * 1024;
-  static_assert(skip + chunks * bytes <= 19968 * 6656 / 2);
+  static_assert(skip + chunks * bytes <= 19968 * 6656 / 2 / 64 * 63);
   up += skip;
   gate += skip;
   int i = blockIdx.x;
@@ -889,6 +889,7 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
   return 0;
 }
 #include "mlp_nibble.cuh"
+#include "mlp_radix.cuh"
 #include "head_f4e.cuh"
 extern "C" int gl_pack_scales5(const void *src, void *packed, void *bases,
                                int rows, int k) {

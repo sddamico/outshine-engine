@@ -6,7 +6,16 @@ By default the official ModelOpt checkpoint stays packed in GPU memory. Text MLP
 
 Generation is single-request with an 8,192-token default context. Decode uses split-KV attention and a single warp-level CUDA launch for query, gate, key and value projections. A second kernel normalizes and rotates the heads and writes the new cache entries while computing attention. Greedy decoding selects the next token on the GPU. Ordinary text retries can reuse the last prompt's first-token logits while its KV entries remain resident. DFlash2 is optional.
 
-The ordinary text server caches a second layout of the NVFP4 down-projection weights when it can leave at least 1 GiB of VRAM free. This costs 3.22 GiB and speeds up single-token decode. The server frees the extra weights before loading the vision encoder. DFlash2 and mapped-memory modes skip this cache.
+The ordinary text server builds optional GPU caches for single-token decode in this order, leaving 1 GiB free for CUDA allocations. DFlash2 and mapped-memory modes skip them. The first media request releases all four before loading the vision encoder.
+
+| Cache | Extra VRAM on this checkpoint |
+| --- | ---: |
+| Tiled down weights | 3.22 GiB |
+| Four-bit gate and up scales | 428 MiB |
+| Compressed vocabulary head scales | 49.5 MiB |
+| Radix-15 gate and up weights | 6.34 GiB |
+
+The model keeps its original weights for prefill. During loading, the radix-15 packer decodes every word and compares it with the checkpoint. Any mismatch disables that cache. The other caches remain available.
 
 Prefill runs in chunks of 1,024 prompt tokens. Each chunk does one batched pass per layer. A dedicated CUDA kernel computes causal sliding and global attention. At 9–16 rows, including full DFlash2 blocks, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Key and value projections also use this path for 1–8 rows of batched prefill. Other batched attention projections expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
 
@@ -117,6 +126,7 @@ The numerical reference tests require PyTorch, NumPy, Pillow, and safetensors. T
 mkdir -p artifacts
 /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a -Xcompiler -fPIC -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/libglimmer_cuda.so
 python3 tests/kernels.py
+python3 tests/head_scales.py
 ./target/release/glimmer-engine vision ../Muse-Glimmer-1.5-30B-NVFP4 artifacts/shapes.png
 python3 tests/vision_reference.py
 ```
