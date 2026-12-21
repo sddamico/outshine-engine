@@ -96,6 +96,7 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 89 | `177f92e` | Split each verification row across 128 vocabulary partitions before merging winners | 87 | kept | 16-row selection 8.95 → 6.29–6.36 µs | 202,048 logits per row, 1,000 iterations and forced ties. Full-request differences are small relative to noise |
 | 90 | local | Assign each query or key normalization to one warp with four independent sums | 89 | dropped | Attention chain 35.93 → 35.91 µs at 152 and 38.35 → 38.40 µs at 536 | All 1,046 bitwise checks passed. No consistent gain at 152, 200, 536 or 600 |
 | 91 | `1364f87` | Specialize contiguous verification and unroll split reductions | 89 | kept | Hot attention 9.88 → 8.46 µs at 536, count completion 593.41 → 589.54 ms | All 121 CUDA comparisons and 5,373 token IDs matched |
+| 92 | `4b84a69` | Group adjacent down-projection blocks by 64-column slice | 91 | kept | Paired ordinary decode 104.31 → 104.95 and 102.68 → 103.60 tok/s | Overlap with SwiGLU failed HTTP and exactness. Serial launch passed both. Requires 3.22 GiB spare plus 1 GiB headroom |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

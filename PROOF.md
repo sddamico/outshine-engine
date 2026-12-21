@@ -2,6 +2,40 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Tiled ordinary decode at `4b84a69`
+
+The isolated two-pass run used six measured requests per workload and
+no concurrent builds. Five medians cleared 10% against `c13194a`.
+Ordinary decode still needs 112.26 and 111.32 tok/s. DFlash2 skips
+the cache. Its timing variation reflects repeat runs. With concurrent
+builds the two count medians reached 539.10 and 593.39 ms, missing 10%.
+
+| Workload | Baseline | Previous (`e2ed35f`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 104.19 tok/s | 104.88 tok/s | 2.77% |
+| Ordinary 536 | 101.20 tok/s | 102.73 tok/s | 103.53 tok/s | 2.31% |
+| DFlash2 152 | 526.78 tok/s | 610.10 tok/s | 612.02 tok/s | 16.18% |
+| DFlash2 536 | 260.37 tok/s | 294.97 tok/s | 293.06 tok/s | 12.55% |
+| Count 152 | 597.16 ms | 534.60 ms | 534.07 ms | 10.57% |
+| Count 536 | 656.56 ms | 589.54 ms | 589.91 ms | 10.15% |
+| CSV to JSON 619 | 605.56 ms | 536.23 ms | 536.10 ms | 11.47% |
+
+A separate ABBA BAAB run with distinct builds compared 12 samples per
+length. Tiling increased ordinary decode from 104.31 to 104.95 tok/s
+at 152 and from 102.68 to 103.60 at 536. The server keeps 3.22 GiB of
+extra NVFP4 weights only if 1 GiB remains free, and releases them before
+loading vision. At 1,048,576 slots the guard skipped tiling and the
+47,057-token source query returned `256` in 9.91 s. The million-token
+timings below are from the earlier native test.
+
+Overlapping the tiled kernel with SwiGLU passed standalone comparisons
+on precomputed inputs but failed arithmetic and diverged at token two.
+The accepted kernel waits for SwiGLU. The CUDA suite now exercises
+consecutive launches. All 5,373 IDs across 25 requests matched the
+reference. Both HTTP and greedy modes passed, along with 17 unit tests,
+five GPU checkpoint tests, 11 benchmark tests, CUDA checks, formatting
+and Clippy.
+
 ## DFlash2 attention at `1364f87`
 
 The two-pass protocol below used six measured requests per workload.
