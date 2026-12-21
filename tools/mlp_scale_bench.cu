@@ -209,6 +209,54 @@ static void check_regime(Context *ctx, const char *label, int m, int k,
   cudaFree(dgot);
 }
 
+// Alternate inputs without host synchronization. A consumer reading the
+// previous invocation's packed activations can pass a fixed-input test.
+static void check_swiglu_down(PackedMlp pm, const bf16 *gate, uint8_t *packed,
+                              uint8_t *scales, float input_scale) {
+  constexpr int trials = 128;
+  unsigned *tiles;
+  bf16 *reference, *outputs, *alternate;
+  CK(cudaMalloc(&alternate, down_width * sizeof(bf16)));
+  CK(cudaMemset(alternate, 0, down_width * sizeof(bf16)));
+  CK(cudaMalloc(&tiles, size_t(down_rows) * down_width / 2));
+  CK(cudaMalloc(&reference, 2 * down_rows * sizeof(bf16)));
+  CK(cudaMalloc(&outputs, trials * down_rows * sizeof(bf16)));
+  GL(gl_tile_down(pm.w, tiles));
+
+  auto produce = [&](int i) {
+    const bf16 *up = i % 2 ? gate : alternate;
+    GL(gl_quant4(gate, packed, scales, 1, down_width, input_scale, up));
+  };
+  for (int i = 0; i < 2; i++) {
+    produce(i);
+    CK(cudaDeviceSynchronize());
+    pm.out = reference + i * down_rows;
+    GL(gl_matmul4_packed(&pm, packed, scales, down_rows, down_width));
+  }
+  pm.w = tiles;
+  for (int i = 0; i < trials; i++) {
+    pm.out = outputs + i * down_rows;
+    produce(i);
+    GL(gl_tiled_down(&pm, (const unsigned *)packed, (const unsigned *)scales));
+  }
+  std::vector<uint16_t> expected(2 * down_rows), actual(trials * down_rows);
+  CK(cudaMemcpy(expected.data(), reference, expected.size() * sizeof(bf16),
+                cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(actual.data(), outputs, actual.size() * sizeof(bf16),
+                cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < actual.size(); i++) {
+    if (actual[i] != expected[i % expected.size()]) {
+      fprintf(stderr, "SwiGLU/down mismatch at trial %zu row %zu\n",
+              i / down_rows, i % down_rows);
+      exit(1);
+    }
+  }
+  CK(cudaFree(alternate));
+  CK(cudaFree(outputs));
+  CK(cudaFree(reference));
+  CK(cudaFree(tiles));
+}
+
 int main(int argc, char **argv) {
   int reps = argc > 1 ? atoi(argv[1]) : 8;
   // 16 copies per shape = ~1.28 GB (>13x 96 MB L2) so every launch streams
@@ -333,6 +381,12 @@ int main(int argc, char **argv) {
                    (const unsigned *)(ds_swiz + sbytes * c), dout0, alpha};
       GL(gl_matmul4_packed(&pm, dxp, dxs, s.m, s.k));
     });
+
+    if (s.m == down_rows && s.k == down_width) {
+      PackedMlp pm{(const unsigned *)dw, ds_pack, ds_bases,
+                   (const unsigned *)ds_swiz, dout0, alpha};
+      check_swiglu_down(pm, dx, dxp, dxs, input_scale);
+    }
 
     double mb_base = (wbytes + sbytes) / 1e6;
     double mb_pack = (wbytes + pbytes + bbytes) / 1e6;
