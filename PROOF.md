@@ -2,6 +2,38 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## DFlash2 attention at `1364f87`
+
+The two-pass protocol below used six measured requests per workload.
+Improvement compares the latest median with `c13194a`. Five workloads
+cleared 10%. The 536-token count was only 1.37 ms inside the threshold
+from the unrounded baseline. Ordinary decode still needs 112.26 and
+111.32 tok/s. This change only targets batched attention.
+
+| Workload | Baseline | Previous (`177f92e`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 104.36 tok/s | 104.19 tok/s | 2.10% |
+| Ordinary 536 | 101.20 tok/s | 102.59 tok/s | 102.73 tok/s | 1.51% |
+| DFlash2 152 | 526.78 tok/s | 609.73 tok/s | 610.10 tok/s | 15.82% |
+| DFlash2 536 | 260.37 tok/s | 294.04 tok/s | 294.97 tok/s | 13.29% |
+| Count 152 | 597.16 ms | 536.67 ms | 534.60 ms | 10.48% |
+| Count 536 | 656.56 ms | 593.41 ms | 589.54 ms | 10.21% |
+| CSV to JSON 619 | 605.56 ms | 539.84 ms | 536.23 ms | 11.45% |
+
+For full 16-token blocks before ring wrap, the kernel specializes the
+head counts and removes the circular indexing. The reduction specializes
+split counts 2–16 while preserving the original addition order. With hot
+KV and the gate disabled for both builds, attention plus reduction
+dropped from 9.63 to 8.13 µs per layer at 152 and 9.88 to 8.46 µs at
+536. The expanded benchmark compared gated split outputs and partials
+against the reference. All 121 cases passed.
+
+A separate instrumented build matched all 5,373 generated IDs from
+`c13194a` across 25 requests. All 17 unit tests, five GPU checkpoint
+tests, 11 benchmark tests, standalone CUDA checks, the CPU reference
+self-test, formatting, Clippy and both ordinary and speculative HTTP
+smoke and greedy suites passed.
+
 ## Partitioned verification selection at `177f92e`
 
 The 16-row argmax took 6.29–6.36 µs versus 8.95 µs before, using
