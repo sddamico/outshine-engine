@@ -2,6 +2,38 @@
 
 Validated on December 19–21, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Greedy pipeline, weight prefetch and DFlash2 head at `065ea2d`
+
+With the display off the 5090, I ran two passes in opposite order, with
+three measured requests per workload per pass. The table reports all six
+samples as a median. Improvement compares throughput or elapsed time with
+`c13194a`. Both ordinary rates remain just below the 10% goal. Both DFlash2
+rates and all three completion times clear it.
+
+| Workload | Baseline (`c13194a`) | Previous (`c310ec9`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 108.29 tok/s | 111.51 tok/s | 9.27% |
+| Ordinary 536 | 101.20 tok/s | 108.10 tok/s | 110.52 tok/s | 9.21% |
+| DFlash2 152 | 526.78 tok/s | 610.52 tok/s | 631.76 tok/s | 19.93% |
+| DFlash2 536 | 260.37 tok/s | 298.89 tok/s | 306.20 tok/s | 17.60% |
+| Count 152 | 597.16 ms | 528.58 ms | 516.93 ms | 13.44% |
+| Count 536 | 656.56 ms | 587.00 ms | 572.36 ms | 12.83% |
+| CSV to JSON 619 | 605.56 ms | 533.49 ms | 521.88 ms | 13.82% |
+
+Separate paired tests isolated the changes. Feeding device IDs into the
+next embedding raised ordinary rates from 110.97 to 111.26 and 109.67 to
+109.93 tok/s. Alternating gate and up hints raised them from 111.20 to
+111.47 and 109.84 to 110.44 in one process. All 9,472 IDs matched there.
+Caching lane-ordered verification weights cut the 16-row head with argmax
+from 1.134 to 0.854 ms and raised DFlash2 rates from 616.74 to 631.08 and
+300.20 to 304.59 tok/s. See [experiments 121–128](docs/optimization-ledger.md).
+
+A separate replay matched all 5,373 reference IDs over 25 requests, including
+draft, verification and acceptance counts. All six layer paths agreed on
+72,704 BF16 values per length. All 17 regular and nine GPU Rust tests, 11
+benchmark tests, Clippy, formatting, CUDA comparisons, and HTTP smoke and
+greedy suites with and without DFlash2 passed.
+
 ## Lossless down projection at `c310ec9`
 
 Eight server starts in ABBA BAAB order compared `cfdc31a` with
