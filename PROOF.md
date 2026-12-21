@@ -2,6 +2,38 @@
 
 Validated on December 19–21, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Lossless down projection at `c310ec9`
+
+Eight server starts in ABBA BAAB order compared `cfdc31a` with
+`c310ec9` on the same display configuration. Across twelve requests per
+build and length, ordinary decode rose from 109.34 to 109.68 tok/s at
+152 and from 107.92 to 108.33 at 536. The down cache reads 53,993,472
+fewer bytes per token. The same packer checks every word on load.
+The layer benchmark matched 72,704 BF16 values per length for all five
+paths. Adding compressed down weights to compressed gate and up took
+164.75 → 164.09 and 167.47 → 166.48 µs over seven rounds of 128 layers.
+
+The separate seven-workload replay below ran with the 5090 display off.
+There were six measured requests per workload across two passes in opposite
+order. CPU contention varied between passes. At 152, ordinary decode
+medians were 104.73 and 110.05 tok/s. The table includes both passes.
+The two ordinary workloads still fall short of 10%.
+
+| Workload | Baseline (`c13194a`) | Previous (`3be6fb3`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 109.42 tok/s | 108.29 tok/s | 6.12% |
+| Ordinary 536 | 101.20 tok/s | 107.97 tok/s | 108.10 tok/s | 6.82% |
+| DFlash2 152 | 526.78 tok/s | 617.57 tok/s | 610.52 tok/s | 15.90% |
+| DFlash2 536 | 260.37 tok/s | 297.53 tok/s | 298.89 tok/s | 14.79% |
+| Count 152 | 597.16 ms | 531.68 ms | 528.58 ms | 11.48% |
+| Count 536 | 656.56 ms | 590.04 ms | 587.00 ms | 10.60% |
+| CSV to JSON 619 | 605.56 ms | 534.23 ms | 533.49 ms | 11.90% |
+
+All 5,373 generated IDs matched across 25 requests. Verification, draft
+and acceptance counts matched. All 17 regular and seven GPU Rust tests,
+Clippy, formatting, the CUDA kernel comparisons and both modes of the
+HTTP smoke and greedy suites passed.
+
 ## Lossless gate, up and vocabulary caches at `3be6fb3`
 
 Six measured requests per workload in two passes in opposite order.
