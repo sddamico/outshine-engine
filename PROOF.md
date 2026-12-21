@@ -2,6 +2,37 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Query prefetch at `5faabe5`
+
+Six measured requests per workload in two passes in opposite order.
+Ordinary decode has improved by just over 5% at both lengths. Five
+workloads meet the 10% target.
+
+| Workload | Baseline (`c13194a`) | Previous (`fa12281`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 107.02 tok/s | 107.42 tok/s | 5.26% |
+| Ordinary 536 | 101.20 tok/s | 105.89 tok/s | 106.40 tok/s | 5.13% |
+| DFlash2 152 | 526.78 tok/s | 613.29 tok/s | 617.22 tok/s | 17.17% |
+| DFlash2 536 | 260.37 tok/s | 296.70 tok/s | 296.25 tok/s | 13.78% |
+| Count 152 | 597.16 ms | 533.36 ms | 531.18 ms | 11.05% |
+| Count 536 | 656.56 ms | 585.48 ms | 588.07 ms | 10.43% |
+| CSV to JSON 619 | 605.56 ms | 533.96 ms | 533.71 ms | 11.87% |
+
+The first 96 down projection blocks prefetch 6 MiB of the next query
+matrix. A separate ABBA BAAB run with 12 measured requests per length
+per build improved ordinary decode from 107.18 to 107.74 and from
+105.93 to 106.30 tok/s.
+
+The [layer benchmark](tools/decode_layer_bench.cu) matched all 72,704
+BF16 values at each position after 32 steps. With both prefetches,
+median time fell from 171.11 to 167.73 µs at position 152 and from
+173.22 to 169.55 µs at 536 over seven rounds of 128 timed layer calls.
+
+All 5,373 generated IDs across 25 requests matched the reference. Draft,
+verification and acceptance counts matched too. All 17 regular and five
+GPU Rust tests, 11 Python benchmark tests, CUDA comparisons, formatting,
+Clippy and HTTP smoke and greedy checks in both modes passed.
+
 ## Prefetch MLP weights during the output projection at `fa12281`
 
 Six measured requests per workload in two passes in opposite order.

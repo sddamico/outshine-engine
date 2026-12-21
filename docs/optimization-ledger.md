@@ -109,6 +109,9 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 102 | local | Signal Q/K/V readiness per head before waiting on the gate in one grid | 100 | rejected | 2, 4, 8 and 16 warps per block. Best chain 35.79 and 38.50 vs 35.62 and 37.82 µs | Standalone checks passed. No end-to-end exactness claim |
 | 103 | `fa12281` | Prefetch 52 MiB each of up and gate during the output projection | 100 | kept | Paired ordinary medians 105.81 → 107.22 and 104.43 → 105.95 tok/s | 5,373 IDs matched, six-request medians in PROOF.md |
 | 104 | `63bddba` | Fuse SwiGLU packing into gate/up with a per-group completion counter | 100 | rejected | Layer 10, 12 rotating weight sets, seven rounds. Median 134.26–134.37 vs 132.98 µs, down prefetch 135.86–139.91 µs | Packed outputs, counters and down results exact |
+| 105 | `5faabe5` | Prefetch 6 MiB of the next query matrix during the tiled down reduction | 103 | kept | Paired ordinary 107.18 → 107.74 and 105.93 → 106.30 tok/s | 5,373 IDs and draft counts matched |
+| 106 | local | Compress 13 attention scales into nine bytes per lane and eight output scales into six | 105 | rejected | Best full layer with both and raw fallback 169.49 vs 167.46 µs at 152 and 171.00 vs 169.59 µs at 536 | The output projection alone saved 0.16–0.18 µs. The query path cost more |
+| 107 | local | Look up rounded BF16 magnitudes for each FP4 and E4M3 pair using a 2 KiB table and byte permutation | 105 | rejected | Best table 167.71 vs 167.40 µs at 152 and 169.76 vs 169.63 µs at 536 | Exact layer buffers. All four attention input projections share one global scale per layer |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
