@@ -2,6 +2,33 @@
 
 Validated on December 19–20, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Prefetch MLP weights during the output projection at `fa12281`
+
+Six measured requests per workload in two passes in opposite order.
+The medians meet the 10% target on five workloads. Ordinary decode still
+needs 112.26 and 111.32 tok/s.
+
+| Workload | Baseline (`c13194a`) | Previous (`cae3d15`) | Latest | Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 152 | 102.05 tok/s | 106.00 tok/s | 107.02 tok/s | 4.87% |
+| Ordinary 536 | 101.20 tok/s | 104.39 tok/s | 105.89 tok/s | 4.63% |
+| DFlash2 152 | 526.78 tok/s | 617.01 tok/s | 613.29 tok/s | 16.42% |
+| DFlash2 536 | 260.37 tok/s | 295.32 tok/s | 296.70 tok/s | 13.95% |
+| Count 152 | 597.16 ms | 533.83 ms | 533.36 ms | 10.68% |
+| Count 536 | 656.56 ms | 588.22 ms | 585.48 ms | 10.83% |
+| CSV to JSON 619 | 605.56 ms | 534.91 ms | 533.96 ms | 11.82% |
+
+In a separate ABBA BAAB run with 12 measured requests per length per
+build, ordinary decode improved from 105.81 to 107.22 and from 104.43
+to 105.95 tok/s. The first 1,664 output projection blocks issue 64 KiB
+L2 prefetch hints for the first 52 MiB of each MLP matrix, up then gate.
+The arithmetic and the DFlash2 path are unchanged.
+
+All 5,373 generated IDs across 25 requests matched the reference, including
+draft and verification counts. All 17 regular and five GPU Rust tests,
+11 Python benchmark tests, CUDA comparisons, formatting, Clippy and both
+HTTP smoke runs passed, including image, video, streaming and tools.
+
 ## Coalesced gate and up weight reads at `cae3d15`
 
 Six measured requests per workload across two passes in opposite order.

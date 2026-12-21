@@ -107,6 +107,8 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 100 | `2f7df70`, `cae3d15` | Load full sectors across paired gate/up rows and restore MMA operands with a warp shuffle | 98 | kept | Paired ordinary medians 105.62 → 105.88 and 104.22 → 104.52 tok/s | All 5,373 IDs matched. Timing the tiled down kernel separately ruled out a layout change there |
 | 101 | local | Overlap gate projection with attention using a separate launch, varying gate size, preloads and block size | 100 | rejected | 9 variants. Last 1,024 rows split out at 536 took 37.84 vs 37.82 µs | Added projection time absorbed the overlap |
 | 102 | local | Signal Q/K/V readiness per head before waiting on the gate in one grid | 100 | rejected | 2, 4, 8 and 16 warps per block. Best chain 35.79 and 38.50 vs 35.62 and 37.82 µs | Standalone checks passed. No end-to-end exactness claim |
+| 103 | `fa12281` | Prefetch 52 MiB each of up and gate during the output projection | 100 | kept | Paired ordinary medians 105.81 → 107.22 and 104.43 → 105.95 tok/s | 5,373 IDs matched, six-request medians in PROOF.md |
+| 104 | `63bddba` | Fuse SwiGLU packing into gate/up with a per-group completion counter | 100 | rejected | Layer 10, 12 rotating weight sets, seven rounds. Median 134.26–134.37 vs 132.98 µs, down prefetch 135.86–139.91 µs | Packed outputs, counters and down results exact |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
