@@ -415,11 +415,18 @@ pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: String) -> Re
         .iter()
         .find(|t| t.name == recipient)
         .context("model requested an undeclared tool")?;
-    let tag = format!("<atem:invoke name=\"{recipient}\">");
-    let body = body
-        .split_once(&tag)
-        .context("invalid tool call envelope")?
-        .1;
+    let (invoked, body) = body
+        .split_once("<atem:invoke name=\"")
+        .and_then(|(_, tail)| tail.split_once("\">"))
+        .context("invalid tool call envelope")?;
+    // Glimmer sometimes repeats a plain tool name as its namespace (Read.Read).
+    // The recipient must be declared and an actual qualified name wins.
+    ensure!(
+        invoked == recipient
+            || (invoked.split_once('.') == Some((recipient, recipient))
+                && !tools.iter().any(|t| t.name == invoked)),
+        "invoked tool does not match the recipient"
+    );
     let body = body
         .split_once("</atem:invoke>")
         .context("incomplete tool call")?

@@ -88,6 +88,29 @@ fn tool_parameters_keep_schema_types_and_whitespace() {
     );
 }
 #[test]
+fn repeated_tool_namespace_must_be_unambiguous() {
+    let read = |name: &str| {
+        serde_json::from_value::<Tool>(json!({
+        "name":name,
+        "input_schema":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}
+    })).unwrap()
+    };
+    let body = r#"<atem:function_calls>
+<atem:invoke name="Read.Read">
+<atem:parameter name="file_path">/work/units.py</atem:parameter>
+</atem:invoke>
+</atem:function_calls>"#;
+    let parse = |name: &str, tools: &[Tool]| tool_block(body, name, tools, "read".into());
+    let call = parse("Read", &[read("Read")]).unwrap();
+    assert_eq!(call["name"], "Read");
+    assert_eq!(call["input"]["file_path"], "/work/units.py");
+    assert!(parse("Edit", &[read("Edit")]).is_err());
+    let both = [read("Read"), read("Read.Read")];
+    assert!(parse("Read", &both).is_err());
+    assert_eq!(parse("Read.Read", &both).unwrap()["name"], "Read.Read");
+}
+
+#[test]
 fn orphan_tool_result_is_rejected() {
     let request:Request=serde_json::from_value(json!({"model":"muse-glimmer-1.5","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"oops"}]}]})).unwrap();
     assert!(request.prepare(1.).is_err());
