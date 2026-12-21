@@ -242,7 +242,14 @@ for theta in (0., 500000.):
 qh, kvh, capacity = 32, 2, 2048
 workspace = attention_workspace(qh)
 gate = torch.randn(qh, dim, device=device, dtype=dtype)
-for pos in (0, 15, 300, 1000, 2100, 8000):
+# An extra row selects the generic warp kernel as a reference for the
+# 6656-row output projection. Keep the actual launch adjacent to attention.
+out_w = torch.randint(256, (6657, 2048), device=device, dtype=torch.uint8)
+out_s = torch.randint(127, (6657, 256), device=device, dtype=torch.uint8)
+out_scale = C.c_float(.00017)
+projected = torch.empty(6656, device=device, dtype=dtype)
+reference = torch.empty(6657, device=device, dtype=dtype)
+for pos in (0, 15, 152, 300, 536, 1000, 2100, 8000):
     kc = torch.randn(capacity, kvh, dim, device=device, dtype=dtype)
     vc = torch.randn_like(kc)
     q = torch.randn(qh, dim, device=device, dtype=dtype)
@@ -254,6 +261,9 @@ for pos in (0, 15, 300, 1000, 2100, 8000):
     call("gl_attention", ptr(q2), ptr(kc2), ptr(vc2), ptr(expected), ptr(workspace), pos, capacity, qh, kvh, dim, ptr(gate))
     call("gl_decode_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), ptr(workspace), ptr(gate),
          pos, capacity, qh, kvh, dim, *args)
+    call("gl_gemv4", ptr(out_w), ptr(out_s), out_scale, ptr(out), ptr(projected), 6656, 4096)
+    call("gl_gemv4", ptr(out_w), ptr(out_s), out_scale, ptr(expected), ptr(reference), 6657, 4096)
+    assert torch.equal(projected, reference[:-1]), f"output projection differs at {pos=}"
     assert torch.equal(out, expected) and torch.equal(kc, kc2) and torch.equal(vc, vc2)
 
 vocab, width = 11, 6656
