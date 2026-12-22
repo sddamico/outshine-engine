@@ -134,6 +134,7 @@ pub fn rounds(
     model.enable_dflash()?;
     let mut draft = Draft::load(draft_root, &model)?;
     model.keep_history_codes()?;
+    draft.screen_head(&model)?;
     let mut report = Vec::new();
     for &depth in [WARM_UP].iter().chain(depths) {
         model.position = 0;

@@ -604,9 +604,10 @@ pub struct Model {
 /// Free VRAM that optional decode caches leave for lazy CUDA allocations
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
-/// Free VRAM that the history codes leave. The vision encoder takes 1.7 GiB, its
-/// workspace for the largest image 2.2 GiB and that of long prompts 192 MiB.
-const HISTORY_CODES_HEADROOM: usize = 6 << 30;
+/// Free VRAM that the history codes and the drafter's head screen leave. The
+/// vision encoder takes 1.7 GiB, its workspace for the largest image 2.2 GiB
+/// and that of long prompts 192 MiB.
+pub(crate) const MEDIA_HEADROOM: usize = 6 << 30;
 /// Tokens from which a decode step reads the kept codes of a longer window
 /// instead of its BF16 keys and values.
 const CODED_DECODE: usize = 8192;
@@ -825,7 +826,7 @@ impl Model {
             .iter()
             .map(|l| l.kv.code_bytes(rows))
             .sum::<usize>();
-        if released < bytes + HISTORY_CODES_HEADROOM
+        if released < bytes + MEDIA_HEADROOM
             || self.gpu.free_bytes()? < bytes + DECODE_CACHE_HEADROOM
         {
             tracing::info!(bytes, "no room for history codes");

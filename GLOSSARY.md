@@ -25,6 +25,7 @@
 - **Baseline and candidate**: the reference commit and the commit being judged against it by `tests/benchmark.py compare`
 - **Optimization ledger**: `docs/optimization-ledger.md`, the record of every attempted optimization and its verdict
 - **DFlash2 draft**: the Muse Glimmer assistant checkpoint that scores 16 candidates for each of the 15 tokens after an anchor token from target hidden taps
+- **Head screen**: a copy of the vocabulary head in 2-bit weights that ranks every token for the draft; the 16 candidates of a step are the best exact logits among the 256 tokens it ranks highest
 - **Draft lattice**: the draft's score for each candidate at each of the 15 steps given the token before it; `0.7 ×` the scores plus `0.5 ×` the draw noise is the logit of the candidate following that token
 - **Draw noise**: the Gumbel noise that a sampled draw adds to each token's logit before it takes the largest of the nucleus. It is fixed by the seed, the number of the draw and the token, so the draft reads the noise of draws the target has yet to make. Zero when greedy
 - **Draft tree**: the 15 likeliest paths of a draft lattice, as drafts that each follow the anchor or an earlier draft.

@@ -21,7 +21,7 @@ use crate::{
     cache::Rows,
     checkpoint::Checkpoint,
     gpu::{Buffer, Gpu, Projection, f32_bf16},
-    model::{Format, Matrix, Model},
+    model::{Format, MEDIA_HEADROOM, Matrix, Model},
     speculative::Tree,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -73,13 +73,27 @@ unsafe extern "C" {
         kvheads: i32,
         dim: i32,
     ) -> i32;
-    fn dr_topk_workspace(rows: i32, top_k: i32) -> usize;
-    fn dr_topk(
-        logits: *const c_void,
-        stride: usize,
+    fn dr_screen_bytes(rows: i32) -> usize;
+    fn dr_screen_fit(
+        w: *const c_void,
+        scales: *const c_void,
+        global: f32,
+        screen: *mut c_void,
+        rows: i32,
+        k: i32,
+    ) -> i32;
+    fn dr_screen_workspace(columns: i32) -> usize;
+    fn dr_screen_topk(
+        screen: *const c_void,
+        w: *const c_void,
+        scales: *const c_void,
+        global: f32,
+        x: *const c_void,
+        columns: i32,
         rows: i32,
         vocab: i32,
         top_k: i32,
+        scores: *mut c_void,
         workspace: *mut c_void,
         values: *mut c_void,
         indices: *mut c_void,
@@ -165,8 +179,8 @@ struct Block {
     gate: Buffer,
     up: Buffer,
     product: Buffer,
-    logits: Buffer,
-    topk_workspace: Buffer,
+    screen_scores: Buffer,
+    screen_workspace: Buffer,
     candidate_scores: Buffer,
     candidates: Buffer,
     selector_hidden: Buffer,
@@ -183,6 +197,8 @@ pub struct Draft {
     hidden_norm: Buffer,
     norm: Buffer,
     selector_projection: Matrix,
+    /// The target head's 2-bit copy, when memory allowed one.
+    head_screen: Option<Buffer>,
     predecessor: Codebook,
     successor: Codebook,
     layers: Vec<Layer>,
@@ -415,8 +431,8 @@ impl Draft {
             gate: Buffer::zeros(rows * inter)?,
             up: Buffer::zeros(rows * inter)?,
             product: Buffer::zeros(rows * inter)?,
-            logits: Buffer::new(rows * head.rows * 4)?,
-            topk_workspace: Buffer::new(unsafe { dr_topk_workspace(rows as _, top_k as _) })?,
+            screen_scores: Buffer::new(rows * head.rows * 4)?,
+            screen_workspace: Buffer::new(unsafe { dr_screen_workspace(rows as _) })?,
             candidate_scores: Buffer::new(rows * top_k * 4)?,
             candidates: Buffer::new(rows * top_k * 4)?,
             selector_hidden: Buffer::zeros(rows * d.selector_rank)?,
@@ -443,6 +459,7 @@ impl Draft {
             hidden_norm,
             norm,
             selector_projection,
+            head_screen: None,
             predecessor,
             successor,
             layers,
@@ -453,6 +470,32 @@ impl Draft {
             first: 0,
             observed: 0,
         })
+    }
+
+    /// Fits the 2-bit copy of the target's head that `propose` lists its
+    /// candidates from, if media keep their room. Everything else that stays
+    /// on the GPU must be loaded by now.
+    pub fn screen_head(&mut self, model: &Model) -> Result<()> {
+        let head = &model.head;
+        let bytes = unsafe { dr_screen_bytes(head.rows as _) };
+        if model.gpu.free_bytes()? < bytes + MEDIA_HEADROOM {
+            tracing::info!(bytes, "no room for the head screen");
+            return Ok(());
+        }
+        let screen = Buffer::new(bytes)?;
+        check(unsafe {
+            dr_screen_fit(
+                head.weight.p(),
+                head.scales.as_ref().unwrap().p(),
+                head.global,
+                screen.p(),
+                head.rows as _,
+                head.cols as _,
+            )
+        })?;
+        tracing::info!(bytes, "fitted the head screen");
+        self.head_screen = Some(screen);
+        Ok(())
     }
 
     /// Projects the first `rows` rows of the model's last chunk of target
@@ -517,7 +560,7 @@ impl Draft {
             }
         } else {
             let t = &self.context;
-            self.nvfp4(&self.fc, Buffer::p(features), &t.hidden, rows, false)?;
+            self.nvfp4(&self.fc, Buffer::p(features), &t.hidden, rows)?;
             normalize(&t.hidden)?;
             let matrices: [Projection; 10] = std::array::from_fn(|i| {
                 let l = &self.layers[i / 2];
@@ -631,7 +674,7 @@ impl Draft {
             )?;
             self.conv_in(g, &l.attn_conv, &b.normalized, rows)?;
             let x = Buffer::p(&b.convolved);
-            self.nvfp4(&l.q, x, &b.q, rows, false)?;
+            self.nvfp4(&l.q, x, &b.q, rows)?;
             let kv = [projection(&l.k, &b.k), projection(&l.v, &b.v)];
             check(unsafe { dr_kv(kv.as_ptr(), 2, x, rows as _) })?;
             g.norm(&b.q, Some(&l.q_norm), None, &b.q, rows * qh, dim, eps, 0)?;
@@ -658,7 +701,7 @@ impl Draft {
                     dim as _,
                 )
             })?;
-            self.nvfp4(&l.o, p(&b.attn), &b.projected, rows, false)?;
+            self.nvfp4(&l.o, p(&b.attn), &b.projected, rows)?;
             self.conv_out(&l.attn_conv, &b.projected, rows)?;
             g.norm(
                 &b.x,
@@ -672,10 +715,10 @@ impl Draft {
             )?;
             self.conv_in(g, &l.mlp_conv, &b.normalized, rows)?;
             let x = p(&b.convolved);
-            self.nvfp4(&l.gate, x, &b.gate, rows, false)?;
-            self.nvfp4(&l.up, x, &b.up, rows, false)?;
+            self.nvfp4(&l.gate, x, &b.gate, rows)?;
+            self.nvfp4(&l.up, x, &b.up, rows)?;
             g.element(&b.gate, Some(&b.up), &b.product, rows * inter, 1, 1.)?;
-            self.nvfp4(&l.down, p(&b.product), &b.projected, rows, false)?;
+            self.nvfp4(&l.down, p(&b.product), &b.projected, rows)?;
             self.conv_out(&l.mlp_conv, &b.projected, rows)?;
         }
         g.norm(
@@ -691,16 +734,23 @@ impl Draft {
         // Row 0 is the anchor; rows 1..=steps predict the drafted tokens.
         let p = Buffer::p;
         let drafted = unsafe { p(&b.normalized).byte_add(hidden * 2) };
-        self.nvfp4(&model.head, drafted, &b.logits, steps, true)?;
+        let head = &model.head;
         let top_k = d.selector_top_k;
         check(unsafe {
-            dr_topk(
-                p(&b.logits),
-                model.head.rows,
+            dr_screen_topk(
+                self.head_screen
+                    .as_ref()
+                    .map_or(std::ptr::null(), |s| p(s).cast_const()),
+                p(&head.weight),
+                p(head.scales.as_ref().unwrap()),
+                head.global,
+                drafted,
                 steps as _,
+                head.rows as _,
                 self.vocab as _,
                 top_k as _,
-                p(&b.topk_workspace),
+                p(&b.screen_scores),
+                p(&b.screen_workspace),
                 p(&b.candidate_scores),
                 p(&b.candidates),
             )
@@ -737,21 +787,13 @@ impl Draft {
     }
 
     /// W4A16 product of `n` BF16 rows at `x` into `out`.
-    fn nvfp4(
-        &self,
-        m: &Matrix,
-        x: *mut c_void,
-        out: &Buffer,
-        n: usize,
-        float_out: bool,
-    ) -> Result<()> {
+    fn nvfp4(&self, m: &Matrix, x: *mut c_void, out: &Buffer, n: usize) -> Result<()> {
         ensure!(
             m.format == Format::Nvfp4 && m.input_scale.is_none(),
             "draft GEMM requires W4A16 weights"
         );
-        let element = if float_out { 4 } else { 2 };
         ensure!(
-            out.byte_len() >= n * m.rows * element,
+            out.byte_len() >= n * m.rows * 2,
             "draft GEMM output exceeds buffer"
         );
         let scales = m.scales.as_ref().unwrap();
@@ -765,7 +807,7 @@ impl Draft {
                 m.rows as _,
                 n as _,
                 m.cols as _,
-                float_out as _,
+                0,
             )
         })
     }
@@ -908,6 +950,48 @@ mod tests {
             let error = error(expected, actual);
             assert!(error < 0.03, "matrix {i} differs by {error}");
         }
+        Ok(())
+    }
+
+    /// Trees drafted through the head's 2-bit copy must follow a text as far
+    /// as those drafted through the head.
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn the_screened_head_drafts_as_far_as_the_head() -> Result<()> {
+        const PROMPT: usize = 96;
+        const ANCHORS: usize = 240;
+        let (mut model, mut draft) = load()?;
+        let block = draft.config.dflash_config.block_size;
+        let prompt = crate::prompt::Prompt::load(Path::new("../Muse-Glimmer-1.5-30B-NVFP4"))?;
+        let ids = prompt.encode(include_str!("../kernels/engine.cu"))?;
+        let observe = |m: &Model, rows| draft.observe(m, rows);
+        model.prefill_observed(&ids[..PROMPT], &vec![None; PROMPT], || false, observe)?;
+        draft.screen_head(&model)?;
+        let mut screen = draft.head_screen.take();
+        ensure!(screen.is_some(), "no room for the head screen");
+        let sampler = Sampler::new(0., 1., 1, 1);
+        // Drafts that follow the text, by the head and by its copy.
+        let mut followed = [0; 2];
+        for anchor in (PROMPT..).step_by(block).take(ANCHORS) {
+            for followed in &mut followed {
+                let tree = draft.propose(&model, ids[anchor], &sampler)?;
+                let mut next = anchor;
+                let walk = tree.walk(|_| {
+                    next += 1;
+                    Ok(ids[next])
+                })?;
+                *followed += walk.path.len() - 1;
+                std::mem::swap(&mut screen, &mut draft.head_screen);
+            }
+            model.verify(&Tree::chain(ids[anchor], &ids[anchor + 1..anchor + block]))?;
+            model.keep(&(0..block).collect::<Vec<_>>())?;
+            draft.observe(&model, block)?;
+        }
+        let [head, copy] = followed;
+        println!(
+            "{ANCHORS} anchors: {head} drafts follow the text by the head, {copy} by its copy"
+        );
+        assert!(copy * 100 >= head * 99);
         Ok(())
     }
 }

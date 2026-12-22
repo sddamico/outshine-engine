@@ -1031,13 +1031,47 @@ for rows in [1, 7, 16]:
         call("dr_conv", ptr(x), ptr(delta), ptr(base), ptr(out), rows, side)
         assert torch.equal(out, expected), f"draft convolution {rows=} {side=}"
 
-lib.dr_topk_workspace.restype = C.c_size_t
-steps, vocab, top = 15, 8192, 16
-logits = torch.randn(steps, vocab, device=device)
+# The screened head scores every row from a 2-bit copy of the head and returns
+# the best of the exact logits of the rows that score best there.
+lib.dr_screen_bytes.restype = C.c_size_t
+lib.dr_screen_workspace.restype = C.c_size_t
+rows, k, vocab, steps, top, listed = 8192, 6656, 8000, 15, 16, 256
+codes = torch.randint(16, (rows, k), device=device, dtype=torch.uint8)
+packed = codes[:, ::2] | (codes[:, 1::2] << 4)
+scales = torch.randint(32, 65, (rows, k // 16), dtype=torch.uint8, device=device)
+dense = levels[codes.long()] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1) / 8
+x = torch.randn(steps, k, device=device, dtype=dtype)
+screen = torch.empty(lib.dr_screen_bytes(rows), device=device, dtype=torch.uint8)
+call("dr_screen_fit", ptr(packed), ptr(scales), C.c_float(.125), ptr(screen), rows, k)
+# A record: lane 4q + t holds two words of 16 codes, then each row pair's scales.
+record = screen.view(rows // 16, k // 64, 288)
+words = record[..., :256].reshape(rows // 16, k // 64, 8, 4, 2, 4, 1)
+fitted = (words >> (2 * torch.arange(4, device=device)) & 3).float() - 2
+fitted = fitted.view(rows // 16, k // 64, 8, 4, 2, 4, 2, 2).permute(0, 7, 2, 1, 4, 6, 3, 5)
+scale = record[..., 256:].reshape(rows // 16, k // 64, 8, 2, 2).view(dtype).float()
+fitted = (fitted * scale.permute(0, 3, 2, 1, 4)[..., None, None, None]).reshape(rows, k)
+error = (fitted - dense).square().sum() / dense.square().sum()
+print(f"screen fit: relative squared error {error:.4f}")
+assert error < 0.2, "the 2-bit copy must fit the head"
+torch.testing.assert_close(fitted.norm(dim=1), dense.norm(dim=1), atol=0, rtol=0.01)
+scores = torch.empty(steps, rows, device=device)
+work = torch.empty(lib.dr_screen_workspace(steps), device=device, dtype=torch.uint8)
 values = torch.empty(steps, top, device=device)
 ids = torch.empty_like(values, dtype=torch.int32)
-work = torch.empty(lib.dr_topk_workspace(steps, top), device=device, dtype=torch.uint8)
-call("dr_topk", ptr(logits), C.c_size_t(vocab), steps, vocab, top, ptr(work), ptr(values), ptr(ids))
-torch.testing.assert_close(values, logits.topk(top).values)
-torch.testing.assert_close(values, logits.gather(1, ids.long()))
-print("PASS: NVFP4 MLP, verification head, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and top-k")
+call("dr_screen_topk", ptr(screen), ptr(packed), ptr(scales), C.c_float(.125), ptr(x), steps,
+     rows, vocab, top, ptr(scores), ptr(work), ptr(values), ptr(ids))
+# Torch divides a number by a tensor as a product with the reciprocal.
+top_value = x.float().abs().amax(1, keepdim=True)
+column = torch.round(x.float() * (torch.full_like(top_value, 127) / top_value))
+torch.testing.assert_close(scores, column @ fitted.T, atol=0.05, rtol=0.0001)
+best = scores[:, :vocab].topk(listed).indices
+exact = (x.float() @ dense.T).gather(1, best).topk(top)
+torch.testing.assert_close(values, exact.values, atol=0.0005, rtol=0.0001)
+assert torch.equal(ids.long(), best.gather(1, exact.indices)), "screened head candidates"
+# Without a copy the head itself lists the rows.
+call("dr_screen_topk", None, ptr(packed), ptr(scales), C.c_float(.125), ptr(x), steps,
+     rows, vocab, top, ptr(scores), ptr(work), ptr(values), ptr(ids))
+exact = (x.float() @ dense.T)[:, :vocab].topk(top)
+torch.testing.assert_close(values, exact.values, atol=0.0005, rtol=0.0001)
+assert torch.equal(ids.long(), exact.indices), "full head candidates"
+print("PASS: NVFP4 MLP, verification head, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and screened head")

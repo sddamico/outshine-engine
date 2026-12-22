@@ -219,7 +219,7 @@ impl Engine {
         } = settings;
         let mut model =
             Model::load_with_storage(root, settings.context, settings.prefill_chunk, *memory_mode)?;
-        let draft = match &settings.draft_root {
+        let mut draft = match &settings.draft_root {
             Some(draft_root) => {
                 model.enable_dflash()?;
                 let draft = Draft::load(draft_root, &model)?;
@@ -229,10 +229,12 @@ impl Engine {
             None => None,
         };
         if matches!(memory_mode, MemoryMode::Device) {
-            if draft.is_none() {
-                model.cache_decode_weights()?;
-            } else {
-                model.keep_history_codes()?;
+            match &mut draft {
+                None => model.cache_decode_weights()?,
+                Some(draft) => {
+                    model.keep_history_codes()?;
+                    draft.screen_head(&model)?;
+                }
             }
         }
         Ok(Self {
