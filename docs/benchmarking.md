@@ -78,7 +78,8 @@ The run prints one line of JSON. `rounds` holds, for each number of tokens
 already read, in milliseconds:
 
 - `plain_ms`: the median decode step without drafts
-- `pass_ms`: the median verification pass by number of rows, from 1 to 64
+- `pass_ms`: the median verification pass by number of rows, from 1 to 64, with
+  kept history codes if they fit
 - `round_ms`, `verify_ms`, `draft_ms` and `tokens_per_verify`: the means of 300
   tokens decoded with draft trees
 
