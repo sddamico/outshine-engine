@@ -166,13 +166,47 @@ impl HostCache {
         self.recycle(c.global);
         self.recycle(c.rings);
     }
+    /// Whole pages of the saved conversation that shares the longest beginning
+    /// with `transcript`.
+    fn shared_pages(&self, transcript: &Transcript, tokens_per_page: usize) -> &[Rc<Buffer>] {
+        self.conversations
+            .iter()
+            .map(|c| (c, c.transcript.common(transcript) / tokens_per_page))
+            .max_by_key(|&(_, pages)| pages)
+            .map_or(&[], |(c, pages)| &c.global[..pages])
+    }
+    /// Adds a free page unless `count` are free or the limit is reached.
+    fn allocate(&mut self, count: usize) -> Result<bool> {
+        if self.spare.len() >= count || self.allocated >= self.limit {
+            return Ok(false);
+        }
+        self.spare
+            .push(Rc::new(Buffer::allocate(PAGE, Storage::Mapped)?));
+        self.allocated += 1;
+        Ok(true)
+    }
+    /// Allocates one of the pages that saving `transcript` will need. Pinning
+    /// memory takes longer than the copy itself, so the server does it between
+    /// requests. False when nothing is left to allocate.
+    pub fn prepare(
+        &mut self,
+        model: &Model,
+        draft: Option<&Draft>,
+        transcript: &Transcript,
+    ) -> Result<bool> {
+        let tokens = transcript.ids.len();
+        let global = global(model);
+        let shared = self.shared_pages(transcript, global.tokens_per_page).len();
+        let ring_tokens = tokens.min(model.config.sliding_window + MARGIN);
+        let ring_pages = rings(model, draft).pages(ring_tokens);
+        if global.pages(tokens) + ring_pages > self.limit {
+            return Ok(false);
+        }
+        self.allocate(global.pages(tokens) - shared + ring_pages)
+    }
     /// Free pages, displacing the least recently used conversations.
     fn take(&mut self, count: usize) -> Result<Vec<Rc<Buffer>>> {
-        while self.spare.len() < count && self.allocated < self.limit {
-            self.spare
-                .push(Rc::new(Buffer::allocate(PAGE, Storage::Mapped)?));
-            self.allocated += 1;
-        }
+        while self.allocate(count)? {}
         while self.spare.len() < count {
             let (oldest, _) = self
                 .conversations
@@ -221,11 +255,9 @@ impl HostCache {
             self.conversations[i].shared |= shared;
             return Ok(());
         }
-        let mut pages = Vec::new();
-        if let Some((i, &n)) = common.iter().enumerate().max_by_key(|&(_, n)| n) {
-            let whole = n / global.tokens_per_page;
-            pages.extend_from_slice(&self.conversations[i].global[..whole]);
-        }
+        let mut pages = self
+            .shared_pages(&transcript, global.tokens_per_page)
+            .to_vec();
         for i in (0..common.len()).rev() {
             let c = &self.conversations[i];
             if common[i] == c.position() && !c.shared {
@@ -375,7 +407,10 @@ mod tests {
             rig.run(&long)?;
         }
 
+        while cache.prepare(&rig.model, Some(&rig.draft), &long)? {}
+        let prepared = cache.allocated;
         cache.save(&rig.model, Some(&rig.draft), long.clone(), false)?;
+        assert_eq!(cache.allocated, prepared);
         let other = rig.text(700, 9000)?;
         rig.model.position = 0;
         rig.run(&other)?;

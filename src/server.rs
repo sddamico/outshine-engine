@@ -29,7 +29,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc,
+        mpsc::{self, TryRecvError},
     },
     time::Instant,
 };
@@ -261,6 +261,16 @@ impl Engine {
             }
         }
         Ok(transcript)
+    }
+    /// Readies some memory for the live conversation, in case another one
+    /// displaces it. False when there is enough.
+    fn prepare_host_cache(&mut self) -> bool {
+        self.host_cache
+            .prepare(&self.model, self.draft.as_ref(), &self.live)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "no more host memory for conversations");
+                false
+            })
     }
     /// Brings the KV cache to the longest known beginning of `prompt` and
     /// returns its length. Conversations it displaces move to host memory.
@@ -595,7 +605,15 @@ pub async fn serve(settings: Settings) -> Result<()> {
         match init {
             Ok(mut engine) => {
                 let _ = startup_tx.send(Ok(()));
-                for job in rx {
+                loop {
+                    let job = match rx.try_recv() {
+                        Ok(job) => job,
+                        Err(TryRecvError::Empty) if engine.prepare_host_cache() => continue,
+                        Err(_) => match rx.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        },
+                    };
                     if let Err(e) = engine.execute(job) {
                         tracing::warn!(error=%e,"request cancelled");
                     }
