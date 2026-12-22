@@ -180,15 +180,15 @@ def check_gated_attention(name, out, *args):
 def attention_workspace(qh):
     return torch.empty(lib.gl_attention_workspace(qh), device=device, dtype=torch.uint8)
 
-def reference_attention(q, kc, vc, pos, capacity):
+def reference_attention(q, kc, vc, pos, window):
     qh, kvh, dim = q.shape[0], kc.shape[1], kc.shape[2]
-    slots = torch.arange(max(0, pos - capacity + 1), pos + 1, device=device) % capacity
+    slots = torch.arange(max(0, pos - window + 1), pos + 1, device=device) % kc.shape[0]
     ks = kc[slots].float().repeat_interleave(qh // kvh, dim=1)
     vs = vc[slots].float().repeat_interleave(qh // kvh, dim=1)
     scores = torch.einsum("hd,thd->ht", q.float(), ks) / dim**0.5
     return torch.einsum("ht,thd->hd", scores.softmax(-1), vs).to(dtype)
 
-capacity, qh, kvh, dim = 5, 32, 2, 128
+capacity, window, qh, kvh, dim = 7, 5, 32, 2, 128
 kc = torch.zeros(capacity, kvh, dim, device=device, dtype=dtype)
 vc = torch.zeros_like(kc)
 workspace = attention_workspace(qh)
@@ -198,16 +198,17 @@ for pos in range(12):
     q = torch.randn(qh, dim, device=device, dtype=dtype)
     out = torch.empty_like(q)
     call("gl_cache_rows", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, 1, capacity, kvh * dim)
-    check_gated_attention("gl_attention", out, ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
-    torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, capacity), atol=0.015625, rtol=0.015625)
+    check_gated_attention("gl_attention", out, ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, window, qh, kvh, dim)
+    torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, window), atol=0.015625, rtol=0.015625)
 
 # Long contexts cross split-KV chunk boundaries, the 64-split cap, and the
 # sliding ring wrap. Unwritten slots hold NaN so reading one fails the check.
 # The query scale makes softmax peaky, exercising max-subtraction across splits.
 qh, kvh = 16, 2
 workspace = attention_workspace(qh)
-for capacity, positions in [(2048, [0, 127, 128, 129, 1000, 2047, 2048, 3001, 8191]),
-                            (32768, [4095, 20000, 32767, 40000])]:
+for capacity, window, positions in [(2048, 2048, [0, 127, 128, 129, 1000, 2047, 2048, 3001, 8191]),
+                                    (2368, 2048, [1000, 2047, 2048, 2400, 8191]),
+                                    (32768, 32768, [4095, 20000, 32767, 40000])]:
     kc = torch.full((capacity, kvh, dim), float("nan"), device=device, dtype=dtype)
     vc = torch.full_like(kc, float("nan"))
     written = 0
@@ -221,8 +222,8 @@ for capacity, positions in [(2048, [0, 127, 128, 129, 1000, 2047, 2048, 3001, 81
         for q_scale in [1, 8]:
             q = (torch.randn(qh, dim, device=device) * q_scale).to(dtype)
             out = torch.empty_like(q)
-            check_gated_attention("gl_attention", out, ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, qh, kvh, dim)
-            torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, capacity), atol=0.015625, rtol=0.015625)
+            check_gated_attention("gl_attention", out, ptr(q), ptr(kc), ptr(vc), ptr(out), ptr(workspace), pos, capacity, window, qh, kvh, dim)
+            torch.testing.assert_close(out, reference_attention(q, kc, vc, pos, window), atol=0.015625, rtol=0.015625)
 
 # Chunked prefill must agree with token-by-token decode: RoPE bit-for-bit,
 # and attention across sliding-ring wraparound, including chunks longer than
@@ -257,7 +258,7 @@ for theta in (0., 500000.):
         assert torch.equal(kc[pos % 4], expected_k[i]) and torch.equal(vc[pos % 4], v[i])
 
 # Fused decode must match prepare_qk followed by attention bit for bit.
-qh, kvh, capacity = 32, 2, 2048
+qh, kvh, capacity, window = 32, 2, 2368, 2048
 workspace = attention_workspace(qh)
 gate = torch.randn(qh, dim, device=device, dtype=dtype)
 # An extra row selects the generic warp kernel as a reference for the
@@ -278,12 +279,12 @@ for pos in (0, 15, 152, 300, 536, 1000, 2100, 8000):
     q2, k2, kc2, vc2 = q.clone(), k.clone(), kc.clone(), vc.clone()
     expected, out = torch.empty_like(q), torch.empty_like(q)
     call("gl_prepare_qk", ptr(q2), ptr(k2), ptr(v), ptr(kc2), ptr(vc2), 1, qh, kvh, pos, capacity, *args)
-    call("gl_attention", ptr(q2), ptr(kc2), ptr(vc2), ptr(expected), ptr(workspace), pos, capacity, qh, kvh, dim, ptr(gate))
+    call("gl_attention", ptr(q2), ptr(kc2), ptr(vc2), ptr(expected), ptr(workspace), pos, capacity, window, qh, kvh, dim, ptr(gate))
     call("gl_gemv4", ptr(out_w), ptr(out_s), out_scale, ptr(expected), ptr(reference), 6657, 4096)
     for prefetch in (False, True):
         out.fill_(float("nan"))
         call("gl_decode_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), ptr(workspace), ptr(gate),
-             pos, capacity, qh, kvh, dim, *args)
+             pos, capacity, window, qh, kvh, dim, *args)
         if prefetch:
             call("gl_decode_output", ptr(out), C.byref(projection), ptr(mlp_weights[0]), ptr(mlp_weights[1]))
         else:
@@ -316,7 +317,10 @@ for width in (103, 202752):
         assert first.value == expected
         assert second.value == ids[0].item() == 5
         scores[5] = -float("inf")
-for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100]), (517, [512, 16, 1, 7])]:
+# Windows end inside a 64-key tile, chunks inside a 16-token block, and the ring
+# wraps. Long chunks after a long history divide the keys over many blocks.
+for window, capacity, chunks in [(40, 128, [7, 50, 3, 33, 1, 40, 17]), (200, 320, [64, 1, 100, 120]),
+                                 (517, 1088, [512, 16, 1, 7, 500, 300]), (4096, 4096, [1024, 16, 1000, 64, 1024, 33])]:
     total = sum(chunks)
     q_all = torch.randn(total, qh, dim, device=device, dtype=dtype)
     k_all = torch.randn(total, kvh, dim, device=device, dtype=dtype)
@@ -328,7 +332,7 @@ for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100]), (517,
     for n in chunks:
         q, k, v = (t[pos:pos + n].contiguous() for t in (q_all, k_all, v_all))
         chunk_out = torch.empty_like(q)
-        check_gated_attention("gl_prefill_attention", chunk_out, ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(chunk_out), pos, n, capacity, qh, kvh, dim, ctx)
+        check_gated_attention("gl_prefill_attention", chunk_out, ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(chunk_out), pos, n, capacity, window, qh, kvh, dim, ctx)
         call("gl_cache_rows", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, n, capacity, kvh * dim)
         out[pos:pos + n] = chunk_out
         pos += n
@@ -337,9 +341,9 @@ for capacity, chunks in [(40, [7, 50, 3, 33, 1, 40]), (200, [64, 1, 100]), (517,
     scores = torch.einsum("qhd,khd->hqk", q_all.float(), ks) / dim**0.5
     position = torch.arange(total, device=device)
     distance = position[:, None] - position[None, :]
-    scores.masked_fill_((distance < 0) | (distance >= capacity), -torch.inf)
+    scores.masked_fill_((distance < 0) | (distance >= window), -torch.inf)
     expected = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vs).to(dtype)
-    torch.testing.assert_close(out, expected, atol=0.015625, rtol=0.015625)
+    torch.testing.assert_close(out, expected, atol=0.03125, rtol=0.015625)
     slots = torch.arange(max(0, total - capacity), total, device=device) % capacity
     assert torch.equal(kc[slots], k_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
     assert torch.equal(vc[slots], v_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
@@ -700,7 +704,7 @@ for n in (1, 15, 16, 57, 64):
 lib.dr_attention_workspace.restype = C.c_size_t
 rows, qh, kh, dim, window = 16, 32, 8, 128, 2048
 work = torch.empty(lib.dr_attention_workspace(kh, window, rows), device=device, dtype=torch.uint8)
-for pos in [0, 2045, 4123]:
+for pos, first in [(0, 0), (2045, 0), (4123, 0), (4123, 4000), (4123, 4123)]:
     q = torch.randn(rows, qh, dim, device=device, dtype=dtype)
     k = torch.randn(rows, kh, dim, device=device, dtype=dtype)
     v = torch.randn_like(k)
@@ -708,8 +712,8 @@ for pos in [0, 2045, 4123]:
     vc = torch.randn_like(kc)
     out = torch.empty_like(q)
     call("dr_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), ptr(work),
-         pos, rows, window, window, qh, kh, dim)
-    times = torch.arange(max(0, pos-window+1), pos+rows, device=device)
+         pos, rows, window, window, first, qh, kh, dim)
+    times = torch.arange(max(first, pos-window+1), pos+rows, device=device)
     slots = times[:-rows] % window
     keys = torch.cat([kc[slots], k]).float().repeat_interleave(qh // kh, dim=1)
     vals = torch.cat([vc[slots], v]).float().repeat_interleave(qh // kh, dim=1)

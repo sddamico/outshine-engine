@@ -14,6 +14,7 @@
 //! through `fc` and `hidden_norm` straight into each layer's K/V projection.
 
 use crate::{
+    cache::Rows,
     checkpoint::Checkpoint,
     gpu::{Buffer, Gpu, Projection, Storage},
     model::{Format, Matrix, Model},
@@ -61,6 +62,7 @@ unsafe extern "C" {
         rows: i32,
         capacity: i32,
         window: i32,
+        first: i32,
         qheads: i32,
         kvheads: i32,
         dim: i32,
@@ -199,7 +201,8 @@ pub struct Draft {
     context: ContextTile,
     capacity: usize,
     vocab: usize,
-    /// Positions `0..observed` hold target context in the K/V ring.
+    /// Positions `first..observed` hold target context in the K/V ring.
+    first: usize,
     observed: usize,
 }
 
@@ -271,81 +274,6 @@ pub(crate) fn gemm4_float(m: &Matrix, x: &Buffer, out: &Buffer, n: usize) -> Res
             1,
         )
     })
-}
-
-/// Only the sliding layers overwrite earlier positions during generation.
-/// Keep the full-attention prefix in place and snapshot both models' rings.
-#[derive(Default)]
-pub(crate) struct DraftPrefix {
-    tokens: Vec<u32>,
-    rings: Option<Buffer>,
-}
-
-impl DraftPrefix {
-    pub fn invalidate(&mut self) {
-        self.tokens.clear();
-    }
-
-    fn buffers<'a>(model: &'a Model, draft: &'a Draft) -> impl Iterator<Item = &'a Buffer> {
-        model
-            .ring_buffers()
-            .chain(draft.layers.iter().flat_map(|l| [&l.kc, &l.vc]))
-    }
-
-    fn save(&mut self, model: &Model, draft: &Draft, ids: &[u32]) -> Result<()> {
-        if self.rings.is_none() {
-            let bytes = Self::buffers(model, draft).map(Buffer::byte_len).sum();
-            self.rings = Some(Buffer::allocate(bytes, model.gpu.lookup_storage)?);
-        }
-        let dst = self.rings.as_ref().unwrap();
-        let mut offset = 0;
-        for src in Self::buffers(model, draft) {
-            let n = src.byte_len() / 2;
-            model.gpu.copy(src, 0, dst, offset, n)?;
-            offset += n;
-        }
-        self.tokens.clear();
-        self.tokens.extend_from_slice(&ids[..model.position]);
-        Ok(())
-    }
-
-    pub fn restore(&self, model: &Model, draft: &mut Draft, ids: &[u32]) -> Result<usize> {
-        let n = self.tokens.len();
-        if n == 0 || n >= ids.len() || !ids.starts_with(&self.tokens) {
-            return Ok(0);
-        }
-        let src = self.rings.as_ref().unwrap();
-        let mut offset = 0;
-        for dst in Self::buffers(model, draft) {
-            let len = dst.byte_len() / 2;
-            model.gpu.copy(src, offset, dst, 0, len)?;
-            offset += len;
-        }
-        draft.observed = n;
-        Ok(n)
-    }
-
-    pub fn prefill(
-        &mut self,
-        model: &mut Model,
-        draft: &mut Draft,
-        ids: &[u32],
-        media: &[Option<&[f32]>],
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Vec<f32>> {
-        // Leave one chunk for logits and preserve the original GEMM shapes.
-        let boundary = model.prefix_boundary(ids.len());
-        if model.position == 0 {
-            self.invalidate();
-        }
-        model.prefill_observed(&ids[model.position..], media, cancelled, |model, rows| {
-            draft.observe(model, rows)?;
-            if model.position == boundary {
-                self.save(model, draft, ids)?;
-            }
-            Ok(())
-        })
-    }
 }
 
 impl Draft {
@@ -421,7 +349,7 @@ impl Draft {
         let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let inter = c.intermediate_size;
         let taps = d.conv_kernel_size;
-        let capacity = c.sliding_window;
+        let capacity = model.ring_slots.max(c.sliding_window);
         let mut layers = Vec::new();
         for i in 0..c.num_hidden_layers {
             let base = format!("layers.{i}");
@@ -500,7 +428,7 @@ impl Draft {
             v: Buffer::zeros(rows * kvh * dim)?,
             attn: Buffer::zeros(rows * qh * dim)?,
             attn_workspace: Buffer::new(unsafe {
-                dr_attention_workspace(kvh as _, capacity as _, rows as _)
+                dr_attention_workspace(kvh as _, c.sliding_window as _, rows as _)
             })?,
             projected: Buffer::zeros(rows * hidden)?,
             gate: Buffer::zeros(rows * inter)?,
@@ -542,14 +470,15 @@ impl Draft {
             context,
             capacity,
             vocab,
+            first: 0,
             observed: 0,
         })
     }
 
     /// Projects the first `rows` rows of the model's last chunk of target
     /// features, at positions `model.position - rows..model.position`, into
-    /// every layer's context K/V. Observing from position 0 starts a new
-    /// sequence.
+    /// every layer's context K/V. Earlier positions the drafter never saw stay
+    /// out of its context.
     pub fn observe(&mut self, model: &Model, rows: usize) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -558,7 +487,6 @@ impl Draft {
             .position
             .checked_sub(rows)
             .context("observed rows precede the sequence")?;
-        ensure!(start <= self.observed, "draft context would skip positions");
         let c = &self.config;
         let g = &model.gpu;
         let hidden = c.hidden_size;
@@ -610,8 +538,43 @@ impl Draft {
                 g.cache_rows(k, v, &l.kc, &l.vc, pos, n, self.capacity, kvh * dim)?;
             }
         }
+        self.first = self.oldest_context(start);
         self.observed = start + rows;
         Ok(())
+    }
+    /// Observes a chunk of a prompt of `end` tokens unless its rows leave the
+    /// drafter's window before the prompt ends.
+    pub fn observe_prompt(&mut self, model: &Model, rows: usize, end: usize) -> Result<()> {
+        if model.position + 2 * self.config.sliding_window <= end {
+            return Ok(());
+        }
+        self.observe(model, rows)
+    }
+    /// Oldest position in the context of a sequence that continues at
+    /// `position`.
+    pub fn oldest_context(&self, position: usize) -> usize {
+        if position > self.observed {
+            return position;
+        }
+        self.first
+            .max(self.observed.saturating_sub(self.capacity))
+            .min(position)
+    }
+    pub(crate) fn context_kv(&self) -> impl Iterator<Item = Rows<'_>> {
+        let c = &self.config;
+        let width = c.num_key_value_heads * c.head_dim;
+        self.layers
+            .iter()
+            .flat_map(|l| [&l.kc, &l.vc])
+            .map(move |buffer| Rows {
+                buffer,
+                slots: self.capacity,
+                width,
+            })
+    }
+    pub(crate) fn resume_from(&mut self, position: usize, first: usize) {
+        self.observed = position;
+        self.first = first.min(position);
     }
 
     /// Drafts the tokens that follow `token`, which sits at `model.position`
@@ -685,6 +648,7 @@ impl Draft {
                     rows as _,
                     self.capacity as _,
                     c.sliding_window as _,
+                    self.first as _,
                     qh as _,
                     kvh as _,
                     dim as _,

@@ -8,13 +8,13 @@ license = "Apache-2.0"
 anyhow = "1"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-minijinja = { version = "2", features = ["builtins", "json"] }
+minijinja = { version = "2", features = ["builtins", "json", "preserve_order"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 image = "0.25"
 base64 = "0.22"

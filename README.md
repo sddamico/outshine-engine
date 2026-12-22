@@ -19,7 +19,7 @@ The model keeps its original weights for prefill. During loading, the radix-15 p
 
 DFlash2 can instead cache the vocabulary head in CUDA lane order for 13–16 verification rows. The cache uses 801.6 MiB on this checkpoint. The server builds it after loading the assistant when at least 1 GiB would remain free. Smaller batches and mapped-memory modes use the original head. Loading the vision encoder releases this cache too.
 
-Prefill runs in chunks of 1,024 prompt tokens. Each chunk does one batched pass per layer. A dedicated CUDA kernel computes causal sliding and global attention. At 9–16 rows, including full DFlash2 blocks, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Key and value projections also use this path for 1–8 rows of batched prefill. Other batched attention projections expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. Text requests can reuse a common prompt prefix while every required sliding-cache entry remains resident. Image/video requests start a fresh cache.
+Prefill runs in chunks of 1,024 prompt tokens. Each chunk does one batched pass per layer. A dedicated CUDA kernel computes causal sliding and global attention. At 9–16 rows, including full DFlash2 blocks, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Key and value projections also use this path for 1–8 rows of batched prefill. Other batched attention projections expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
 
 ## Build and run
 
@@ -38,7 +38,7 @@ The positional arguments to `serve` are checkpoint directory, port, and context 
 curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{"model":"muse-glimmer-1.5","max_tokens":256,"temperature":0,"output_config":{"effort":"low"},"messages":[{"role":"user","content":"What is 19 + 23? Reply with only the number."}]}'
 ```
 
-Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code’s `max` to `xhigh`, the highest strength in Glimmer’s template and its default. Generated private reasoning counts toward `max_tokens` but is not included in public content. Use a sufficient token budget for reasoning-heavy requests.
+Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code’s `max` to `xhigh`, the highest strength in Glimmer’s template and its default. Reasoning counts toward `max_tokens`. Requests that enable `thinking` get it back as a `thinking` block whose `signature` carries the text. Send the block back unchanged, as Claude Code does: the chat template keeps earlier reasoning in the prompt, and the prompt cache needs it to match. `"display": "omitted"` leaves the visible text empty. Use a sufficient token budget for reasoning-heavy requests.
 
 For this machine, the existing endpoint is managed by `local-llm.service`. Switching for a test is `systemctl stop local-llm.service`; after exiting Glimmer Engine, restore it with `systemctl start local-llm.service`. This project does not change that service or its selected model.
 
@@ -130,19 +130,35 @@ GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glim
 The assistant supports greedy decoding and sampling with `top_k` up to 64.
 For higher values, sampling runs on the target alone. The five-layer drafter
 proposes up to 15 tokens per block. The target verifies them together, keeps
-only the matching prefix, and restores any displaced sliding-window cache
-entries. For sampling, a CUDA reduction retains each row's best 64 logits,
+only the matching prefix. For sampling, a CUDA reduction retains each row's best 64 logits,
 breaking ties by ascending token ID. The host applies the model's soft cap,
 temperature and top-p to the requested top-k, drawing until the first mismatch
-or the bonus token. Rejected rows consume no random draws. Logs report acceptance and tokens per verification. For text conversations, a multi-message follow-up can reuse the last prompt through its final complete chunk before the logits chunk. The server checks that every token in that prefix matches, then restores both models’ sliding KV caches. The snapshot uses up to 118 MiB of extra VRAM. A changed prefix or a single-message request starts from scratch. Media and ordinary requests invalidate the snapshot. The prefill chunk must be at least 16. Omit the environment variable to run the target alone.
-
-For a text follow-up, the server also keeps the last rendered prompt through
-its final message marker and the corresponding token IDs in host RAM.
-It tokenizes only the suffix when every byte before that boundary matches.
-This optimization is independent of GPU cache reuse. A media generation
-clears both caches. Token counting leaves the previous text prefix intact.
+or the bonus token. Rejected rows consume no random draws. Logs report acceptance and tokens per verification. The prefill chunk must be at least 16. Omit the environment variable to run the target alone.
 
 The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](docs/benchmarking.md).
+
+## Prompt cache
+
+A request computes only what follows the longest beginning it shares with a
+conversation the server still holds, down to the token and including the
+replies the model generated.
+
+- The GPU holds the last conversation. Sliding layers keep 16,384 tokens
+  instead of their 2,048-token window, so a client can edit or retry recent
+  turns
+- When another conversation takes its place, its keys and values move to pinned
+  host memory and return when it continues. Conversations share the pages of a
+  common beginning. The system prompt and tools are also kept on their own for
+  new sessions and subagents. `GLIMMER_HOST_CACHE_MIB` sets the limit (default
+  8192, 0 turns it off); 100K tokens take about 1.5 GiB
+- An interrupted reply stays cached up to its last token
+- Claude Code adds default arguments to tool calls and a different billing
+  header to every system prompt. The server restores the call the model wrote
+  and drops the header
+
+The `prompt cache` log line reports what each request reused. Run with
+`RUST_LOG=info,glimmer_engine=debug` to see where a prompt departs from the
+last conversation.
 
 ## Native context on a 32 GiB RTX 5090
 
@@ -152,9 +168,9 @@ For text with DFlash2, stop other GPU workloads first and run
 GLIMMER_LOW_VRAM=1 GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8012 1048576
 ```
 
-The server keeps active BF16 keys and values on the GPU. It maps the input embedding, draft lookup tables and reusable sliding-window snapshot into about 1 GiB of pinned system RAM. It also skips the extra five-bit MLP scale layout, which can slow decode. Leave this mode off when the default fits.
+The server keeps active BF16 keys and values on the GPU. It maps the input embedding and draft lookup tables into about 1 GiB of pinned system RAM, and sliding layers keep 4,096 tokens. It also skips the extra five-bit MLP scale layout, which can slow decode. Leave this mode off when the default fits.
 
-On a dedicated 5090, try `GLIMMER_LOW_VRAM=embeddings` to map just the 721 MiB input table. This retains the faster MLP scales, draft tables and snapshot in VRAM. With the desktop moved off the GPU, 236 MiB remained after a 47K request at native capacity. Use `1` for more headroom.
+On a dedicated 5090, try `GLIMMER_LOW_VRAM=embeddings` to map just the 721 MiB input table. This retains the faster MLP scales and draft tables in VRAM. With the desktop moved off the GPU, 236 MiB remained after a 47K request at native capacity. Use `1` for more headroom.
 
 With the desktop on the 5090 and the default 1,024-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `GLIMMER_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
 
@@ -185,7 +201,7 @@ Tool choice supports `auto` and `none`. Forced tool choice returns an error. Too
 
 The adapter preserves in-conversation `system` and `developer` turns. It accepts tool additions in those turns or the top-level system prompt. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks and base64 images.
 
-The server does not implement URL media, hosted tools, Files API references, documents, signed thinking, cache-control billing semantics, or JSON-schema-constrained decoding.
+The server does not implement URL media, hosted tools, Files API references, documents, cache-control billing semantics, or JSON-schema-constrained decoding.
 
 ## Validation
 

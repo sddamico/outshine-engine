@@ -17,9 +17,6 @@ pub(super) struct Target {
     features: Buffer,
     /// Rows of the last batched forward pass.
     pub(super) rows: usize,
-    /// Per ring layer, its sliding-window slots overwritten by the pending
-    /// verify pass, `[2, VERIFY_ROWS, kv width]`.
-    backups: Vec<Option<Buffer>>,
     pub(super) cached_head: Option<VerifyHead>,
     logits: Buffer,
     ids: Buffer,
@@ -55,12 +52,6 @@ impl Target {
     }
 }
 
-/// Ring layers are those whose cache holds fewer slots than the context, so a
-/// verify pass can evict keys that are still inside the window.
-fn is_ring(capacity: usize, max_context: usize) -> bool {
-    capacity < max_context
-}
-
 fn check_layers(c: &TextConfig) -> Result<()> {
     ensure!(
         TAPS.iter().all(|&l| l < c.num_hidden_layers),
@@ -70,18 +61,6 @@ fn check_layers(c: &TextConfig) -> Result<()> {
 }
 
 impl Model {
-    pub(crate) fn ring_buffers(&self) -> impl Iterator<Item = &Buffer> {
-        self.layers
-            .iter()
-            .filter(|l| is_ring(l.capacity, self.max_context))
-            .flat_map(|l| [&l.kc, &l.vc])
-    }
-
-    pub(crate) fn prefix_boundary(&self, tokens: usize) -> usize {
-        let rows = self.chunk.as_ref().unwrap().rows;
-        tokens.saturating_sub(1) / rows * rows
-    }
-
     pub fn cache_verify_head(&mut self) -> Result<()> {
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
         let head = &self.head;
@@ -120,20 +99,9 @@ impl Model {
             "DFlash verification requires a W4A16 output head"
         );
         let c = &self.config;
-        let kv = c.num_key_value_heads * c.head_dim;
-        let backups = self
-            .layers
-            .iter()
-            .map(|l| {
-                is_ring(l.capacity, self.max_context)
-                    .then(|| Buffer::zeros(2 * VERIFY_ROWS * kv))
-                    .transpose()
-            })
-            .collect::<Result<_>>()?;
         self.dflash = Some(Target {
             features: Buffer::zeros(rows * TAPS.len() * c.hidden_size)?,
             rows: 0,
-            backups,
             cached_head: None,
             logits: Buffer::zeros(VERIFY_ROWS * c.vocab_size)?,
             ids: Buffer::new(VERIFY_ROWS * 4)?,
@@ -161,15 +129,7 @@ impl Model {
             "context limit reached"
         );
         let start = self.position;
-        let c = &self.config;
-        let kv = c.num_key_value_heads * c.head_dim;
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
-        for (l, backup) in self.layers.iter().zip(&d.backups) {
-            if let Some(backup) = backup {
-                self.gpu
-                    .ring_backup(&l.kc, &l.vc, backup, start, 0, n, l.capacity, kv, false)?;
-            }
-        }
         d.pending = None;
         self.forward_chunk(tokens, &vec![None; n])?;
         let c = &self.config;
@@ -234,21 +194,12 @@ impl Model {
         Ok(ids)
     }
 
-    /// Keeps the first `accepted` rows of the last `verify`, restoring the
-    /// sliding-window slots the rest overwrote.
+    /// Keeps the first `accepted` rows of the last `verify`. The rejected rows
+    /// only overwrote keys that had already left the window.
     pub fn rollback(&mut self, accepted: usize) -> Result<()> {
-        let c = &self.config;
-        let kv = c.num_key_value_heads * c.head_dim;
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
         let p = d.pending.take().context("rollback without verify")?;
         ensure!(accepted <= p.rows, "accepted more rows than verified");
-        for (l, backup) in self.layers.iter().zip(&d.backups) {
-            if let Some(backup) = backup {
-                self.gpu.ring_backup(
-                    &l.kc, &l.vc, backup, p.start, accepted, p.rows, l.capacity, kv, true,
-                )?;
-            }
-        }
         self.position = p.start + accepted;
         Ok(())
     }
@@ -339,74 +290,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "needs GPU and target and assistant checkpoints"]
-    fn draft_prefix_restores_both_rings_for_a_changed_suffix() {
-        let reference = changed_suffix(MemoryMode::Device);
-        for mode in [MemoryMode::MappedEmbeddings, MemoryMode::LowVram] {
-            let mapped = changed_suffix(mode);
-            assert_eq!(reference.1, mapped.1);
-            assert_eq!(reference.0.len(), mapped.0.len());
-            for (i, (a, b)) in reference.0.iter().zip(mapped.0).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "{mode:?} logit {i}");
-            }
-        }
-    }
-
-    fn changed_suffix(storage: MemoryMode) -> (Vec<f32>, Vec<u32>) {
-        use crate::draft::{Draft, DraftPrefix};
-        let mut m = model_in(storage);
-        let root = std::env::var("GLIMMER_DFLASH_DIR")
-            .unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4-assistant".into());
-        let mut draft = Draft::load(std::path::Path::new(&root), &m).unwrap();
-        let mut cache = DraftPrefix::default();
-        let mut ids = prompt();
-        ids.extend(1..450);
-        cache
-            .prefill(&mut m, &mut draft, &ids, &vec![None; ids.len()], || false)
-            .unwrap();
-        ids[0] += 1;
-        assert_eq!(cache.restore(&m, &mut draft, &ids).unwrap(), 0);
-        ids[0] -= 1;
-        ids.truncate(2048);
-        assert_eq!(cache.restore(&m, &mut draft, &ids).unwrap(), 0);
-        ids.extend(670..1260);
-        let reused = cache.restore(&m, &mut draft, &ids).unwrap();
-        assert_eq!(reused, 2048);
-        m.position = reused;
-        let restored = cache
-            .prefill(
-                &mut m,
-                &mut draft,
-                &ids,
-                &vec![None; ids.len() - reused],
-                || false,
-            )
-            .unwrap();
-        let proposal = draft.propose(&m, 42).unwrap();
-        m.position = 0;
-        let fresh = m
-            .prefill_observed(
-                &ids,
-                &vec![None; ids.len()],
-                || false,
-                |model, rows| draft.observe(model, rows),
-            )
-            .unwrap();
-        assert_eq!(restored.len(), fresh.len());
-        assert!(
-            restored
-                .iter()
-                .zip(fresh)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        );
-        assert_eq!(proposal, draft.propose(&m, 42).unwrap());
-        cache.invalidate();
-        assert_eq!(cache.restore(&m, &mut draft, &ids).unwrap(), 0);
-        (restored, proposal)
-    }
-
-    /// Long enough that verify rows wrap the 2,048-slot sliding ring.
+    /// Longer than the sliding window.
     fn prompt() -> Vec<u32> {
         (0..2100u32).map(|i| 1000 + i * 7919 % 50000).collect()
     }
@@ -479,7 +363,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs GPU and checkpoint"]
-    fn rollback_restores_sliding_ring() {
+    fn rejected_rows_leave_the_window_intact() {
         let mut m = model();
         let ids = prompt();
         m.prefill(&ids, &vec![None; ids.len()], || false).unwrap();
@@ -488,7 +372,6 @@ mod tests {
         let taps = features(&m);
         m.rollback(0).unwrap();
         assert_eq!(m.position, ids.len());
-        // Bitwise equal only if every evicted window key came back.
         assert_eq!(m.verify(&tokens).unwrap(), greedy);
         assert_eq!(features(&m), taps);
         m.rollback(5).unwrap();

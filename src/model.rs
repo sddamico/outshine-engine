@@ -1,7 +1,8 @@
 use crate::{
+    cache::Rows,
     checkpoint::Checkpoint,
     gpu::{
-        Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, RadixWeights, Storage,
+        Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, RadixWeights, Ring, Storage,
         TiledDown, UpPrefetch,
     },
 };
@@ -285,7 +286,7 @@ struct Layer {
     post_ffn_norm: Buffer,
     kc: Buffer,
     vc: Buffer,
-    capacity: usize,
+    ring: Ring,
 }
 impl Layer {
     fn down(
@@ -509,13 +510,61 @@ pub struct Model {
     a: Activations,
     chunk: Option<Chunk>,
     dflash: Option<dflash::Target>,
+    /// Tokens in the KV cache.
     pub position: usize,
+    /// KV slots of a sliding layer.
+    pub(crate) ring_slots: usize,
+    /// Older positions have left the sliding layers' rings.
+    evicted: usize,
     pub max_context: usize,
 }
 /// Free VRAM that optional decode caches leave for lazy CUDA allocations
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
 impl Model {
+    fn advance(&mut self, rows: usize) {
+        if self.position == 0 {
+            self.evicted = 0;
+        }
+        self.position += rows;
+        self.evicted = self
+            .evicted
+            .max(self.position.saturating_sub(self.ring_slots));
+    }
+    fn kv(&self, sliding: bool) -> impl Iterator<Item = Rows<'_>> {
+        let c = &self.config;
+        let width = c.num_key_value_heads * c.head_dim;
+        self.layers
+            .iter()
+            .filter(move |l| (l.ring.window < self.max_context) == sliding)
+            .flat_map(move |l| {
+                [&l.kc, &l.vc].map(|buffer| Rows {
+                    buffer,
+                    slots: l.ring.slots,
+                    width,
+                })
+            })
+    }
+    pub(crate) fn global_kv(&self) -> impl Iterator<Item = Rows<'_>> {
+        self.kv(false)
+    }
+    pub(crate) fn sliding_kv(&self) -> impl Iterator<Item = Rows<'_>> {
+        self.kv(true)
+    }
+    pub(crate) fn oldest_ring_token(&self) -> usize {
+        self.evicted
+    }
+    /// The caches hold a sequence of `position` tokens whose sliding layers
+    /// start at `oldest`.
+    pub(crate) fn resume_from(&mut self, position: usize, oldest: usize) {
+        self.position = position;
+        self.evicted = oldest;
+    }
+    /// The next token at `position` can still read its whole sliding window.
+    pub fn can_resume(&self, position: usize) -> bool {
+        position <= self.position
+            && (position + 1).saturating_sub(self.config.sliding_window) >= self.evicted
+    }
     pub fn cache_decode_weights(&mut self) -> Result<()> {
         self.cache_down_weights()?;
         self.cache_gate_up_scales()?;
@@ -672,6 +721,12 @@ impl Model {
                 Storage::Mapped
             }
         };
+        // How far a conversation can step back, and more than a prefill chunk.
+        let slack = match mode {
+            MemoryMode::Device => 14 << 10,
+            MemoryMode::MappedEmbeddings | MemoryMode::LowVram => 2 << 10,
+        };
+        let ring_slots = max_context.min(c.sliding_window + slack);
         let mut ck = Checkpoint::open(root)?;
         let embed = Matrix::load_in(&mut ck, &gpu, "model.language_model.embed_tokens", storage)?;
         let head = Matrix::load(&mut ck, &gpu, "lm_head")?;
@@ -703,13 +758,19 @@ impl Model {
                 &mut ck,
                 &format!("{base}.post_feedforward_layernorm.weight"),
             )?;
-            let capacity = if c.layer_types[i] == "sliding_attention" {
-                max_context.min(c.sliding_window)
+            let ring = if c.layer_types[i] == "sliding_attention" {
+                Ring {
+                    slots: ring_slots,
+                    window: max_context.min(c.sliding_window),
+                }
             } else {
-                max_context
+                Ring {
+                    slots: max_context,
+                    window: max_context,
+                }
             };
-            let kc = Buffer::zeros(capacity * c.num_key_value_heads * c.head_dim)?;
-            let vc = Buffer::zeros(capacity * c.num_key_value_heads * c.head_dim)?;
+            let kc = Buffer::zeros(ring.slots * c.num_key_value_heads * c.head_dim)?;
+            let vc = Buffer::zeros(ring.slots * c.num_key_value_heads * c.head_dim)?;
             layers.push(Layer {
                 q,
                 k,
@@ -728,7 +789,7 @@ impl Model {
                 post_ffn_norm,
                 kc,
                 vc,
-                capacity,
+                ring,
             });
             if (i + 1) % 8 == 0 {
                 tracing::info!(
@@ -787,6 +848,8 @@ impl Model {
             chunk,
             dflash: None,
             position: 0,
+            ring_slots,
+            evicted: 0,
             max_context,
         })
     }
@@ -866,7 +929,7 @@ impl Model {
                 &a.attn_partials,
                 &a.gate,
                 pos,
-                l.capacity,
+                l.ring,
                 c.num_attention_heads,
                 c.num_key_value_heads,
                 c.head_dim,
@@ -931,7 +994,7 @@ impl Model {
                     .map(|weights| UpPrefetch::BeforeAttention(weights.buffers()[0])),
             )?;
         }
-        self.position += 1;
+        self.advance(1);
         Ok(())
     }
     fn project_logits(&self) -> Result<()> {
@@ -1207,12 +1270,11 @@ impl Model {
                 }
             }
             g.mark("qkvg")?;
-            // A wrapped append could evict rows still needed by earlier queries.
-            let append = (pos + n <= l.capacity).then_some((&a.v, &l.kc, &l.vc, l.capacity));
             g.prepare_qk(
                 &a.q,
                 &a.k,
-                append,
+                &a.v,
+                (&l.kc, &l.vc, l.ring),
                 n,
                 qh,
                 kvh,
@@ -1224,12 +1286,9 @@ impl Model {
             )?;
             g.mark("rope")?;
             g.prefill_attention(
-                &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.capacity, qh, kvh, dim, &a.gate,
+                &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.ring, qh, kvh, dim, &a.gate,
             )?;
-            if append.is_none() {
-                g.cache_rows(&a.k, &a.v, &l.kc, &l.vc, pos, n, l.capacity, kvh * dim)?;
-            }
-            g.mark(if append.is_some() && l.capacity == self.max_context {
+            g.mark(if l.ring.window == self.max_context {
                 "attention_global"
             } else {
                 "attention_local"
@@ -1284,7 +1343,7 @@ impl Model {
             }
             g.mark("norm")?;
         }
-        self.position += n;
+        self.advance(n);
         if let Some(d) = &mut self.dflash {
             d.rows = n;
         }
@@ -1294,5 +1353,3 @@ impl Model {
 
 #[cfg(test)]
 mod decode_cache_test;
-#[cfg(test)]
-mod rollback_test;

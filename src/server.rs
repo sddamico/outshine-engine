@@ -1,8 +1,9 @@
 use crate::{
-    draft::{Draft, DraftPrefix},
-    messages::{self, Output, Request},
-    model::Model,
-    prompt::{Prompt, PromptPrefix},
+    cache::HostCache,
+    draft::Draft,
+    messages::{self, GeneratedCalls, Output, Request},
+    model::{MemoryMode, Model},
+    prompt::{Prompt, Transcript},
     reasoning::ReasoningGuard,
     sampling::Sampler,
     speculative,
@@ -23,7 +24,9 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
+    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
+    rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
@@ -154,48 +157,58 @@ async fn count(
     }
 }
 
-pub struct GenerationDefaults {
+pub struct Settings {
+    pub root: PathBuf,
+    pub context: usize,
+    pub port: u16,
+    pub prefill_chunk: usize,
+    /// DFlash2 checkpoint; without one every token takes a full pass.
+    pub draft_root: Option<PathBuf>,
+    pub memory_mode: MemoryMode,
+    /// Temperature of requests that name none.
     pub temperature: f32,
-    pub guard: bool,
+    pub reasoning_guard: bool,
+    /// Bytes of host memory for conversations displaced from the GPU.
+    pub host_cache: usize,
 }
 
 struct Engine {
     reasoning_guard: bool,
     model: Model,
     prompt: Prompt,
-    prompt_prefix: PromptPrefix,
     vision: Option<Vision>,
+    /// Media of the last request, which the next one usually repeats.
+    features: Vec<(u64, Rc<MediaFeatures>)>,
     root: PathBuf,
-    cached_tokens: Vec<u32>,
-    prompt_logits: Option<(usize, Vec<f32>)>,
+    /// The conversation in the model's KV cache.
+    live: Transcript,
+    /// Where the reply to the last request starts in `live`.
+    reply: usize,
+    host_cache: HostCache,
+    tool_calls: GeneratedCalls,
     draft: Option<Draft>,
-    draft_prefix: DraftPrefix,
     speculative_totals: speculative::Stats,
 }
-pub fn reusable_prefix(
-    previous: &[u32],
-    incoming: &[u32],
-    cache_capacity: usize,
-    logits_position: Option<usize>,
-) -> usize {
-    if previous.len() > cache_capacity {
-        return 0;
-    }
-    previous
-        .iter()
-        .zip(incoming)
-        .take_while(|(a, b)| a == b)
-        .count()
-        .min(if logits_position == Some(incoming.len()) {
-            incoming.len()
-        } else {
-            incoming.len().saturating_sub(1)
-        })
+/// Fewer tokens than this are cheaper to compute again than to keep.
+const WORTH_SAVING: usize = 1024;
+/// Requests that wait for the GPU, such as those of parallel subagents.
+const QUEUE: usize = 32;
+const IMAGE: u32 = 200092;
+const VIDEO: u32 = 200091;
+fn is_placeholder(token: u32) -> bool {
+    matches!(token, IMAGE | VIDEO)
 }
 impl Engine {
-    fn media(&mut self, prepared: &messages::Prepared) -> Result<Vec<MediaFeatures>> {
+    fn media(&mut self, prepared: &messages::Prepared) -> Result<()> {
         let mut features = Vec::new();
         for (video, source) in &prepared.media {
+            let mut hasher = DefaultHasher::new();
+            (video, &source.data).hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some((_, known)) = self.features.iter().find(|(h, _)| *h == hash) {
+                features.push((hash, known.clone()));
+                continue;
+            }
             let data = base64::engine::general_purpose::STANDARD
                 .decode(&source.data)
                 .context("invalid media base64")?;
@@ -205,69 +218,173 @@ impl Engine {
                 self.vision = Some(Vision::load(&self.root, &self.model.gpu)?);
             }
             let vision = self.vision.as_ref().unwrap();
-            features.push(if *video {
+            let encoded = if *video {
                 crate::video::encode(vision, &self.model.gpu, &data, self.model.max_context)?
             } else {
                 vision.image(&self.model.gpu, &data)?
-            });
+            };
+            features.push((hash, Rc::new(encoded)));
         }
-        Ok(features)
+        self.features = features;
+        Ok(())
+    }
+    fn transcribe(&mut self, prepared: &messages::Prepared) -> Result<Transcript> {
+        let mut rendered =
+            self.prompt
+                .render(&prepared.messages, &prepared.tools, prepared.effort)?;
+        self.media(prepared)?;
+        let mut offset = 0;
+        for (_, feature) in &self.features {
+            let marker = if feature.token == IMAGE {
+                "<|patch|>"
+            } else {
+                "<|video|>"
+            };
+            let index = rendered[offset..]
+                .find(marker)
+                .context("media placeholder missing")?
+                + offset;
+            rendered.replace_range(index..index + marker.len(), &feature.replacement);
+            offset = index + feature.replacement.len();
+        }
+        let known = std::iter::once(&self.live).chain(self.host_cache.transcripts());
+        let mut transcript = self.prompt.transcribe(&rendered, known)?;
+        let mut placeholders = (0..transcript.ids.len())
+            .filter(|&i| is_placeholder(transcript.ids[i]))
+            .collect::<Vec<_>>()
+            .into_iter();
+        for (hash, feature) in &self.features {
+            let first = placeholders.next().context("missing media token")?;
+            transcript.add_media(first, *hash);
+            for _ in 1..feature.embeddings.len() {
+                placeholders.next();
+            }
+        }
+        Ok(transcript)
+    }
+    /// Brings the KV cache to the longest known beginning of `prompt` and
+    /// returns its length. Conversations it displaces move to host memory.
+    fn resume(&mut self, prompt: &Transcript) -> Result<usize> {
+        let common = self.live.common(prompt);
+        let live_tokens = self.live.ids.len();
+        if common < live_tokens {
+            let text = |t: &Transcript| {
+                let end = t.ids.len().min(common + 32);
+                self.prompt.decode(&t.ids[common..end])
+            };
+            tracing::debug!(common, live = ?text(&self.live), prompt = ?text(prompt), "conversations part");
+        }
+        // A client that rewords a reply only needs its question again.
+        let abandoned = common < self.reply && live_tokens > common + WORTH_SAVING;
+        if abandoned {
+            self.host_cache
+                .save(&self.model, self.draft.as_ref(), self.live.clone(), false)?;
+        }
+        let mut resident = common.min(prompt.ids.len() - 1);
+        if !self.model.can_resume(resident) {
+            resident = 0;
+        }
+        let mut from_host = false;
+        match self.host_cache.find(&self.model, prompt) {
+            Some((stored, tokens)) if tokens > resident => {
+                from_host = true;
+                self.host_cache.restore(
+                    &mut self.model,
+                    self.draft.as_mut(),
+                    stored,
+                    tokens,
+                    &self.live,
+                )?;
+                resident = tokens;
+            }
+            _ => self.model.position = resident,
+        }
+        tracing::info!(
+            prompt_tokens = prompt.ids.len(),
+            live_tokens,
+            common_tokens = common,
+            reused_tokens = resident,
+            from_host,
+            "prompt cache"
+        );
+        Ok(resident)
+    }
+    /// Computes the rest of the prompt and returns the logits after it. The
+    /// system prompt and tools open every new conversation of a client, so
+    /// their KV is also kept on its own.
+    fn prefill(
+        &mut self,
+        prompt: &Transcript,
+        speculative: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<f32>> {
+        let mut embeddings = self.features.iter().flat_map(|(_, f)| &f.embeddings);
+        let media = prompt
+            .ids
+            .iter()
+            .map(|&token| {
+                is_placeholder(token)
+                    .then(|| embeddings.next().map(Vec::as_slice))
+                    .map(|e| e.context("missing media embedding"))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(embeddings.next().is_none(), "unused media embeddings");
+        let mut draft = self.draft.as_mut().filter(|_| speculative);
+        let run = |model: &mut Model, draft: Option<&mut Draft>, end: usize| {
+            let rows = model.position..end;
+            let (ids, media) = (&prompt.ids[rows.clone()], &media[rows]);
+            match draft {
+                Some(draft) => model.prefill_observed(ids, media, &cancelled, |model, rows| {
+                    draft.observe_prompt(model, rows, end)
+                }),
+                None => model.prefill(ids, media, &cancelled),
+            }
+        };
+        let opening = self.prompt.first_message(&prompt.ids);
+        if opening >= WORTH_SAVING && self.model.position < opening && opening < prompt.ids.len() {
+            run(&mut self.model, draft.as_deref_mut(), opening)?;
+            let mut transcript = prompt.clone();
+            transcript.truncate(opening);
+            self.host_cache
+                .save(&self.model, draft.as_deref(), transcript, true)?;
+        }
+        run(&mut self.model, draft, prompt.ids.len())
     }
     fn execute(&mut self, job: Job) -> Result<()> {
         let Job {
-            prepared,
+            mut prepared,
             ready,
             events,
             count_only,
         } = job;
         let started = Instant::now();
-        let prepare = (|| -> Result<_> {
-            let mut rendered =
-                self.prompt
-                    .render(&prepared.messages, &prepared.tools, prepared.effort)?;
-            let features = self.media(&prepared)?;
-            let mut offset = 0;
-            for feature in &features {
-                let marker = if feature.token == 200092 {
-                    "<|patch|>"
-                } else {
-                    "<|video|>"
-                };
-                let index = rendered[offset..]
-                    .find(marker)
-                    .context("media placeholder missing")?
-                    + offset;
-                rendered.replace_range(index..index + marker.len(), &feature.replacement);
-                offset = index + feature.replacement.len();
-            }
-            let ids = self.prompt_prefix.encode(&self.prompt, &rendered)?;
+        self.tool_calls.restore(&mut prepared.messages);
+        let prompt = self.transcribe(&prepared).and_then(|prompt| {
+            let reply = if count_only {
+                0
+            } else {
+                prepared.generation.max_tokens
+            };
             ensure!(
-                ids.len()
-                    .checked_add(if count_only {
-                        0
-                    } else {
-                        prepared.generation.max_tokens
-                    })
+                prompt
+                    .ids
+                    .len()
+                    .checked_add(reply)
                     .is_some_and(|n| n <= self.model.max_context),
                 "prompt plus max_tokens exceeds context limit {}",
                 self.model.max_context
             );
-            if !count_only {
-                if features.is_empty() {
-                    self.prompt_prefix.remember(&self.prompt, rendered, &ids)?;
-                } else {
-                    self.prompt_prefix = PromptPrefix::default();
-                }
-            }
-            Ok((ids, features))
-        })();
-        let (ids, features) = match prepare {
+            Ok(prompt)
+        });
+        let prompt = match prompt {
             Ok(v) => v,
             Err(e) => {
                 let _ = ready.send(Err(e.to_string()));
                 return Ok(());
             }
         };
+        let input_tokens = prompt.ids.len();
         if ready.send(Ok(())).is_err() {
             return Ok(());
         }
@@ -275,15 +392,17 @@ impl Engine {
             events.blocking_send(value).context("client disconnected")
         };
         if count_only {
-            emit(json!({"type":"result","message":{"input_tokens":ids.len()}}))?;
+            emit(json!({"type":"result","message":{"input_tokens":input_tokens}}))?;
             return Ok(());
         }
         let id = format!("msg_{}", next_id());
         emit(
-            json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","content":[],"model":messages::MODEL,"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":ids.len(),"output_tokens":0}}}),
+            json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","content":[],"model":messages::MODEL,"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":input_tokens,"output_tokens":0}}}),
         )?;
         let request = prepared.generation;
         let temperature = request.temperature;
+        let mut generated = Vec::new();
+        let mut reuse = 0;
         let run = (|| -> Result<_> {
             let state = u64::from_le_bytes({
                 use std::io::Read;
@@ -296,75 +415,14 @@ impl Engine {
                 sampler.guard = Some(ReasoningGuard::new(&self.prompt)?);
             }
             let speculative = self.draft.is_some() && sampler.can_verify();
-            let cacheable = !speculative && features.is_empty();
-            let checkpoint = speculative && features.is_empty();
-            if !checkpoint {
-                self.draft_prefix.invalidate();
-            }
-            let reuse = if checkpoint && prepared.multi_turn {
-                self.draft_prefix
-                    .restore(&self.model, self.draft.as_mut().unwrap(), &ids)?
-            } else if cacheable && self.model.position == self.cached_tokens.len() {
-                reusable_prefix(
-                    &self.cached_tokens,
-                    &ids,
-                    self.model.config.sliding_window.min(self.model.max_context),
-                    self.prompt_logits.as_ref().map(|(pos, _)| *pos),
-                )
-            } else {
-                0
-            };
-            self.model.position = reuse;
-            self.cached_tokens.truncate(reuse);
-            let mut embeddings = features.iter().flat_map(|f| f.embeddings.iter());
-            let media = ids[reuse..]
-                .iter()
-                .map(|&token| {
-                    Ok(if token == 200092 || token == 200091 {
-                        Some(
-                            embeddings
-                                .next()
-                                .context("missing media embedding")?
-                                .as_slice(),
-                        )
-                    } else {
-                        None
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(embeddings.next().is_none(), "unused media embeddings");
-            let mut draft = if speculative {
-                self.draft.as_mut()
-            } else {
-                None
-            };
-            let logits = match draft.as_deref_mut() {
-                Some(draft) if checkpoint => {
-                    self.draft_prefix
-                        .prefill(&mut self.model, draft, &ids, &media, || events.is_closed())?
-                }
-                Some(draft) => self.model.prefill_observed(
-                    &ids[reuse..],
-                    &media,
-                    || events.is_closed(),
-                    |model, rows| draft.observe(model, rows),
-                )?,
-                None if reuse == ids.len() => {
-                    self.prompt_logits
-                        .take()
-                        .context("missing cached logits")?
-                        .1
-                }
-                None => self
-                    .model
-                    .prefill(&ids[reuse..], &media, || events.is_closed())?,
-            };
-            if cacheable {
-                self.cached_tokens.extend_from_slice(&ids[reuse..]);
-            }
+            reuse = self.resume(&prompt)?;
+            self.reply = input_tokens;
+            self.live = prompt.clone();
+            let logits = self.prefill(&prompt, speculative, || events.is_closed())?;
             let prefill_seconds = started.elapsed().as_secs_f64();
-            let mut output = Output::new(request.stream);
+            let mut output = Output::new(request.stream, request.reasoning);
             let mut feed = |token| {
+                generated.push(token);
                 output.feed(
                     token,
                     &self.prompt,
@@ -374,9 +432,8 @@ impl Engine {
                 )
             };
             let mut token = sampler.sample(&logits)?;
-            self.prompt_logits = cacheable.then_some((ids.len(), logits));
             let mut stats = speculative::Stats::default();
-            let (count, done) = match draft {
+            let (count, done) = match self.draft.as_mut().filter(|_| speculative) {
                 Some(draft) => {
                     let decoded = speculative::decode(
                         &mut self.model,
@@ -397,17 +454,11 @@ impl Engine {
                         ensure!(!events.is_closed(), "client disconnected");
                         let token = next?;
                         count += 1;
-                        if cacheable {
-                            self.cached_tokens.push(token);
-                        }
                         if feed(token)? {
                             done = true;
                             break;
                         }
                     }
-                    // The final id only participates in KV if its forward
-                    // pass was queued before a stop sequence or end turn.
-                    self.cached_tokens.truncate(self.model.position);
                     (count, done)
                 }
                 None => {
@@ -422,14 +473,12 @@ impl Engine {
                             break (count, false);
                         }
                         let logits = self.model.step(token, None, true)?.unwrap();
-                        if cacheable {
-                            self.cached_tokens.push(token);
-                        }
                         token = sampler.sample(&logits)?;
                     }
                 }
             };
             output.finish(&self.prompt, &mut emit)?;
+            self.tool_calls.remember(&output.blocks);
             let reason = if output.stop.is_some() {
                 "stop_sequence"
             } else if !done {
@@ -445,7 +494,7 @@ impl Engine {
             emit(json!({"type":"message_stop"}))?;
             if !request.stream {
                 emit(
-                    json!({"type":"result","message":{"id":id,"type":"message","role":"assistant","model":messages::MODEL,"content":output.blocks,"stop_reason":reason,"stop_sequence":output.stop,"usage":{"input_tokens":ids.len(),"output_tokens":count}}}),
+                    json!({"type":"result","message":{"id":id,"type":"message","role":"assistant","model":messages::MODEL,"content":output.blocks,"stop_reason":reason,"stop_sequence":output.stop,"usage":{"input_tokens":input_tokens,"output_tokens":count}}}),
                 )?;
             }
             if speculative {
@@ -467,7 +516,7 @@ impl Engine {
             }
             tracing::info!(
                 speculative,
-                input_tokens = ids.len(),
+                input_tokens,
                 output_tokens = count,
                 prefill_seconds,
                 reused_prompt_tokens = reuse,
@@ -478,10 +527,16 @@ impl Engine {
             );
             Ok(())
         })();
+        // An interrupted turn keeps everything computed so far.
+        let run = if run.is_ok() || events.is_closed() {
+            run.and(self.prompt.append_generated(&mut self.live, &generated))
+        } else {
+            self.model.position = 0;
+            run
+        };
+        self.live.truncate(self.model.position);
+        self.model.position = self.live.ids.len();
         if let Err(e) = run {
-            self.draft_prefix.invalidate();
-            self.cached_tokens.clear();
-            self.prompt_logits = None;
             tracing::warn!(error=%e,"inference request failed");
             let _ =
                 emit(json!({"type":"error","error":{"type":"api_error","message":e.to_string()}}));
@@ -489,20 +544,19 @@ impl Engine {
         Ok(())
     }
 }
-pub async fn serve(
-    root: PathBuf,
-    context: usize,
-    port: u16,
-    prefill_chunk: usize,
-    draft_root: Option<PathBuf>,
-    memory_mode: crate::model::MemoryMode,
-    defaults: GenerationDefaults,
-) -> Result<()> {
-    let GenerationDefaults {
+pub async fn serve(settings: Settings) -> Result<()> {
+    let Settings {
+        root,
+        context,
+        port,
+        prefill_chunk,
+        draft_root,
+        memory_mode,
         temperature: default_temperature,
-        guard: reasoning_guard,
-    } = defaults;
-    let (jobs, rx) = mpsc::sync_channel::<Job>(1);
+        reasoning_guard,
+        host_cache,
+    } = settings;
+    let (jobs, rx) = mpsc::sync_channel::<Job>(QUEUE);
     let (startup_tx, startup_rx) = oneshot::channel();
     std::thread::spawn(move || {
         let init = (|| -> Result<_> {
@@ -516,7 +570,7 @@ pub async fn serve(
                 }
                 None => None,
             };
-            if matches!(memory_mode, crate::model::MemoryMode::Device) {
+            if matches!(memory_mode, MemoryMode::Device) {
                 if draft.is_some() {
                     model.cache_verify_head()?;
                 } else {
@@ -527,13 +581,14 @@ pub async fn serve(
                 reasoning_guard,
                 model,
                 prompt: Prompt::load(&root)?,
-                prompt_prefix: PromptPrefix::default(),
                 vision: None,
                 root,
-                cached_tokens: Vec::new(),
-                prompt_logits: None,
+                features: Vec::new(),
+                live: Transcript::default(),
+                reply: 0,
+                host_cache: HostCache::new(host_cache),
+                tool_calls: GeneratedCalls::default(),
                 draft,
-                draft_prefix: DraftPrefix::default(),
                 speculative_totals: speculative::Stats::default(),
             })
         })();
@@ -562,6 +617,7 @@ pub async fn serve(
         context,
         prefill_chunk,
         ?memory_mode,
+        host_cache,
         default_temperature,
         reasoning_guard,
         "Messages API ready"

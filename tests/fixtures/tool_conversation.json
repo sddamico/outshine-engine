@@ -1,0 +1,28 @@
+{
+  "effort": "high",
+  "tools": [
+    {"type": "function", "function": {
+      "name": "Edit",
+      "description": "Replaces text in a file.\nUse \"exact\" matches & keep <tabs>; it's literal — even é.",
+      "parameters": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "a/b's \"path\""},
+          "count": {"type": "integer", "minimum": 0, "default": 1.5},
+          "tags": {"type": "array", "items": {"enum": ["<x>", null, true]}}
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    }}
+  ],
+  "messages": [
+    {"role": "system", "content": "Review code."},
+    {"role": "user", "content": "Fix it."},
+    {"role": "assistant", "reasoning_content": "Is a<b && c>d?"},
+    {"role": "assistant", "tool_calls": [{"function": {"name": "Edit", "arguments": {
+      "path": "src/<main>.rs", "count": 2, "tags": ["z", {"y": 1, "a": [1.5, false]}, "é & \"q\""]}}}]},
+    {"role": "tool", "name": "Edit", "content": "done"}
+  ]
+}

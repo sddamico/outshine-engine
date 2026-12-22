@@ -712,7 +712,8 @@ extern "C" size_t dr_attention_workspace(int kvheads, int window, int rows) {
 extern "C" int dr_attention(const void *q, const void *k, const void *v,
                             const void *kc, const void *vc, void *out,
                             void *workspace, int pos, int rows, int capacity,
-                            int window, int qheads, int kvheads, int dim) {
+                            int window, int low, int qheads, int kvheads,
+                            int dim) {
   int group = qheads / kvheads;
   if (dim != DA_DIM || qheads % kvheads || rows * group > DA_ROWS ||
       window > capacity) {
@@ -722,7 +723,7 @@ extern "C" int dr_attention(const void *q, const void *k, const void *v,
              DA_DIM, DA_ROWS);
     return -1;
   }
-  int first = std::max(0, pos - window + 1);
+  int first = std::max(low, pos - window + 1);
   int splits = (pos + rows - first + DA_CHUNK - 1) / DA_CHUNK;
   float *partial_ml = (float *)workspace,
         *partial_acc = partial_ml + size_t(kvheads) * splits * DA_ROWS * 2;

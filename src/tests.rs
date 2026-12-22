@@ -1,6 +1,6 @@
 use crate::{
-    messages::{Output, Request, Tool, tool_block},
-    prompt::{Effort, Prompt},
+    messages::{GeneratedCalls, Output, Reasoning, Request, Tool, tool_block},
+    prompt::{Effort, Prompt, Transcript},
     vision::smart_resize,
 };
 use serde_json::json;
@@ -22,10 +22,25 @@ fn template_escapes_user_control_tokens() {
     assert!(text.ends_with("<|start|>assistant"));
 }
 
+/// `tool_conversation.txt` is `apply_chat_template` of Transformers 5.9.0
+/// without the current date, which clients put in their own instructions.
+#[test]
+fn tool_conversations_render_like_transformers() {
+    let input: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/tool_conversation.json")).unwrap();
+    let text = prompt()
+        .render(&input["messages"], &input["tools"], Effort::High)
+        .unwrap();
+    assert_eq!(
+        text,
+        include_str!("../tests/fixtures/tool_conversation.txt")
+    );
+}
+
 #[test]
 fn tokenized_history_matches_a_cold_encode_across_edits_and_retries() {
     let p = prompt();
-    let mut prefix = crate::prompt::PromptPrefix::default();
+    let mut known = Vec::<Transcript>::new();
     let render = |messages| {
         p.render(&messages, &serde_json::Value::Null, Effort::Medium)
             .unwrap()
@@ -47,19 +62,19 @@ fn tokenized_history_matches_a_cold_encode_across_edits_and_retries() {
         json!([question]),
     ] {
         let text = render(messages);
-        let ids = prefix.encode(&p, &text).unwrap();
+        let transcript = p.transcribe(&text, known.iter()).unwrap();
         assert_eq!(
-            ids,
+            transcript.ids,
             p.tokenizer.encode(text.as_str(), false).unwrap().get_ids()
         );
-        prefix.remember(&p, text, &ids).unwrap();
+        known.push(transcript);
     }
 }
 
 #[test]
 fn private_channel_is_never_emitted() {
     let p = prompt();
-    let mut out = Output::new(true);
+    let mut out = Output::new(true, Reasoning::Dropped);
     let mut events = Vec::new();
     let tokens=p.encode(" to=self<|message|>PRIVATE_SENTINEL<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|>").unwrap();
     for id in tokens {
@@ -87,7 +102,7 @@ fn private_channel_is_never_emitted() {
 #[test]
 fn stop_sequence_is_withheld_across_token_boundaries() {
     let p = prompt();
-    let mut out = Output::new(true);
+    let mut out = Output::new(true, Reasoning::Dropped);
     let stop = "STOP_MARKER".to_owned();
     let mut events = Vec::new();
     for id in p
@@ -391,22 +406,143 @@ fn greedy_selects_max_and_top_k_one_is_deterministic() {
     );
 }
 #[test]
-fn reuse_requires_resident_kv_and_matching_logits_for_the_last_token() {
-    use crate::server::reusable_prefix;
-    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 5], 8, None), 3);
-    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 4], 8, None), 3);
-    assert_eq!(reusable_prefix(&[1, 2, 3, 4], &[1, 2, 3, 5], 3, None), 0);
-    assert_eq!(reusable_prefix(&[], &[1], 8, None), 0);
-    let history = [1, 2, 3, 4];
-    assert_eq!(reusable_prefix(&history, &[1, 2], 8, Some(2)), 2);
-    assert_eq!(reusable_prefix(&history, &[1, 2], 8, Some(3)), 1);
-    assert_eq!(reusable_prefix(&history, &[1, 5], 8, Some(2)), 1);
-    assert_eq!(reusable_prefix(&history, &[1, 2], 3, Some(2)), 0);
+fn different_images_share_only_the_tokens_before_them() {
+    let p = prompt();
+    let text = "<|start|>user<|message|>Look: <|patch|><|patch|> and <|patch|><|eot|>";
+    let image = |first, second| {
+        let mut t = p.transcribe(text, std::iter::empty()).unwrap();
+        let mut patches = (0..t.ids.len())
+            .filter(|&i| t.ids[i] == 200092)
+            .collect::<Vec<_>>();
+        patches.remove(1);
+        t.add_media(patches[0], first);
+        t.add_media(patches[1], second);
+        (t, patches)
+    };
+    let (a, patches) = image(1, 2);
+    assert_eq!(a.common(&a), a.ids.len());
+    assert_eq!(a.common(&image(1, 3).0), patches[1]);
+    assert_eq!(a.common(&image(4, 2).0), patches[0]);
+    let mut before = a.clone();
+    before.truncate(patches[0]);
+    assert_eq!(a.common(&before), patches[0]);
 }
+
+/// The client gets a turn as blocks and sends it back as JSON. The next prompt
+/// must repeat the very tokens the model sampled, or their KV is lost.
+#[test]
+fn returned_turns_repeat_the_sampled_tokens() {
+    let p = prompt();
+    let mut request = coding_request(json!([{"role":"user","content":"Fix the bug."}]));
+    request["tools"] = json!([{"name":"Edit","input_schema":{"type":"object","properties":{
+        "path":{"type":"string"},"all":{"type":"boolean"},"lines":{"type":"array"},"count":{"type":"integer"},"code":{"type":"string"}}}}]);
+    let render = |request: &serde_json::Value, live: &Transcript, calls: &GeneratedCalls| {
+        let mut input = prepare_coding(request.clone()).unwrap();
+        calls.restore(&mut input.messages);
+        let text = p
+            .render(&input.messages, &input.tools, input.effort)
+            .unwrap();
+        (
+            p.transcribe(&text, std::iter::once(live)).unwrap(),
+            input.generation,
+        )
+    };
+    for display in ["updates", "summarized"] {
+        request["thinking"] = json!({"type":"adaptive","display":display});
+        request["messages"].as_array_mut().unwrap().truncate(1);
+        let mut calls = GeneratedCalls::default();
+        let (mut live, generation) = render(&request, &Transcript::default(), &calls);
+        // "é" and "🦀" span tokens, and the split word is not what the
+        // tokenizer would produce.
+        let mut sampled = Vec::new();
+        for piece in [
+            " to=self<|message|>Résumé 🦀: check `a<b> && c`, \"quotes\"\n<|eom|>",
+            "<|start|>assistant to=commentary<|message|>I'll fix the f",
+            "unc",
+            "tion.<|eom|><|start|>assistant to=self<|message|>Second thoughts<|eom|>",
+            "<|start|>assistant to=Edit<|message|><atem:function_calls>\n<atem:invoke name=\"Edit\">\n",
+            "<atem:parameter name=\"path\">src/a.rs</atem:parameter>\n<atem:parameter name=\"all\">true</atem:parameter>\n",
+            "<atem:parameter name=\"lines\">[1, {\"z\": \"<é>\", \"a\": null}]</atem:parameter>\n",
+            "<atem:parameter name=\"count\">3</atem:parameter>\n",
+            "<atem:parameter name=\"code\">if a < b && c {\n\t\"x\"\n}\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+        ] {
+            sampled.extend(p.encode(piece).unwrap());
+        }
+        let mut out = Output::new(true, generation.reasoning);
+        for &id in &sampled {
+            out.feed(id, &p, &generation.tools, &[], &mut |_| Ok(()))
+                .unwrap();
+        }
+        assert_eq!(out.blocks.len(), 4);
+        let thinking = out.blocks[0]["thinking"].as_str().unwrap();
+        assert_eq!(thinking.is_empty(), display == "updates");
+        p.append_generated(&mut live, &sampled).unwrap();
+        calls.remember(&out.blocks);
+        let call = out.blocks[3]["id"].clone();
+        let written = out.blocks[3]["input"].as_object().unwrap().clone();
+        out.blocks[3]["input"] = std::iter::once(("replace_all".into(), json!(false)))
+            .chain(written)
+            .collect();
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":out.blocks}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call,"content":"done"}]}),
+        ]);
+        let (next, _) = render(&request, &live, &calls);
+        assert_eq!(live.common(&next), live.ids.len());
+        assert!(next.ids.len() > live.ids.len());
+
+        request["messages"][1]["content"][3]["input"]["path"] = json!("src/b.rs");
+        let (changed, _) = render(&request, &live, &calls);
+        let text = p.decode(&changed.ids[live.common(&changed)..]).unwrap();
+        assert!(text.contains("src/b.rs"), "{text}");
+    }
+}
+
+#[test]
+fn conversations_of_one_client_share_their_system_prompt() {
+    let p = prompt();
+    let render = |hash: &str| {
+        let mut request = coding_request(json!([{"role":"user","content":"Hi"}]));
+        request["system"] = json!([
+            {"type":"text","text":format!("x-anthropic-billing-header: cc_version=2.1.0.{hash};")},
+            {"type":"text","text":"Review code."}
+        ]);
+        let input = prepare_coding(request).unwrap();
+        p.render(&input.messages, &input.tools, input.effort)
+            .unwrap()
+    };
+    let text = render("967");
+    assert_eq!(text, render("89e"));
+    assert!(text.contains("Review code."));
+}
+
+#[test]
+fn foreign_thinking_blocks_keep_only_their_text() {
+    let p = prompt();
+    let mut request = coding_request(json!([
+        {"role":"user","content":"Hi"},
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":"visible plan","signature":"EqQBCgIYAhIM"},
+            {"type":"redacted_thinking","data":"EmwKAhgB"},
+            {"type":"text","text":"Hello"}]},
+        {"role":"user","content":"Go on"}
+    ]));
+    let input = prepare_coding(request.clone()).unwrap();
+    let text = p
+        .render(&input.messages, &input.tools, input.effort)
+        .unwrap();
+    assert!(text.contains(concat!(
+        "<|start|>assistant to=self<|message|>visible plan<|eom|>",
+        "<|start|>assistant to=user<|message|>Hello<|eot|>"
+    )));
+    request["messages"][1]["content"][0]["signature"] = json!("glimmer-reasoning.v1:%");
+    assert!(prepare_coding(request).is_err());
+}
+
 #[test]
 fn incomplete_stop_prefix_is_flushed_at_token_limit() {
     let p = prompt();
-    let mut out = Output::new(true);
+    let mut out = Output::new(true, Reasoning::Dropped);
     let mut events = Vec::new();
     for id in p.encode(" to=user<|message|>hello STO").unwrap() {
         out.feed(id, &p, &[], &["STOP".into()], &mut |e| {
@@ -429,7 +565,7 @@ fn buffered_text_matches_streaming_at_block_and_budget_boundaries() {
     for suffix in ["", "<|eot|>"] {
         let ids = p.encode(&format!(" to=user<|message|>first 🌍<|eom|><|start|>assistant to=user<|message|>second 🦀{suffix}")).unwrap();
         let render = |stream| {
-            let mut out = Output::new(stream);
+            let mut out = Output::new(stream, Reasoning::Dropped);
             for &id in &ids {
                 out.feed(id, &p, &[], &[], &mut |_| Ok(())).unwrap();
             }
@@ -455,7 +591,7 @@ fn streamed_unicode_and_stop_prefixes_match_at_every_token_budget() {
         let full = p.decode(&body[..n]).unwrap();
         let valid = full.trim_end_matches('\u{fffd}');
         let expected = valid.split(&stops[0]).next().unwrap();
-        let mut out = Output::new(true);
+        let mut out = Output::new(true, Reasoning::Dropped);
         let mut streamed = String::new();
         let mut emit = |e: serde_json::Value| {
             if let Some(delta) = e["delta"]["text"].as_str() {

@@ -202,6 +202,7 @@ unsafe extern "C" {
         gate: *const c_void,
         pos: i32,
         capacity: i32,
+        window: i32,
         qheads: i32,
         kvheads: i32,
         dim: i32,
@@ -257,6 +258,7 @@ unsafe extern "C" {
         pos: i32,
         rows: i32,
         capacity: i32,
+        window: i32,
         qheads: i32,
         kvheads: i32,
         dim: i32,
@@ -306,17 +308,6 @@ unsafe extern "C" {
         rows: i32,
         width: i32,
         n: i32,
-    ) -> i32;
-    fn gl_ring_backup(
-        kc: *mut c_void,
-        vc: *mut c_void,
-        backup: *mut c_void,
-        pos: i32,
-        first: i32,
-        rows: i32,
-        capacity: i32,
-        width: i32,
-        restore: i32,
     ) -> i32;
     fn gl_copy_strided(
         dst: *mut c_void,
@@ -821,6 +812,23 @@ impl Gpu {
                 rows as _,
             )
         })
+    }
+}
+
+/// Slots of a layer's KV cache, reused in turn, and the newest keys a query
+/// reads from it, itself included. The slots beyond the window keep recent
+/// history, so a sequence can step back without recomputing it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ring {
+    pub slots: usize,
+    pub window: usize,
+}
+impl Ring {
+    fn valid(self) -> bool {
+        self.window > 0 && self.window <= self.slots
+    }
+    fn holds(self, pos: usize, rows: usize) -> bool {
+        self.valid() && (pos + rows <= self.slots || self.window + rows <= self.slots)
     }
 }
 
@@ -1339,12 +1347,14 @@ impl Gpu {
         }
         check(unsafe { gl_element(a.p(), ptr(b), out.p(), n as _, mode, scale) })
     }
-    /// Normalizes and rotates prefill rows in place.
+    /// Normalizes and rotates prefill rows in place and appends their keys
+    /// and values to the cache.
     pub fn prepare_qk(
         &self,
         q: &Buffer,
         k: &Buffer,
-        cache: Option<(&Buffer, &Buffer, &Buffer, usize)>,
+        v: &Buffer,
+        cache: (&Buffer, &Buffer, Ring),
         rows: usize,
         qh: usize,
         kvh: usize,
@@ -1357,31 +1367,24 @@ impl Gpu {
         ensure!(dim == 128, "unsupported rotary head size");
         q.fits(rows * qh * dim)?;
         k.fits(rows * kvh * dim)?;
-        let (v, kc, vc, capacity) = if let Some((v, kc, vc, cap)) = cache {
-            v.fits(rows * kvh * dim)?;
-            kc.fits(cap * kvh * dim)?;
-            vc.fits(cap * kvh * dim)?;
-            (v.p().cast_const(), kc.p(), vc.p(), cap)
-        } else {
-            (
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
+        let (kc, vc, ring) = cache;
+        // Longer chunks would evict keys that their first rows still read.
+        ensure!(ring.holds(pos, rows), "chunk exceeds KV ring");
+        v.fits(rows * kvh * dim)?;
+        kc.fits(ring.slots * kvh * dim)?;
+        vc.fits(ring.slots * kvh * dim)?;
         check(unsafe {
             gl_prepare_qk(
                 q.p(),
                 k.p(),
-                v,
-                kc,
-                vc,
+                v.p(),
+                kc.p(),
+                vc.p(),
                 rows as _,
                 qh as _,
                 kvh as _,
                 pos as _,
-                capacity as _,
+                ring.slots as _,
                 eps,
                 theta,
                 multiplier,
@@ -1404,7 +1407,7 @@ impl Gpu {
         workspace: &Buffer,
         gate: &Buffer,
         pos: usize,
-        cap: usize,
+        ring: Ring,
         qh: usize,
         kvh: usize,
         dim: usize,
@@ -1413,7 +1416,7 @@ impl Gpu {
         multiplier: f32,
     ) -> Result<()> {
         ensure!(
-            dim == 128 && cap > 0 && kvh > 0 && qh.is_multiple_of(kvh),
+            dim == 128 && ring.valid() && kvh > 0 && qh.is_multiple_of(kvh),
             "unsupported attention dimensions"
         );
         ensure!(
@@ -1425,8 +1428,8 @@ impl Gpu {
         v.fits(kvh * dim)?;
         gate.fits(qh * dim)?;
         out.fits(qh * dim)?;
-        kc.fits(cap * kvh * dim)?;
-        vc.fits(cap * kvh * dim)?;
+        kc.fits(ring.slots * kvh * dim)?;
+        vc.fits(ring.slots * kvh * dim)?;
         check(unsafe {
             gl_decode_attention(
                 q.p(),
@@ -1438,7 +1441,8 @@ impl Gpu {
                 workspace.p(),
                 gate.p(),
                 pos as _,
-                cap as _,
+                ring.slots as _,
+                ring.window as _,
                 qh as _,
                 kvh as _,
                 dim as _,
@@ -1560,20 +1564,20 @@ impl Gpu {
         out: &Buffer,
         pos: usize,
         rows: usize,
-        cap: usize,
+        ring: Ring,
         qh: usize,
         kvh: usize,
         dim: usize,
         gate: &Buffer,
     ) -> Result<()> {
-        ensure!(cap > 0, "empty cache");
+        ensure!(ring.valid(), "invalid KV ring");
         q.fits(rows * qh * dim)?;
         gate.fits(rows * qh * dim)?;
         out.fits(rows * qh * dim)?;
         k.fits(rows * kvh * dim)?;
         v.fits(rows * kvh * dim)?;
-        kc.fits(cap * kvh * dim)?;
-        vc.fits(cap * kvh * dim)?;
+        kc.fits(ring.slots * kvh * dim)?;
+        vc.fits(ring.slots * kvh * dim)?;
         check(unsafe {
             gl_prefill_attention(
                 q.p(),
@@ -1584,7 +1588,8 @@ impl Gpu {
                 out.p(),
                 pos as _,
                 rows as _,
-                cap as _,
+                ring.slots as _,
+                ring.window as _,
                 qh as _,
                 kvh as _,
                 dim as _,
@@ -1698,38 +1703,6 @@ impl Gpu {
                 m as _,
                 k as _,
                 n as _,
-            )
-        })
-    }
-    /// Saves (`restore == false`) or restores ring slots of chunk rows
-    /// `first..rows` at `pos` to or from `backup`, laid out `[2, rows, width]`.
-    pub fn ring_backup(
-        &self,
-        kc: &Buffer,
-        vc: &Buffer,
-        backup: &Buffer,
-        pos: usize,
-        first: usize,
-        rows: usize,
-        cap: usize,
-        width: usize,
-        restore: bool,
-    ) -> Result<()> {
-        ensure!(rows <= cap, "chunk exceeds KV ring");
-        kc.fits(cap * width)?;
-        vc.fits(cap * width)?;
-        backup.fits(2 * rows * width)?;
-        check(unsafe {
-            gl_ring_backup(
-                kc.p(),
-                vc.p(),
-                backup.p(),
-                pos as _,
-                first as _,
-                rows as _,
-                cap as _,
-                width as _,
-                restore as _,
             )
         })
     }

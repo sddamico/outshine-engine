@@ -1,0 +1,448 @@
+//! Conversations displaced from the GPU, kept in pinned host memory.
+//!
+//! The GPU holds one conversation. When another one takes its place, its
+//! global KV moves here in pages that conversations with a common prefix share,
+//! together with the newest rows of every sliding ring, which is all that the
+//! next token can read from them. Bringing 50K tokens back takes tens of
+//! milliseconds; recomputing them takes seconds.
+
+use crate::{
+    draft::Draft,
+    gpu::{Buffer, Gpu, Storage},
+    model::Model,
+    prompt::Transcript,
+};
+use anyhow::{Context, Result, ensure};
+use std::rc::Rc;
+
+/// Bytes of a host page. Global KV pages hold whole multiples of tokens.
+const PAGE: usize = 16 << 20;
+/// Tokens a restored conversation can step back, for a turn that the client
+/// sends back in other words.
+const MARGIN: usize = 1024;
+
+/// A KV buffer whose slots are reused in turn, `width` elements each.
+pub(crate) struct Rows<'a> {
+    pub buffer: &'a Buffer,
+    pub slots: usize,
+    pub width: usize,
+}
+
+/// Lays the same token rows of several buffers out over host pages.
+struct Layout<'a> {
+    rows: Vec<Rows<'a>>,
+    tokens_per_page: usize,
+}
+#[derive(Clone, Copy)]
+enum Direction {
+    ToHost,
+    ToGpu,
+}
+impl<'a> Layout<'a> {
+    fn new(rows: Vec<Rows<'a>>) -> Self {
+        let width: usize = rows.iter().map(|r| r.width).sum();
+        Self {
+            rows,
+            tokens_per_page: PAGE / 2 / width.max(1),
+        }
+    }
+    fn pages(&self, tokens: usize) -> usize {
+        tokens.div_ceil(self.tokens_per_page)
+    }
+    /// Copies tokens `range` between the GPU and `pages`, whose first row is
+    /// token `origin`.
+    fn copy(
+        &self,
+        gpu: &Gpu,
+        range: std::ops::Range<usize>,
+        origin: usize,
+        pages: &[Rc<Buffer>],
+        direction: Direction,
+    ) -> Result<()> {
+        let per_page = self.tokens_per_page;
+        let mut token = range.start;
+        while token < range.end {
+            let row = token - origin;
+            let page = &pages[row / per_page];
+            let end = range.end.min(origin + (row / per_page + 1) * per_page);
+            let mut base = 0;
+            for r in &self.rows {
+                let mut at = token;
+                while at < end {
+                    let slot = at % r.slots;
+                    let n = (end - at).min(r.slots - slot);
+                    let host = base + ((at - origin) % per_page) * r.width;
+                    let len = n * r.width;
+                    match direction {
+                        Direction::ToHost => gpu.copy(r.buffer, slot * r.width, page, host, len)?,
+                        Direction::ToGpu => gpu.copy(page, host, r.buffer, slot * r.width, len)?,
+                    }
+                    at += n;
+                }
+                base += per_page * r.width;
+            }
+            token = end;
+        }
+        Ok(())
+    }
+}
+
+struct Conversation {
+    transcript: Transcript,
+    global: Vec<Rc<Buffer>>,
+    rings: Vec<Rc<Buffer>>,
+    /// Oldest token in `rings`.
+    first: usize,
+    /// Oldest token the drafter saw.
+    draft_first: usize,
+    /// A beginning that several conversations start from.
+    shared: bool,
+    used: u64,
+}
+impl Conversation {
+    fn position(&self) -> usize {
+        self.transcript.ids.len()
+    }
+    fn can_resume(&self, position: usize, window: usize) -> bool {
+        (position + 1).saturating_sub(window) >= self.first
+    }
+}
+
+pub(crate) struct HostCache {
+    conversations: Vec<Conversation>,
+    spare: Vec<Rc<Buffer>>,
+    allocated: usize,
+    limit: usize,
+    clock: u64,
+}
+
+fn global<'a>(model: &'a Model) -> Layout<'a> {
+    Layout::new(model.global_kv().collect())
+}
+fn rings<'a>(model: &'a Model, draft: Option<&'a Draft>) -> Layout<'a> {
+    Layout::new(
+        model
+            .sliding_kv()
+            .chain(draft.into_iter().flat_map(Draft::context_kv))
+            .collect(),
+    )
+}
+
+impl HostCache {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            conversations: Vec::new(),
+            spare: Vec::new(),
+            allocated: 0,
+            limit: bytes / PAGE,
+            clock: 0,
+        }
+    }
+    pub fn transcripts(&self) -> impl Iterator<Item = &Transcript> {
+        self.conversations.iter().map(|c| &c.transcript)
+    }
+
+    /// The conversation that saves the most of `prompt`, and how many of its
+    /// tokens can stay.
+    pub fn find(&self, model: &Model, prompt: &Transcript) -> Option<(usize, usize)> {
+        let window = model.config.sliding_window;
+        self.conversations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let n = c.transcript.common(prompt).min(prompt.ids.len() - 1);
+                (n > 0 && c.can_resume(n, window)).then_some((i, n))
+            })
+            .max_by_key(|&(_, n)| n)
+    }
+
+    /// Pages no other conversation holds become free.
+    fn recycle(&mut self, pages: impl IntoIterator<Item = Rc<Buffer>>) {
+        self.spare
+            .extend(pages.into_iter().filter(|page| Rc::strong_count(page) == 1));
+    }
+    fn release(&mut self, index: usize) {
+        let c = self.conversations.swap_remove(index);
+        self.recycle(c.global);
+        self.recycle(c.rings);
+    }
+    /// Free pages, displacing the least recently used conversations.
+    fn take(&mut self, count: usize) -> Result<Vec<Rc<Buffer>>> {
+        while self.spare.len() < count && self.allocated < self.limit {
+            self.spare
+                .push(Rc::new(Buffer::allocate(PAGE, Storage::Mapped)?));
+            self.allocated += 1;
+        }
+        while self.spare.len() < count {
+            let (oldest, _) = self
+                .conversations
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| c.used)
+                .context("host cache lost pages")?;
+            self.release(oldest);
+        }
+        Ok(self.spare.split_off(self.spare.len() - count))
+    }
+
+    /// Keeps the conversation on the GPU, whose KV holds `transcript`, in place
+    /// of its own earlier states.
+    pub fn save(
+        &mut self,
+        model: &Model,
+        draft: Option<&Draft>,
+        transcript: Transcript,
+        shared: bool,
+    ) -> Result<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        let tokens = transcript.ids.len();
+        ensure!(
+            tokens == model.position,
+            "transcript differs from the KV cache"
+        );
+        let window = model.config.sliding_window;
+        let global = global(model);
+        let rings = rings(model, draft);
+        let first = model
+            .oldest_ring_token()
+            .max((tokens + 1).saturating_sub(window + MARGIN));
+        let ring_pages = rings.pages(tokens - first);
+        if global.pages(tokens) + ring_pages > self.limit {
+            tracing::warn!(tokens, "conversation exceeds the host cache");
+            return Ok(());
+        }
+        let common: Vec<usize> = self.transcripts().map(|t| t.common(&transcript)).collect();
+        if let Some(i) = (0..common.len())
+            .find(|&i| common[i] == tokens && self.conversations[i].can_resume(tokens, window))
+        {
+            self.touch(i);
+            self.conversations[i].shared |= shared;
+            return Ok(());
+        }
+        let mut pages = Vec::new();
+        if let Some((i, &n)) = common.iter().enumerate().max_by_key(|&(_, n)| n) {
+            let whole = n / global.tokens_per_page;
+            pages.extend_from_slice(&self.conversations[i].global[..whole]);
+        }
+        for i in (0..common.len()).rev() {
+            let c = &self.conversations[i];
+            if common[i] == c.position() && !c.shared {
+                self.release(i);
+            }
+        }
+        let copied = pages.len() * global.tokens_per_page;
+        pages.extend(self.take(global.pages(tokens) - pages.len())?);
+        let ring_pages = self.take(ring_pages)?;
+        let gpu = &model.gpu;
+        global.copy(gpu, copied..tokens, 0, &pages, Direction::ToHost)?;
+        rings.copy(gpu, first..tokens, first, &ring_pages, Direction::ToHost)?;
+        self.clock += 1;
+        self.conversations.push(Conversation {
+            transcript,
+            global: pages,
+            rings: ring_pages,
+            first,
+            draft_first: draft.map_or(tokens, |d| d.oldest_context(tokens).max(first)),
+            shared,
+            used: self.clock,
+        });
+        tracing::info!(
+            tokens,
+            copied_tokens = tokens - copied,
+            conversations = self.conversations.len(),
+            mebibytes = (self.allocated - self.spare.len()) * (PAGE >> 20),
+            "conversation saved to host memory"
+        );
+        Ok(())
+    }
+    fn touch(&mut self, index: usize) {
+        self.clock += 1;
+        self.conversations[index].used = self.clock;
+    }
+
+    /// Puts the first `tokens` tokens of a conversation from `find` back on the
+    /// GPU, whose KV holds `live`.
+    pub fn restore(
+        &mut self,
+        model: &mut Model,
+        draft: Option<&mut Draft>,
+        index: usize,
+        tokens: usize,
+        live: &Transcript,
+    ) -> Result<()> {
+        self.touch(index);
+        let c = &self.conversations[index];
+        let present = c.transcript.common(live).min(tokens);
+        // A failed copy must not leave a sequence that mixes both.
+        model.position = 0;
+        global(model).copy(&model.gpu, present..tokens, 0, &c.global, Direction::ToGpu)?;
+        rings(model, draft.as_deref()).copy(
+            &model.gpu,
+            c.first..c.position(),
+            c.first,
+            &c.rings,
+            Direction::ToGpu,
+        )?;
+        model.resume_from(tokens, c.first);
+        if let Some(draft) = draft {
+            draft.resume_from(tokens, c.draft_first);
+        }
+        Ok(())
+    }
+}
+
+/// GPU tests: `cargo test --release cache -- --ignored`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prompt::Prompt;
+    use std::path::Path;
+
+    struct Rig {
+        model: Model,
+        draft: Draft,
+        prompt: Prompt,
+    }
+    impl Rig {
+        fn load() -> Result<Self> {
+            let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+            let mut model = Model::load(root, 32768, 1024)?;
+            model.enable_dflash()?;
+            let draft = Draft::load(Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant"), &model)?;
+            Ok(Self {
+                model,
+                draft,
+                prompt: Prompt::load(root)?,
+            })
+        }
+        /// This repository's own source, starting at line `skip`.
+        fn text(&self, skip: usize, tokens: usize) -> Result<Transcript> {
+            let source = include_str!("../kernels/engine.cu").repeat(2);
+            let text = source.lines().skip(skip).collect::<Vec<_>>().join("\n");
+            let mut t = self.prompt.transcribe(&text, std::iter::empty())?;
+            assert!(t.ids.len() >= tokens);
+            t.ids.truncate(tokens);
+            Ok(t)
+        }
+        /// Runs the model up to the end of `t` and returns the logits and
+        /// drafts there.
+        fn run(&mut self, t: &Transcript) -> Result<(Vec<f32>, Vec<u32>)> {
+            let ids = &t.ids[self.model.position..];
+            let draft = &mut self.draft;
+            let logits = self.model.prefill_observed(
+                ids,
+                &vec![None; ids.len()],
+                || false,
+                |model, rows| draft.observe_prompt(model, rows, t.ids.len()),
+            )?;
+            Ok((logits, self.draft.propose(&self.model, 42)?))
+        }
+    }
+    /// Batches of other sizes round differently, so compare distributions.
+    fn assert_same(actual: &(Vec<f32>, Vec<u32>), expected: &(Vec<f32>, Vec<u32>)) {
+        let softmax = |logits: &[f32]| {
+            let top = logits.iter().copied().fold(f32::MIN, f32::max);
+            let p: Vec<f32> = logits.iter().map(|x| (x - top).exp()).collect();
+            let sum: f32 = p.iter().sum();
+            p.into_iter().map(move |x| x / sum).collect::<Vec<_>>()
+        };
+        let distance: f32 = softmax(&actual.0)
+            .iter()
+            .zip(softmax(&expected.0))
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(distance < 0.1, "distributions differ by {distance}");
+        assert_eq!(actual.1[..2], expected.1[..2]);
+    }
+
+    #[test]
+    #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
+    fn conversations_continue_after_rewinds_and_displacement() -> Result<()> {
+        let mut rig = Rig::load()?;
+        let mut cache = HostCache::new(4 << 30);
+        let long = rig.text(0, 20000)?;
+        let expected = rig.run(&long)?;
+
+        // The rings wrapped, but still hold the window of much earlier tokens.
+        assert!(!rig.model.can_resume(5000));
+        for position in [6000, 18500] {
+            assert!(rig.model.can_resume(position));
+            let mut early = long.clone();
+            early.ids.truncate(position + 500);
+            rig.model.position = position;
+            let mut continued = rig.run(&early)?;
+            rig.model.position = 0;
+            let cold = rig.run(&early)?;
+            if position == 6000 {
+                // The drafter skipped this part of the long prompt.
+                continued.1.clone_from(&cold.1);
+            }
+            assert_same(&continued, &cold);
+            rig.model.position = 0;
+            rig.run(&long)?;
+        }
+
+        cache.save(&rig.model, Some(&rig.draft), long.clone(), false)?;
+        let other = rig.text(700, 9000)?;
+        rig.model.position = 0;
+        rig.run(&other)?;
+
+        let (index, n) = cache.find(&rig.model, &long).unwrap();
+        assert_eq!(n, long.ids.len() - 1);
+        for tokens in [n, n - 900] {
+            cache.restore(&mut rig.model, Some(&mut rig.draft), index, tokens, &other)?;
+            assert_same(&rig.run(&long)?, &expected);
+            // Ruin the GPU's copy again.
+            rig.model.position = 0;
+            rig.run(&other)?;
+        }
+        let mut distant = long.clone();
+        distant.ids.truncate(9000);
+        assert!(cache.find(&rig.model, &distant).is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
+    fn the_host_cache_shares_beginnings_and_drops_the_oldest() -> Result<()> {
+        let mut rig = Rig::load()?;
+        let opening = rig.text(0, 6000)?;
+        rig.run(&opening)?;
+        let mut cache = HostCache::new(1 << 30);
+        cache.save(&rig.model, Some(&rig.draft), opening.clone(), true)?;
+        let alone = cache.allocated;
+        let branch = |ids: std::ops::Range<u32>| {
+            let mut t = opening.clone();
+            t.ids.extend(ids);
+            t
+        };
+        let first = branch(1000..2000);
+        rig.run(&first)?;
+        cache.save(&rig.model, Some(&rig.draft), first.clone(), false)?;
+        assert!(cache.allocated < 2 * alone);
+        let grown = {
+            let mut t = first.clone();
+            t.ids.extend(5000..5100);
+            t
+        };
+        rig.run(&grown)?;
+        cache.save(&rig.model, Some(&rig.draft), grown.clone(), false)?;
+        assert_eq!(cache.conversations.len(), 2, "the opening and one branch");
+        for start in [3000, 7000, 11000, 15000] {
+            rig.model.position = opening.ids.len();
+            let next = branch(start..start + 1000);
+            rig.run(&next)?;
+            cache.save(&rig.model, Some(&rig.draft), next.clone(), false)?;
+            assert!(cache.allocated <= cache.limit);
+            assert_eq!(cache.find(&rig.model, &next).unwrap().1, next.ids.len() - 1);
+        }
+        assert!(
+            cache
+                .find(&rig.model, &grown)
+                .is_none_or(|(_, n)| n <= opening.ids.len())
+        );
+        Ok(())
+    }
+}

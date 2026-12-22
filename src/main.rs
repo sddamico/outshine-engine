@@ -1,4 +1,5 @@
 mod bench;
+mod cache;
 mod checkpoint;
 mod draft;
 mod gpu;
@@ -39,27 +40,41 @@ fn memory_mode() -> anyhow::Result<model::MemoryMode> {
     }
 }
 
-fn generation_defaults() -> anyhow::Result<server::GenerationDefaults> {
+fn default_temperature() -> anyhow::Result<f32> {
     let value = match std::env::var("GLIMMER_DEFAULT_TEMPERATURE") {
         Ok(s) => s.parse()?,
         Err(std::env::VarError::NotPresent) => 1.,
         Err(e) => return Err(e.into()),
     };
-    let guard = match std::env::var("GLIMMER_REASONING_GUARD").as_deref() {
-        Ok("1") => true,
-        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+    messages::validate_temperature(value)
+}
+
+fn reasoning_guard() -> anyhow::Result<bool> {
+    match std::env::var("GLIMMER_REASONING_GUARD").as_deref() {
+        Ok("1") => Ok(true),
+        Ok("0") | Err(std::env::VarError::NotPresent) => Ok(false),
         _ => anyhow::bail!("GLIMMER_REASONING_GUARD must be 0 or 1"),
-    };
-    Ok(server::GenerationDefaults {
-        temperature: messages::validate_temperature(value)?,
-        guard,
-    })
+    }
+}
+
+/// Pinned host memory for conversations displaced from the GPU, in bytes.
+fn host_cache() -> anyhow::Result<usize> {
+    let mebibytes: usize = std::env::var("GLIMMER_HOST_CACHE_MIB")
+        .ok()
+        .map(|v| v.parse())
+        .transpose()?
+        .unwrap_or(8192);
+    Ok(mebibytes << 20)
 }
 
 use anyhow::Context;
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("vision" | "video") => {
@@ -98,15 +113,17 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4");
             let port = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(8001);
             let context = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(8192);
-            tokio::runtime::Runtime::new()?.block_on(server::serve(
-                root.into(),
+            tokio::runtime::Runtime::new()?.block_on(server::serve(server::Settings {
+                root: root.into(),
                 context,
                 port,
-                prefill_chunk()?,
-                dflash_dir(),
-                memory_mode()?,
-                generation_defaults()?,
-            ))
+                prefill_chunk: prefill_chunk()?,
+                draft_root: dflash_dir(),
+                memory_mode: memory_mode()?,
+                temperature: default_temperature()?,
+                reasoning_guard: reasoning_guard()?,
+                host_cache: host_cache()?,
+            }))
         }
         Some("generate") => {
             let root = std::path::Path::new(

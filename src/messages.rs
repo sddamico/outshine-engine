@@ -1,8 +1,9 @@
 use crate::prompt::Effort;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub const MODEL: &str = "muse-glimmer-1.5";
 #[derive(Deserialize)]
@@ -27,13 +28,64 @@ pub struct Request {
     #[serde(default)]
     pub tool_choice: Value,
     #[serde(default)]
-    pub thinking: Value,
+    thinking: Option<Thinking>,
     #[serde(default)]
     output_config: Option<OutputConfig>,
 }
 #[derive(Deserialize)]
 struct OutputConfig {
     effort: Option<Effort>,
+}
+#[derive(Deserialize)]
+struct Thinking {
+    r#type: ThinkingType,
+    #[serde(default)]
+    display: Option<ThinkingDisplay>,
+}
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ThinkingType {
+    Disabled,
+    Enabled,
+    Adaptive,
+}
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ThinkingDisplay {
+    Summarized,
+    Omitted,
+    Updates,
+}
+/// What the client sees of the private `self` channel. Every variant but
+/// `Dropped` returns the reasoning in the block's signature, so the next
+/// request can put it back into the prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reasoning {
+    Dropped,
+    Signed,
+    Shown,
+}
+impl Thinking {
+    fn reasoning(&self) -> Reasoning {
+        match (&self.r#type, &self.display) {
+            (ThinkingType::Disabled, _) => Reasoning::Dropped,
+            (_, Some(ThinkingDisplay::Omitted | ThinkingDisplay::Updates)) => Reasoning::Signed,
+            _ => Reasoning::Shown,
+        }
+    }
+}
+const SIGNATURE: &str = "glimmer-reasoning.v1:";
+fn sign(reasoning: &str) -> String {
+    format!("{SIGNATURE}{}", BASE64.encode(reasoning))
+}
+/// The reasoning in a signature of this engine. Blocks from other models keep
+/// only their visible text.
+fn signed_reasoning(signature: &str) -> Result<Option<String>> {
+    signature
+        .strip_prefix(SIGNATURE)
+        .map(|data| String::from_utf8(BASE64.decode(data)?).context("reasoning is not valid UTF-8"))
+        .transpose()
+        .context("malformed thinking signature")
 }
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -82,8 +134,12 @@ pub enum Block {
         is_error: bool,
     },
     Thinking {
+        #[serde(default)]
         thinking: String,
+        #[serde(default)]
+        signature: String,
     },
+    RedactedThinking {},
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -118,7 +174,6 @@ pub struct Prepared {
     pub tools: Value,
     pub media: Vec<(bool, Source)>,
     pub effort: Effort,
-    pub multi_turn: bool,
     pub generation: Generation,
 }
 pub struct Generation {
@@ -129,6 +184,7 @@ pub struct Generation {
     pub top_k: usize,
     pub stop_sequences: Vec<String>,
     pub tools: Vec<Tool>,
+    pub reasoning: Reasoning,
 }
 pub fn validate_temperature(t: f32) -> Result<f32> {
     ensure!(
@@ -301,6 +357,102 @@ fn tool_result(
     }
     Ok(body)
 }
+/// Arguments of recent tool calls as the model wrote them. Clients fill in
+/// defaults before they send a call back, which would change tokens that are
+/// already in the KV cache.
+#[derive(Default)]
+pub struct GeneratedCalls {
+    inputs: HashMap<String, Value>,
+    /// Ids from oldest to newest.
+    order: VecDeque<String>,
+}
+impl GeneratedCalls {
+    const LIMIT: usize = 4096;
+
+    pub fn remember(&mut self, blocks: &[Value]) {
+        for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
+            let id = block["id"].as_str().unwrap_or_default().to_owned();
+            self.order.push_back(id.clone());
+            self.inputs.insert(id, block["input"].clone());
+            if self.order.len() > Self::LIMIT
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.inputs.remove(&oldest);
+            }
+        }
+    }
+    /// Undoes the additions of the client. A call whose arguments it changed
+    /// stays as it is.
+    pub fn restore(&self, messages: &mut Value) {
+        let calls = messages
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get_mut("tool_calls")?.as_array_mut())
+            .flatten();
+        for call in calls {
+            let written = call["id"].as_str().and_then(|id| self.inputs.get(id));
+            let arguments = &mut call["function"]["arguments"];
+            if let Some(written) = written
+                && let Some(mut fields) = written.as_object().map(|w| w.iter())
+                && fields.all(|(name, value)| arguments.get(name) == Some(value))
+            {
+                *arguments = written.clone();
+            }
+        }
+    }
+}
+/// Claude Code opens its system prompt with accounting for Anthropic. It holds
+/// a hash that differs in every conversation, so none could share a prefix.
+const BILLING_HEADER: &str = "x-anthropic-billing-header:";
+
+/// Renders each block as the separate Glimmer message it was generated as, so
+/// the prompt repeats the tokens already in the KV cache.
+fn assistant_turn(
+    blocks: Vec<Block>,
+    calls: &mut BTreeMap<String, String>,
+    messages: &mut Vec<Value>,
+) -> Result<()> {
+    let last_call = blocks
+        .iter()
+        .rposition(|b| matches!(b, Block::ToolUse { .. }));
+    for (i, block) in blocks.into_iter().enumerate() {
+        messages.push(match block {
+            Block::Text { text } if text.is_empty() => continue,
+            Block::Text { text } => {
+                let recipient = if last_call.is_some_and(|call| i < call) {
+                    "commentary"
+                } else {
+                    "user"
+                };
+                json!({"role":Role::Assistant,"content":text,"recipient":recipient})
+            }
+            Block::Thinking {
+                thinking,
+                signature,
+            } => {
+                let reasoning = signed_reasoning(&signature)?.unwrap_or(thinking);
+                if reasoning.is_empty() {
+                    continue;
+                }
+                json!({"role":Role::Assistant,"reasoning_content":reasoning})
+            }
+            Block::RedactedThinking {} => continue,
+            Block::ToolUse { id, name, input } => {
+                ensure!(valid_name(&name) && input.is_object(), "invalid tool_use");
+                ensure!(
+                    calls.insert(id.clone(), name.clone()).is_none(),
+                    "duplicate tool_use id"
+                );
+                json!({"role":Role::Assistant,"tool_calls":[
+                    {"id":id,"type":"function","function":{"name":name,"arguments":input}}
+                ]})
+            }
+            _ => bail!("assistant messages take text, thinking and tool_use"),
+        });
+    }
+    Ok(())
+}
 impl Request {
     pub fn prepare(self, default_temperature: f32) -> Result<Prepared> {
         ensure!(self.model == MODEL, "unknown model; use {MODEL}");
@@ -322,11 +474,15 @@ impl Request {
             ["auto", "none"].contains(&choice),
             "tool_choice currently supports auto and none"
         );
+        let reasoning = self
+            .thinking
+            .as_ref()
+            .map_or(Reasoning::Dropped, Thinking::reasoning);
         let effort = self
             .output_config
             .and_then(|cfg| cfg.effort)
             .unwrap_or_else(|| {
-                if self.thinking["type"] == "disabled" {
+                if matches!(&self.thinking, Some(t) if t.r#type == ThinkingType::Disabled) {
                     Effort::Low
                 } else {
                     Effort::XHigh
@@ -336,7 +492,6 @@ impl Request {
         let mut messages = Vec::new();
         let mut media = Vec::new();
         let mut calls = BTreeMap::<String, String>::new();
-        let multi_turn = self.messages.len() > 1;
         let system = self.system.into_iter().map(|content| Message {
             role: Role::System,
             content,
@@ -346,12 +501,16 @@ impl Request {
                 Content::Text(text) => vec![Block::Text { text }],
                 Content::Blocks(b) => b,
             };
+            if message.role == Role::Assistant {
+                assistant_turn(blocks, &mut calls, &mut messages)?;
+                continue;
+            }
             let mut content = Vec::new();
-            let mut tool_calls = Vec::new();
-            let mut reasoning = String::new();
             for block in blocks {
                 let video = matches!(&block, Block::Video { .. });
                 match block {
+                    Block::Text { text }
+                        if message.role == Role::System && text.starts_with(BILLING_HEADER) => {}
                     Block::Text { text } => append_text(&mut content, text),
                     Block::Image { source } | Block::Video { source } => {
                         ensure!(message.role == Role::User, "media requires a user message");
@@ -363,19 +522,6 @@ impl Request {
                             "tool_addition requires a system or developer message"
                         );
                         append_text(&mut content, tools.announce(tool)?);
-                    }
-                    Block::ToolUse { id, name, input } => {
-                        ensure!(
-                            message.role == Role::Assistant
-                                && valid_name(&name)
-                                && input.is_object(),
-                            "invalid tool_use"
-                        );
-                        ensure!(
-                            calls.insert(id.clone(), name.clone()).is_none(),
-                            "duplicate tool_use id"
-                        );
-                        tool_calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":input}}));
                     }
                     Block::ToolResult {
                         tool_use_id,
@@ -394,17 +540,13 @@ impl Request {
                         let body = tool_result(result, is_error, &mut tools, &mut media)?;
                         messages.push(json!({"role":"tool","tool_call_id":tool_use_id,"name":name,"content":body}));
                     }
-                    Block::Thinking { thinking } => {
-                        ensure!(
-                            message.role == Role::Assistant,
-                            "thinking requires assistant role"
-                        );
-                        reasoning.push_str(&thinking);
+                    Block::ToolUse { .. } | Block::Thinking { .. } | Block::RedactedThinking {} => {
+                        bail!("tool_use and thinking require assistant role")
                     }
                 }
             }
-            if !content.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
-                messages.push(json!({"role":message.role,"content":content,"tool_calls":tool_calls,"reasoning_content":reasoning}));
+            if !content.is_empty() {
+                messages.push(json!({"role":message.role,"content":content}));
             }
         }
         Ok(Prepared {
@@ -416,7 +558,6 @@ impl Request {
             },
             media,
             effort,
-            multi_turn,
             generation: Generation {
                 stream: self.stream,
                 max_tokens: self.max_tokens,
@@ -424,6 +565,7 @@ impl Request {
                 top_p: self.top_p.unwrap_or(0.95),
                 top_k: self.top_k.unwrap_or(64),
                 stop_sequences: self.stop_sequences,
+                reasoning,
                 tools: if choice == "none" {
                     Vec::new()
                 } else {
@@ -501,6 +643,7 @@ pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: String) -> Re
 
 pub struct Output {
     stream: bool,
+    reasoning: Reasoning,
     pub blocks: Vec<Value>,
     pub stop: Option<String>,
     header: String,
@@ -508,12 +651,15 @@ pub struct Output {
     body: Vec<u32>,
     decoded_bytes: usize,
     pending: String,
+    /// Reasoning of the open thinking block that `pending` already gave up.
+    private: String,
     opened: bool,
 }
 impl Output {
-    pub fn new(stream: bool) -> Self {
+    pub fn new(stream: bool, reasoning: Reasoning) -> Self {
         Self {
             stream,
+            reasoning,
             blocks: Vec::new(),
             stop: None,
             header: String::new(),
@@ -521,6 +667,7 @@ impl Output {
             body: Vec::new(),
             decoded_bytes: 0,
             pending: String::new(),
+            private: String::new(),
             opened: false,
         }
     }
@@ -560,14 +707,19 @@ impl Output {
             return Ok(false);
         }
         let recipient = self.recipient.as_deref().unwrap();
-        if !end && recipient != "self" {
+        let private = recipient == "self";
+        if !end && !(private && self.reasoning == Reasoning::Dropped) {
             self.body.push(id);
         }
-        if matches!(recipient, "user" | "commentary") {
+        if private {
+            if end || (self.stream && self.reasoning == Reasoning::Shown) {
+                self.flush_reasoning(p, end, emit)?;
+            }
+        } else if matches!(recipient, "user" | "commentary") {
             if self.stream || !stops.is_empty() || end {
                 self.flush_text(p, stops, end, emit)?;
             }
-        } else if recipient != "self" && end {
+        } else if end {
             let index = self.blocks.len();
             let block = tool_block(
                 &p.decode(&self.body)?,
@@ -591,15 +743,10 @@ impl Output {
         }
         Ok(self.stop.is_some() || id == p.token("<|eot|>")? || id == 200001)
     }
-    fn flush_text(
-        &mut self,
-        p: &crate::prompt::Prompt,
-        stops: &[String],
-        end: bool,
-        emit: &mut impl FnMut(Value) -> Result<()>,
-    ) -> Result<()> {
-        // Glimmer's byte-level tokens can end in the middle of a code point.
-        // Decode that tail again with the next token, but publish its valid prefix once.
+    /// Moves the text of `body` to `pending`. Glimmer's byte-level tokens can
+    /// end in the middle of a code point. Decode that tail again with the next
+    /// token, but publish its valid prefix once.
+    fn decode_body(&mut self, p: &crate::prompt::Prompt, end: bool) -> Result<()> {
         if !self.body.is_empty() {
             let decoded = p.decode(&self.body)?;
             let valid = decoded.trim_end_matches('\u{fffd}');
@@ -611,6 +758,63 @@ impl Output {
                 self.decoded_bytes = valid.len();
             }
         }
+        Ok(())
+    }
+    fn open_block(
+        &mut self,
+        block: Value,
+        emit: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<usize> {
+        if !self.opened {
+            emit(
+                json!({"type":"content_block_start","index":self.blocks.len(),"content_block":block}),
+            )?;
+            self.blocks.push(block);
+            self.opened = true;
+        }
+        Ok(self.blocks.len() - 1)
+    }
+    fn flush_reasoning(
+        &mut self,
+        p: &crate::prompt::Prompt,
+        end: bool,
+        emit: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        self.decode_body(p, end)?;
+        if self.pending.is_empty() && !self.opened {
+            return Ok(());
+        }
+        let index = self.open_block(
+            json!({"type":"thinking","thinking":"","signature":""}),
+            emit,
+        )?;
+        if self.reasoning == Reasoning::Shown && !self.pending.is_empty() {
+            emit(
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":self.pending}}),
+            )?;
+        }
+        self.private.push_str(&std::mem::take(&mut self.pending));
+        if end {
+            let private = std::mem::take(&mut self.private);
+            let signature = sign(&private);
+            emit(
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":signature}}),
+            )?;
+            self.blocks[index]["signature"] = signature.into();
+            if self.reasoning == Reasoning::Shown {
+                self.blocks[index]["thinking"] = private.into();
+            }
+        }
+        Ok(())
+    }
+    fn flush_text(
+        &mut self,
+        p: &crate::prompt::Prompt,
+        stops: &[String],
+        end: bool,
+        emit: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        self.decode_body(p, end)?;
         let mut until = self.pending.len();
         if let Some((i, s)) = stops
             .iter()
@@ -631,15 +835,7 @@ impl Output {
         if until == 0 {
             return Ok(());
         }
-        if !self.opened {
-            let block = json!({"type":"text","text":""});
-            emit(
-                json!({"type":"content_block_start","index":self.blocks.len(),"content_block":block}),
-            )?;
-            self.blocks.push(block);
-            self.opened = true;
-        }
-        let index = self.blocks.len() - 1;
+        let index = self.open_block(json!({"type":"text","text":""}), emit)?;
         let Value::String(text) = &mut self.blocks[index]["text"] else {
             anyhow::bail!("expected an open text block");
         };
@@ -663,8 +859,12 @@ impl Output {
         p: &crate::prompt::Prompt,
         emit: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
-        if self.stop.is_none() && matches!(self.recipient.as_deref(), Some("user" | "commentary")) {
-            self.flush_text(p, &[], true, emit)?;
+        match self.recipient.as_deref() {
+            Some("self") => self.flush_reasoning(p, true, emit)?,
+            Some("user" | "commentary") if self.stop.is_none() => {
+                self.flush_text(p, &[], true, emit)?
+            }
+            _ => {}
         }
         self.close_block(emit)
     }

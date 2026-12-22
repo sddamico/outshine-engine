@@ -1131,9 +1131,9 @@ constexpr int attention_dim = 128, attention_streams = 16,
 struct AttentionPlan {
   int start, tokens, splits, chunk;
 };
-static AttentionPlan attention_plan(int pos, int capacity) {
+static AttentionPlan attention_plan(int pos, int window) {
   AttentionPlan p;
-  p.start = std::max(0, pos - capacity + 1);
+  p.start = std::max(0, pos - window + 1);
   p.tokens = pos - p.start + 1;
   p.splits =
       std::min(attention_max_splits,
@@ -1741,7 +1741,7 @@ static cudaError_t launch_attention(const DecodeAttention &a, bool overlap) {
 static DecodeAttention decode_attention_args(
     const void *q, const void *k, const void *v, const void *kc,
     const void *vc, void *out, void *workspace, const bf16 *gate, int pos,
-    int capacity, int qheads, int kvheads, float eps, float theta,
+    int capacity, int window, int qheads, int kvheads, float eps, float theta,
     float multiplier) {
   DecodeAttention a;
   a.q = (const bf16 *)q;
@@ -1751,7 +1751,7 @@ static DecodeAttention decode_attention_args(
   a.kc = (bf16 *)kc;
   a.vc = (bf16 *)vc;
   a.out = (bf16 *)out;
-  a.plan = attention_plan(pos, capacity);
+  a.plan = attention_plan(pos, window);
   a.partial_ml = (float *)workspace;
   a.partial_acc = a.partial_ml + size_t(qheads) * a.plan.splits * 2;
   a.start_mod = a.plan.start % capacity;
@@ -1788,13 +1788,14 @@ static bool attention_shape_ok(int qheads, int dim) {
 // Attention over an already prepared query and cache.
 extern "C" int gl_attention(const void *q, const void *kc, const void *vc,
                             void *out, void *workspace, int pos, int capacity,
-                            int qheads, int kvheads, int dim,
+                            int window, int qheads, int kvheads, int dim,
                             const bf16 *gate = nullptr) {
   if (!attention_shape_ok(qheads, dim))
     return -1;
   DecodeAttention a =
       decode_attention_args(q, nullptr, nullptr, kc, vc, out, workspace, gate,
-                            pos, capacity, qheads, kvheads, 0.f, 0.f, 0.f);
+                            pos, capacity, window, qheads, kvheads, 0.f, 0.f,
+                            0.f);
   CU((launch_attention<decode_attention_heads, decode_attention_max_g,
                        decode_attention_max_fused, 0, false>(a, false)));
   CU(cudaGetLastError());
@@ -1807,13 +1808,13 @@ extern "C" int gl_decode_attention(const void *q, const void *k,
                                    const void *v, void *kc, void *vc,
                                    void *out, void *workspace,
                                    const bf16 *gate, int pos, int capacity,
-                                   int qheads, int kvheads, int dim, float eps,
+                                   int window, int qheads, int kvheads, int dim, float eps,
                                    float theta, float multiplier) {
   if (!attention_shape_ok(qheads, dim))
     return -1;
   DecodeAttention a =
       decode_attention_args(q, k, v, kc, vc, out, workspace, gate, pos,
-                            capacity, qheads, kvheads, eps, theta, multiplier);
+                            capacity, window, qheads, kvheads, eps, theta, multiplier);
   CU((launch_attention<decode_attention_heads, decode_attention_max_g,
                        decode_attention_max_fused, decode_attention_prefetch,
                        true>(a, true)));
@@ -2084,8 +2085,8 @@ template <bool Split, int Rows, bool Linear = false>
 __global__ void __launch_bounds__(Rows * 4)
     prefill_attention(const bf16 *q, const bf16 *k, const bf16 *v,
                       const bf16 *kc, const bf16 *vc, bf16 *out, int pos,
-                      int rows, int capacity, int qheads, int kvheads,
-                      float *ml, float *partial) {
+                      int rows, int capacity, int window, int qheads,
+                      int kvheads, float *ml, float *partial) {
   using namespace nvcuda;
   constexpr int threads = Rows * 4, divisions = PA_ROWS / Rows;
   constexpr int loads = PA_KEYS * PA_DIM / 8 / threads;
@@ -2110,7 +2111,7 @@ __global__ void __launch_bounds__(Rows * 4)
   if (first + row0 / group >= rows)
     return;
   int last = pos + min(first + tokens, rows) - 1;
-  int begin = Linear ? 0 : max(0, pos + first - capacity + 1);
+  int begin = Linear ? 0 : max(0, pos + first - window + 1);
   if constexpr (Split) {
     int tiles = (last - begin + PA_KEYS) / PA_KEYS;
     int end = begin + PA_KEYS * ((blockIdx.z + 1) * tiles / gridDim.z);
@@ -2202,7 +2203,7 @@ __global__ void __launch_bounds__(Rows * 4)
     float score[PA_KEYS / 4], tile_max = -INFINITY;
     for (int i = 0; i < PA_KEYS / 4; i++) {
       int t = base + part * (PA_KEYS / 4) + i;
-      bool valid = active && t <= query && (Linear || t > query - capacity);
+      bool valid = active && t <= query && (Linear || t > query - window);
       score[i] = valid ? ss[r * PA_SPAD + part * (PA_KEYS / 4) + i] * scale
                        : -INFINITY;
       tile_max = fmaxf(tile_max, score[i]);
@@ -2297,36 +2298,37 @@ template <bool Split>
 static void
 launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
                          const bf16 *v, const bf16 *kc, const bf16 *vc,
-                         bf16 *out, int pos, int rows, int capacity, int qheads,
-                         int kvheads, float *ml, float *partial) {
+                         bf16 *out, int pos, int rows, int capacity, int window,
+                         int qheads, int kvheads, float *ml, float *partial) {
   grid.x *= divisions;
   // A full DFlash2 block before ring wrap has a fixed GQA ratio and
   // contiguous cache indices. Tail blocks still use the general masks.
   if (Split && rows == 16 && qheads == 32 && kvheads == 2 &&
-      pos + rows <= capacity && divisions != 4) {
+      pos + rows <= window && divisions != 4) {
     if (divisions == 2)
       prefill_attention<true, 32, true><<<grid, 128>>>(
-          q, k, v, kc, vc, out, pos, rows, capacity, qheads, kvheads, ml, partial);
+          q, k, v, kc, vc, out, pos, rows, capacity, window, qheads, kvheads, ml, partial);
     else
       prefill_attention<true, 64, true><<<grid, 256>>>(
-          q, k, v, kc, vc, out, pos, rows, capacity, qheads, kvheads, ml, partial);
+          q, k, v, kc, vc, out, pos, rows, capacity, window, qheads, kvheads, ml, partial);
   } else if (divisions == 4)
     prefill_attention<Split, 16><<<grid, 64>>>(q, k, v, kc, vc, out, pos, rows,
-                                               capacity, qheads, kvheads, ml,
+                                               capacity, window, qheads, kvheads, ml,
                                                partial);
   else if (divisions == 2)
     prefill_attention<Split, 32><<<grid, 128>>>(q, k, v, kc, vc, out, pos, rows,
-                                                capacity, qheads, kvheads, ml,
+                                                capacity, window, qheads, kvheads, ml,
                                                 partial);
   else
     prefill_attention<Split, 64><<<grid, 256>>>(q, k, v, kc, vc, out, pos, rows,
-                                                capacity, qheads, kvheads, ml,
+                                                capacity, window, qheads, kvheads, ml,
                                                 partial);
 }
 #include "chunk_attention.cuh"
 extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
                                     const void *kc, const void *vc, void *out,
-                                    int pos, int rows, int capacity, int qheads,
+                                    int pos, int rows, int capacity, int window,
+                                    int qheads,
                                     int kvheads, int dim, Context *ctx, const bf16 *gate = nullptr) {
   int group = qheads / kvheads;
   if (dim != PA_DIM || qheads % kvheads || PA_ROWS % group) {
@@ -2337,10 +2339,15 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
     return -1;
   }
   if (rows > 16 && qheads == CA_KV_HEADS * CA_HEADS && kvheads == CA_KV_HEADS) {
+    if (pos + rows > capacity && capacity % CA_KEYS) {
+      snprintf(error_text, sizeof(error_text),
+               "a wrapped KV ring needs a multiple of %d slots", CA_KEYS);
+      return -1;
+    }
     ChunkAttention a{(const bf16 *)q,  (const bf16 *)k,  (const bf16 *)v,
                      (const bf16 *)kc, (const bf16 *)vc, nullptr,
                      nullptr,          pos,              rows,
-                     capacity,         capacity,         1};
+                     capacity,         window,           1};
     CU(launch_chunk_attention(ctx, a, (bf16 *)out, gate));
     return 0;
   }
@@ -2348,7 +2355,7 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
   int blocks = (rows + tokens - 1) / tokens;
   // A full verification block launches only eight CTAs on the 170-SM 5090.
   // Borrow the idle cuBLAS workspace on the same stream between projections.
-  int splits = std::min(32, std::min(pos, capacity) / 64);
+  int splits = std::min(32, std::min(pos, window) / 64);
   size_t count = size_t(rows) * qheads * splits;
   auto qp = (const bf16 *)q, kp = (const bf16 *)k, vp = (const bf16 *)v;
   auto kcp = (const bf16 *)kc, vcp = (const bf16 *)vc;
@@ -2358,7 +2365,7 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
     launch_prefill_attention<true>(
         dim3(blocks, kvheads, splits),
         attention_divisions(blocks * kvheads * splits, rows, ctx->sms), qp, kp,
-        vp, kcp, vcp, (bf16 *)out, pos, rows, capacity, qheads, kvheads, ml,
+        vp, kcp, vcp, (bf16 *)out, pos, rows, capacity, window, qheads, kvheads, ml,
         partial);
     CU(cudaGetLastError());
     launch_combine<16>(rows * qheads, splits, ml, partial, (bf16 *)out, gate);
@@ -2366,7 +2373,7 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
     launch_prefill_attention<false>(
         dim3(blocks, kvheads),
         attention_divisions(blocks * kvheads, rows, ctx->sms), qp, kp, vp, kcp,
-        vcp, (bf16 *)out, pos, rows, capacity, qheads, kvheads, nullptr,
+        vcp, (bf16 *)out, pos, rows, capacity, window, qheads, kvheads, nullptr,
         nullptr);
     if (gate)
       return gl_element(out, gate, out, rows * qheads * dim, 2, 1.f);
@@ -2492,39 +2499,6 @@ extern "C" int gl_greedy_rows(Context *ctx, const void *w, const void *scales, f
       return -1;
   }
   return select_rows<128>(ctx, lp, (int *)ids, rows, n);
-}
-// Copies rows first..rows-1 of a chunk at pos between the KV ring and a
-// backup laid out [rows][width] for k then v. Saving before a verify pass and
-// restoring the rejected rows afterwards brings back the sliding-window keys
-// that the rejected rows evicted.
-__global__ void ring_backup(bf16 *kc, bf16 *vc, bf16 *backup, int pos,
-                            int first, int rows, int capacity, int width,
-                            int restore) {
-  int row = first + blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= width)
-    return;
-  size_t slot = size_t((pos + row) % capacity) * width + j;
-  size_t k = size_t(row) * width + j, v = size_t(rows + row) * width + j;
-  if (restore) {
-    kc[slot] = backup[k];
-    vc[slot] = backup[v];
-  } else {
-    backup[k] = kc[slot];
-    backup[v] = vc[slot];
-  }
-}
-extern "C" int gl_ring_backup(void *kc, void *vc, void *backup, int pos,
-                              int first, int rows, int capacity, int width,
-                              int restore) {
-  // Only a wrap can displace a key that a rejected draft must restore.
-  first = std::max(first, capacity - pos);
-  if (first >= rows)
-    return 0;
-  ring_backup<<<dim3((width + 255) / 256, rows - first), 256>>>(
-      (bf16 *)kc, (bf16 *)vc, (bf16 *)backup, pos, first, rows, capacity, width,
-      restore);
-  CU(cudaGetLastError());
-  return 0;
 }
 extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
                                size_t src_pitch, size_t bytes, size_t rows) {
