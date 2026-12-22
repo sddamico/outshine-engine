@@ -19,7 +19,7 @@ The model keeps its original weights for prefill. During loading, the radix-15 p
 
 DFlash2 verification scores up to 16 rows in one pass over the packed vocabulary head on BF16 Tensor Cores. Its logits can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
 
-Prefill runs in chunks of 1,024 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes once per call and multiplies them on INT8 Tensor Cores. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer chunks split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
+Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes once per call and multiplies them on INT8 Tensor Cores. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer chunks split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
 
 ## Build and run
 
@@ -202,7 +202,7 @@ The server keeps active BF16 keys and values on the GPU. It maps the input embed
 
 On a dedicated 5090, try `GLIMMER_LOW_VRAM=embeddings` to map just the 721 MiB input table. This retains the faster MLP scales and draft tables in VRAM. With the desktop moved off the GPU, 236 MiB remained after a 47K request at native capacity. Use `1` for more headroom.
 
-With the desktop on the 5090 and the default 1,024-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `GLIMMER_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
+With the desktop on the 5090 and the default 1,536-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `GLIMMER_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
 
 Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request takes about 6.5 minutes and the follow-up 0.7 s.
 

@@ -22,7 +22,7 @@ fn prefill_chunk() -> anyhow::Result<usize> {
         .ok()
         .map(|v| v.parse())
         .transpose()?
-        .unwrap_or(1024))
+        .unwrap_or(1536))
 }
 
 /// Directory of the DFlash2 assistant checkpoint. When set, greedy requests
