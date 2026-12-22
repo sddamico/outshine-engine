@@ -977,6 +977,7 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
   return 0;
 }
 #include "terms.cuh"
+#include "bulk.cuh"
 #include "mlp_nibble.cuh"
 #include "mlp_radix.cuh"
 #include "head_f4e.cuh"

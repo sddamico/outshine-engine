@@ -7,11 +7,11 @@
 //
 // A chunk_attention block serves one KV head and CA_WARPS consecutive tokens.
 // Warp w holds the 16 grouped heads of token w as the 16 rows of its MMAs, so
-// every warp reads the same 128-key tiles. Two tiles take turns: one is copied
-// in while the other is multiplied. Softmax runs online in base 2 on the score
-// fragments. A tile's weights, times the scales of their values, become
-// unsigned bytes against the row's largest one in that tile, so keys far below
-// the global maximum keep their precision.
+// every warp reads the same 128-key tiles. A ring holds tiles of keys and of
+// values in turn, so that warps need not wait for each other at every tile.
+// Softmax runs online in base 2 on the score fragments. A tile's weights, times
+// the scales of their values, become unsigned bytes against the row's largest
+// one in that tile, so keys far below the global maximum keep their precision.
 //
 // Key tiles are divided over `splits` blocks to fill the GPU's SMs, and a history
 // whose codes do not fit CA_CODES over several launches. Each block publishes a
@@ -19,6 +19,7 @@
 // them. Rows whose sums do not fit CA_PARTIAL take turns.
 constexpr int CA_DIM = 128, CA_HEADS = 16, CA_KV_HEADS = 2, CA_KEYS = 128;
 constexpr int CA_WARPS = 8, CA_THREADS = CA_WARPS * 32;
+constexpr int CA_STAGES = 4;
 constexpr size_t CA_CODES = size_t(64) << 20, CA_PARTIAL = size_t(128) << 20;
 constexpr size_t CA_RECORD = (CA_DIM + 2) * sizeof(float);
 
@@ -50,17 +51,6 @@ __device__ __forceinline__ unsigned ca_codes(int row, int vec) {
 // product is therefore this key.
 __device__ __forceinline__ int ca_key(int b, int part, int i) {
   return 16 * b + 8 * (i / 2) + 2 * part + i % 2;
-}
-__device__ __forceinline__ unsigned ca_address(const void *p) {
-  return unsigned(__cvta_generic_to_shared(p));
-}
-__device__ __forceinline__ void ca_copy(void *dst, const void *src) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-               :: "r"(ca_address(dst)), "l"(src) : "memory");
-}
-__device__ __forceinline__ void ca_copies_done() {
-  asm volatile("cp.async.wait_all;" ::: "memory");
-  __syncthreads();
 }
 __device__ __forceinline__ void ca_load(uint32_t (&r)[4], unsigned address) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
@@ -159,12 +149,17 @@ __global__ void __launch_bounds__(CA_THREADS) chunk_codes(ChunkAttention a) {
         reinterpret_cast<const uint4 *>(tile)[i];
 }
 
+// Tile t of a block has its keys in step 2t of the ring and its values in 2t + 1.
+struct ChunkShared {
+  ChunkTile tiles[CA_STAGES];
+  BulkRing<CA_STAGES> ring;
+};
+
 // Grid: [token blocks, KV heads, splits].
 __global__ void __launch_bounds__(CA_THREADS)
     chunk_attention(ChunkAttention a) {
-  // Tiles of keys and values, two of each.
   extern __shared__ __align__(16) uint8_t chunk_smem[];
-  auto shared = reinterpret_cast<ChunkTile (*)[2]>(chunk_smem);
+  auto &shared = *reinterpret_cast<ChunkShared *>(chunk_smem);
   const int kh = blockIdx.y, first = a.first_row + blockIdx.x * CA_WARPS;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int group = lane / 4, part = lane % 4;
@@ -178,50 +173,58 @@ __global__ void __launch_bounds__(CA_THREADS)
   const int begin = tile0 + int(blockIdx.z) * count / a.splits;
   const int end = tile0 + int(blockIdx.z + 1) * count / a.splits;
 
-  auto stage = [&](int tile) {
-#pragma unroll
-    for (int kind = 0; kind < 2; kind++) {
-      const auto src = reinterpret_cast<const uint4 *>(
-          &a.tiles[size_t(2 * kh + kind) * a.tile_count + tile - a.first_tile]);
-      const auto dst = reinterpret_cast<uint4 *>(&shared[tile % 2][kind]);
-#pragma unroll
-      for (int i = tid; i < int(sizeof(ChunkTile)) / 16; i += CA_THREADS)
-        ca_copy(dst + i, src + i);
-    }
+  const int warps = min(CA_WARPS, a.rows - first), steps = 2 * (end - begin);
+  const auto fill = [&](int step) {
+    const int tile = begin + step / 2 - a.first_tile, kind = step % 2;
+    shared.ring.expect(step, sizeof(ChunkTile));
+    bulk_copy(&shared.tiles[step % CA_STAGES],
+              &a.tiles[size_t(2 * kh + kind) * a.tile_count + tile],
+              sizeof(ChunkTile), shared.ring.barrier(step));
   };
-  if (begin < end)
-    stage(begin);
+  const auto leave = [&](int step) {
+    if (shared.ring.leave(step, warps) && step + CA_STAGES < steps)
+      fill(step + CA_STAGES);
+  };
+  if (tid == 0) {
+    shared.ring.init();
+    for (int step = 0; step < min(CA_STAGES, steps); step++)
+      fill(step);
+  }
+  __syncthreads();
+  if (!live)
+    return;
 
   // A lane's part of an MMA covers rows group and group + 8.
   uint32_t qf[CA_DIM / 32][4] = {};
   float qs[2] = {0, 0};
-  if (live) {
 #pragma unroll
-    for (int h = 0; h < 2; h++) {
-      const size_t head = size_t(first + warp) * CA_KV_HEADS * CA_HEADS +
-                          kh * CA_HEADS + group + h * 8;
-      float x[CA_DIM / 16][4], top = 0;
+  for (int h = 0; h < 2; h++) {
+    const size_t head = size_t(first + warp) * CA_KV_HEADS * CA_HEADS +
+                        kh * CA_HEADS + group + h * 8;
+    float x[CA_DIM / 16][4], top = 0;
 #pragma unroll
-      for (int b = 0; b < CA_DIM / 16; b++) {
-        ca_read(x[b], a.q + head * CA_DIM + 16 * b + 4 * part);
-        top = fmaxf(top, ca_largest(x[b]));
-      }
-      top = ca_top(top, 4);
-      const float scale = top > 0 ? 127 / top : 0;
-#pragma unroll
-      for (int b = 0; b < CA_DIM / 16; b++)
-        qf[b / 2][b % 2 * 2 + h] =
-            ca_bytes(ca_code(x[b][0], scale), ca_code(x[b][1], scale),
-                     ca_code(x[b][2], scale), ca_code(x[b][3], scale));
-      // Scores in units of log2, divided by sqrt(CA_DIM).
-      qs[h] = top * (0.08838834764831845f * 1.4426950408889634f / 127);
+    for (int b = 0; b < CA_DIM / 16; b++) {
+      ca_read(x[b], a.q + head * CA_DIM + 16 * b + 4 * part);
+      top = fmaxf(top, ca_largest(x[b]));
     }
+    top = ca_top(top, 4);
+    const float scale = top > 0 ? 127 / top : 0;
+#pragma unroll
+    for (int b = 0; b < CA_DIM / 16; b++)
+      qf[b / 2][b % 2 * 2 + h] =
+          ca_bytes(ca_code(x[b][0], scale), ca_code(x[b][1], scale),
+                   ca_code(x[b][2], scale), ca_code(x[b][3], scale));
+    // Turns a product of codes and key scales into a score in units of log2,
+    // divided by sqrt(CA_DIM). Not zero, for the sake of an infinite maximum.
+    qs[h] = fmaxf(top, 1e-30f) *
+            (0.08838834764831845f * 1.4426950408889634f / 127);
   }
 
   constexpr int key_tiles = CA_KEYS / 8, dim_tiles = CA_DIM / 8;
   // The row and the 16 codes a lane loads for its part of four 8x8 matrices.
   const int load_row = lane % 8 + lane / 16 * 8, load_vec = lane / 8 % 2;
-  float maximum[2] = {-INFINITY, -INFINITY}, sum[2] = {0, 0};
+  float maximum[2] = {-INFINITY, -INFINITY}; // in units of qs
+  float sum[2] = {0, 0};
   float acc[dim_tiles][4];
 #pragma unroll
   for (int n = 0; n < dim_tiles; n++)
@@ -229,14 +232,17 @@ __global__ void __launch_bounds__(CA_THREADS)
     for (int i = 0; i < 4; i++)
       acc[n][i] = 0;
 
-  for (int tile = begin; tile < end; tile++) {
-    const int base = tile * CA_KEYS;
-    ca_copies_done();
-    if (tile + 1 < end)
-      stage(tile + 1);
-    if (!live || base > query || base + CA_KEYS <= query - a.window + 1)
+  for (int step = 0; step < steps; step += 2) {
+    const int base = (begin + step / 2) * CA_KEYS;
+    const ChunkTile &keys = shared.tiles[step % CA_STAGES],
+                    &values = shared.tiles[(step + 1) % CA_STAGES];
+    shared.ring.wait(step);
+    if (base > query || base + CA_KEYS <= query - a.window + 1) {
+      leave(step);
+      shared.ring.wait(step + 1);
+      leave(step + 1);
       continue;
-    const ChunkTile &keys = shared[tile % 2][0], &values = shared[tile % 2][1];
+    }
     float s[key_tiles][4];
 #pragma unroll
     for (int n = 0; n < key_tiles; n += 2) {
@@ -244,7 +250,7 @@ __global__ void __launch_bounds__(CA_THREADS)
 #pragma unroll
       for (int d = 0; d < CA_DIM / 32; d++) {
         uint32_t kf[4];
-        ca_load(kf, ca_address(keys.codes) +
+        ca_load(kf, shared_address(keys.codes) +
                         ca_codes(n * 8 + load_row, 2 * d + load_vec));
         ca_mma_s8(dot[0], qf[d], kf[0], kf[1]);
         ca_mma_s8(dot[1], qf[d], kf[2], kf[3]);
@@ -255,9 +261,10 @@ __global__ void __launch_bounds__(CA_THREADS)
             &keys.scales[8 * (n + m) + 2 * part]);
 #pragma unroll
         for (int i = 0; i < 4; i++)
-          s[n + m][i] = float(dot[m][i]) * (qs[i / 2] * (i % 2 ? ks.y : ks.x));
+          s[n + m][i] = float(dot[m][i]) * (i % 2 ? ks.y : ks.x);
       }
     }
+    leave(step);
     if (base + CA_KEYS - 1 > query || base <= query - a.window) {
 #pragma unroll
       for (int n = 0; n < key_tiles; n++)
@@ -279,17 +286,19 @@ __global__ void __launch_bounds__(CA_THREADS)
     for (int h = 0; h < 2; h++) {
       // A tile that is read holds a key of every row, so `next` is finite.
       const float next = fmaxf(maximum[h], ca_top(top[h], 4));
-      keep[h] = exp2f(maximum[h] - next);
+      keep[h] = fast_exp2((maximum[h] - next) * qs[h]);
       maximum[h] = next;
       sum[h] *= keep[h];
     }
+    shared.ring.wait(step + 1);
 #pragma unroll
     for (int n = 0; n < key_tiles; n++) {
       const float2 vs =
           *reinterpret_cast<const float2 *>(&values.scales[8 * n + 2 * part]);
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        const float w = exp2f(s[n][i] - maximum[i / 2]);
+        const float w = fast_exp2(
+            __fmaf_rn(s[n][i], qs[i / 2], -maximum[i / 2] * qs[i / 2]));
         sum[i / 2] += w;
         s[n][i] = w * (i % 2 ? vs.y : vs.x);
         largest[i / 2] = fmaxf(largest[i / 2], s[n][i]);
@@ -318,7 +327,7 @@ __global__ void __launch_bounds__(CA_THREADS)
 #pragma unroll
       for (int j = 0; j < CA_KEYS / 32; j++) {
         uint32_t vf[4];
-        ca_load(vf, ca_address(values.codes) +
+        ca_load(vf, shared_address(values.codes) +
                         ca_codes(n * 8 + load_row, 2 * j + load_vec));
         ca_mma_u8(part_sum[0], weights[j], vf[0], vf[1]);
         ca_mma_u8(part_sum[1], weights[j], vf[2], vf[3]);
@@ -329,9 +338,8 @@ __global__ void __launch_bounds__(CA_THREADS)
             __fmaf_rn(float(part_sum[i / 4][i % 4]), unit[i % 4 / 2],
                       acc[n + i / 4][i % 4] * keep[i % 4 / 2]);
     }
+    leave(step + 1);
   }
-  if (!live)
-    return;
 #pragma unroll
   for (int h = 0; h < 2; h++) {
     sum[h] += __shfl_xor_sync(0xffffffff, sum[h], 1);
@@ -342,7 +350,7 @@ __global__ void __launch_bounds__(CA_THREADS)
     const size_t record = head * a.records + a.first_split + blockIdx.z;
     if (part == 0)
       *reinterpret_cast<float2 *>(a.ml + record * 2) =
-          make_float2(maximum[h], sum[h]);
+          make_float2(maximum[h] * qs[h], sum[h]);
 #pragma unroll
     for (int n = 0; n < dim_tiles; n++)
       *reinterpret_cast<float2 *>(a.partial + record * CA_DIM + 8 * n +
@@ -370,7 +378,7 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
   if (!c->chunk_workspace)
     if (auto e = cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL))
       return e;
-  constexpr int smem = 4 * sizeof(ChunkTile);
+  constexpr int smem = sizeof(ChunkShared);
   static const cudaError_t sized = cudaFuncSetAttribute(
       chunk_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   if (sized != cudaSuccess)
