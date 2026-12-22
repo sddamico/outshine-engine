@@ -172,8 +172,7 @@ impl Model {
             let ids = self.verify(tree)?;
             return tree.walk(|row| Ok(ids[row]));
         }
-        let mut rows = self.candidates(tree)?;
-        sampler.walk(&mut rows, tree)
+        sampler.walk(&self.candidates(tree)?, tree)
     }
 
     /// The 64 likeliest next tokens after each row of the tree, with their
@@ -336,7 +335,7 @@ mod tests {
                 (first(accepted + 1), draws[accepted])
             );
             let drawn = Tree::chain(tokens[0], &draws[..n - 1]);
-            let walk = new().walk(&mut winners, &drawn)?;
+            let walk = new().walk(&winners, &drawn)?;
             assert_eq!((walk.path, walk.next), (first(n), draws[n - 1]));
             m.keep(&first(accepted + 1))?;
         }
@@ -547,9 +546,10 @@ mod tests {
 
     /// A sequence decoded through draft trees must score as the same tokens
     /// fed in chain passes: every token was drawn after exactly the tokens
-    /// before it. Passes round differently, so the bound is what two ways of
-    /// cutting the sequence into chain passes differ by. Runs as the coding
-    /// server does.
+    /// before it, by the draw of its number. Passes round differently, so
+    /// the bound is what two ways of cutting the sequence into chain passes
+    /// differ by, in distance and in what the request's draws take. Runs as
+    /// the coding server does.
     #[test]
     #[ignore = "needs exclusive GPU access and both checkpoints"]
     fn a_sequence_decoded_through_trees_scores_as_its_chain() -> Result<()> {
@@ -577,15 +577,16 @@ mod tests {
             || false,
             |m, rows| draft.observe_prompt(m, rows, ids.len()),
         )?;
-        let mut sampler = Sampler::new(1., 0.95, 64, 0x9e3779b97f4a7c15);
+        let new = || Sampler::new(1., 0.95, 64, 0x9e3779b97f4a7c15);
+        let mut sampler = new();
         let mut tokens = vec![sampler.sample(&logits)?];
         // What the token after each one was drawn from.
         let mut drawn = Vec::new();
         let mut branched = 0;
         for _ in 0..200 {
-            let tree = draft.propose(&m, *tokens.last().unwrap())?;
+            let tree = draft.propose(&m, *tokens.last().unwrap(), &sampler)?;
             let rows = m.candidates(&tree)?;
-            let walk = sampler.walk(&mut rows.clone(), &tree)?;
+            let walk = sampler.walk(&rows, &tree)?;
             m.keep(&walk.path)?;
             draft.observe(&m, walk.path.len())?;
             drawn.extend(walk.path.iter().map(|&row| rows[row]));
@@ -604,21 +605,24 @@ mod tests {
             Ok(scored)
         };
         let (whole, short) = (chained(16)?, chained(5)?);
-        let draw = |row: &[Candidate; VERIFY_TOP_K], i: usize| {
-            let seed = (i as u64 * 0x2545f4914f6cdd1d) | 1;
-            let walk = Sampler::new(1., 0.95, 64, seed).walk(&mut [*row], &Tree::new(0));
-            walk.unwrap().next
+        // The request's draws again, each from the row given for it.
+        let redraw = |rows: &[[Candidate; VERIFY_TOP_K]]| -> Result<Vec<u32>> {
+            let mut sampler = new();
+            sampler.sample(&logits)?;
+            rows.iter()
+                .map(|row| Ok(sampler.walk(&[*row], &Tree::new(0))?.next))
+                .collect()
         };
-        let compare = |rows: &[[Candidate; VERIFY_TOP_K]]| {
-            let pairs = rows.iter().zip(&whole);
-            let apart: Vec<f32> = pairs.clone().map(|(a, b)| apart(a, b)).collect();
-            let differ = pairs
-                .zip(0..)
-                .filter(|((a, b), i)| draw(a, *i) != draw(b, *i));
-            (mean(&apart), differ.count())
+        assert_eq!(redraw(&drawn)?, tokens[1..]);
+        let reference = redraw(&whole)?;
+        let compare = |rows: &[[Candidate; VERIFY_TOP_K]]| -> Result<_> {
+            let apart: Vec<f32> = rows.iter().zip(&whole).map(|(a, b)| apart(a, b)).collect();
+            let draws = redraw(rows)?;
+            let differ = draws.iter().zip(&reference).filter(|(a, b)| a != b);
+            Ok((mean(&apart), differ.count()))
         };
-        let (trees, tree_draws) = compare(&drawn);
-        let (passes, pass_draws) = compare(&short);
+        let (trees, tree_draws) = compare(&drawn)?;
+        let (passes, pass_draws) = compare(&short)?;
         println!(
             "{} tokens in 200 passes, {branched} on a branch: trees against chain passes \
              {trees} ({tree_draws} draws differ), chain passes of 5 against 16 {passes} \

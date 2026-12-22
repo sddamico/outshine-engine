@@ -134,9 +134,9 @@ python3 tools/download.py --assistant ../Muse-Glimmer-1.5-30B-NVFP4-assistant
 GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8001 8192
 ```
 
-The assistant supports greedy decoding and sampling with `top_k` up to 64.
-For higher values, sampling runs on the target alone. The five-layer drafter
-scores 16 candidates for each of the next 15 tokens, and the host grows the 15
+The assistant supports greedy decoding and sampling with `top_k` up to 64. For
+higher values, sampling runs on the target alone. The five-layer drafter scores
+16 candidates for each of the next 15 tokens, and the host grows the 15
 likeliest paths into a tree of drafts. The target verifies the anchor and the
 tree in one 16-row pass: a row reads the context, its ancestors and itself, at
 the position of its depth. For sampling, a CUDA reduction retains each row's
@@ -145,12 +145,16 @@ model's soft cap, temperature and top-p to the requested top-k and walks the
 tree by its draws: a draw that was drafted after the current row moves to that
 row, and the first one that was not becomes the next anchor. The walked rows'
 keys and values then move to the front of the pass. Every token is therefore
-drawn by the target's sampler from the target's logits after the tokens
-emitted before it, one random draw per token, whatever was drafted. In coding
-sessions a tree yields 4.0 tokens per pass where its greedy path alone yields
-3.1. `GLIMMER_DRAFT_TREE=0` drafts only that path. `GLIMMER_SEED` starts every
-request's sampler from the same state. Logs report acceptance and tokens per
-verification. The prefill chunk must be at least 16. Omit
+drawn by the target's sampler from the target's logits after the tokens emitted
+before it, one random draw per token, whatever was drafted. A draw takes the
+token of the nucleus whose logit plus Gumbel noise is largest, which is a draw
+from the nucleus's probabilities. The noise is fixed by the seed, the number of
+the draw and the token, so the host adds it to the drafter's scores and the
+tree leans to the tokens the next draws favor. In coding sessions a tree yields
+4.0 tokens per pass where its greedy path alone yields 3.1, and 4.3 with the
+noise. `GLIMMER_DRAFT_TREE=0` drafts only that path. `GLIMMER_SEED` gives
+every request's sampler the same seed. Logs report acceptance and tokens
+per verification. The prefill chunk must be at least 16. Omit
 `GLIMMER_DFLASH_DIR` to run the target alone.
 
 The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](docs/benchmarking.md).

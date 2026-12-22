@@ -109,7 +109,8 @@ pub trait Target {
 }
 
 pub trait Drafter<T> {
-    fn propose(&mut self, target: &T, token: u32) -> Result<Tree>;
+    /// Drafts continuations of `token` for the draws that `sampler` makes next.
+    fn propose(&mut self, target: &T, token: u32, sampler: &Sampler) -> Result<Tree>;
     fn observe(&mut self, target: &T, rows: usize) -> Result<()>;
 }
 
@@ -123,8 +124,13 @@ impl Target for crate::model::Model {
 }
 
 impl Drafter<crate::model::Model> for crate::draft::Draft {
-    fn propose(&mut self, target: &crate::model::Model, token: u32) -> Result<Tree> {
-        crate::draft::Draft::propose(self, target, token)
+    fn propose(
+        &mut self,
+        target: &crate::model::Model,
+        token: u32,
+        sampler: &Sampler,
+    ) -> Result<Tree> {
+        crate::draft::Draft::propose(self, target, token, sampler)
     }
     fn observe(&mut self, target: &crate::model::Model, rows: usize) -> Result<()> {
         crate::draft::Draft::observe(self, target, rows)
@@ -196,7 +202,7 @@ pub fn decode<T: Target, D: Drafter<T>>(
             });
         }
         let started = Instant::now();
-        let mut tree = drafter.propose(target, anchor)?;
+        let mut tree = drafter.propose(target, anchor, sampler)?;
         // The draw after the last kept draft is emitted too.
         tree.limit_depth(max_tokens - tokens - 1);
         stats.draft_seconds += started.elapsed().as_secs_f64();
@@ -302,7 +308,7 @@ mod tests {
         }
     }
     impl Drafter<FakeTarget> for FakeDraft {
-        fn propose(&mut self, target: &FakeTarget, token: u32) -> Result<Tree> {
+        fn propose(&mut self, target: &FakeTarget, token: u32, _: &Sampler) -> Result<Tree> {
             let j = target.position() - PROMPT;
             self.anchors.push(target.position());
             let good = self.correct.get(self.calls).copied().unwrap_or(15);

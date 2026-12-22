@@ -5,8 +5,10 @@ use crate::speculative::Tree;
 use std::{cmp::Ordering, collections::BinaryHeap};
 
 /// How sharply lattice scores are read as the probabilities of a step's
-/// candidates. Fitted to the drafts accepted in recorded coding sessions.
+/// candidates, and how much of the noise of the target's draw for that step
+/// counts with them. Fitted to the drafts accepted in recorded coding sessions.
 const SHARPNESS: f32 = 0.7;
+const COUPLING: f32 = 0.5;
 
 /// Host copy of a selector codebook: `rank` BF16 values per token.
 pub struct Codebook {
@@ -74,10 +76,12 @@ impl Lattice<'_> {
         self.candidates.len() / self.top_k
     }
 
-    /// Probabilities of the candidates of `step` after token `previous`.
-    /// Candidate `c` scores `unary[c] + sum_r P[previous][r] h[r] S[c][r]`,
-    /// with the products rounded as the selector kernel rounds them.
-    fn follow(&self, step: usize, previous: u32) -> Vec<f32> {
+    /// Probabilities that the target's draw for `step` takes each of its
+    /// candidates after token `previous`. Candidate `c` scores
+    /// `unary[c] + sum_r P[previous][r] h[r] S[c][r]`, with the products
+    /// rounded as the selector kernel rounds them; `noise` is what that draw
+    /// adds to a token's logit.
+    fn follow(&self, step: usize, previous: u32, noise: impl Fn(usize, u32) -> f32) -> Vec<f32> {
         let rank = self.predecessor.rank;
         let hidden = &self.hidden[step * rank..][..rank];
         let gate: Vec<f32> = self
@@ -86,10 +90,10 @@ impl Lattice<'_> {
             .zip(hidden)
             .map(|(p, h)| f32_bf16(bf16(p * h)))
             .collect();
-        let step = step * self.top_k..(step + 1) * self.top_k;
-        let scores: Vec<f32> = self.candidates[step.clone()]
+        let range = step * self.top_k..(step + 1) * self.top_k;
+        let scores: Vec<f32> = self.candidates[range.clone()]
             .iter()
-            .zip(&self.unary[step])
+            .zip(&self.unary[range])
             .map(|(&candidate, unary)| {
                 let transition: f32 = self
                     .successor
@@ -97,7 +101,7 @@ impl Lattice<'_> {
                     .zip(&gate)
                     .map(|(s, g)| s * g)
                     .sum();
-                SHARPNESS * (unary + transition)
+                SHARPNESS * (unary + transition) + COUPLING * noise(step, candidate)
             })
             .collect();
         let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -109,7 +113,9 @@ impl Lattice<'_> {
     /// The tree of at most `rows` rows whose drafts have the likeliest paths
     /// from `anchor`. A draft's path is likelier than those of its
     /// descendants, so the likeliest draft still open always joins next.
-    pub fn grow(&self, anchor: u32, rows: usize) -> Tree {
+    /// `noise(step, token)` is what the target's draw for `step` adds to the
+    /// logit of `token`.
+    pub fn grow(&self, anchor: u32, rows: usize, noise: impl Fn(usize, u32) -> f32) -> Tree {
         let mut tree = Tree::new(anchor);
         let mut open = BinaryHeap::new();
         let mut order = 0;
@@ -118,7 +124,8 @@ impl Lattice<'_> {
                 return;
             }
             let candidates = &self.candidates[step * self.top_k..];
-            for (&token, probability) in candidates.iter().zip(self.follow(step, previous)) {
+            for (&token, probability) in candidates.iter().zip(self.follow(step, previous, &noise))
+            {
                 open.push(Offer {
                     probability: path * probability,
                     order,
@@ -159,6 +166,8 @@ mod tests {
         Codebook::new(bytes, 2)
     }
 
+    const QUIET: fn(usize, u32) -> f32 = |_, _| 0.;
+
     /// Every path through the lattice with its probability.
     fn paths(
         l: &Lattice,
@@ -171,7 +180,7 @@ mod tests {
             return Vec::new();
         }
         let mut all = Vec::new();
-        for (c, q) in l.follow(step, previous).into_iter().enumerate() {
+        for (c, q) in l.follow(step, previous, QUIET).into_iter().enumerate() {
             let token = l.candidates[step * l.top_k + c];
             let path = [&path[..], &[token]].concat();
             all.push((path.clone(), p * q));
@@ -210,7 +219,7 @@ mod tests {
         let mut ranked = paths(&lattice, 0, 0, Vec::new(), 1.);
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         for rows in [1, 2, 5, 9, 40] {
-            let tree = lattice.grow(0, rows);
+            let tree = lattice.grow(0, rows, QUIET);
             let drafts = (rows - 1).min(ranked.len());
             assert_eq!(tree.drafts(), drafts);
             let mut grown: Vec<Vec<u32>> = (1..tree.rows())
@@ -229,5 +238,9 @@ mod tests {
             expected.sort();
             assert_eq!(grown, expected, "{rows} rows");
         }
+        // Token 3 is the least likely first draft until the draw's noise favors it.
+        assert_eq!(ranked[0].0, [1]);
+        let favored = |step, token| if (step, token) == (0, 3) { 9. } else { 0. };
+        assert_eq!(lattice.grow(0, 2, favored).tokens(), [0, 3]);
     }
 }

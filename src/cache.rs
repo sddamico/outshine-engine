@@ -403,7 +403,8 @@ mod tests {
                 || false,
                 |model, rows| draft.observe_prompt(model, rows, t.ids.len()),
             )?;
-            Ok((logits, self.draft.propose(&self.model, 42)?))
+            let greedy = crate::sampling::Sampler::new(0., 1., 1, 0);
+            Ok((logits, self.draft.propose(&self.model, 42, &greedy)?))
         }
     }
     #[test]

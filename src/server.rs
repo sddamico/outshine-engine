@@ -485,7 +485,7 @@ impl Engine {
         let mut output = Output::new(request.stream, request.reasoning);
         let mut malformed = false;
         let run = (|| -> Result<_> {
-            let state = match self.seed {
+            let seed = match self.seed {
                 Some(seed) => seed,
                 None => u64::from_le_bytes({
                     use std::io::Read;
@@ -493,8 +493,8 @@ impl Engine {
                     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
                     bytes
                 }),
-            } | 1;
-            let mut sampler = Sampler::new(temperature, request.top_p, request.top_k, state);
+            };
+            let mut sampler = Sampler::new(temperature, request.top_p, request.top_k, seed);
             if self.reasoning_guard && !sampler.greedy() {
                 sampler.guard = Some(ReasoningGuard::new(&self.prompt)?);
             }
@@ -738,7 +738,12 @@ mod tests {
         /// Logits after `prompt` and the drafts for a token there.
         fn results(&mut self, prompt: &Transcript) -> (usize, Vec<f32>, speculative::Tree) {
             let (reused, logits) = self.read(prompt, true, || false).unwrap();
-            let drafts = self.draft.as_mut().unwrap().propose(&self.model, 42);
+            let greedy = Sampler::new(0., 1., 1, 0);
+            let drafts = self
+                .draft
+                .as_mut()
+                .unwrap()
+                .propose(&self.model, 42, &greedy);
             (reused, logits, drafts.unwrap())
         }
         /// The next request finds nothing on the GPU.

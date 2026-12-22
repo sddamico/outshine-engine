@@ -16,6 +16,7 @@
 
 mod lattice;
 
+use crate::sampling::Sampler;
 use crate::{
     cache::Rows,
     checkpoint::Checkpoint,
@@ -623,8 +624,9 @@ impl Draft {
     }
 
     /// Drafts continuations of `token`, which sits at `model.position` right
-    /// after the observed context. The tree fits the context limit.
-    pub fn propose(&mut self, model: &Model, token: u32) -> Result<Tree> {
+    /// after the observed context. The tree fits the context limit and leans
+    /// to the tokens that the noise of the sampler's next draws favors.
+    pub fn propose(&mut self, model: &Model, token: u32, sampler: &Sampler) -> Result<Tree> {
         let pos = model.position;
         ensure!(
             pos == self.observed,
@@ -783,7 +785,7 @@ impl Draft {
                     predecessor,
                     successor,
                 }
-                .grow(token, steps + 1));
+                .grow(token, steps + 1, |step, token| sampler.noise(step, token)));
             }
         };
         let anchor = (token as usize).min(c.vocab_size - 1);
