@@ -212,16 +212,14 @@ impl Matrix {
                 self.global * input,
             );
         }
-        if self.direct_n16(n) {
-            return gpu.gemm4_n16(
+        if self.multiplies_packed(n) {
+            return gpu.gemm4_rows(
+                x,
                 &self.weight,
                 self.scales.as_ref().unwrap(),
                 self.global,
-                x,
                 out,
-                self.rows,
-                16,
-                self.cols,
+                [self.rows, n, self.cols],
             );
         }
         let weight = match self.format {
@@ -237,16 +235,8 @@ impl Matrix {
     fn multiplies_terms(&self, n: usize) -> bool {
         n > 16 && self.input_scale.is_none() && self.swizzled.is_some()
     }
-    /// Whether `n` rows go through `gemm4_n16`, padded to 16. cuBLAS uses the
-    /// same K partitions for 9–16 rows. Smaller Q, gate and O batches need a
-    /// different reduction order.
-    fn direct_n16(&self, n: usize) -> bool {
-        self.format == Format::Nvfp4
-            && ((9..=16).contains(&n) || (self.rows == 256 && n <= 8))
-            && matches!(
-                (self.rows, self.cols),
-                (4096, 6656) | (6656, 4096) | (256, 6656)
-            )
+    fn multiplies_packed(&self, n: usize) -> bool {
+        n <= 16 && self.input_scale.is_none() && self.format == Format::Nvfp4
     }
     pub fn dense(&self, gpu: &Gpu) -> Result<Buffer> {
         let out = Buffer::zeros(self.rows * self.cols)?;
@@ -1314,10 +1304,11 @@ impl Model {
         g.mark("embed")?;
         for (i, l) in self.layers.iter().enumerate() {
             let qkvg = [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)];
-            if l.q.rows == 4096 && qkvg.iter().all(|(m, _)| m.direct_n16(n)) {
-                g.qkvg_n16(
-                    qkvg.map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), m.global, out)),
+            if qkvg.iter().all(|(m, _)| m.multiplies_packed(n)) {
+                g.project_attention_rows(
                     &a.normalized,
+                    qkvg.map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), out, m.global)),
+                    n,
                 )?;
             } else if qkvg.iter().all(|(m, _)| m.multiplies_terms(n)) {
                 a.multiply_terms(g, qkvg, &a.normalized, n)?;

@@ -158,19 +158,6 @@ requires a separate agent and grader.
 ./artifacts/verify_attention_bench 152 536 1024 2304
 ```
 
-## Verification projection microbenchmark
-
-Build the standalone comparison against the same CUDA installation used by
-the Rust binary. PyTorch may load a different cuBLAS version and choose
-different reductions. This check covers every BF16 output for all three 16-row
-projection shapes and fails on any difference. It rotates through 52 weight
-copies for Q/gate and O, and 120 copies for the smaller K/V matrices.
-
-```sh
-/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/w4a16_proj_bench.cu -lcublasLt -lcublas -o artifacts/w4a16_proj_bench
-./artifacts/w4a16_proj_bench
-```
-
 ## Native context retrieval with llama.cpp
 
 Use the same synthetic source prompt as the [Glimmer test](../README.md#native-context-on-a-32-gib-rtx-5090).

@@ -1,322 +1,468 @@
-// Direct W4A16 projections for 16-row verification batches. Each split-K
-// partition stores FP32 partials; the last partition to finish a tile sums
-// them in partition order, matching the SM120 cuBLAS reduction bitwise.
+// W4A16 GEMMs over a few rows, out[n][m] = x[n][k] . W[m][k]^T: BF16 Tensor
+// Cores with FP32 accumulation multiply NVFP4 weights expanded in registers.
+constexpr int DG_WARPS = 4, DG_K = 64;
 
-// One counter per output tile, returned to zero by the block that reduces it.
-constexpr int W16_COUNTERS = 512;
-__device__ unsigned w16_counters[W16_COUNTERS];
-
-// Called by every thread after its partial stores. Returns true in exactly
-// one block per tile, once all `splits` partitions have stored.
-__device__ __forceinline__ bool w16_last_split(unsigned *counter, int splits) {
-  __shared__ bool last;
-  __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    last = atomicAdd(counter, 1u) == unsigned(splits - 1);
-    if (last)
-      *counter = 0;
+__device__ __forceinline__ void dg_cp_async_ca_16(void *dst, const void *src) {
+  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
+               :
+               : "r"(addr), "l"(src)
+               : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template <int N> __device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
+}
+__device__ __forceinline__ void dg_ldmatrix_x4(uint32_t &r0, uint32_t &r1,
+                                               uint32_t &r2, uint32_t &r3,
+                                               uint32_t smem_addr) {
+  asm volatile(
+      "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+      : "r"(smem_addr));
+}
+__device__ __forceinline__ void dg_ldmatrix_x2(uint32_t &r0, uint32_t &r1,
+                                               uint32_t smem_addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+               : "=r"(r0), "=r"(r1)
+               : "r"(smem_addr));
+}
+__device__ __forceinline__ void dg_mma_m16n8k16_bf16(
+    float &c0, float &c1, float &c2, float &c3, uint32_t a0, uint32_t a1,
+    uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float2 dg_fp8x2_to_float2(uint16_t sc16) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(sc16));
+  return __half22float2(*reinterpret_cast<const __half2 *>(&h2));
+}
+template <int B>
+__device__ __forceinline__ uint32_t dg_dequant_byte_e2m1x2(uint32_t word,
+                                                           float s) {
+  uint32_t bf_raw;
+  if constexpr (B == 0) {
+    asm("{ .reg .b8 b0,b1,b2,b3; mov.b32 {b0,b1,b2,b3}, %1; "
+        "cvt.rn.bf16x2.e2m1x2 %0, b0; }"
+        : "=r"(bf_raw)
+        : "r"(word));
+  } else if constexpr (B == 1) {
+    asm("{ .reg .b8 b0,b1,b2,b3; mov.b32 {b0,b1,b2,b3}, %1; "
+        "cvt.rn.bf16x2.e2m1x2 %0, b1; }"
+        : "=r"(bf_raw)
+        : "r"(word));
+  } else if constexpr (B == 2) {
+    asm("{ .reg .b8 b0,b1,b2,b3; mov.b32 {b0,b1,b2,b3}, %1; "
+        "cvt.rn.bf16x2.e2m1x2 %0, b2; }"
+        : "=r"(bf_raw)
+        : "r"(word));
+  } else {
+    asm("{ .reg .b8 b0,b1,b2,b3; mov.b32 {b0,b1,b2,b3}, %1; "
+        "cvt.rn.bf16x2.e2m1x2 %0, b3; }"
+        : "=r"(bf_raw)
+        : "r"(word));
   }
-  __syncthreads();
-  if (last)
-    __threadfence();
-  return last;
+  float q0 = __uint_as_float(bf_raw << 16);
+  float q1 = __uint_as_float(bf_raw & 0xffff0000u);
+  __nv_bfloat162 r = __floats2bfloat162_rn(q0 * s, q1 * s);
+  return *reinterpret_cast<const uint32_t *>(&r);
 }
 
-// Sums `splits` partials of a 16-row by `cols`-column tile in partition order
-// and rounds once to BF16, as w4a16_splitk_reduce did.
-__device__ __forceinline__ void w16_reduce_tile(const float *partials,
-                                                bf16 *out, int m, int first,
-                                                int cols, int splits) {
-  for (int e = threadIdx.x * 4; e < 16 * cols; e += blockDim.x * 4) {
-    int idx = (e / cols) * m + first + e % cols;
-    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int s = 0; s < splits; ++s) {
-      float4 v = __ldcg(
-          reinterpret_cast<const float4 *>(partials + size_t(s) * 16 * m + idx));
-      sum.x += v.x;
-      sum.y += v.y;
-      sum.z += v.z;
-      sum.w += v.w;
+// Transpose 16x64 packed NVFP4 weights (loaded as one uint4 per lane) across
+// each 4-lane quad directly into m16n8k16 A-fragment byte order for d=0..3.
+__device__ __forceinline__ void dg_transpose_w16x64(
+    uint4 p, bool odd, bool hi2, uint32_t &r0_lo, uint32_t &r1_lo,
+    uint32_t &r0_hi, uint32_t &r1_hi) {
+  uint32_t even_lo = __byte_perm(p.x, p.z, 0x6420);
+  uint32_t odd_lo = __byte_perm(p.x, p.z, 0x7531);
+  uint32_t even_hi = __byte_perm(p.y, p.w, 0x6420);
+  uint32_t odd_hi = __byte_perm(p.y, p.w, 0x7531);
+
+  uint32_t peer_lo = __shfl_xor_sync(0xffffffff, odd ? even_lo : odd_lo, 1);
+  uint32_t peer_hi = __shfl_xor_sync(0xffffffff, odd ? even_hi : odd_hi, 1);
+
+  uint32_t h0_lo = odd ? peer_lo : even_lo;
+  uint32_t h1_lo = odd ? odd_lo : peer_lo;
+  uint32_t h0_hi = odd ? peer_hi : even_hi;
+  uint32_t h1_hi = odd ? odd_hi : peer_hi;
+
+  uint32_t lo_01 = __byte_perm(h0_lo, h1_lo, 0x6420);
+  uint32_t lo_23 = __byte_perm(h0_lo, h1_lo, 0x7531);
+  uint32_t hi_01 = __byte_perm(h0_hi, h1_hi, 0x6420);
+  uint32_t hi_23 = __byte_perm(h0_hi, h1_hi, 0x7531);
+
+  uint32_t peer2_lo = __shfl_xor_sync(0xffffffff, hi2 ? lo_01 : lo_23, 2);
+  r0_lo = hi2 ? peer2_lo : lo_01;
+  r1_lo = hi2 ? lo_23 : peer2_lo;
+
+  uint32_t peer2_hi = __shfl_xor_sync(0xffffffff, hi2 ? hi_01 : hi_23, 2);
+  r0_hi = hi2 ? peer2_hi : hi_01;
+  r1_hi = hi2 ? hi_23 : peer2_hi;
+}
+
+template <int D, bool N8>
+__device__ __forceinline__ void dg_mma_step(
+    float acc0[4], float acc1[4], uint32_t r0_lo, uint32_t r1_lo,
+    uint32_t r0_hi, uint32_t r1_hi, float sa, float sb, uint32_t xb,
+    int ldm_c0) {
+  uint32_t addr = xb + (((D << 1) ^ ldm_c0) << 4);
+  uint32_t b0, b1, b2 = 0, b3 = 0;
+  if constexpr (N8) {
+    dg_ldmatrix_x2(b0, b1, addr);
+  } else {
+    dg_ldmatrix_x4(b0, b1, b2, b3, addr);
+  }
+  float s_src = (D & 1) ? sb : sa;
+  constexpr int src0 = D >> 1;
+  float s0 = __shfl_sync(0xffffffff, s_src, src0, 4);
+  float s1 = __shfl_sync(0xffffffff, s_src, src0 + 2, 4);
+  uint32_t a0 = dg_dequant_byte_e2m1x2<D>(r0_lo, s0);
+  uint32_t a1 = dg_dequant_byte_e2m1x2<D>(r1_lo, s1);
+  uint32_t a2 = dg_dequant_byte_e2m1x2<D>(r0_hi, s0);
+  uint32_t a3 = dg_dequant_byte_e2m1x2<D>(r1_hi, s1);
+  dg_mma_m16n8k16_bf16(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, b0,
+                       b1);
+  if constexpr (!N8) {
+    dg_mma_m16n8k16_bf16(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, b2,
+                         b3);
+  }
+}
+
+// Kahan summation: `error` is what rounding has added to `sum` so far.
+__device__ __forceinline__ void compensated_add(float &sum, float &error,
+                                                float value) {
+  float y = value - error, next = sum + y;
+  error = (next - sum) - y;
+  sum = next;
+}
+
+// Output tile `tile` of a GEMM over n <= 16 rows, or 8 with N8. Four warps split
+// K. WM groups of them share double-buffered activations, and each warp owns MR
+// tiles of 16 outputs, whose NVFP4 weights stay in registers.
+//
+// An MMA that adds to a long sum rounds worse than an FMA. `Compensated` starts
+// every pair of MMAs from zero and adds the pairs up by Kahan summation, which
+// ends closer to the exact product than gemv4.
+template <int WM, int MR, bool N8, typename Out,
+          bool Unroll2 = (WM != 2 || MR != 2), bool Compensated = false>
+__device__ __forceinline__ void w4a16_tile(int tile,
+                    const uint8_t *__restrict__ w,
+                    const uint8_t *__restrict__ scales, float global,
+                    const bf16 *__restrict__ x, Out *__restrict__ out, int m,
+                    int n, int k) {
+  constexpr int NR = N8 ? 8 : 16;
+  constexpr int EP_STRIDE = 20;
+  constexpr uint32_t X_STAGE_BYTES = sizeof(uint4) * DG_WARPS * NR * 8;
+  union Shared {
+    uint4 x_buf[2][DG_WARPS][NR][8];
+    float sum[WM][DG_WARPS][NR][EP_STRIDE];
+  };
+  __shared__ __align__(32) Shared shared;
+
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int warp_k = warp_id & 3;
+  const int warp_m = warp_id >> 2;
+  const int local_tid = (warp_m << 5) | lane;
+
+  const int group_id = lane >> 2;
+  const int tid = lane & 3;
+  const bool odd = (tid & 1) != 0;
+  const bool hi2 = (tid & 2) != 0;
+  const int load_row_off = group_id + (hi2 ? 8 : 0);
+  const int load_half = tid & 1;
+
+  const int m_base = (tile * WM * MR + warp_m * MR) * 16;
+
+  float acc0[MR][4];
+  float acc1[MR][4];
+#pragma unroll
+  for (int mr = 0; mr < MR; mr++) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      acc0[mr][i] = 0.0f;
+      if constexpr (!N8)
+        acc1[mr][i] = 0.0f;
     }
-    __nv_bfloat162 lo = __floats2bfloat162_rn(sum.x, sum.y);
-    __nv_bfloat162 hi = __floats2bfloat162_rn(sum.z, sum.w);
-    *reinterpret_cast<uint2 *>(out + idx) =
-        make_uint2(*reinterpret_cast<const uint32_t *>(&lo),
-                   *reinterpret_cast<const uint32_t *>(&hi));
   }
-}
 
-struct W16Matrix {
-  const uint8_t *w, *scales;
-  float global;
-  bf16 *out;
-};
+  auto sync_k = [&]() {
+    if constexpr (WM == 1) {
+      __syncwarp();
+    } else {
+      int bar_id = warp_k + 1;
+      asm volatile("bar.sync %0, %1;\n" : : "r"(bar_id), "n"(WM * 32)
+                   : "memory");
+    }
+  };
 
-// K and V (256 x 6656). CUDA 13.5 accumulates each 16-wide slice of a
-// 128-wide K tile independently, then adds the eight accumulators in order.
-// Each of the Warps warps owns 8 / Warps slices.
-template <int Warps> union W16KvShared {
-  struct {
-    bf16 inputs[8][16][24], weights[8][16][24];
-  } tiles;
-  float results[8][16][16];
-};
-template <int Warps>
-__device__ __forceinline__ void w16_kv_tile(const W16Matrix &mat,
-                                            const bf16 *x, float *partial,
-                                            unsigned *counters, int tile,
-                                            int split,
-                                            W16KvShared<Warps> &sh) {
-  using namespace nvcuda;
-  constexpr int m = 256, k = 6656, splits = 16, per = 8 / Warps;
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int base = tile * 16, row = lane / 2, col = lane % 2 * 8;
-  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[per];
+  // Zero padded activation rows once in both stages so the loop only copies
+  // active rows without per-iteration zero-fill predication.
 #pragma unroll
-  for (int p = 0; p < per; p++)
-    wmma::fill_fragment(acc[p], 0.f);
+  for (int idx = local_tid; idx < NR * 8; idx += WM * 32) {
+    int r = idx >> 3;
+    if (r >= n) {
+      int c_swiz = (idx & 7) ^ (r & 7);
+      shared.x_buf[0][warp_k][r][c_swiz] = make_uint4(0, 0, 0, 0);
+      shared.x_buf[1][warp_k][r][c_swiz] = make_uint4(0, 0, 0, 0);
+    }
+  }
+
+  auto issue_x = [&](int stage, int k0) {
 #pragma unroll
-  for (int j = 0; j < 4; j++) {
-    if ((split + j * 16) * 128 >= k)
-      break;
-#pragma unroll
-    for (int p = 0; p < per; p++) {
-      const int slice = warp + p * Warps;
-      int kk = (split + j * 16) * 128 + slice * 16 + col;
-      int offset = (base + row) * k + kk;
-      unsigned packed = *(const unsigned *)(mat.w + offset / 2);
-      float scale = fp8(mat.scales[offset / 16]);
-      *(uint4 *)&sh.tiles.inputs[slice][row][col] =
-          *(const uint4 *)(x + row * k + kk);
-      uint4 data;
-#pragma unroll
-      for (int r = 0; r < 4; r++) {
-        float2 q = __bfloat1622float2(__nv_cvt_fp4x2_to_bf162raw(
-            (uint8_t)(packed >> (r * 8)), __NV_E2M1));
-        ((__nv_bfloat162 *)&data)[r] = __floats2bfloat162_rn(
-            q.x * scale * mat.global, q.y * scale * mat.global);
+    for (int idx = local_tid; idx < NR * 8; idx += WM * 32) {
+      int r = idx >> 3;
+      if (r < n) {
+        int c = idx & 7;
+        int c_swiz = c ^ (r & 7);
+        dg_cp_async_ca_16(&shared.x_buf[stage][warp_k][r][c_swiz],
+                          x + size_t(r) * k + k0 + c * 8);
       }
-      *(uint4 *)&sh.tiles.weights[slice][row][col] = data;
     }
-    __syncwarp();
-#pragma unroll
-    for (int p = 0; p < per; p++) {
-      const int slice = warp + p * Warps;
-      wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> b;
-      wmma::load_matrix_sync(a, &sh.tiles.inputs[slice][0][0], 24);
-      wmma::load_matrix_sync(b, &sh.tiles.weights[slice][0][0], 24);
-      wmma::mma_sync(acc[p], a, b, acc[p]);
-    }
-    __syncwarp();
-  }
-  __syncthreads();
-#pragma unroll
-  for (int p = 0; p < per; p++)
-    wmma::store_matrix_sync(&sh.results[warp + p * Warps][0][0], acc[p], 16,
-                            wmma::mem_row_major);
-  __syncthreads();
-  for (int e = threadIdx.x; e < 256; e += Warps * 32) {
-    int y = e / 16, z = e % 16;
-    float sum = sh.results[0][y][z];
-#pragma unroll
-    for (int i = 1; i < 8; i++)
-      sum += sh.results[i][y][z];
-    partial[(split * 16 + y) * m + base + z] = sum;
-  }
-  if (w16_last_split(counters + tile, splits))
-    w16_reduce_tile(partial, mat.out, m, base, 16, splits);
-}
+    cp_async_commit();
+  };
 
-// Q, gate (4096 x 6656, 128-wide tiles) and O (6656 x 4096, 64-wide tiles).
-// Each warp owns 16 output features; the K partitions match the server's
-// 16-row BF16 GEMM.
-template <int Tile, int Warps> struct W16ProjShared {
-  bf16 weights[Warps][16][Tile + 8];
-  bf16 inputs[16][Tile + 8];
-};
-template <int M, int K, int Splits, int Tile, int Warps>
-__device__ __forceinline__ void
-w16_projection_tile(const W16Matrix &mat, const bf16 *x, float *partials,
-                    unsigned *counters, int tile, int split,
-                    W16ProjShared<Tile, Warps> &sh) {
-  using namespace nvcuda;
-  constexpr int stride = Tile + 8;
-  const int warp = threadIdx.x / 32;
-  const int first = (tile * Warps + warp) * 16;
-  const int lane = threadIdx.x % 32;
-  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[Tile == 128 ? 3 : 1];
-  for (auto &fragment : acc)
-    wmma::fill_fragment(fragment, 0.f);
-  for (int k0 = split * Tile; k0 < K; k0 += Splits * Tile) {
+  const int ldm_r = N8 ? (lane & 7) : ((lane & 7) + ((lane >> 4) << 3));
+  const int ldm_c0 = ((lane >> 3) & 1) ^ (lane & 7);
+  const uint32_t x_smem_base0 = static_cast<uint32_t>(
+      __cvta_generic_to_shared(&shared.x_buf[0][warp_k][ldm_r][0]));
+
+  const size_t w_row_stride = size_t(k) >> 1;
+  const size_t s_row_stride = size_t(k) >> 4;
+  const uint8_t *w_ptr[MR];
+  const uint8_t *s_ptr[MR];
+  bool valid_m[MR];
 #pragma unroll
-    for (int idx = threadIdx.x; idx < 16 * Tile / 8; idx += Warps * 32) {
-      int r = idx / (Tile / 8), c = idx % (Tile / 8) * 8;
-      *(uint4 *)&sh.inputs[r][c] = *(const uint4 *)(x + r * K + k0 + c);
+  for (int mr = 0; mr < MR; mr++) {
+    int m0 = m_base + mr * 16;
+    valid_m[mr] = (m0 < m);
+    size_t row = size_t(valid_m[mr] ? (m0 + load_row_off) : 0);
+    w_ptr[mr] = w + row * w_row_stride +
+                (size_t(warp_k) * DG_K + load_half * 32) / 2;
+    s_ptr[mr] = scales + row * s_row_stride +
+                (size_t(warp_k) * DG_K + load_half * 32) / 16;
+  }
+
+  // Stream weights evict-first so they do not displace activations or the
+  // second half of each 32-byte scale sector from L1/L2.
+  auto load_ws = [&](int mr, size_t w_off, size_t s_off, uint4 &pw,
+                     uint16_t &ps) {
+    if (valid_m[mr]) {
+      pw = __ldcs(reinterpret_cast<const uint4 *>(w_ptr[mr] + w_off));
+      ps = __ldg(reinterpret_cast<const uint16_t *>(s_ptr[mr] + s_off));
+    } else {
+      pw = make_uint4(0, 0, 0, 0);
+      ps = 0;
     }
-    int row = lane / 2;
-    int col = (lane % 2) * 32;
+  };
+
+  constexpr int halves = N8 ? 1 : 2;
+  float error[MR][2][4]{};
+  auto collect = [&](int mr, float (&pair)[2][4]) {
 #pragma unroll
-    for (int j = 0; j < Tile; j += 64) {
-      int offset = (first + row) * K + k0 + col + j;
-      uint4 packed = *(const uint4 *)(mat.w + offset / 2);
-      uint16_t sc = *(const uint16_t *)(mat.scales + offset / 16);
-      float sa = fp8(sc & 255), sb = fp8(sc >> 8);
+    for (int h = 0; h < halves; h++)
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        float s = i < 2 ? sa : sb;
-        uint4 group;
+        compensated_add((h ? acc1 : acc0)[mr][i], error[mr][h][i], pair[h][i]);
+        pair[h][i] = 0.0f;
+      }
+  };
+
+  auto compute_tile = [&](int mr, uint4 pw, uint16_t ps, uint32_t xb) {
+    uint32_t r0_lo, r1_lo, r0_hi, r1_hi;
+    dg_transpose_w16x64(pw, odd, hi2, r0_lo, r1_lo, r0_hi, r1_hi);
+    float2 sv = dg_fp8x2_to_float2(ps);
+    float sa = sv.x * global;
+    float sb = sv.y * global;
+    float pair[2][4]{};
+    float *to0 = Compensated ? pair[0] : acc0[mr];
+    float *to1 = Compensated ? pair[1] : acc1[mr];
+    dg_mma_step<0, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    dg_mma_step<1, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    if constexpr (Compensated)
+      collect(mr, pair);
+    dg_mma_step<2, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    dg_mma_step<3, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    if constexpr (Compensated)
+      collect(mr, pair);
+  };
+
+  const int k_start = warp_k * DG_K;
+  const int full_iters = k >> 8;
+  const bool has_tail = (k & 255) != 0;
+
+  if (full_iters > 0) {
+    issue_x(0, k_start);
+    uint4 cur_w;
+    uint16_t cur_s;
+    load_ws(0, 0, 0, cur_w, cur_s);
+    cp_async_wait<0>();
+    sync_k();
+
+    auto body = [&](int iter) {
+      const int cur_stage = iter & 1;
+      const int nxt_stage = cur_stage ^ 1;
+      const size_t cur_w_off = size_t(iter) * 128;
+      const size_t cur_s_off = size_t(iter) * 16;
+      const uint32_t xb = x_smem_base0 + (cur_stage ? X_STAGE_BYTES : 0u);
+
+      if (iter + 1 < full_iters)
+        issue_x(nxt_stage, k_start + ((iter + 1) << 8));
+
 #pragma unroll
-        for (int r = 0; r < 4; r++) {
-          uint8_t pair = ((uint32_t *)&packed)[i] >> (r * 8);
-          __nv_bfloat162 q = __nv_cvt_fp4x2_to_bf162raw(pair, __NV_E2M1);
-          float2 v;
-          if constexpr (Tile == 64) {
-            // E2M1 times E4M3 fits exactly in BF16. The paired multiply
-            // helps O, while Q and gate run faster with scalar multiplies.
-            v = __bfloat1622float2(__hmul2(q, __float2bfloat162_rn(s)));
-          } else {
-            v = __bfloat1622float2(q);
-            v.x *= s;
-            v.y *= s;
-          }
-          ((__nv_bfloat162 *)&group)[r] =
-              __floats2bfloat162_rn(v.x * mat.global, v.y * mat.global);
+      for (int mr = 0; mr < MR; mr++) {
+        uint4 nxt_w;
+        uint16_t nxt_s;
+        if (mr + 1 < MR) {
+          load_ws(mr + 1, cur_w_off, cur_s_off, nxt_w, nxt_s);
+        } else if (iter + 1 < full_iters) {
+          load_ws(0, cur_w_off + 128, cur_s_off + 16, nxt_w, nxt_s);
         }
-        *(uint4 *)&sh.weights[warp][row][col + j + i * 8] = group;
+
+        compute_tile(mr, cur_w, cur_s, xb);
+
+        if (mr + 1 < MR || iter + 1 < full_iters) {
+          cur_w = nxt_w;
+          cur_s = nxt_s;
+        }
+      }
+
+      if (iter + 1 < full_iters) {
+        cp_async_wait<0>();
+        sync_k();
+      }
+    };
+
+    if constexpr (Unroll2) {
+#pragma unroll 2
+      for (int iter = 0; iter < full_iters; iter++)
+        body(iter);
+    } else {
+      for (int iter = 0; iter < full_iters; iter++)
+        body(iter);
+    }
+  }
+
+  if (has_tail) {
+    const int k0 = (full_iters << 8) + k_start;
+    if (k0 < k) {
+      if (full_iters > 0)
+        sync_k();
+      issue_x(0, k0);
+      cp_async_wait<0>();
+      sync_k();
+      const size_t w_off = size_t(full_iters) * 128;
+      const size_t s_off = size_t(full_iters) * 16;
+#pragma unroll
+      for (int mr = 0; mr < MR; mr++) {
+        uint4 pw;
+        uint16_t ps;
+        load_ws(mr, w_off, s_off, pw, ps);
+        compute_tile(mr, pw, ps, x_smem_base0);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int mr = 0; mr < MR; mr++) {
+    __syncthreads();
+    int m0 = m_base + mr * 16;
+    if (valid_m[mr]) {
+      int c0 = tid * 2;
+      shared.sum[warp_m][warp_k][c0][group_id] = acc0[mr][0];
+      shared.sum[warp_m][warp_k][c0 + 1][group_id] = acc0[mr][1];
+      shared.sum[warp_m][warp_k][c0][group_id + 8] = acc0[mr][2];
+      shared.sum[warp_m][warp_k][c0 + 1][group_id + 8] = acc0[mr][3];
+      if constexpr (!N8) {
+        shared.sum[warp_m][warp_k][c0 + 8][group_id] = acc1[mr][0];
+        shared.sum[warp_m][warp_k][c0 + 9][group_id] = acc1[mr][1];
+        shared.sum[warp_m][warp_k][c0 + 8][group_id + 8] = acc1[mr][2];
+        shared.sum[warp_m][warp_k][c0 + 9][group_id + 8] = acc1[mr][3];
       }
     }
     __syncthreads();
+    int group_tid = (warp_k << 5) | lane;
+    if (valid_m[mr]) {
 #pragma unroll
-    for (int j = 0; j < Tile; j += 16) {
-      wmma::fragment<wmma::matrix_a, 16, 16, 16, bf16, wmma::row_major> a;
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, bf16, wmma::col_major> b;
-      wmma::load_matrix_sync(a, &sh.inputs[0][j], stride);
-      wmma::load_matrix_sync(b, &sh.weights[warp][0][j], stride);
-      int group = Tile == 128 ? (j / 16) % 3 : 0;
-      wmma::mma_sync(acc[group], a, b, acc[group]);
-    }
-    __syncthreads();
-  }
-  if constexpr (Tile == 128) {
+      for (int e = group_tid; e < NR * 16; e += 128) {
+        int c = e >> 4;
+        int r = e & 15;
+        if (c >= n)
+          continue;
+        float value = 0.0f, lost = 0.0f;
 #pragma unroll
-    for (int i = 0; i < acc[0].num_elements; i++) {
-      // Match the SM120 cuBLAS reduction in each 8-row by 16-column quadrant.
-      // A different addition order can change greedy draft acceptance.
-      float a = acc[0].x[i], b = acc[1].x[i], c = acc[2].x[i];
-      bool right = first & 16;
-      acc[0].x[i] = i & 2 ? (right ? a + b + c : a + c + b)
-                          : (right ? b + c + a : a + b + c);
+        for (int i = 0; i < DG_WARPS; i++) {
+          if constexpr (Compensated)
+            compensated_add(value, lost, shared.sum[warp_m][i][c][r]);
+          else
+            value += shared.sum[warp_m][i][c][r];
+        }
+        out[size_t(c) * m + m0 + r] = Out(value);
+      }
     }
   }
-  wmma::store_matrix_sync(partials + split * 16 * M + first, acc[0], M,
-                          wmma::mem_row_major);
-  if (w16_last_split(counters + tile, Splits))
-    w16_reduce_tile(partials, mat.out, M, tile * Warps * 16, Warps * 16,
-                    Splits);
 }
 
-// Q, gate, K and V of one layer share their input, so one launch covers all
-// four. KvFirst schedules the K and V blocks ahead of Q and gate.
-constexpr int W16_Q_SPLITS = 10, W16_KV_SPLITS = 16, W16_O_SPLITS = 5;
-template <int Warps> struct W16Qkvg {
-  static constexpr int q_tiles = 4096 / (16 * Warps);
-  static constexpr int q_blocks = q_tiles * W16_Q_SPLITS;
-  static constexpr int kv_blocks = 16 * W16_KV_SPLITS;
-  static constexpr int blocks = 2 * q_blocks + 2 * kv_blocks;
-  static constexpr size_t q_partials = size_t(W16_Q_SPLITS) * 16 * 4096;
-  static constexpr size_t kv_partials = size_t(W16_KV_SPLITS) * 16 * 256;
-};
-template <int Warps, bool KvFirst>
-__global__ void __launch_bounds__(Warps * 32)
-    w16_qkvg(W16Matrix q, W16Matrix gate, W16Matrix k, W16Matrix v,
-             const bf16 *__restrict__ x, float *partials) {
-  using L = W16Qkvg<Warps>;
-  __shared__ __align__(32) union {
-    W16ProjShared<128, Warps> proj;
-    W16KvShared<Warps> kv;
-  } sh;
-  int b = KvFirst ? (blockIdx.x + 2 * L::q_blocks) % L::blocks : blockIdx.x;
-  if (b < 2 * L::q_blocks) {
-    bool is_gate = b >= L::q_blocks;
-    b -= is_gate * L::q_blocks;
-    w16_projection_tile<4096, 6656, W16_Q_SPLITS, 128, Warps>(
-        is_gate ? gate : q, x, partials + is_gate * L::q_partials,
-        w16_counters + is_gate * L::q_tiles, b % L::q_tiles, b / L::q_tiles,
-        sh.proj);
-  } else {
-    b -= 2 * L::q_blocks;
-    bool is_v = b >= L::kv_blocks;
-    b -= is_v * L::kv_blocks;
-    w16_kv_tile<Warps>(is_v ? v : k, x,
-                       partials + 2 * L::q_partials + is_v * L::kv_partials,
-                       w16_counters + 2 * L::q_tiles + is_v * 16, b % 16,
-                       b / 16, sh.kv);
+template <bool N8>
+__global__ void __launch_bounds__(128, 5)
+    w4a16_rows(Projection p, const bf16 *__restrict__ x, int m, int n, int k) {
+  w4a16_tile<1, 1, N8, bf16, true, true>(blockIdx.x, p.w, p.scales, p.global, x,
+                                         p.out, m, n, k);
+}
+extern "C" int gl_gemm4_rows(const Projection *p, const void *x, int m, int n,
+                             int k) {
+  if (m % 16 || k % DG_K || n < 1 || n > 16) {
+    snprintf(error_text, sizeof(error_text),
+             "unsupported W4A16 GEMM shape %dx%dx%d", m, n, k);
+    return -1;
   }
-}
-
-// Standalone projections share the counters after the fused launch's.
-constexpr int W16_SOLO_COUNTERS = 256;
-template <int Warps>
-__global__ void __launch_bounds__(Warps * 32)
-    w16_kv(W16Matrix mat, const bf16 *__restrict__ x, float *partials) {
-  __shared__ __align__(32) W16KvShared<Warps> sh;
-  w16_kv_tile<Warps>(mat, x, partials, w16_counters + W16_SOLO_COUNTERS,
-                     blockIdx.x, blockIdx.y, sh);
-}
-template <int M, int K, int Splits, int Tile, int Warps>
-__global__ void __launch_bounds__(Warps * 32)
-    w16_projection(W16Matrix mat, const bf16 *__restrict__ x,
-                   float *partials) {
-  __shared__ __align__(32) W16ProjShared<Tile, Warps> sh;
-  w16_projection_tile<M, K, Splits, Tile, Warps>(
-      mat, x, partials, w16_counters + W16_SOLO_COUNTERS, blockIdx.x,
-      blockIdx.y, sh);
-}
-
-constexpr int W16_QKVG_WARPS = 4, W16_KV_WARPS = 8, W16_O_WARPS = 4;
-constexpr bool W16_KV_FIRST = false;
-static_assert(2 * W16Qkvg<W16_QKVG_WARPS>::q_tiles + 32 <= W16_SOLO_COUNTERS);
-static_assert(6656 / (16 * W16_O_WARPS) <= W16_COUNTERS - W16_SOLO_COUNTERS);
-
-extern "C" int gl_gemm4_n16(Context *c, const void *w, const void *scales,
-                            float global, const void *x, void *out, int m,
-                            int n, int k) {
-  if (n != 16)
-    return -1;
-  W16Matrix mat{(const uint8_t *)w, (const uint8_t *)scales, global,
-                (bf16 *)out};
-  auto xb = (const bf16 *)x;
-  auto buf = (float *)c->workspace;
-  if (m == 256 && k == 6656)
-    w16_kv<W16_KV_WARPS>
-        <<<dim3(16, W16_KV_SPLITS), W16_KV_WARPS * 32>>>(mat, xb, buf);
-  else if (m == 4096 && k == 6656)
-    w16_projection<4096, 6656, W16_Q_SPLITS, 128, 4>
-        <<<dim3(4096 / 64, W16_Q_SPLITS), 128>>>(mat, xb, buf);
-  else if (m == 6656 && k == 4096)
-    w16_projection<6656, 4096, W16_O_SPLITS, 64, W16_O_WARPS>
-        <<<dim3(6656 / (16 * W16_O_WARPS), W16_O_SPLITS), W16_O_WARPS * 32>>>(
-            mat, xb, buf);
-  else
-    return -1;
+  (n <= 8 ? w4a16_rows<true> : w4a16_rows<false>)<<<m / 16, 128>>>(
+      *p, (const bf16 *)x, m, n, k);
   CU(cudaGetLastError());
   return 0;
 }
 
-// Q and gate are 4096 x 6656, K and V 256 x 6656, all over the same 16 rows.
-extern "C" int gl_qkvg_n16(Context *c, const void *const w[4],
-                           const void *const scales[4], const float global[4],
-                           const void *x, void *const out[4]) {
-  W16Matrix mats[4];
-  for (int i = 0; i < 4; i++)
-    mats[i] = {(const uint8_t *)w[i], (const uint8_t *)scales[i], global[i],
-               (bf16 *)out[i]};
-  using L = W16Qkvg<W16_QKVG_WARPS>;
-  w16_qkvg<W16_QKVG_WARPS, W16_KV_FIRST><<<L::blocks, W16_QKVG_WARPS * 32>>>(
-      mats[0], mats[1], mats[2], mats[3], (const bf16 *)x,
-      (float *)c->workspace);
+// Q, gate, K and V of one layer share their input, so one launch covers all
+// four.
+struct AttentionProjections {
+  Projection q, gate, k, v;
+};
+template <int WM, bool N8>
+__global__ void __launch_bounds__(WM * 128, 8 / WM)
+    project_attention_rows(const __grid_constant__ AttentionProjections a,
+                           const bf16 *__restrict__ x, int n) {
+  constexpr int large = 4096 / (16 * WM), small = 256 / (16 * WM);
+  const int block = blockIdx.x, kv = block - 2 * large;
+  const Projection &p = kv < 0 ? (block < large ? a.q : a.gate)
+                               : (kv < small ? a.k : a.v);
+  w4a16_tile<WM, 1, N8, bf16, true, true>(
+      kv < 0 ? block % large : kv % small, p.w, p.scales, p.global, x, p.out,
+      kv < 0 ? 4096 : 256, n, 6656);
+}
+template <int WM, bool N8>
+static void launch_project_attention_rows(const AttentionProjections &a,
+                                          const bf16 *x, int n) {
+  project_attention_rows<WM, N8><<<2 * (4096 + 256) / (16 * WM), WM * 128>>>(
+      a, x, n);
+}
+extern "C" int gl_project_attention_rows(const void *x, const Projection *p,
+                                         int n) {
+  if (n < 1 || n > 16) {
+    snprintf(error_text, sizeof(error_text),
+             "expected 1..16 attention rows, got %d", n);
+    return -1;
+  }
+  const AttentionProjections a{p[0], p[1], p[2], p[3]};
+  if (n <= 8)
+    launch_project_attention_rows<2, true>(a, (const bf16 *)x, n);
+  else
+    launch_project_attention_rows<4, false>(a, (const bf16 *)x, n);
   CU(cudaGetLastError());
   return 0;
 }

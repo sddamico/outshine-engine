@@ -140,8 +140,48 @@ def nvfp4(packed, scales):
     return levels[codes.long()] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
 
 
+def check_rounding(new, old, exact, name):
+    """`new` may round differently from `old`, but not wrongly more often."""
+    nearest = exact.float().to(dtype)
+    wrong, allowed = ((out != nearest).sum().item() for out in (new, old))
+    assert wrong <= allowed, f"{name}: {wrong} instead of {allowed} of {new.numel()} misrounded"
+    # A misrounded output lies just past the half unit that bounds the others.
+    assert (new - exact).abs().max() <= 1.01 * (old - exact).abs().max(), name
+
+
+def check_short_projections():
+    """Attention projections of up to 16 rows against cuBLAS over the same BF16 weights."""
+    u8, scale = dict(dtype=torch.uint8, device=device), C.c_float(.00013)
+    for width, heights in ((6656, (4096, 4096, 256, 256)), (4096, (6656,))):
+        x = torch.randn(16, width, device=device) * torch.randn(width, device=device).exp()
+        x = x.to(dtype)
+        matrices, cublas, exact = [], [], []
+        for height in heights:
+            packed = torch.randint(256, (height, width // 2), **u8)
+            scales = torch.randint(20, 100, (height, width // 16), **u8)
+            dense = torch.empty(height, width, dtype=dtype, device=device)
+            call("gl_dequant", ptr(packed), ptr(scales), ptr(dense), C.c_size_t(dense.numel()),
+                 width, 0, scale)
+            out = torch.empty(16, height, dtype=dtype, device=device)
+            call("gl_matmul16", ctx, ptr(dense), ptr(x), ptr(out), height, 16, width)
+            matrices.append((packed, scales))
+            cublas.append(out)
+            exact.append(x.double() @ dense.double().T)
+        for n in (16, 8, 3):
+            outs = [torch.full_like(out, float("nan")) for out in cublas]
+            projections = (Projection * len(heights))(
+                *(Projection(ptr(w), ptr(s), ptr(out), scale) for (w, s), out in zip(matrices, outs)))
+            if len(heights) == 4:
+                call("gl_project_attention_rows", ptr(x), projections, n)
+            else:
+                call("gl_gemm4_rows", projections, ptr(x), heights[0], n, width)
+            new, old, reference = (torch.cat(parts, 1) for parts in (outs, cublas, exact))
+            check_rounding(new[:n], old[:n], reference[:n], f"{n} rows of {width}")
+            assert new[n:].isnan().all()
+
+
 def check_verify_head():
-    """Verification may round differently from decode, but not more often wrongly."""
+    """The head of a verification pass against the one of single-token decode."""
     # The last block of vocabulary is incomplete.
     vocab, width, scale = 65536 + 16, 6656, .00171
     packed = torch.randint(256, (vocab, width // 2), dtype=torch.uint8, device=device)
@@ -151,7 +191,6 @@ def check_verify_head():
     x[1].zero_()
     exact = torch.cat([x.double() @ (nvfp4(w, s) * scale).to(dtype).double().T
                        for w, s in zip(packed.split(8192), scales.split(8192))], 1)
-    nearest = exact.float().to(dtype)
     decoded = torch.empty(16, vocab, dtype=dtype, device=device)
     for row, out in zip(x, decoded):
         call("gl_gemv4", ptr(packed), ptr(scales), C.c_float(scale), ptr(row), ptr(out), vocab, width)
@@ -167,12 +206,12 @@ def check_verify_head():
         return logits[:n]
 
     logits = verify(16)
-    assert (logits != nearest).sum() <= (decoded != nearest).sum()
-    assert (logits - exact).abs().max() <= (decoded - exact).abs().max()
+    check_rounding(logits, decoded, exact, "head")
     for n in (1, 2, 8, 9, 15):
         assert torch.equal(verify(n), logits[:n]), f"logits depend on verifying {n} rows"
 
 
+check_short_projections()
 check_verify_head()
 
 

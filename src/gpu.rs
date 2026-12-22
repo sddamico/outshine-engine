@@ -351,25 +351,8 @@ unsafe extern "C" {
         n: i32,
         k: i32,
     ) -> i32;
-    fn gl_qkvg_n16(
-        ctx: *mut c_void,
-        w: *const *const c_void,
-        scales: *const *const c_void,
-        global: *const f32,
-        x: *const c_void,
-        out: *const *mut c_void,
-    ) -> i32;
-    fn gl_gemm4_n16(
-        ctx: *mut c_void,
-        w: *const c_void,
-        scales: *const c_void,
-        global: f32,
-        x: *const c_void,
-        out: *mut c_void,
-        m: i32,
-        n: i32,
-        k: i32,
-    ) -> i32;
+    fn gl_project_attention_rows(x: *const c_void, p: *const Projection, n: i32) -> i32;
+    fn gl_gemm4_rows(p: *const Projection, x: *const c_void, m: i32, n: i32, k: i32) -> i32;
 }
 /// Second terms start at a multiple of 128 rows, where a block of scales does.
 fn fits_terms(packed: &Buffer, scales: &Buffer, n: usize, k: usize) -> Result<()> {
@@ -1050,21 +1033,42 @@ impl Gpu {
         x: &Buffer,
         matrices: [(&Buffer, &Buffer, &Buffer, f32); 4],
     ) -> Result<()> {
-        x.fits(6656)?;
-        for ((w, s, out, _), rows) in matrices.iter().zip([4096, 4096, 256, 256]) {
-            ensure!(
-                w.bytes == rows * 6656 / 2 && s.bytes == rows * 6656 / 16,
-                "invalid attention weights"
-            );
-            out.fits(rows)?;
-        }
-        let p = matrices.map(|(w, s, out, global)| Projection {
+        let p = attention_projections(x, matrices, 1)?;
+        check(unsafe { gl_project_attention(x.p(), p.as_ptr()) })
+    }
+    /// `project_attention` for up to 16 rows.
+    pub fn project_attention_rows(
+        &self,
+        x: &Buffer,
+        matrices: [(&Buffer, &Buffer, &Buffer, f32); 4],
+        n: usize,
+    ) -> Result<()> {
+        let p = attention_projections(x, matrices, n)?;
+        check(unsafe { gl_project_attention_rows(x.p(), p.as_ptr(), n as _) })
+    }
+    /// Multiplies up to 16 rows by a packed W4A16 matrix.
+    pub fn gemm4_rows(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        scales: &Buffer,
+        global: f32,
+        out: &Buffer,
+        [m, n, k]: [usize; 3],
+    ) -> Result<()> {
+        x.fits(n * k)?;
+        out.fits(n * m)?;
+        ensure!(
+            w.bytes >= m * k / 2 && scales.bytes >= m * k / 16,
+            "invalid NVFP4 matrix"
+        );
+        let projection = Projection {
             weight: w.p(),
-            scales: s.p(),
+            scales: scales.p(),
             out: out.p(),
             global,
-        });
-        check(unsafe { gl_project_attention(x.p(), p.as_ptr()) })
+        };
+        check(unsafe { gl_gemm4_rows(&projection, x.p(), m as _, n as _, k as _) })
     }
     pub fn decode_output(
         &self,
@@ -1901,68 +1905,27 @@ impl Gpu {
             )
         })
     }
-    /// Q, gate (4096 x 6656), K and V (256 x 6656) of one layer over the same
-    /// 16 rows in one launch, bitwise equal to four `gemm4_n16` calls.
-    pub fn qkvg_n16(&self, m: [(&Buffer, &Buffer, f32, &Buffer); 4], x: &Buffer) -> Result<()> {
-        x.fits(16 * 6656)?;
-        for (i, (w, s, _, out)) in m.iter().enumerate() {
-            let rows = if i < 2 { 4096 } else { 256 };
-            out.fits(rows * 16)?;
-            ensure!(
-                w.bytes >= rows * 6656 / 2 && s.bytes >= rows * 6656 / 16,
-                "invalid NVFP4 matrix"
-            );
-        }
-        let w = m.map(|(w, ..)| w.p() as *const c_void);
-        let s = m.map(|(_, s, ..)| s.p() as *const c_void);
-        let g = m.map(|(_, _, g, _)| g);
-        let out = m.map(|(.., o)| o.p());
-        check(unsafe {
-            gl_qkvg_n16(
-                self.ctx.as_ptr(),
-                w.as_ptr(),
-                s.as_ptr(),
-                g.as_ptr(),
-                x.p(),
-                out.as_ptr(),
-            )
-        })
-    }
-    pub fn gemm4_n16(
-        &self,
-        w: &Buffer,
-        s: &Buffer,
-        g: f32,
-        x: &Buffer,
-        out: &Buffer,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<()> {
+}
+/// Q and gate (4096 x 6656), K and V (256 x 6656) of one layer over `n` rows.
+fn attention_projections(
+    x: &Buffer,
+    matrices: [(&Buffer, &Buffer, &Buffer, f32); 4],
+    n: usize,
+) -> Result<[Projection; 4]> {
+    x.fits(n * 6656)?;
+    for ((w, s, out, _), rows) in matrices.iter().zip([4096, 4096, 256, 256]) {
         ensure!(
-            n == 16 && matches!((m, k), (4096, 6656) | (6656, 4096) | (256, 6656)),
-            "invalid W4A16 n16 GEMM shape {m}x{n}x{k}"
+            w.bytes == rows * 6656 / 2 && s.bytes == rows * 6656 / 16,
+            "invalid attention weights"
         );
-        x.fits(n * k)?;
-        out.fits(m * n)?;
-        ensure!(
-            w.bytes >= m * k / 2 && s.bytes >= m * k / 16,
-            "invalid NVFP4 matrix"
-        );
-        check(unsafe {
-            gl_gemm4_n16(
-                self.ctx.as_ptr(),
-                w.p(),
-                s.p(),
-                g,
-                x.p(),
-                out.p(),
-                m as _,
-                n as _,
-                k as _,
-            )
-        })
+        out.fits(n * rows)?;
     }
+    Ok(matrices.map(|(w, s, out, global)| Projection {
+        weight: w.p(),
+        scales: s.p(),
+        out: out.p(),
+        global,
+    }))
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
