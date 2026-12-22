@@ -33,7 +33,7 @@
 - **Copy**: the 16 tokens that followed an earlier occurrence of the request's last 8 tokens, the drafted chain included, drafted after that chain. Only a draft tree that is one chain is continued
 - **Walk**: following the target's own draws through a verified draft tree from the anchor: a draw that is a drafted child of the current row moves to it, and the first draw that is not ends the walk and becomes the next anchor. Only walked rows consume draws
 - **Keep**: moving the walked rows' keys, values and taps to the front of the pass, so the KV cache holds the emitted sequence
-- **History codes**: the keys and values of the KV cache as signed bytes, each vector with its own scale, in tiles of 128 positions, as batched attention multiplies them. A layer keeps them between passes. Every write to its cache states the first position it changes, and the codes from there on are computed again
+- **History codes**: the keys and values of the KV cache as signed bytes, each vector with its own scale, in tiles of 128 positions, as batched attention and, after 8,192 tokens, single-token global attention multiply them. A layer keeps them between passes. Every write to its cache states the first position it changes, and the codes from there on are computed again
 - **Speculative decode**: decoding where the target verifies a draft tree in one pass and emits one token per walked row
 - **Draft prefix checkpoint** records the tokens and both models’ sliding KV rings at a prefill chunk boundary. A matching text follow-up can resume there because full-attention keys and values remain in place
 - **Anchor**: the last emitted token, not yet in the KV cache, that a draft tree continues from

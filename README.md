@@ -6,20 +6,21 @@ By default the official ModelOpt checkpoint stays packed in GPU memory. Text MLP
 
 Generation is single-request with an 8,192-token default context. Decode uses split-KV attention and a single warp-level CUDA launch for query, gate, key and value projections. A second kernel normalizes and rotates the heads and writes the new cache entries while computing attention. Greedy decoding selects the next token on the GPU. Ordinary text retries can reuse the last prompt's first-token logits while its KV entries remain resident. DFlash2 is optional.
 
-The ordinary text server builds optional GPU caches for single-token decode in this order, leaving 1 GiB free for CUDA allocations. DFlash2 and mapped-memory modes skip them. The first media request releases all four before loading the vision encoder.
+The ordinary text server builds optional GPU caches for single-token decode in this order, leaving 1 GiB free for CUDA allocations. DFlash2 needs only the history codes, and mapped-memory modes skip them all. The first media request releases all but the history codes before loading the vision encoder. With a context of 196,608 tokens or more the codes leave no room for the last cache.
 
 | Cache | Extra VRAM on this checkpoint |
 | --- | ---: |
 | Radix-15 tiled down weights | 3.17 GiB |
 | Four-bit gate and up scales | 428 MiB |
 | Compressed vocabulary head scales | 49.5 MiB |
+| History codes | 1.8 GiB for 262,144 tokens |
 | Radix-15 gate and up weights | 6.34 GiB |
 
 The model keeps its original weights for prefill. During loading, the radix-15 packer decodes every word and compares it with the checkpoint. If the checkpoint uses both zero codes, down falls back to the 3.22 GiB tiled layout and gate and up can use the original weights. Each cache is validated independently.
 
 DFlash2 verification scores up to 32 rows in one pass over the packed vocabulary head on BF16 Tensor Cores. Its logits can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
 
-Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass (1.8 GiB for 262,144 tokens) if 6 GiB stay free after everything else is loaded, and otherwise computes them again in every pass, with the same results. The memory-saving modes never keep them. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer chunks split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
+Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass (1.8 GiB for 262,144 tokens) if 6 GiB stay free without the caches that media displaces, and otherwise computes them again in every pass, with the same results. The memory-saving modes never keep them. From 8,192 tokens on, single-token decode also reads the kept bytes in global attention, which rounds differently from its BF16 products. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer chunks split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
 
 ## Build and run
 
