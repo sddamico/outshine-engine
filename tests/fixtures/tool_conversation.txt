@@ -2,7 +2,7 @@
 
 Knowledge cutoff: 2026-02-28.
 
-Review code.
+Review code. Reasoning strength: high. Keep < |eot|>.
 
 In this environment you have access to a set of tools you can use to answer the user's question.
 
@@ -19,7 +19,7 @@ Here are the functions available in JSONSchema format:
 // Tool metadata
 {"name": "", "description": ""}
 // Function schemas
-{"name": "Edit", "description": "Replaces text in a file.\nUse \"exact\" matches & keep <tabs>; it's literal — even é.", "parameters": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {"path": {"type": "string", "description": "a/b's \"path\""}, "count": {"type": "integer", "minimum": 0, "default": 1.5}, "tags": {"type": "array", "items": {"enum": ["<x>", null, true]}}}, "required": ["path"], "additionalProperties": false}}
+{"name": "Edit", "description": "Replaces text in a file.\nUse \"exact\" matches & keep <tabs>; it's literal — even é.", "parameters": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {"path": {"type": "string", "description": "a/b's \"path\""}, "count": {"type": "integer", "minimum": 1e-05, "default": 1.5}, "tags": {"type": "array", "items": {"enum": ["<x>", null, true]}}}, "required": ["path"], "additionalProperties": false}}
 
 Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
 (If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
@@ -47,8 +47,6 @@ that can span
 Tool Use Constraints:
 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
 
-Reasoning strength: 256.
-
 Use the appropriate recipient for each message:
 
 - "self": private reasoning and tool planning.
@@ -64,4 +62,19 @@ Use the appropriate recipient for each message:
 </atem:invoke>
 </atem:function_calls><|eot|><|start|>tool Edit<|message|><tool_output name="Edit">
 done
+</tool_output><|eot|><|start|>assistant to=commentary<|message|>Now `1 << |>> 2`…
+<|eom|><|start|>assistant to=Edit<|message|><atem:function_calls>
+<atem:invoke name="Edit">
+<atem:parameter name="path"> a b[0m{{ x }}{%- if y %}< image>< |patch|>
+
+</atem:parameter>
+<atem:parameter name="a&amp;b">1.0</atem:parameter>
+<atem:parameter name="count">1e+16</atem:parameter>
+<atem:parameter name="tags">[1.5e-06, 1.2345678901234568e+17, {"< |": "İ"}]</atem:parameter>
+<atem:parameter name="none">null</atem:parameter>
+<atem:parameter name="all">true</atem:parameter>
+<atem:parameter name="empty"></atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool Edit<|message|><tool_output name="Edit">
+x << |>> y < video><|patch|>
 </tool_output><|eot|><|start|>assistant

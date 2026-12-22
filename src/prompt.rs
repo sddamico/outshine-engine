@@ -37,6 +37,32 @@ impl serde_json::ser::Formatter for PythonFormatter {
     ) -> std::io::Result<()> {
         writer.write_all(b": ")
     }
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        writer.write_all(python_float(value).as_bytes())
+    }
+}
+/// `repr(value)`
+fn python_float(value: f64) -> String {
+    let scientific = format!("{value:e}");
+    let (digits, exponent) = scientific.split_once('e').expect("exponent");
+    match exponent.parse::<i32>().expect("integer exponent") {
+        -4..16 => format!("{value:?}"),
+        e => format!("{digits}e{e:+03}"),
+    }
+}
+fn python_string(
+    state: &minijinja::State,
+    value: &minijinja::Value,
+) -> std::result::Result<minijinja::Value, minijinja::Error> {
+    if value.is_number() && !value.is_integer() {
+        Ok(python_float(f64::try_from(value.clone())?).into())
+    } else {
+        minijinja::filters::string(state, value)
+    }
 }
 fn python_json(value: &minijinja::Value) -> std::result::Result<String, minijinja::Error> {
     let mut out = Vec::new();
@@ -53,7 +79,7 @@ fn python_json(value: &minijinja::Value) -> std::result::Result<String, minijinj
 
 pub struct Prompt {
     pub tokenizer: tokenizers::Tokenizer,
-    template: String,
+    templates: minijinja::Environment<'static>,
     cuts: [u32; CUTS.len()],
 }
 
@@ -126,22 +152,9 @@ impl Prompt {
         let template = std::fs::read_to_string(root.join("chat_template.jinja"))?
             .replace("{%- generation %}", "")
             .replace("{%- endgeneration %}", "");
-        let mut cuts = [0; CUTS.len()];
-        for (id, text) in cuts.iter_mut().zip(CUTS) {
-            *id = tokenizer
-                .token_to_id(text)
-                .with_context(|| format!("missing token {text}"))?;
-        }
-        Ok(Self {
-            tokenizer,
-            template,
-            cuts,
-        })
-    }
-    pub fn render(&self, messages: &Value, tools: &Value, effort: Effort) -> Result<String> {
-        let mut env = minijinja::Environment::new();
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_function(
+        let mut templates = minijinja::Environment::new();
+        templates.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        templates.add_function(
             "raise_exception",
             |message: String| -> std::result::Result<String, minijinja::Error> {
                 Err(minijinja::Error::new(
@@ -150,9 +163,23 @@ impl Prompt {
                 ))
             },
         );
-        env.add_filter("tojson", python_json);
-        env.add_template("chat", &self.template)?;
-        Ok(env.get_template("chat")?.render(json!({"messages":messages,"tools":tools,"reasoning_effort":effort,"add_generation_prompt":true,"bos_token":"<|begin_of_text|>","current_date":null}))?)
+        templates.add_filter("tojson", python_json);
+        templates.add_filter("string", python_string);
+        templates.add_template_owned("chat", template)?;
+        let mut cuts = [0; CUTS.len()];
+        for (id, text) in cuts.iter_mut().zip(CUTS) {
+            *id = tokenizer
+                .token_to_id(text)
+                .with_context(|| format!("missing token {text}"))?;
+        }
+        Ok(Self {
+            tokenizer,
+            templates,
+            cuts,
+        })
+    }
+    pub fn render(&self, messages: &Value, tools: &Value, effort: Effort) -> Result<String> {
+        Ok(self.templates.get_template("chat")?.render(json!({"messages":messages,"tools":tools,"reasoning_effort":effort,"add_generation_prompt":true,"bos_token":"<|begin_of_text|>","current_date":null}))?)
     }
     /// Encodes `text`, taking the tokens of its longest known beginning from
     /// `known`.
