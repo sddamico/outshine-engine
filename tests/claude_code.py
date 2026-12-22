@@ -63,7 +63,7 @@ def sandbox(root, cli):
     # fmt: on
 
 
-def run(box, *args, timeout=180):
+def run(box, *args, input_text=None, timeout=180):
     env = {
         "PATH": "/opt:/usr/bin:/bin",
         "HOME": "/home/test",
@@ -78,7 +78,8 @@ def run(box, *args, timeout=180):
     return subprocess.run(
         [*box, *args],
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if input_text is None else None,
+        input=input_text,
         text=True,
         capture_output=True,
         timeout=timeout,
@@ -86,16 +87,17 @@ def run(box, *args, timeout=180):
     )
 
 
-def ask(box, prompt, session=None):
+def ask(box, prompt, session=None, *, minimum_input=0):
     # fmt: off
     result = run(
         box, "bash", "-c",
         'socat TCP4-LISTEN:8001,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/api & exec glimmer-code claude "$@"',
-        "client", "-p", prompt, "--strict-mcp-config", "--setting-sources", "",
+        "client", "-p", "--strict-mcp-config", "--setting-sources", "",
         "--max-turns", "8",
         "--allowedTools", "ToolSearch,Read,Edit,Bash(python3 -m unittest -v)",
         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         *(["--resume", session] if session else []),
+        input_text=prompt, timeout=600 if minimum_input else 180,
     )
     # fmt: on
     if result.returncode:
@@ -109,6 +111,8 @@ def ask(box, prompt, session=None):
     assert stream[0]["type"] == "message_start" and stream[-1]["type"] == "message_stop"
     stops = [e["delta"]["stop_reason"] for e in stream if e["type"] == "message_delta"]
     assert stops[-1] == "end_turn", stops
+    inputs = [e["message"]["usage"]["input_tokens"] for e in stream if e["type"] == "message_start"]
+    assert min(inputs) >= minimum_input, inputs
     calls = {}
     results = {}
     for event in events:
@@ -124,6 +128,7 @@ def ask(box, prompt, session=None):
     assert ("tool_use" in stops) == bool(calls), stops
     report = {
         "ms": result["duration_ms"],
+        "input_tokens": inputs,
         "stops": stops,
         "calls": list(calls.values()),
         "answer": result["result"],
@@ -147,9 +152,44 @@ def client_args(parser):
     return args
 
 
+def long_context(box, work):
+    # Send the snapshot on stdin so even the longest prompt fits through execve.
+    revision = "9928cc9"
+    files = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", "-r", revision, "src", "kernels"], cwd=ROOT, text=True
+    ).splitlines()
+    parts = ["Use the following source snapshot as reference material. The task follows the code."]
+    for path in files:
+        parts.append(f"File {path}")
+        parts.append(subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT, text=True))
+    parts.append(
+        "Read limits.py and use Edit to synchronize both constants with the source snapshot above. "
+        "Use attention_max_atomic_heads from kernels/engine.cu and steps_per_stage from "
+        "kernels/verify_lane.cuh. Use integer literals. Nothing else needs to change."
+    )
+    (work / "limits.py").write_text("attention_max_atomic_heads = 0\nsteps_per_stage = 0\n")
+    session, _, calls = ask(box, "\n".join(parts), minimum_input=130000)
+    assert {"Read", "Edit"} <= set(calls), calls
+    run(
+        box,
+        "python3",
+        "-c",
+        "import limits; assert limits.attention_max_atomic_heads == 256 and limits.steps_per_stage == 13",
+    ).check_returncode()
+    _, answer, calls = ask(
+        box,
+        "From the same source snapshot, how many bytes is DECODE_CACHE_HEADROOM in src/model.rs? "
+        "Without tools, reply with only the decimal number.",
+        session,
+        minimum_input=130000,
+    )
+    assert not calls and answer.strip().replace(",", "") == str(1 << 30), answer
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", action="store_true", help="also test Read with artifacts/shapes.png")
+    parser.add_argument("--long", action="store_true", help="also edit from a pinned source snapshot")
     args = client_args(parser)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -192,6 +232,8 @@ def main():
                     and "red rectangle" in answer.lower()
                     and "blue circle" in answer.lower()
                 ), answer
+            if args.long:
+                long_context(box, work)
 
 
 if __name__ == "__main__":
