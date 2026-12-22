@@ -72,6 +72,13 @@ either, set it for both commands. For native context, also see the memory
 settings below. Override `GLIMMER_MODEL_DIR` or `GLIMMER_DFLASH_DIR` on
 the server to use other checkpoint locations.
 
+To use the full context for text, set `GLIMMER_CONTEXT=1048576` for both
+commands. At that size the launcher defaults to `GLIMMER_LOW_VRAM=1` on
+the server. It gives Claude Code's [streaming idle watchdog](https://code.claude.com/docs/en/network-config#streaming-idle-watchdogs)
+an hour for a cold prefill. You can override either setting. The client
+[uses the declared context](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id)
+and can still compact or decline a prompt based on its own token estimate.
+
 The coding launcher loads DFlash2 and sets `GLIMMER_DEFAULT_TEMPERATURE=0`
 because Claude Code can omit temperature. Explicit temperatures win.
 Set `GLIMMER_EFFORT` on the client to adjust reasoning effort.
@@ -89,6 +96,11 @@ of Rust and CUDA code from commit `9928cc9` and answers a follow-up
 after resuming. See [coding benchmarks](docs/benchmarking.md#claude-code-on-the-local-hard12-tasks)
 to run the two local ctxctl tasks in isolated containers.
 
+With the native text server, use `GLIMMER_CONTEXT=1048576 python3 tests/claude_code.py --native`
+for the same edit with generated Rust page tables on both sides of the
+source snapshot. This checks for at least a million input tokens on every
+turn in the second session. Allow tens of minutes for the first prefill.
+
 ```sh
 python3 tests/claude_code.py
 ```
@@ -103,6 +115,12 @@ GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glim
 ```
 
 Set `"temperature": 0` in Messages requests to use the assistant. The five-layer drafter proposes up to 15 tokens per block. The target verifies them together, keeps only the matching prefix, and restores any displaced sliding-window cache entries. Logs report acceptance and tokens per verification. For text conversations, a multi-message follow-up can reuse the last prompt through its final complete chunk before the logits chunk. The server checks that every token in that prefix matches, then restores both models’ sliding KV caches. The snapshot uses up to 118 MiB of extra VRAM. A changed prefix or a single-message request starts from scratch. Media and ordinary requests invalidate the snapshot. The prefill chunk must be at least 16. Omit the environment variable to run the target alone.
+
+For a text follow-up, the server also keeps the last rendered prompt through
+its final message marker and the corresponding token IDs in host RAM.
+It tokenizes only the suffix when every byte before that boundary matches.
+This optimization is independent of GPU cache reuse. A media generation
+clears both caches. Token counting leaves the previous text prefix intact.
 
 The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Nonzero temperatures use standard sampling. Batched verification changes floating-point reduction order, so the two modes can produce different greedy text. Compare on your workload with [the benchmark](docs/benchmarking.md).
 

@@ -97,7 +97,7 @@ def ask(box, prompt, session=None, *, minimum_input=0):
         "--allowedTools", "ToolSearch,Read,Edit,Bash(python3 -m unittest -v)",
         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         *(["--resume", session] if session else []),
-        input_text=prompt, timeout=600 if minimum_input else 180,
+        input_text=prompt, timeout=5400 if minimum_input else 180,
     )
     # fmt: on
     if result.returncode:
@@ -152,23 +152,34 @@ def client_args(parser):
     return args
 
 
-def long_context(box, work):
+def page_table(start, count):
+    # Each entry costs 14 Glimmer tokens. The page numbers never overlap the queried definitions.
+    return "".join(f"const PAGE_{i}: u64 = {i * 4096};\n" for i in range(start, start + count))
+
+
+def long_context(box, work, *, native):
     # Send the snapshot on stdin so even the longest prompt fits through execve.
     revision = "9928cc9"
     files = subprocess.check_output(
         ["git", "ls-tree", "--name-only", "-r", revision, "src", "kernels"], cwd=ROOT, text=True
     ).splitlines()
     parts = ["Use the following source snapshot as reference material. The task follows the code."]
+    minimum = 1_000_000 if native else 130_000
+    entries = 30_550  # Two tables add 855,400 tokens to the 145K session.
+    if native:
+        parts.extend(["File pages_a.rs", page_table(100_000, entries)])
     for path in files:
         parts.append(f"File {path}")
         parts.append(subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT, text=True))
+    if native:
+        parts.extend(["File pages_b.rs", page_table(100_000 + entries, entries)])
     parts.append(
         "Read limits.py and use Edit to synchronize both constants with the source snapshot above. "
         "Use attention_max_atomic_heads from kernels/engine.cu and steps_per_stage from "
         "kernels/verify_lane.cuh. Use integer literals. Nothing else needs to change."
     )
     (work / "limits.py").write_text("attention_max_atomic_heads = 0\nsteps_per_stage = 0\n")
-    session, _, calls = ask(box, "\n".join(parts), minimum_input=130000)
+    session, _, calls = ask(box, "\n".join(parts), minimum_input=minimum)
     assert {"Read", "Edit"} <= set(calls), calls
     run(
         box,
@@ -181,7 +192,7 @@ def long_context(box, work):
         "From the same source snapshot, how many bytes is DECODE_CACHE_HEADROOM in src/model.rs? "
         "Without tools, reply with only the decimal number.",
         session,
-        minimum_input=130000,
+        minimum_input=minimum,
     )
     assert not calls and answer.strip().replace(",", "") == str(1 << 30), answer
 
@@ -189,8 +200,14 @@ def long_context(box, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", action="store_true", help="also test Read with artifacts/shapes.png")
-    parser.add_argument("--long", action="store_true", help="also edit from a pinned source snapshot")
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--long", action="store_true", help="also edit from a pinned source snapshot")
+    length.add_argument(
+        "--native", action="store_true", help="pad the snapshot past one million input tokens"
+    )
     args = client_args(parser)
+    if args.native and os.getenv("GLIMMER_CONTEXT") != "1048576":
+        parser.error("--native requires GLIMMER_CONTEXT=1048576 for both client and server")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         work = root / "work"
@@ -232,8 +249,8 @@ def main():
                     and "red rectangle" in answer.lower()
                     and "blue circle" in answer.lower()
                 ), answer
-            if args.long:
-                long_context(box, work)
+            if args.long or args.native:
+                long_context(box, work, native=args.native)
 
 
 if __name__ == "__main__":
