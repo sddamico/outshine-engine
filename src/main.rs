@@ -109,7 +109,7 @@ fn main() -> anyhow::Result<()> {
             let rendered = prompt.render(
                 &serde_json::json!([{"role":"user","content":text}]),
                 &serde_json::Value::Null,
-                "low",
+                prompt::Effort::Low,
             )?;
             let ids = prompt.encode(&rendered)?;
             tracing::info!(prompt_tokens = ids.len(), "loading model");

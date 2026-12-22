@@ -1,3 +1,4 @@
+use crate::prompt::Effort;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,7 +29,11 @@ pub struct Request {
     #[serde(default)]
     pub thinking: Value,
     #[serde(default)]
-    pub output_config: Value,
+    output_config: Option<OutputConfig>,
+}
+#[derive(Deserialize)]
+struct OutputConfig {
+    effort: Option<Effort>,
 }
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -112,7 +117,7 @@ pub struct Prepared {
     pub messages: Value,
     pub tools: Value,
     pub media: Vec<(bool, Source)>,
-    pub effort: String,
+    pub effort: Effort,
     pub multi_turn: bool,
     pub generation: Generation,
 }
@@ -317,17 +322,16 @@ impl Request {
             ["auto", "none"].contains(&choice),
             "tool_choice currently supports auto and none"
         );
-        let effort = self.output_config["effort"].as_str().unwrap_or(
-            if self.thinking["type"] == "disabled" {
-                "low"
-            } else {
-                "xhigh"
-            },
-        );
-        ensure!(
-            ["low", "medium", "high", "xhigh"].contains(&effort),
-            "effort must be low, medium, high, or xhigh"
-        );
+        let effort = self
+            .output_config
+            .and_then(|cfg| cfg.effort)
+            .unwrap_or_else(|| {
+                if self.thinking["type"] == "disabled" {
+                    Effort::Low
+                } else {
+                    Effort::XHigh
+                }
+            });
         let mut tools = Tools::new(self.tools)?;
         let mut messages = Vec::new();
         let mut media = Vec::new();
@@ -411,7 +415,7 @@ impl Request {
                 tools.definitions()
             },
             media,
-            effort: effort.into(),
+            effort,
             multi_turn,
             generation: Generation {
                 stream: self.stream,

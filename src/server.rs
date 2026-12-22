@@ -216,7 +216,7 @@ impl Engine {
         let prepare = (|| -> Result<_> {
             let mut rendered =
                 self.prompt
-                    .render(&prepared.messages, &prepared.tools, &prepared.effort)?;
+                    .render(&prepared.messages, &prepared.tools, prepared.effort)?;
             let features = self.media(&prepared)?;
             let mut offset = 0;
             for feature in &features {

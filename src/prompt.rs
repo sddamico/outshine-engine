@@ -1,6 +1,17 @@
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    #[serde(alias = "max")]
+    XHigh,
+}
 
 pub struct Prompt {
     pub tokenizer: tokenizers::Tokenizer,
@@ -59,7 +70,7 @@ impl Prompt {
             template,
         })
     }
-    pub fn render(&self, messages: &Value, tools: &Value, effort: &str) -> Result<String> {
+    pub fn render(&self, messages: &Value, tools: &Value, effort: Effort) -> Result<String> {
         let mut env = minijinja::Environment::new();
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function(

@@ -38,7 +38,7 @@ The positional arguments to `serve` are checkpoint directory, port, and context 
 curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{"model":"muse-glimmer-1.5","max_tokens":256,"temperature":0,"output_config":{"effort":"low"},"messages":[{"role":"user","content":"What is 19 + 23? Reply with only the number."}]}'
 ```
 
-Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high`, and `xhigh`; the official template defaults to `xhigh`. Generated private reasoning counts toward `max_tokens` but is not included in public content. Use a sufficient token budget for reasoning-heavy requests.
+Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code’s `max` to `xhigh`, the highest strength in Glimmer’s template and its default. Generated private reasoning counts toward `max_tokens` but is not included in public content. Use a sufficient token budget for reasoning-heavy requests.
 
 For this machine, the existing endpoint is managed by `local-llm.service`. Switching for a test is `systemctl stop local-llm.service`; after exiting Glimmer Engine, restore it with `systemctl start local-llm.service`. This project does not change that service or its selected model.
 
