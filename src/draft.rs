@@ -248,6 +248,31 @@ fn projection(m: &Matrix, out: &Buffer) -> Projection {
     }
 }
 
+/// FP32 W4A16 product of up to 64 rows.
+pub(crate) fn gemm4_float(m: &Matrix, x: &Buffer, out: &Buffer, n: usize) -> Result<()> {
+    ensure!(
+        m.format == Format::Nvfp4
+            && m.input_scale.is_none()
+            && x.byte_len() >= n * m.cols * 2
+            && out.byte_len() >= n * m.rows * 4,
+        "invalid scoring GEMM"
+    );
+    let p = projection(m, out);
+    check(unsafe {
+        dr_gemm4(
+            p.weight,
+            p.scales,
+            p.global,
+            x.p(),
+            p.out,
+            m.rows as _,
+            n as _,
+            m.cols as _,
+            1,
+        )
+    })
+}
+
 /// Only the sliding layers overwrite earlier positions during generation.
 /// Keep the full-attention prefix in place and snapshot both models' rings.
 #[derive(Default)]

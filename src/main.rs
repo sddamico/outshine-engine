@@ -1,3 +1,4 @@
+mod bench;
 mod checkpoint;
 mod draft;
 mod gpu;
@@ -54,6 +55,8 @@ fn generation_defaults() -> anyhow::Result<server::GenerationDefaults> {
         guard,
     })
 }
+
+use anyhow::Context;
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
@@ -150,6 +153,27 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Some("bench") => {
+            let root = args.get(2).context("bench requires a checkpoint")?;
+            let text = args.get(3).context("bench requires a text file")?;
+            let depths = args
+                .get(4)
+                .map_or("4096,32768", String::as_str)
+                .split(',')
+                .map(str::parse)
+                .collect::<Result<_, _>>()?;
+            let score = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(0);
+            bench::run(
+                root.as_ref(),
+                text.as_ref(),
+                prefill_chunk()?,
+                &bench::Options {
+                    depths,
+                    score,
+                    profile: args.get(6).is_some_and(|a| a == "profile"),
+                },
+            )
+        }
         Some("self-test") => gpu::self_test(),
         Some("inspect") => {
             let root = args
@@ -161,7 +185,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: glimmer-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
+            "usage: glimmer-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
         ),
     }
 }

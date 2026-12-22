@@ -1,10 +1,13 @@
 use crate::sampling::{Candidate, VERIFY_TOP_K};
 use anyhow::{Result, bail, ensure};
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     ffi::{CStr, c_char, c_void},
     marker::PhantomData,
     ptr::NonNull,
     rc::Rc,
+    time::Instant,
 };
 
 #[repr(C)]
@@ -821,9 +824,15 @@ impl Gpu {
     }
 }
 
+struct Profile {
+    last: Instant,
+    milliseconds: BTreeMap<&'static str, f64>,
+}
+
 pub struct Gpu {
     pub lookup_storage: Storage,
     ctx: NonNull<c_void>,
+    profile: RefCell<Option<Profile>>,
     _thread: PhantomData<Rc<()>>,
 }
 #[allow(clippy::too_many_arguments)]
@@ -920,8 +929,34 @@ impl Gpu {
         Ok(Self {
             lookup_storage: Storage::Device,
             ctx: NonNull::new(p).unwrap(),
+            profile: RefCell::new(None),
             _thread: PhantomData,
         })
+    }
+    /// Attributes GPU time to the operations named by `mark`, waiting for the
+    /// device at each one. The total is therefore longer than a normal run.
+    pub fn start_profile(&self) -> Result<()> {
+        self.sync()?;
+        *self.profile.borrow_mut() = Some(Profile {
+            last: Instant::now(),
+            milliseconds: BTreeMap::new(),
+        });
+        Ok(())
+    }
+    pub fn finish_profile(&self) -> BTreeMap<&'static str, f64> {
+        self.profile
+            .borrow_mut()
+            .take()
+            .map_or_else(BTreeMap::new, |p| p.milliseconds)
+    }
+    pub fn mark(&self, name: &'static str) -> Result<()> {
+        if let Some(profile) = self.profile.borrow_mut().as_mut() {
+            self.sync()?;
+            *profile.milliseconds.entry(name).or_default() +=
+                profile.last.elapsed().as_secs_f64() * 1e3;
+            profile.last = Instant::now();
+        }
+        Ok(())
     }
     pub fn sync(&self) -> Result<()> {
         check(unsafe { gl_sync() })

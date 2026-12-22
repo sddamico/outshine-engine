@@ -1070,6 +1070,82 @@ impl Model {
         );
         Ok(logits)
     }
+    /// Negative log-likelihood of the next token and the model's own choice at
+    /// every `stride`th row of `ids`, whose last token is only predicted.
+    pub fn score(&mut self, ids: &[u32], stride: usize) -> Result<Vec<(f64, usize)>> {
+        const ROWS: usize = 64;
+        let c = self.config.clone();
+        let head = c.vocab_size;
+        let rows = self.chunk.as_ref().context("scoring needs batches")?.rows;
+        let gathered = Buffer::zeros(ROWS * c.hidden_size)?;
+        let logits = Buffer::new(ROWS * self.head.rows * 4)?;
+        let mut scores = Vec::new();
+        for (index, tokens) in ids[..ids.len() - 1].chunks(rows).enumerate() {
+            let base = index * rows;
+            self.forward_chunk(tokens, &vec![None; tokens.len()])?;
+            let chunk = self.chunk.as_ref().unwrap();
+            self.gpu.norm(
+                &chunk.x,
+                Some(&self.final_norm),
+                None,
+                &chunk.normalized,
+                tokens.len(),
+                c.hidden_size,
+                c.rms_norm_eps,
+                0,
+            )?;
+            for first in (0..tokens.len()).step_by(ROWS * stride) {
+                let n = (tokens.len() - first).div_ceil(stride).min(ROWS);
+                self.gpu.copy_strided(
+                    &chunk.normalized,
+                    first * c.hidden_size,
+                    stride * c.hidden_size,
+                    &gathered,
+                    0,
+                    c.hidden_size,
+                    c.hidden_size,
+                    n,
+                )?;
+                crate::draft::gemm4_float(&self.head, &gathered, &logits, n)?;
+                let bytes = logits.read(n * self.head.rows * 4)?;
+                let row = |i: usize, data: &[u8]| {
+                    let values = data.as_chunks::<4>().0[..head]
+                        .iter()
+                        .map(|b| f64::from(c.softcap(f32::from_le_bytes(*b))));
+                    let (mut best, mut top) = (f64::NEG_INFINITY, 0);
+                    let mut total = 0.;
+                    let mut wanted = 0.;
+                    for (id, value) in values.enumerate() {
+                        if value > best {
+                            (best, top) = (value, id);
+                        }
+                        if id == ids[base + first + i * stride + 1] as usize {
+                            wanted = value;
+                        }
+                        total += value.exp();
+                    }
+                    (total.ln() - wanted, top)
+                };
+                let row = &row;
+                let scored: Vec<_> = std::thread::scope(|scope| {
+                    bytes
+                        .chunks(self.head.rows * 4)
+                        .enumerate()
+                        .map(|(i, data)| scope.spawn(move || row(i, data)))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|worker| worker.join().expect("scoring thread"))
+                        .collect()
+                });
+                ensure!(
+                    scored.iter().all(|(nll, _)| nll.is_finite()),
+                    "non-finite score"
+                );
+                scores.extend(scored);
+            }
+        }
+        Ok(scores)
+    }
     fn forward_chunk(&mut self, ids: &[u32], media: &[Option<&[f32]>]) -> Result<()> {
         let c = &self.config;
         let a = self.chunk.as_ref().unwrap();
@@ -1117,6 +1193,7 @@ impl Model {
             c.rms_norm_eps,
             1,
         )?;
+        g.mark("embed")?;
         for (i, l) in self.layers.iter().enumerate() {
             let qkvg = [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)];
             if l.q.rows == 4096 && qkvg.iter().all(|(m, _)| m.direct_n16(n)) {
@@ -1129,6 +1206,7 @@ impl Model {
                     m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
                 }
             }
+            g.mark("qkvg")?;
             // A wrapped append could evict rows still needed by earlier queries.
             let append = (pos + n <= l.capacity).then_some((&a.v, &l.kc, &l.vc, l.capacity));
             g.prepare_qk(
@@ -1144,13 +1222,20 @@ impl Model {
                 c.layer_rope_theta[i],
                 c.qk_scale_factor,
             )?;
+            g.mark("rope")?;
             g.prefill_attention(
                 &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.capacity, qh, kvh, dim, &a.gate,
             )?;
             if append.is_none() {
                 g.cache_rows(&a.k, &a.v, &l.kc, &l.vc, pos, n, l.capacity, kvh * dim)?;
             }
+            g.mark(if append.is_some() && l.capacity == self.max_context {
+                "attention_global"
+            } else {
+                "attention_local"
+            })?;
             l.o.forward_rows(g, &a.attn, &a.projected, n, &a.scratch, &a.dense)?;
+            g.mark("o")?;
             g.post_norm(
                 &a.projected,
                 &l.post_attn_norm,
@@ -1163,6 +1248,7 @@ impl Model {
                 c.post_norm_eps,
                 None,
             )?;
+            g.mark("norm")?;
             l.gate_up(
                 g,
                 &a.normalized,
@@ -1171,6 +1257,7 @@ impl Model {
                 n.next_multiple_of(16),
                 &a.scratch,
             )?;
+            g.mark("gate_up")?;
             l.down(
                 g,
                 [&a.mlp_gate, &a.up],
@@ -1179,6 +1266,7 @@ impl Model {
                 n.next_multiple_of(16),
                 &a.scratch,
             )?;
+            g.mark("down")?;
             g.post_norm(
                 &a.projected,
                 &l.post_ffn_norm,
@@ -1194,6 +1282,7 @@ impl Model {
             if let Some(d) = &self.dflash {
                 d.capture(g, i, &a.x, n, hidden)?;
             }
+            g.mark("norm")?;
         }
         self.position += n;
         if let Some(d) = &mut self.dflash {
