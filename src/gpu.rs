@@ -42,12 +42,13 @@ unsafe extern "C" {
         m: i32,
         k: i32,
     ) -> i32;
-    fn gl_mlp_down16(
+    fn gl_mlp_down_rows(
         w: *const c_void,
         ws: *const c_void,
         x: *const c_void,
         xs: *const c_void,
         out: *mut c_void,
+        n: i32,
         alpha: f32,
     ) -> i32;
     fn gl_mlp_gate_up_packed(
@@ -131,6 +132,7 @@ unsafe extern "C" {
         up: *const c_void,
         packed: *mut c_void,
         scales: *mut c_void,
+        rows: i32,
         width: i32,
         global: f32,
     ) -> i32;
@@ -550,6 +552,11 @@ impl TiledDown {
         );
         Ok(())
     }
+}
+
+/// Whether the MLP kernels that read tiles of 16 activation rows take `n` rows.
+pub fn is_tiled(n: usize) -> bool {
+    matches!(n, 16 | 32 | 48)
 }
 
 impl Gpu {
@@ -1178,30 +1185,31 @@ impl Gpu {
             )
         })
     }
-    /// Encodes 16 rows, or their SwiGLU products with `up`, in the order in which
-    /// `mlp_gate_up_packed` and `mlp_down16` read them.
+    /// Encodes rows, or their SwiGLU products with `up`, in the order in which
+    /// `mlp_gate_up_packed` and `mlp_down_rows` read several.
     pub fn quant4_tiled(
         &self,
         x: &Buffer,
         up: Option<&Buffer>,
         packed: &Buffer,
         s: &Buffer,
+        n: usize,
         k: usize,
         g: f32,
     ) -> Result<()> {
-        x.fits(16 * k)?;
+        x.fits(n * k)?;
         if let Some(up) = up {
-            up.fits(16 * k)?;
+            up.fits(n * k)?;
         }
         ensure!(
-            g > 0.0 && g.is_finite() && k.is_multiple_of(64),
+            is_tiled(n) && g > 0.0 && g.is_finite() && k.is_multiple_of(64),
             "invalid activation quantization"
         );
         ensure!(
-            packed.bytes >= 16 * k / 2 && s.bytes >= 128 * (k / 16).div_ceil(4) * 4,
+            packed.bytes >= n * k / 2 && s.bytes >= 128 * (k / 16).div_ceil(4) * 4,
             "activation buffers too small"
         );
-        check(unsafe { gl_quant4_tiled(x.p(), ptr(up), packed.p(), s.p(), k as _, g) })
+        check(unsafe { gl_quant4_tiled(x.p(), ptr(up), packed.p(), s.p(), n as _, k as _, g) })
     }
     /// Encodes each of `n` rows as two NVFP4 rows that add up to it, times a
     /// power of two whose inverse goes to `inverse`.
@@ -1360,27 +1368,29 @@ impl Gpu {
         }
         check(unsafe { gl_matmul4_packed(&proj, x.p(), xs.p(), m as _, k as _) })
     }
-    /// Multiplies 16 rows from `quant4_tiled` by a down projection.
-    pub fn mlp_down16(
+    /// Multiplies rows from `quant4_tiled` by a down projection.
+    pub fn mlp_down_rows(
         &self,
         w: &Buffer,
         ws: &Buffer,
         x: &Buffer,
         xs: &Buffer,
         out: &Buffer,
+        n: usize,
         alpha: f32,
     ) -> Result<()> {
         const M: usize = 6656;
         const K: usize = 19968;
-        out.fits(16 * M)?;
+        out.fits(n * M)?;
         ensure!(
-            w.bytes >= M * K / 2
+            is_tiled(n)
+                && w.bytes >= M * K / 2
                 && ws.bytes >= M * K / 16
-                && x.bytes >= 16 * K / 2
+                && x.bytes >= n * K / 2
                 && xs.bytes >= 128 * K / 16,
-            "invalid 16-row down buffers"
+            "invalid tiled down shape or buffers"
         );
-        check(unsafe { gl_mlp_down16(w.p(), ws.p(), x.p(), xs.p(), out.p(), alpha) })
+        check(unsafe { gl_mlp_down_rows(w.p(), ws.p(), x.p(), xs.p(), out.p(), n as _, alpha) })
     }
     pub fn mlp_gate_up_packed(
         &self,

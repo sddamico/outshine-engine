@@ -3,7 +3,7 @@ use crate::{
     checkpoint::Checkpoint,
     gpu::{
         Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, RadixWeights, Ring, Storage,
-        TiledDown, UpPrefetch,
+        TiledDown, UpPrefetch, is_tiled,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -304,22 +304,24 @@ impl Layer {
         let input = m
             .input_scale
             .context("expected NVFP4 down activation scale")?;
-        if rows == 16 {
+        if is_tiled(rows) {
             gpu.quant4_tiled(
                 gate,
                 Some(up),
                 &scratch.packed,
                 &scratch.scales,
+                rows,
                 m.cols,
                 input,
             )?;
             gpu.mark("swiglu")?;
-            return gpu.mlp_down16(
+            return gpu.mlp_down_rows(
                 &m.weight,
                 m.swizzled.as_ref().unwrap(),
                 &scratch.packed,
                 &scratch.scales,
                 out,
+                rows,
                 m.global * input,
             );
         }
@@ -377,13 +379,14 @@ impl Layer {
             .packed_scales
             .as_ref()
             .zip(self.mlp_gate.packed_scales.as_ref())
-            .filter(|_| matches!(rows, 1 | 16));
-        if rows == 16 && packed_scales.is_some() {
+            .filter(|_| rows == 1 || is_tiled(rows));
+        if rows > 1 && packed_scales.is_some() {
             gpu.quant4_tiled(
                 x,
                 None,
                 &scratch.packed,
                 &scratch.scales,
+                rows,
                 self.up.cols,
                 input,
             )?;

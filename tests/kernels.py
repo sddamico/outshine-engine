@@ -669,18 +669,28 @@ def check_mlp(m, k):
                  ptr(single), m, 1, k, C.c_float(.013))
             assert torch.equal(single_p5, single), "tiled down differs after SwiGLU"
 
-        gate, up = activations.split(16)
-        call("gl_quant4", ptr(gate), ptr(packed), ptr(xs), 16, k, C.c_float(.125), ptr(up), None)
-        call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
-             ptr(batch), m, 16, k, C.c_float(.013))
-        row_scales = xs.view(k // 64, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, -1)[:16]
-        exact = nvfp4(packed[:16], row_scales).double() @ nvfp4(weights, scales).double().T
+        gate, up = torch.randn(2, 48, k, device=device, dtype=dtype)
+        packed48 = torch.empty(48, k // 2, **u8)
+        call("gl_quant4", ptr(gate), ptr(packed48), ptr(xs), 48, k, C.c_float(.125), ptr(up), None)
+        batch = torch.empty(48, m, device=device, dtype=dtype)
+        call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed48), ptr(xs),
+             ptr(batch), m, 48, k, C.c_float(.013))
+        row_scales = xs.view(k // 64, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, -1)[:48]
+        exact = nvfp4(packed48, row_scales).double() @ nvfp4(weights, scales).double().T
         exact *= C.c_float(.013).value
-        direct = torch.empty_like(batch)
-        call("gl_quant4_tiled", ptr(gate), ptr(up), ptr(packed), ptr(xs), k, C.c_float(.125))
-        call("gl_mlp_down16", ptr(weights), ptr(swizzled), ptr(packed), ptr(xs), ptr(direct),
-             C.c_float(.013))
-        check_rounding(direct, batch, exact, "16-row down")
+
+        def down(rows):
+            out = torch.empty(rows, m, device=device, dtype=dtype)
+            call("gl_quant4_tiled", ptr(gate), ptr(up), ptr(packed48), ptr(xs), rows, k,
+                 C.c_float(.125))
+            call("gl_mlp_down_rows", ptr(weights), ptr(swizzled), ptr(packed48), ptr(xs),
+                 ptr(out), rows, C.c_float(.013))
+            return out
+
+        direct = down(48)
+        check_rounding(direct, batch, exact, "tiled down")
+        for rows in (16, 32):
+            assert torch.equal(down(rows), direct[:rows]), f"down depends on having {rows} rows"
 
         stream = torch.empty(weights.numel() // 64 * 63, **u8)
         invalid = torch.zeros(1, device=device, dtype=torch.int32)
@@ -727,21 +737,35 @@ def check_mlp(m, k):
         assert torch.equal(out0, single), "packed5 fused gate/up[0] differs"
         assert torch.equal(out1, ref2), "packed5 fused gate/up[1] differs"
 
-        batch2 = torch.empty(16, m, device=device, dtype=dtype)
-        call("gl_matmul4", ctx, ptr(weights2), ptr(swizzled2), ptr(packed), ptr(xs),
-             ptr(batch2), m, 16, k, C.c_float(.019))
-        out16_0 = torch.empty(16, m, device=device, dtype=dtype)
-        out16_1 = torch.empty(16, m, device=device, dtype=dtype)
-        pair16 = (PackedMlp * 2)(
-            PackedMlp(ptr(weights), ptr(packed_scales), ptr(scale_bases),
-                      ptr(swizzled), ptr(out16_0), C.c_float(.013)),
-            PackedMlp(ptr(weights2), ptr(packed_scales2), ptr(scale_bases2),
-                      ptr(swizzled2), ptr(out16_1), C.c_float(.019)),
-        )
-        call("gl_quant4_tiled", ptr(activations), None, ptr(packed), ptr(xs), k, C.c_float(.125))
-        call("gl_mlp_gate_up_packed", pair16, ptr(packed), ptr(xs), m, 16, k)
-        assert torch.equal(out16_0, batch), "packed5 fused 16-row gate/up[0] differs"
-        assert torch.equal(out16_1, batch2), "packed5 fused 16-row gate/up[1] differs"
+        more = torch.randn(48, k, device=device, dtype=dtype)
+        packed48 = torch.empty(48, k // 2, **u8)
+        call("gl_quant4", ptr(more), ptr(packed48), ptr(xs), 48, k, C.c_float(.125), None, None)
+        row_scales = xs.view(k // 64, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, -1)[:48]
+        x = nvfp4(packed48, row_scales).double()
+        batch, exact = torch.empty(2, 48, m, device=device, dtype=dtype), []
+        for w, s, swizzle, alpha, out in ((weights, scales, swizzled, .013, batch[0]),
+                                          (weights2, scales2, swizzled2, .019, batch[1])):
+            call("gl_matmul4", ctx, ptr(w), ptr(swizzle), ptr(packed48), ptr(xs), ptr(out), m, 48, k,
+                 C.c_float(alpha))
+            exact.append(x @ nvfp4(w, s).double().T * C.c_float(alpha).value)
+
+        def gate_up(rows):
+            outs = torch.empty(2, rows, m, device=device, dtype=dtype)
+            pair = (PackedMlp * 2)(
+                PackedMlp(ptr(weights), ptr(packed_scales), ptr(scale_bases),
+                          ptr(swizzled), ptr(outs[0]), C.c_float(.013)),
+                PackedMlp(ptr(weights2), ptr(packed_scales2), ptr(scale_bases2),
+                          ptr(swizzled2), ptr(outs[1]), C.c_float(.019)),
+            )
+            call("gl_quant4_tiled", ptr(more), None, ptr(packed48), ptr(xs), rows, k, C.c_float(.125))
+            call("gl_mlp_gate_up_packed", pair, ptr(packed48), ptr(xs), m, rows, k)
+            return outs
+
+        direct = gate_up(48)
+        for name, new, old, true in zip(("gate", "up"), direct, batch, exact):
+            check_rounding(new, old, true, f"tiled {name}")
+        for rows in (16, 32):
+            assert torch.equal(gate_up(rows), direct[:, :rows]), f"gate/up depends on having {rows} rows"
 
 
 check_mlp(19968, 6656)

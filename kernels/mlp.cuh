@@ -515,114 +515,161 @@ mlp_mma_n16_reduce8(float (&partial)[8][128], int blk, int t, int warp, int row,
   }
 }
 
-// Keep the eight interleaved K partitions of mlp_mma<6656, 8, true>. `x` comes
-// from gl_quant4_tiled.
-__global__ void __launch_bounds__(8 * 32, 5)
-    mlp_mma_p5_gate_up16_6656(PackedMlp m0, PackedMlp m1, const unsigned *__restrict__ x,
-            const unsigned *__restrict__ xs) {
-  constexpr int M = 19968;
-  constexpr int K = 6656;
-  constexpr int Warps = 8;
-  constexpr int ITERS = K / 64;
-  constexpr int BLOCKS = K / 16;
-
-  PackedMlp m = blockIdx.y == 0 ? m0 : m1;
-  int blk = blockIdx.x;
-  int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-  int row = lane >> 2, col = lane & 3;
-  int abs_row = blk * 8 + row;
-
-  unsigned base4 = unsigned(__ldg(m.ws_bases + abs_row)) * 0x01010101u;
-  int bit_pos = row * 20;
-  const unsigned *ws_swiz_row =
-      m.ws_swizzled + (scale_idx(abs_row, 0, BLOCKS) / 4);
-
-  // Read whole sectors, as in mlp_mma_p5_accum_d2.
-  const unsigned *wp = m.w + size_t(abs_row & ~2) * (K / 8) + warp * 8 + col +
-                       ((row & 2) ? 4 : 0);
-  const unsigned *sp =
-      m.ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
-  const uint4 *vp = reinterpret_cast<const uint4 *>(x) + warp * 32 + lane;
-  const unsigned *xsp = xs + warp * 128 + (row + 8 * (col & 1)) * 4;
-
-  float a = 0, b = 0, c = 0, d = 0;
-
-  unsigned p0 = __ldcs(wp);
-  unsigned p4 = __ldcs(wp + 2 * (K / 8));
-  unsigned raw = (lane < 5) ? __ldcs(sp) : 0u;
-
-  await_prerequisites();
-  int i = warp;
-  for (; i + Warps < ITERS; i += Warps) {
-    wp += Warps * 8;
-    sp += Warps * 5;
-    unsigned np0 = __ldcs(wp);
-    unsigned np4 = __ldcs(wp + 2 * (K / 8));
-    unsigned nraw = (lane < 5) ? __ldcs(sp) : 0u;
-
-    uint4 v = __ldg(vp);
-    unsigned sx = __ldg(xsp);
-    vp += Warps * 32;
-    xsp += Warps * 128;
-
-    unsigned sw = decode_scales5_row(raw, bit_pos, base4, ws_swiz_row, i);
-    unsigned exchanged = __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
-    mma_n16_step(a, b, c, d, v.x, v.y, v.z, v.w, (lane & 8) ? exchanged : p0,
-                 (lane & 8) ? p4 : exchanged, sx, sw);
-
-    p0 = np0;
-    p4 = np4;
-    raw = nraw;
+// Kernels for a few rows, 16 to a tile, whose activations gl_quant4_tiled lays
+// out. DRAM delivers a weight once for all of them. A block takes 16 weight rows
+// so that it reads the activations half as often as with eight.
+constexpr int row_warps = 8, row_groups = 2; // of eight weight rows a warp
+template <int Tiles, int K> struct TiledRows {
+  const uint4 *x;
+  const unsigned *scales;
+  uint4 v[Tiles];
+  unsigned s[Tiles];
+  __device__ __forceinline__ TiledRows(const uint4 *x, const unsigned *scales,
+                                       int warp, int lane)
+      : x(x + warp * 32 + lane),
+        scales(scales + warp * 128 + (lane / 4 + 8 * (lane & 1)) * 4) {}
+  __device__ __forceinline__ void load() {
+#pragma unroll
+    for (int i = 0; i < Tiles; i++) {
+      v[i] = __ldg(x + i * (K / 2));
+      s[i] = __ldg(scales + i % 2 * 64 + i / 2);
+    }
+    x += row_warps * 32;
+    scales += row_warps * 128;
   }
-  {
-    uint4 v = __ldg(vp);
-    unsigned sx = __ldg(xsp);
-    unsigned sw = decode_scales5_row(raw, bit_pos, base4, ws_swiz_row, i);
-    unsigned exchanged = __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
-    mma_n16_step(a, b, c, d, v.x, v.y, v.z, v.w, (lane & 8) ? exchanged : p0,
-                 (lane & 8) ? p4 : exchanged, sx, sw);
+  __device__ __forceinline__ void multiply(float (&acc)[Tiles][4], unsigned w0,
+                                           unsigned w1, unsigned scale) const {
+#pragma unroll
+    for (int i = 0; i < Tiles; i++)
+      mma_n16_step(acc[i][0], acc[i][1], acc[i][2], acc[i][3], v[i].x, v[i].y,
+                   v[i].z, v[i].w, w0, w1, s[i], scale);
   }
-
-  __shared__ float partial[8][128];
-  mlp_mma_n16_reduce8<M>(partial, blk, t, warp, row, col, a, b, c, d, m.out,
-                         m.alpha);
+};
+template <int M, int Tiles>
+__device__ __forceinline__ void
+reduce_rows(const float (&acc)[row_groups][Tiles][4], bf16 *out, float alpha) {
+  __shared__ float partial[row_warps][128];
+  const int t = threadIdx.x, lane = t % 32;
+#pragma unroll
+  for (int g = 0; g < row_groups; g++)
+#pragma unroll
+    for (int i = 0; i < Tiles; i++) {
+      if (g + i)
+        __syncthreads();
+      const auto &a = acc[g][i];
+      mlp_mma_n16_reduce8<M>(partial, blockIdx.x * row_groups + g, t, t / 32,
+                             lane / 4, lane % 4, a[0], a[1], a[2], a[3],
+                             out + size_t(i) * 16 * M, alpha);
+    }
 }
 
-// All 832 blocks run at once, five to an SM, so that the four that read the same
-// sectors of swizzled scales do so together.
-__global__ void __launch_bounds__(8 * 32, 5)
-    mlp_mma_down16(const unsigned *__restrict__ w,
-                   const unsigned *__restrict__ ws, const uint4 *__restrict__ x,
-                   const unsigned *__restrict__ xs, bf16 *out, float alpha) {
-  constexpr int M = down_rows, K = down_width, Warps = 8;
-  const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-  const int row = lane >> 2, col = lane & 3, abs_row = blockIdx.x * 8 + row;
-  // Read whole sectors, as in mlp_mma_p5_accum_d2.
-  w += size_t(abs_row & ~2) * (K / 8) + warp * 8 + col + ((row & 2) ? 4 : 0);
-  ws += scale_idx(abs_row, 0, K / 16) / 4 + warp * 128;
-  x += warp * 32 + lane;
-  xs += warp * 128 + (row + 8 * (col & 1)) * 4;
-
-  float a = 0, b = 0, c = 0, d = 0;
-  unsigned p0 = __ldcs(w), p4 = __ldcs(w + 2 * (K / 8)), sw = __ldg(ws);
-  for (int i = warp; i < K / 64; i += Warps) {
-    const unsigned own = (lane & 8) ? p4 : p0, scale = sw;
-    const unsigned other =
-        __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
-    w += Warps * 8;
-    ws += Warps * 128;
-    if (i + Warps < K / 64) {
-      p0 = __ldcs(w);
-      p4 = __ldcs(w + 2 * (K / 8));
-      sw = __ldg(ws);
-    }
-    const uint4 v = __ldg(x);
-    mma_n16_step(a, b, c, d, v.x, v.y, v.z, v.w, (lane & 8) ? other : own,
-                 (lane & 8) ? own : other, __ldg(xs), scale);
-    x += Warps * 32;
-    xs += Warps * 128;
+template <int Tiles>
+__global__ void __launch_bounds__(row_warps * 32, 3)
+    mlp_gate_up_rows(PackedMlp m0, PackedMlp m1, const uint4 *__restrict__ x,
+                     const unsigned *__restrict__ xs) {
+  constexpr int M = 19968, K = 6656, steps = K / 64;
+  const PackedMlp m = blockIdx.y == 0 ? m0 : m1;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int row = lane / 4, first = blockIdx.x * row_groups * 8 + row;
+  unsigned bases[row_groups];
+  const unsigned *swizzled[row_groups];
+#pragma unroll
+  for (int g = 0; g < row_groups; g++) {
+    bases[g] = unsigned(__ldg(m.ws_bases + first + g * 8)) * 0x01010101u;
+    swizzled[g] = m.ws_swizzled + scale_idx(first + g * 8, 0, K / 16) / 4;
   }
-  __shared__ float partial[Warps][128];
-  mlp_mma_n16_reduce8<M>(partial, blockIdx.x, t, warp, row, col, a, b, c, d, out,
-                         alpha);
+  // Read whole sectors, as in mlp_mma_p5_accum_d2.
+  const unsigned *w = m.w + size_t(first & ~2) * (K / 8) + warp * 8 + lane % 4 +
+                      ((row & 2) ? 4 : 0);
+  const unsigned *ws =
+      m.ws_packed + (size_t(blockIdx.x) * row_groups * steps + warp) * 5 + lane;
+  TiledRows<Tiles, K> rows(x, xs, warp, lane);
+
+  struct Weights {
+    unsigned p0, p4, scales;
+  } now[row_groups], next[row_groups];
+  const auto load = [&](Weights(&to)[row_groups]) {
+#pragma unroll
+    for (int g = 0; g < row_groups; g++)
+      to[g] = {__ldcs(w + g * K), __ldcs(w + g * K + 2 * (K / 8)),
+               lane < 5 ? __ldcs(ws + g * steps * 5) : 0u};
+    w += row_warps * 8;
+    ws += row_warps * 5;
+  };
+  float acc[row_groups][Tiles][4]{};
+  const auto step = [&](int i) {
+    rows.load();
+#pragma unroll
+    for (int g = 0; g < row_groups; g++) {
+      const auto [p0, p4, packed] = now[g];
+      const unsigned scale =
+          decode_scales5_row(packed, row * 20, bases[g], swizzled[g], i);
+      const unsigned other =
+          __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
+      rows.multiply(acc[g], (lane & 8) ? other : p0, (lane & 8) ? p4 : other,
+                    scale);
+    }
+  };
+  load(now);
+  await_prerequisites();
+  int i = warp;
+  for (; i + row_warps < steps; i += row_warps) {
+    load(next);
+    step(i);
+#pragma unroll
+    for (int g = 0; g < row_groups; g++)
+      now[g] = next[g];
+  }
+  step(i);
+  reduce_rows<M>(acc, m.out, m.alpha);
+}
+
+// All 416 blocks run at once, three to an SM.
+template <int Tiles>
+__global__ void __launch_bounds__(row_warps * 32, 3)
+    mlp_down_rows(const unsigned *__restrict__ w,
+                  const unsigned *__restrict__ ws, const uint4 *__restrict__ x,
+                  const unsigned *__restrict__ xs, bf16 *out, float alpha) {
+  constexpr int M = down_rows, K = down_width;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int row = lane / 4, first = blockIdx.x * row_groups * 8 + row;
+  // Read whole sectors, as in mlp_mma_p5_accum_d2.
+  w += size_t(first & ~2) * (K / 8) + warp * 8 + lane % 4 + ((row & 2) ? 4 : 0);
+  const unsigned *scales[row_groups];
+#pragma unroll
+  for (int g = 0; g < row_groups; g++)
+    scales[g] = ws + scale_idx(first + g * 8, 0, K / 16) / 4 + warp * 128;
+  TiledRows<Tiles, K> rows(x, xs, warp, lane);
+
+  unsigned p0[row_groups], p4[row_groups], next[row_groups];
+  const auto load = [&]() {
+#pragma unroll
+    for (int g = 0; g < row_groups; g++) {
+      p0[g] = __ldcs(w + g * K);
+      p4[g] = __ldcs(w + g * K + 2 * (K / 8));
+      next[g] = __ldg(scales[g]);
+      scales[g] += row_warps * 128;
+    }
+    w += row_warps * 8;
+  };
+  float acc[row_groups][Tiles][4]{};
+  load();
+  for (int i = warp; i < K / 64; i += row_warps) {
+    unsigned w0[row_groups], w1[row_groups], scale[row_groups];
+#pragma unroll
+    for (int g = 0; g < row_groups; g++) {
+      const unsigned other =
+          __shfl_xor_sync(0xffffffff, (lane & 8) ? p0[g] : p4[g], 8);
+      w0[g] = (lane & 8) ? other : p0[g];
+      w1[g] = (lane & 8) ? p4[g] : other;
+      scale[g] = next[g];
+    }
+    if (i + row_warps < K / 64)
+      load();
+    rows.load();
+#pragma unroll
+    for (int g = 0; g < row_groups; g++)
+      rows.multiply(acc[g], w0[g], w1[g], scale[g]);
+  }
+  reduce_rows<M>(acc, out, alpha);
 }

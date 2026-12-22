@@ -811,13 +811,15 @@ __global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
   }
   ((uint2 *)packed)[b] = result;
 }
-// Where the 16-row MLP kernels read byte `byte` of row `row`. Each 64 values of
-// the 16 rows are one MMA operand of 512 contiguous bytes, four registers a
-// lane.
-__device__ __forceinline__ size_t tiled_activation(int row, int byte) {
+// Where the MLP kernels for a few rows read byte `byte` of row `row`, of `width`
+// bytes. Each 64 values of 16 rows are one MMA operand of 512 contiguous bytes,
+// four registers a lane.
+__device__ __forceinline__ size_t tiled_activation(int row, int byte,
+                                                   int width) {
   int word = byte % 32 / 4;
-  int lane = row % 8 * 4 + word % 4, reg = row / 8 + word / 4 * 2;
-  return size_t(byte / 32) * 512 + lane * 16 + reg * 4 + byte % 4;
+  int lane = row % 8 * 4 + word % 4, reg = row % 16 / 8 + word / 4 * 2;
+  return size_t(row / 16) * 16 * width + size_t(byte / 32) * 512 + lane * 16 +
+         reg * 4 + byte % 4;
 }
 // Bitwise equal to quant4, with Lanes threads sharing each 16-value scale so
 // a single row spreads over enough threads to hide load latency. Every thread
@@ -863,7 +865,7 @@ __global__ void quant4_lanes(const bf16 *__restrict__ x,
               << (8 * i);
   if constexpr (Tiled) {
     static_assert(pairs == 1);
-    packed[tiled_activation(t / (blocks * 8), t % (blocks * 8))] = uint8_t(result);
+    packed[tiled_activation(t / (blocks * 8), t % (blocks * 8), blocks * 8)] = uint8_t(result);
   } else if constexpr (pairs == 1)
     packed[t] = uint8_t(result);
   else if constexpr (pairs == 2)
@@ -873,7 +875,7 @@ __global__ void quant4_lanes(const bf16 *__restrict__ x,
 }
 #include "mlp.cuh"
 // Eight lanes share a scale. Round both SiLU and its product as in element().
-template <bool Prefetch = false, bool Radix = false, bool Tiled = false>
+template <bool Prefetch = false, bool Radix = false>
 __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
                              uint8_t *scales, int pairs, int blocks, float global,
                              const uint8_t *down = nullptr) {
@@ -906,15 +908,15 @@ __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
   float s = float(scale) * global;
   if (!(i % 8))
     scales[scale_idx(i / 8 / blocks, i / 8 % blocks, blocks)] = scale.__x;
-  const int width = blocks * 8;
-  packed[Tiled ? tiled_activation(i / width, i % width) : i] =
+  packed[i] =
       __nv_cvt_float2_to_fp4x2(make_float2(x / s, y / s), __NV_E2M1,
                                cudaRoundNearest);
 }
 // Bitwise equal to quant_swiglu, with one thread for each 16-value scale. That
 // needs an eighth of the threads, which pays once many rows keep them busy.
+template <bool Tiled>
 __global__ void __launch_bounds__(256)
-    quant_swiglu_rows(const uint4 *gate, const uint4 *up, uint2 *packed,
+    quant_swiglu_rows(const uint4 *gate, const uint4 *up, uint8_t *packed,
                       uint8_t *scales, int rows, int groups, float global) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * groups)
@@ -948,7 +950,17 @@ __global__ void __launch_bounds__(256)
     reinterpret_cast<uint8_t *>(&codes)[j] = __nv_cvt_float2_to_fp4x2(
         make_float2(values[j].x / s, values[j].y / s), __NV_E2M1,
         cudaRoundNearest);
-  packed[i] = codes;
+  if constexpr (Tiled) {
+    const int byte = i % groups * 8;
+    const auto word = [&](int at) {
+      return reinterpret_cast<unsigned *>(
+          packed + tiled_activation(i / groups, at, groups * 8));
+    };
+    *word(byte) = codes.x;
+    *word(byte + 4) = codes.y;
+  } else {
+    reinterpret_cast<uint2 *>(packed)[i] = codes;
+  }
 }
 extern "C" int gl_swiglu_radix15(const bf16 *gate, const bf16 *up,
                                   uint8_t *packed, uint8_t *scales, float global,
@@ -969,8 +981,8 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
           (const bf16 *)x, up, (uint8_t *)packed, (uint8_t *)scales, pairs,
           width / 16, global, down);
     else if (rows > 16)
-      quant_swiglu_rows<<<(rows * (width / 16) + 255) / 256, 256>>>(
-          (const uint4 *)x, (const uint4 *)up, (uint2 *)packed,
+      quant_swiglu_rows<false><<<(rows * (width / 16) + 255) / 256, 256>>>(
+          (const uint4 *)x, (const uint4 *)up, (uint8_t *)packed,
           (uint8_t *)scales, rows, width / 16, global);
     else
       quant_swiglu<false><<<(pairs + 63) / 64, 64>>>(
@@ -992,18 +1004,19 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
   CU(cudaGetLastError());
   return 0;
 }
-// Quantizes the 16 rows that gl_mlp_gate_up_packed or, given `up`, gl_mlp_down16
+// Quantizes the rows that gl_mlp_gate_up_packed or, given `up`, gl_mlp_down_rows
 // multiplies.
 extern "C" int gl_quant4_tiled(const void *x, const void *up, void *packed,
-                               void *scales, int width, float global) {
-  int threads = 16 * width / 2;
+                               void *scales, int rows, int width,
+                               float global) {
   if (up) {
-    quant_swiglu<false, false, true><<<(threads + 63) / 64, 64>>>(
-        (const bf16 *)x, (const bf16 *)up, (uint8_t *)packed, (uint8_t *)scales,
-        threads, width / 16, global);
+    quant_swiglu_rows<true><<<(rows * (width / 16) + 255) / 256, 256>>>(
+        (const uint4 *)x, (const uint4 *)up, (uint8_t *)packed,
+        (uint8_t *)scales, rows, width / 16, global);
     CU(cudaGetLastError());
     return 0;
   }
+  int threads = rows * width / 2;
   CU(launch_after(quant4_lanes<8, true>, dim3((threads + 127) / 128), dim3(128),
                   (const bf16 *)x, (uint8_t *)packed, (uint8_t *)scales, threads,
                   width / 16, global));
@@ -1062,9 +1075,10 @@ extern "C" int gl_matmul4_packed(const PackedMlp *p, const void *x,
   CU(cudaGetLastError());
   return 0;
 }
+static bool tiled_rows(int n) { return n == 16 || n == 32 || n == 48; }
 extern "C" int gl_mlp_gate_up_packed(const PackedMlp *p, const void *x,
                                      const void *xs, int m, int n, int k) {
-  if (k != 6656 || m != 19968 || (n != 1 && n != 16)) {
+  if (k != 6656 || m != 19968 || (n != 1 && !tiled_rows(n))) {
     snprintf(error_text, sizeof(error_text),
              "unsupported packed NVFP4 gate/up shape %dx%dx%d", m, n, k);
     return -1;
@@ -1075,15 +1089,25 @@ extern "C" int gl_mlp_gate_up_packed(const PackedMlp *p, const void *x,
     CU(launch_after(mlp_mma_p5_gate_up_6656, dim3(m / 8, 2), 12 * 32, p[0],
                     p[1], input, input_scales));
   } else {
-    CU(launch_after(mlp_mma_p5_gate_up16_6656, dim3(m / 8, 2), 8 * 32, p[0],
-                    p[1], input, input_scales));
+    const auto kernel = n == 16   ? mlp_gate_up_rows<1>
+                        : n == 32 ? mlp_gate_up_rows<2>
+                                  : mlp_gate_up_rows<3>;
+    CU(launch_after(kernel, dim3(m / (8 * row_groups), 2), row_warps * 32, p[0],
+                    p[1], static_cast<const uint4 *>(x), input_scales));
   }
   CU(cudaGetLastError());
   return 0;
 }
-extern "C" int gl_mlp_down16(const void *w, const void *ws, const void *x,
-                             const void *xs, void *out, float alpha) {
-  mlp_mma_down16<<<down_rows / 8, 8 * 32>>>(
+extern "C" int gl_mlp_down_rows(const void *w, const void *ws, const void *x,
+                                const void *xs, void *out, int n, float alpha) {
+  if (!tiled_rows(n)) {
+    snprintf(error_text, sizeof(error_text), "unsupported down rows %d", n);
+    return -1;
+  }
+  const auto kernel = n == 16   ? mlp_down_rows<1>
+                      : n == 32 ? mlp_down_rows<2>
+                                : mlp_down_rows<3>;
+  kernel<<<down_rows / (8 * row_groups), row_warps * 32>>>(
       (const unsigned *)w, (const unsigned *)ws, (const uint4 *)x,
       (const unsigned *)xs, (bf16 *)out, alpha);
   CU(cudaGetLastError());
