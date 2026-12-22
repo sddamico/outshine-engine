@@ -200,6 +200,43 @@ fn is_placeholder(token: u32) -> bool {
     matches!(token, IMAGE | VIDEO)
 }
 impl Engine {
+    fn load(settings: &Settings) -> Result<Self> {
+        let Settings {
+            root, memory_mode, ..
+        } = settings;
+        let mut model =
+            Model::load_with_storage(root, settings.context, settings.prefill_chunk, *memory_mode)?;
+        let draft = match &settings.draft_root {
+            Some(draft_root) => {
+                model.enable_dflash()?;
+                let draft = Draft::load(draft_root, &model)?;
+                tracing::info!(path = %draft_root.display(), "DFlash2 draft loaded");
+                Some(draft)
+            }
+            None => None,
+        };
+        if matches!(memory_mode, MemoryMode::Device) {
+            if draft.is_some() {
+                model.cache_verify_head()?;
+            } else {
+                model.cache_decode_weights()?;
+            }
+        }
+        Ok(Self {
+            reasoning_guard: settings.reasoning_guard,
+            model,
+            prompt: Prompt::with_escapes(root, settings.escapes)?,
+            vision: None,
+            root: root.clone(),
+            features: Vec::new(),
+            live: Transcript::default(),
+            reply: 0,
+            host_cache: HostCache::new(settings.host_cache),
+            tool_calls: GeneratedCalls::default(),
+            draft,
+            speculative_totals: speculative::Stats::default(),
+        })
+    }
     fn media(&mut self, prepared: &messages::Prepared) -> Result<()> {
         let mut features = Vec::new();
         for (video, source) in &prepared.media {
@@ -374,6 +411,25 @@ impl Engine {
         }
         run(&mut self.model, draft, prompt.ids.len())
     }
+    /// Makes `prompt` the live conversation. Returns how many of its tokens were
+    /// already computed, and the logits after it.
+    fn read(
+        &mut self,
+        prompt: &Transcript,
+        speculative: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(usize, Vec<f32>)> {
+        let reused = self.resume(prompt)?;
+        self.reply = prompt.ids.len();
+        self.live = prompt.clone();
+        Ok((reused, self.prefill(prompt, speculative, cancelled)?))
+    }
+    /// Cuts the live conversation to what both the KV cache and the transcript
+    /// hold of it.
+    fn settle(&mut self) {
+        self.live.truncate(self.model.position);
+        self.model.position = self.live.ids.len();
+    }
     fn execute(&mut self, job: Job) -> Result<()> {
         let Job {
             mut prepared,
@@ -426,7 +482,6 @@ impl Engine {
         let temperature = request.temperature;
         let mut output = Output::new(request.stream, request.reasoning);
         let mut malformed = false;
-        let mut reuse = 0;
         let run = (|| -> Result<_> {
             let state = u64::from_le_bytes({
                 use std::io::Read;
@@ -439,10 +494,7 @@ impl Engine {
                 sampler.guard = Some(ReasoningGuard::new(&self.prompt)?);
             }
             let speculative = self.draft.is_some() && sampler.can_verify();
-            reuse = self.resume(&prompt)?;
-            self.reply = input_tokens;
-            self.live = prompt.clone();
-            let logits = self.prefill(&prompt, speculative, || events.is_closed())?;
+            let (reused, logits) = self.read(&prompt, speculative, || events.is_closed())?;
             let prefill_seconds = started.elapsed().as_secs_f64();
             let mut feed = |token| {
                 let fed = output.feed(
@@ -543,7 +595,7 @@ impl Engine {
                 input_tokens,
                 output_tokens = count,
                 prefill_seconds,
-                reused_prompt_tokens = reuse,
+                reused_prompt_tokens = reused,
                 decode_tokens_per_second =
                     count as f64 / (started.elapsed().as_secs_f64() - prefill_seconds),
                 seconds = started.elapsed().as_secs_f64(),
@@ -562,8 +614,7 @@ impl Engine {
             self.model.position = 0;
             run
         };
-        self.live.truncate(self.model.position);
-        self.model.position = self.live.ids.len();
+        self.settle();
         if let Err(e) = run {
             tracing::warn!(error=%e,"inference request failed");
             let _ =
@@ -574,73 +625,37 @@ impl Engine {
 }
 pub async fn serve(settings: Settings) -> Result<()> {
     let Settings {
-        root,
         context,
         port,
         prefill_chunk,
-        draft_root,
         memory_mode,
         temperature: default_temperature,
         reasoning_guard,
         host_cache,
         escapes,
+        ..
     } = settings;
     let (jobs, rx) = mpsc::sync_channel::<Job>(QUEUE);
     let (startup_tx, startup_rx) = oneshot::channel();
-    std::thread::spawn(move || {
-        let init = (|| -> Result<_> {
-            let mut model = Model::load_with_storage(&root, context, prefill_chunk, memory_mode)?;
-            let draft = match draft_root {
-                Some(draft_root) => {
-                    model.enable_dflash()?;
-                    let draft = Draft::load(&draft_root, &model)?;
-                    tracing::info!(path = %draft_root.display(), "DFlash2 draft loaded");
-                    Some(draft)
-                }
-                None => None,
-            };
-            if matches!(memory_mode, MemoryMode::Device) {
-                if draft.is_some() {
-                    model.cache_verify_head()?;
-                } else {
-                    model.cache_decode_weights()?;
-                }
-            }
-            Ok(Engine {
-                reasoning_guard,
-                model,
-                prompt: Prompt::with_escapes(&root, escapes)?,
-                vision: None,
-                root,
-                features: Vec::new(),
-                live: Transcript::default(),
-                reply: 0,
-                host_cache: HostCache::new(host_cache),
-                tool_calls: GeneratedCalls::default(),
-                draft,
-                speculative_totals: speculative::Stats::default(),
-            })
-        })();
-        match init {
-            Ok(mut engine) => {
-                let _ = startup_tx.send(Ok(()));
-                loop {
-                    let job = match rx.try_recv() {
+    std::thread::spawn(move || match Engine::load(&settings) {
+        Ok(mut engine) => {
+            let _ = startup_tx.send(Ok(()));
+            loop {
+                let job = match rx.try_recv() {
+                    Ok(job) => job,
+                    Err(TryRecvError::Empty) if engine.back_up() => continue,
+                    Err(_) => match rx.recv() {
                         Ok(job) => job,
-                        Err(TryRecvError::Empty) if engine.back_up() => continue,
-                        Err(_) => match rx.recv() {
-                            Ok(job) => job,
-                            Err(_) => break,
-                        },
-                    };
-                    if let Err(e) = engine.execute(job) {
-                        tracing::warn!(error=%e,"request cancelled");
-                    }
+                        Err(_) => break,
+                    },
+                };
+                if let Err(e) = engine.execute(job) {
+                    tracing::warn!(error=%e,"request cancelled");
                 }
             }
-            Err(e) => {
-                let _ = startup_tx.send(Err(e.to_string()));
-            }
+        }
+        Err(e) => {
+            let _ = startup_tx.send(Err(e.to_string()));
         }
     });
     startup_rx.await?.map_err(anyhow::Error::msg)?;
