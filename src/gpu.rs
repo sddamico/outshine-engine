@@ -126,12 +126,19 @@ unsafe extern "C" {
         rows: i32,
         width: i32,
     ) -> i32;
-    fn gl_add_terms(
-        terms: *const c_void,
-        out: *mut c_void,
+    fn gl_multiply_terms(
+        ctx: *mut c_void,
+        w: *const *const c_void,
+        ws: *const *const c_void,
+        alpha: *const f32,
+        rows: *const i32,
+        out: *const *mut c_void,
+        parts: i32,
+        x: *const c_void,
+        xs: *const c_void,
         inverse: *const c_void,
-        rows: i32,
-        width: i32,
+        n: i32,
+        k: i32,
     ) -> i32;
     fn gl_quant4(
         x: *const c_void,
@@ -362,6 +369,15 @@ unsafe extern "C" {
         n: i32,
         k: i32,
     ) -> i32;
+}
+/// Second terms start at a multiple of 128 rows, where a block of scales does.
+fn fits_terms(packed: &Buffer, scales: &Buffer, n: usize, k: usize) -> Result<()> {
+    let second = n.next_multiple_of(128);
+    ensure!(
+        packed.bytes >= (second + n) * k / 2 && scales.bytes >= 2 * second * k / 16,
+        "activation term buffers too small"
+    );
+    Ok(())
 }
 fn check(code: i32) -> Result<()> {
     if code != 0 {
@@ -1151,29 +1167,54 @@ impl Gpu {
         k: usize,
     ) -> Result<()> {
         x.fits(n * k)?;
-        ensure!(
-            packed.bytes >= n * k
-                && scales.bytes >= (2 * n).div_ceil(128) * 128 * (k / 16).next_multiple_of(4)
-                && inverse.bytes >= n * 4,
-            "activation term buffers too small"
-        );
+        ensure!(inverse.bytes >= n * 4, "missing term scales");
+        fits_terms(packed, scales, n, k)?;
         check(unsafe {
             gl_quant4_terms(x.p(), packed.p(), scales.p(), inverse.p(), n as _, k as _)
         })
     }
-    /// Adds the products of the two terms of every row.
-    pub fn add_terms(
+    /// Multiplies the `n` rows that `quant4_terms` encoded with NVFP4 matrices
+    /// of `k` columns, given as weights, swizzled scales, global scale, rows and
+    /// output.
+    pub fn multiply_terms<const N: usize>(
         &self,
-        terms: &Buffer,
-        out: &Buffer,
+        m: [(&Buffer, &Buffer, f32, usize, &Buffer); N],
+        packed: &Buffer,
+        scales: &Buffer,
         inverse: &Buffer,
         n: usize,
-        m: usize,
+        k: usize,
     ) -> Result<()> {
-        terms.fits(2 * n * m)?;
-        out.fits(n * m)?;
         ensure!(inverse.bytes >= n * 4, "missing term scales");
-        check(unsafe { gl_add_terms(terms.p(), out.p(), inverse.p(), n as _, m as _) })
+        fits_terms(packed, scales, n, k)?;
+        for (w, s, _, rows, out) in m {
+            out.fits(rows * n)?;
+            ensure!(
+                w.bytes >= rows * k / 2 && s.bytes >= rows.next_multiple_of(128) * k / 16,
+                "invalid NVFP4 matrix"
+            );
+        }
+        let w = m.map(|(w, ..)| w.p() as *const c_void);
+        let s = m.map(|(_, s, ..)| s.p() as *const c_void);
+        let alpha = m.map(|(_, _, g, ..)| g);
+        let rows = m.map(|(.., rows, _)| rows as i32);
+        let out = m.map(|(.., out)| out.p());
+        check(unsafe {
+            gl_multiply_terms(
+                self.ctx.as_ptr(),
+                w.as_ptr(),
+                s.as_ptr(),
+                alpha.as_ptr(),
+                rows.as_ptr(),
+                out.as_ptr(),
+                N as _,
+                packed.p(),
+                scales.p(),
+                inverse.p(),
+                n as _,
+                k as _,
+            )
+        })
     }
     pub fn matmul4(
         &self,

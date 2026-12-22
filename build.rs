@@ -40,6 +40,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/chunk_attention.cuh");
     println!("cargo:rerun-if-changed=kernels/terms.cuh");
     println!("cargo:rerun-if-changed=kernels/bulk.cuh");
+    println!("cargo:rerun-if-changed=kernels/term_gemm.cuh");
     println!("cargo:rerun-if-changed=kernels/mlp.cuh");
     println!("cargo:rerun-if-changed=kernels/mlp_nibble.cuh");
     println!("cargo:rerun-if-changed=kernels/mlp_radix.cuh");

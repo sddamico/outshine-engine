@@ -168,26 +168,58 @@ for n in (1, 2, 4, 5, 8, 9, 12, 13, 14, 15, 16):
         assert logits[n:].isnan().all() and (ids[n:] == -1).all()
 
 
-# Two NVFP4 terms add up to the row within a thirtieth of each group's largest
-# value, whatever the magnitude of the row.
-rows, width = 48, 6656
-x = torch.randn(rows, width, device=device) * torch.logspace(-3, 3, rows, device=device)[:, None]
-x = (x * torch.logspace(-2, 0, width // 16, device=device).repeat_interleave(16)).to(dtype)
-packed = torch.empty(2 * rows, width // 2, device=device, dtype=torch.uint8)
-xs = torch.empty(128, width // 16, device=device, dtype=torch.uint8)
-inverse = torch.empty(rows, device=device)
-call("gl_quant4_terms", ptr(x), ptr(packed), ptr(xs), ptr(inverse), rows, width)
 levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], device=device)
-codes = torch.stack([packed & 15, packed >> 4], -1).view(2 * rows, width)
-row_scales = xs.view(-1, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, -1)[: 2 * rows]
-decoded = levels[codes.long()] * row_scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
-error = (decoded.view(2, rows, width).sum(0) * inverse[:, None] - x.float()).view(rows, -1, 16)
-assert (error.abs().amax(-1) <= x.float().view(rows, -1, 16).abs().amax(-1) / 30).all()
-products = torch.randn(2 * rows, 256, device=device, dtype=dtype)
-added = torch.empty(rows, 256, device=device, dtype=dtype)
-call("gl_add_terms", ptr(products), ptr(added), ptr(inverse), rows, 256)
-expected = products.float().view(2, rows, 256).sum(0) * inverse[:, None]
-assert torch.equal(added, expected.to(dtype))
+
+
+def nvfp4(packed, scales):
+    codes = torch.stack([packed & 15, packed >> 4], -1).flatten(1)
+    return levels[codes.long()] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
+
+
+def check_terms(rows, width, heights):
+    """Projections of BF16 rows as products of two NVFP4 terms."""
+    u8 = dict(device=device, dtype=torch.uint8)
+    x = torch.randn(rows, width, device=device) * torch.logspace(-3, 3, rows, device=device)[:, None]
+    x = (x * torch.logspace(-2, 0, width // 16, device=device).repeat_interleave(16)).to(dtype)
+    # Second terms start at the next block of 128 rows of scales.
+    second = -(-rows // 128) * 128
+    packed = torch.zeros(second + rows, width // 2, **u8)
+    xs = torch.zeros(2 * second, width // 16, **u8)
+    inverse = torch.empty(rows, device=device)
+    call("gl_quant4_terms", ptr(x), ptr(packed), ptr(xs), ptr(inverse), rows, width)
+    row_scales = xs.view(-1, width // 64, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(2 * second, -1)
+    terms = nvfp4(packed, row_scales[:second + rows])
+    decoded = (terms[:rows] + terms[second:]) * inverse[:, None]
+    # The terms add up to the row within a thirtieth of each group's largest value.
+    error = (decoded - x.float()).view(rows, -1, 16).abs().amax(-1)
+    assert (error <= x.float().view(rows, -1, 16).abs().amax(-1) / 30).all()
+
+    parts, weights, outs = len(heights), [], []
+    for height in heights:
+        w = torch.randint(256, (height, width // 2), **u8)
+        scales = torch.randint(20, 74, (height, width // 16), **u8)
+        swizzled = torch.empty_like(scales)
+        call("gl_swizzle", ptr(scales), ptr(swizzled), height, width // 16)
+        weights.append((w, scales, swizzled))
+        outs.append(torch.full((rows + 1, height), float("nan"), device=device, dtype=dtype))
+    alphas = [.013 + .004 * i for i in range(parts)]
+    pointers = lambda tensors: (C.c_void_p * parts)(*(t.data_ptr() for t in tensors))
+    call("gl_multiply_terms", ctx, pointers(w for w, _, _ in weights), pointers(s for _, _, s in weights),
+         (C.c_float * parts)(*alphas), (C.c_int * parts)(*heights), pointers(outs), parts,
+         ptr(packed), ptr(xs), ptr(inverse), rows, width)
+    for (w, scales, _), out, alpha in zip(weights, outs, alphas):
+        weight = nvfp4(w, scales)
+        expected = decoded @ weight.T * alpha
+        # FP32 sums, then one BF16 rounding.
+        slack = expected.abs() / 256 + 1e-5 * alpha * decoded.norm(dim=1)[:, None] * weight.norm(dim=1)
+        assert ((out[:rows].float() - expected).abs() <= slack).all(), f"{rows} rows of {width} differ"
+        assert out[rows:].isnan().all(), "wrote past the last row"
+
+
+# Every tile shape, and more tiles than the GPU has SMs.
+for rows in (17, 100, 190, 250, 380, 500, 700, 1000):
+    check_terms(rows, 6656, (4096, 4096, 256, 256))
+    check_terms(rows, 4096, (6656,))
 
 
 def check_gated_attention(name, out, *args):

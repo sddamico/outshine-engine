@@ -1,11 +1,15 @@
 // W4A16 products on the FP4 Tensor Cores. Each activation row becomes the sum
 // of two NVFP4 rows, the second one the encoding of what the first left over.
-// Both go through one NVFP4 product as separate rows, and add_terms adds
-// their outputs.
+// term_gemm.cuh multiplies both and adds their products.
 //
 // A row is first scaled by a power of two that moves its largest magnitude to
 // [2^10, 2^11), so that the E4M3 group scales reach far below it.
 constexpr int TERM_THREADS = 256;
+
+// The row of the first second term. Scales are tiled in blocks of 128 rows.
+__host__ __device__ __forceinline__ int second_terms(int rows) {
+  return (rows + 127) / 128 * 128;
+}
 
 // Encodes the 16 values of a group and leaves the remainder in `x`.
 __device__ __forceinline__ uint2 encode_term(float (&x)[16], uint8_t *scale) {
@@ -23,16 +27,18 @@ __device__ __forceinline__ uint2 encode_term(float (&x)[16], uint8_t *scale) {
         make_float2(x[i] * inverse, x[i + 1] * inverse), __NV_E2M1,
         cudaRoundNearest);
     reinterpret_cast<uint8_t *>(&packed)[i / 2] = pair;
-    x[i] = __fmaf_rn(-float(fp4(pair & 15)), s, x[i]);
-    x[i + 1] = __fmaf_rn(-float(fp4(pair >> 4)), s, x[i + 1]);
+    const float2 code =
+        __bfloat1622float2(__nv_cvt_fp4x2_to_bf162raw(pair, __NV_E2M1));
+    x[i] = __fmaf_rn(-code.x, s, x[i]);
+    x[i + 1] = __fmaf_rn(-code.y, s, x[i + 1]);
   }
   return packed;
 }
 
-// A block encodes one row. Its second term is row `rows + blockIdx.x`.
+// A block encodes one row. Second terms start at row `second`.
 __global__ void __launch_bounds__(TERM_THREADS)
     quant4_terms(const bf16 *x, uint8_t *packed, uint8_t *scales,
-                 float *inverse, int rows, int groups) {
+                 float *inverse, int second, int groups) {
   __shared__ unsigned tops[TERM_THREADS / 32];
   constexpr int most = 2; // groups of a thread, for up to 8192 columns
   const int row = blockIdx.x, tid = threadIdx.x;
@@ -75,7 +81,7 @@ __global__ void __launch_bounds__(TERM_THREADS)
       values[i] = float(reinterpret_cast<const bf16 *>(data[g])[i]) * up;
 #pragma unroll
     for (int term = 0; term < 2; term++) {
-      const int to = row + term * rows;
+      const int to = row + term * second;
       reinterpret_cast<uint2 *>(packed)[size_t(to) * groups + group] =
           encode_term(values, scales + scale_idx(to, group, groups));
     }
@@ -89,36 +95,7 @@ extern "C" int gl_quant4_terms(const void *x, void *packed, void *scales,
   }
   quant4_terms<<<rows, TERM_THREADS>>>((const bf16 *)x, (uint8_t *)packed,
                                        (uint8_t *)scales, (float *)inverse,
-                                       rows, width / 16);
-  CU(cudaGetLastError());
-  return 0;
-}
-
-__global__ void add_terms(const uint4 *terms, uint4 *out, const float *inverse,
-                          int rows, int vectors) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * vectors)
-    return;
-  const uint4 part[2] = {terms[i], terms[size_t(rows) * vectors + i]};
-  const float scale = inverse[i / vectors];
-  uint4 sum;
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const float2 a =
-        __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(&part[0])[j]);
-    const float2 b =
-        __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(&part[1])[j]);
-    reinterpret_cast<__nv_bfloat162 *>(&sum)[j] =
-        __floats2bfloat162_rn((a.x + b.x) * scale, (a.y + b.y) * scale);
-  }
-  out[i] = sum;
-}
-extern "C" int gl_add_terms(const void *terms, void *out, const void *inverse,
-                            int rows, int width) {
-  const int vectors = width / 8;
-  add_terms<<<(rows * vectors + 255) / 256, 256>>>(
-      (const uint4 *)terms, (uint4 *)out, (const float *)inverse, rows,
-      vectors);
+                                       second_terms(rows), width / 16);
   CU(cudaGetLastError());
   return 0;
 }

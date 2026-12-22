@@ -237,29 +237,6 @@ impl Matrix {
     fn multiplies_terms(&self, n: usize) -> bool {
         n > 16 && self.input_scale.is_none() && self.swizzled.is_some()
     }
-    /// Multiplies the `n` rows that `quant4_terms` left in `scratch`.
-    fn forward_terms(
-        &self,
-        gpu: &Gpu,
-        scratch: &Scratch,
-        inverse: &Buffer,
-        products: &Buffer,
-        out: &Buffer,
-        n: usize,
-    ) -> Result<()> {
-        gpu.matmul4(
-            &self.weight,
-            self.swizzled.as_ref().context("expected tiled scales")?,
-            &scratch.packed,
-            &scratch.scales,
-            products,
-            self.rows,
-            2 * n,
-            self.cols,
-            self.global,
-        )?;
-        gpu.add_terms(products, out, inverse, n, self.rows)
-    }
     /// Whether `n` rows go through `gemm4_n16`, padded to 16. cuBLAS uses the
     /// same K partitions for 9–16 rows. Smaller Q, gate and O batches need a
     /// different reduction order.
@@ -519,12 +496,30 @@ impl Chunk {
             dense: Buffer::zeros(dense)?,
             inverse: Buffer::new(padded * 4)?,
             scratch: Scratch {
-                packed: Buffer::new(padded * widest / 2)?,
+                packed: Buffer::new(rows.next_multiple_of(128) * widest / 2)?,
                 scales: Buffer::new(
                     padded.div_ceil(128) * 128 * (widest / 16).next_multiple_of(4),
                 )?,
             },
         })
+    }
+    /// Multiplies `n` BF16 rows with W4A16 matrices of the same width, as two
+    /// NVFP4 terms.
+    fn multiply_terms<const N: usize>(
+        &self,
+        gpu: &Gpu,
+        m: [(&Matrix, &Buffer); N],
+        x: &Buffer,
+        n: usize,
+    ) -> Result<()> {
+        let Scratch { packed, scales } = &self.scratch;
+        let cols = m[0].0.cols;
+        gpu.quant4_terms(x, packed, scales, &self.inverse, n, cols)?;
+        let parts = m.map(|(m, out)| {
+            let scales = m.swizzled.as_ref().unwrap();
+            (&m.weight, scales, m.global, m.rows, out)
+        });
+        gpu.multiply_terms(parts, packed, scales, &self.inverse, n, cols)
     }
 }
 enum StepToken {
@@ -1300,18 +1295,7 @@ impl Model {
                     &a.normalized,
                 )?;
             } else if qkvg.iter().all(|(m, _)| m.multiplies_terms(n)) {
-                let s = &a.scratch;
-                g.quant4_terms(
-                    &a.normalized,
-                    &s.packed,
-                    &s.scales,
-                    &a.inverse,
-                    padded,
-                    hidden,
-                )?;
-                for (m, out) in qkvg {
-                    m.forward_terms(g, s, &a.inverse, &a.up, out, padded)?;
-                }
+                a.multiply_terms(g, qkvg, &a.normalized, n)?;
             } else {
                 for (m, out) in qkvg {
                     m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
@@ -1342,9 +1326,7 @@ impl Model {
                 "attention_local"
             })?;
             if l.o.multiplies_terms(n) {
-                let s = &a.scratch;
-                g.quant4_terms(&a.attn, &s.packed, &s.scales, &a.inverse, padded, qh * dim)?;
-                l.o.forward_terms(g, s, &a.inverse, &a.up, &a.projected, padded)?;
+                a.multiply_terms(g, [(&l.o, &a.projected)], &a.attn, n)?;
             } else {
                 l.o.forward_rows(g, &a.attn, &a.projected, n, &a.scratch, &a.dense)?;
             }

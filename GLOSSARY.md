@@ -4,6 +4,7 @@
 - **NVFP4**: E2M1 packed weights with one E4M3 scale per 16 values and an FP32 tensor scale
 - **W4A4**: NVFP4 weights and activations, used by text MLPs
 - **W4A16**: NVFP4 weights with BF16 activations, used by text attention, embeddings, output head, and vision fc1
+- **Terms**: the two NVFP4 rows whose sum stands for a BF16 activation row, which lets W4A16 projections of a prefill chunk run on the FP4 Tensor Cores
 - **MXFP8**: E4M3 vision weights with one E8M0 scale per 32 values
 - **SWA**: causal sliding-window attention over 2,048 tokens, with rotary positions
 - **Global attention**: causal attention over the full request, without rotary positions

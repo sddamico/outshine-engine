@@ -9,6 +9,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <iterator>
 #include <mma.h>
 #include <sys/mman.h>
 #include <type_traits>
@@ -978,6 +979,7 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
 }
 #include "terms.cuh"
 #include "bulk.cuh"
+#include "term_gemm.cuh"
 #include "mlp_nibble.cuh"
 #include "mlp_radix.cuh"
 #include "head_f4e.cuh"
