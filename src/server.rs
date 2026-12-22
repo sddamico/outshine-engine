@@ -336,7 +336,10 @@ impl Engine {
         // the client then drops the reply, only an earlier copy leads back.
         let question = self.reply.saturating_sub(WORTH_SAVING);
         if self.live.ids.len() >= WORTH_SAVING && model.can_resume(question) {
-            self.host_cache.save(model, draft, self.live.clone(), false);
+            let end = self.live.ids.len();
+            self.host_cache
+                .save(model, draft, self.live.clone(), false, end);
+            self.host_cache.finish(model, draft);
         }
     }
     /// Brings the KV cache to the longest known beginning of `prompt` and
@@ -354,13 +357,14 @@ impl Engine {
         // A client that rewords the last question or drops its reply does not
         // need either again.
         let abandoned = common + WORTH_SAVING < self.reply;
-        if abandoned {
-            self.host_cache
-                .save(&self.model, self.draft.as_ref(), self.live.clone(), false);
-        }
         let mut resident = common.min(prompt.ids.len() - 1);
         if !self.model.can_resume(resident) {
             resident = 0;
+        }
+        if abandoned {
+            let (draft, live) = (self.draft.as_ref(), self.live.clone());
+            self.host_cache
+                .save(&self.model, draft, live, false, resident);
         }
         let mut from_host = false;
         match self.host_cache.find(&self.model, prompt) {
@@ -420,6 +424,8 @@ impl Engine {
                 if let Some(draft) = draft.as_mut().filter(|_| speculative) {
                     draft.observe_prompt(model, rows, end)?;
                 }
+                // The rest of the displaced conversation copies next to the pass.
+                host_cache.finish(model, draft.as_ref());
                 // Pinning would delay the answer after the last pass.
                 if model.position < end {
                     (0..PAGES_PER_PASS)
@@ -435,8 +441,9 @@ impl Engine {
             run(self, opening)?;
             let mut transcript = prompt.clone();
             transcript.truncate(opening);
+            let draft = self.draft.as_ref();
             self.host_cache
-                .save(&self.model, self.draft.as_ref(), transcript, true);
+                .save(&self.model, draft, transcript, true, opening);
         }
         run(self, prompt.ids.len())
     }
@@ -451,7 +458,10 @@ impl Engine {
         let reused = self.resume(prompt)?;
         self.reply = prompt.ids.len();
         self.live = prompt.clone();
-        Ok((reused, self.prefill(prompt, speculative, cancelled)?))
+        let logits = self.prefill(prompt, speculative, cancelled);
+        // A cancelled prompt may not have come to this.
+        self.host_cache.finish(&self.model, self.draft.as_ref());
+        Ok((reused, logits?))
     }
     /// Cuts the live conversation to what both the KV cache and the transcript
     /// hold of it.
@@ -773,8 +783,11 @@ mod tests {
         /// run, so the results must be equal to the bit.
         fn align(&mut self, request: &mut Value) -> Transcript {
             let prompt = self.prompt(request);
-            let after_opening = prompt.ids.len() - 1 - self.prompt.first_message(&prompt.ids);
-            let padding = after_opening.next_multiple_of(CHUNK) - after_opening;
+            // `prefill` only reads an opening on its own when it saves it.
+            let opening = self.prompt.first_message(&prompt.ids);
+            let start = if opening >= WORTH_SAVING { opening } else { 0 };
+            let rows = prompt.ids.len() - 1 - start;
+            let padding = rows.next_multiple_of(CHUNK) - rows;
             let content = request["messages"][0]["content"].as_array_mut().unwrap();
             let Value::String(text) = &mut content[0]["text"] else {
                 panic!("the question starts with text")
@@ -883,6 +896,32 @@ mod tests {
         let (reused, restored, restored_drafts) = engine.results(&prompt);
         assert_eq!(reused, prompt.ids.len() - 1);
         assert!(restored == logits, "logits differ after restoring an image");
+        assert_eq!(restored_drafts, drafts);
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn a_conversation_moves_to_the_host_while_the_next_prompt_runs() {
+        let mut engine = engine(4 << 30);
+        // The next prompt starts where the rings hold the end of this one, and no
+        // copy of the beginning is on the host yet.
+        let full = engine.model.ring_slots + 1024;
+        let mut question = (1000..)
+            .step_by(50)
+            .map(|lines| {
+                let text = json!([{"type":"text","text":source(0, lines)}]);
+                request("Review code.".into(), text)
+            })
+            .find(|question| engine.prompt(question).ids.len() > full)
+            .unwrap();
+        let prompt = engine.align(&mut question);
+        assert!(prompt.ids.len() < full + 1024);
+        let (_, logits, drafts) = engine.results(&prompt);
+        let displacing = engine.prompt(&other());
+        engine.results(&displacing);
+        let (reused, restored, restored_drafts) = engine.results(&prompt);
+        assert_eq!(reused, prompt.ids.len() - 1);
+        assert!(restored == logits, "logits differ after the move");
         assert_eq!(restored_drafts, drafts);
     }
 

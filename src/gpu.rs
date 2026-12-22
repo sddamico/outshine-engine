@@ -1,7 +1,7 @@
 use crate::sampling::{Candidate, VERIFY_TOP_K};
 use anyhow::{Result, bail, ensure};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     ffi::{CStr, c_char, c_void},
     marker::PhantomData,
@@ -261,6 +261,9 @@ unsafe extern "C" {
         global: f32,
     ) -> i32;
     fn gl_copy(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn gl_open_aside() -> i32;
+    fn gl_copy_aside(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn gl_wait_aside() -> i32;
     fn gl_embed_rows(
         w: *const c_void,
         scales: *const c_void,
@@ -874,6 +877,8 @@ struct Profile {
 pub struct Gpu {
     pub lookup_storage: Storage,
     ctx: NonNull<c_void>,
+    /// Copies may still run on the second stream.
+    aside: Cell<bool>,
     profile: RefCell<Option<Profile>>,
     _thread: PhantomData<Rc<()>>,
 }
@@ -971,6 +976,7 @@ impl Gpu {
         Ok(Self {
             lookup_storage: Storage::Device,
             ctx: NonNull::new(p).unwrap(),
+            aside: Cell::new(false),
             profile: RefCell::new(None),
             _thread: PhantomData,
         })
@@ -1652,6 +1658,37 @@ impl Gpu {
                 n * 2,
             )
         })
+    }
+    /// `copy_aside` copies what the work queued up to here leaves behind.
+    pub fn open_aside(&self) -> Result<()> {
+        check(unsafe { gl_open_aside() })
+    }
+    /// Copies on a second stream, next to the pass that runs. The pass must not
+    /// write to `src`; passes after `wait_aside` can.
+    pub fn copy_aside(
+        &self,
+        src: &Buffer,
+        src_offset: usize,
+        dst: &Buffer,
+        dst_offset: usize,
+        n: usize,
+    ) -> Result<()> {
+        src.fits(src_offset + n)?;
+        dst.fits(dst_offset + n)?;
+        self.aside.set(true);
+        check(unsafe {
+            gl_copy_aside(
+                dst.p().byte_add(dst_offset * 2),
+                src.p().byte_add(src_offset * 2),
+                n * 2,
+            )
+        })
+    }
+    pub fn wait_aside(&self) -> Result<()> {
+        if self.aside.replace(false) {
+            check(unsafe { gl_wait_aside() })?;
+        }
+        Ok(())
     }
     pub fn embed_rows(
         &self,

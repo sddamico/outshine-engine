@@ -2165,6 +2165,34 @@ extern "C" int gl_vision_attention(Context *c, const void *q, const void *k,
   CU(cudaGetLastError());
   return 0;
 }
+// A second stream, for copies that run next to a pass.
+static struct {
+  cudaStream_t stream;
+  cudaEvent_t computed, copied;
+} aside;
+// Lets later copies on the second stream start once all work queued so far is
+// done, whatever follows it.
+extern "C" int gl_open_aside() {
+  if (!aside.stream) {
+    for (auto event : {&aside.computed, &aside.copied})
+      CU(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
+    // The default stream waits for every other stream without this flag.
+    CU(cudaStreamCreateWithFlags(&aside.stream, cudaStreamNonBlocking));
+  }
+  CU(cudaEventRecord(aside.computed));
+  CU(cudaStreamWaitEvent(aside.stream, aside.computed));
+  return 0;
+}
+extern "C" int gl_copy_aside(void *dst, const void *src, size_t bytes) {
+  CU(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, aside.stream));
+  return 0;
+}
+// Holds back all work queued from here on until those copies are done.
+extern "C" int gl_wait_aside() {
+  CU(cudaEventRecord(aside.copied, aside.stream));
+  CU(cudaStreamWaitEvent(nullptr, aside.copied));
+  return 0;
+}
 extern "C" int gl_copy(void *dst, const void *src, size_t bytes) {
   CU(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault));
   return 0;

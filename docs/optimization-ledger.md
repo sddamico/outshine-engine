@@ -169,7 +169,7 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 162 | `ae74423` | Chunks of 1,536 rows | 161 | kept | Cold 4K 0.298 → 0.289 s, 32K 2.20 → 2.14 s, measured without 160. Model alone at 131K: 11.9 → 10.9 s, one run each | 122 MiB more VRAM together with 160. Least free: 9,270 MiB at 196K, 1,162 MiB in low-VRAM mode at 1M with the desktop off the GPU |
 | 163 | local | Read a short tail with the last full chunk, up to 1,280 or 1,536 rows | 160 | dropped | 4,107 tokens: 246 → 241 ms, and 241 ms for plain chunks of 1,280 | Larger chunks gain as much without moving the chunk borders that resumed prompts rely on |
 | 164 | local | Let the drafter read the prompt after the first token | 160 | dropped | Not built | After 160 only 0.9 ms per 1,024 rows are left to defer |
-| 165 | local | Copy a displaced conversation on a second CUDA stream, next to the first pass | 162 | open | Cold 4K after 131K 316 → 254 ms, 4K after 4K unchanged at 248 ms | Not merged. A test catches a copy that starts too late, but none yet catches a second pass that does not wait for the copy |
+| 165 | local | Copy a displaced conversation on a second CUDA stream, next to the first pass | 162 | kept | Cold 4K after 131K 316 → 254 ms, 4K after 4K unchanged at 248 ms | Rows that the first pass overwrites are copied before it, and the second pass waits for the rest. One GPU test fails without the first rule, another without the second |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

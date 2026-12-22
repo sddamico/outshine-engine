@@ -993,6 +993,7 @@ impl Model {
         let g = &self.gpu;
         let pos = self.position;
         ensure!(pos < self.max_context, "context limit reached");
+        g.wait_aside()?;
         if let Some(feature) = feature {
             ensure!(feature.len() == c.hidden_size, "invalid media embedding");
             a.x.write(
@@ -1198,6 +1199,10 @@ impl Model {
     ) -> Result<Vec<f32>> {
         self.prefill_observed(ids, media, cancelled, |_, _| Ok(()))
     }
+    /// Most tokens of a prompt that one pass reads.
+    pub(crate) fn pass_rows(&self) -> usize {
+        self.chunk.as_ref().map_or(1, |c| c.rows)
+    }
     /// `prefill` that calls `observe` with the row count of each pass once it is
     /// queued. `draft_features` holds the taps of a batched pass until the next.
     pub fn prefill_observed(
@@ -1310,6 +1315,7 @@ impl Model {
         let hidden = c.hidden_size;
         let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         ensure!(n > 0 && n <= a.rows, "invalid prefill chunk");
+        g.wait_aside()?;
         ensure!(
             ids.iter().all(|&t| (t as usize) < c.vocab_size),
             "token out of range"
