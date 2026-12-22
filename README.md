@@ -152,10 +152,9 @@ from the nucleus's probabilities. The noise is fixed by the seed, the number of
 the draw and the token, so the host adds it to the drafter's scores and the
 tree leans to the tokens the next draws favor. In coding sessions a tree yields
 4.0 tokens per pass where its greedy path alone yields 3.1, and 4.3 with the
-noise. `GLIMMER_DRAFT_TREE=0` drafts only that path. `GLIMMER_SEED` gives
-every request's sampler the same seed. Logs report acceptance and tokens
-per verification. The prefill chunk must be at least 16. Omit
-`GLIMMER_DFLASH_DIR` to run the target alone.
+noise. `GLIMMER_SEED` gives every request's sampler the same seed. Logs report
+acceptance and tokens per verification. The prefill chunk must be at least 16.
+Omit `GLIMMER_DFLASH_DIR` to run the target alone.
 
 The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](docs/benchmarking.md).
 

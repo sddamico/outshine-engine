@@ -30,6 +30,7 @@ impl Tree {
             parents: vec![0],
         }
     }
+    #[cfg(test)]
     pub fn chain(anchor: u32, drafts: &[u32]) -> Self {
         let mut tree = Self::new(anchor);
         for &token in drafts {

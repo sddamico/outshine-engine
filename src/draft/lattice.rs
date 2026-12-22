@@ -78,9 +78,9 @@ impl Lattice<'_> {
 
     /// Probabilities that the target's draw for `step` takes each of its
     /// candidates after token `previous`. Candidate `c` scores
-    /// `unary[c] + sum_r P[previous][r] h[r] S[c][r]`, with the products
-    /// rounded as the selector kernel rounds them; `noise` is what that draw
-    /// adds to a token's logit.
+    /// `unary[c] + sum_r P[previous][r] h[r] S[c][r]`, with `P h` a BF16
+    /// product as in the reference selector; `noise` is what that draw adds
+    /// to a token's logit.
     fn follow(&self, step: usize, previous: u32, noise: impl Fn(usize, u32) -> f32) -> Vec<f32> {
         let rank = self.predecessor.rank;
         let hidden = &self.hidden[step * rank..][..rank];

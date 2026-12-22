@@ -27,7 +27,7 @@
 - **DFlash2 draft**: the Muse Glimmer assistant checkpoint that scores 16 candidates for each of the 15 tokens after an anchor token from target hidden taps
 - **Draft lattice**: the draft's score for each candidate at each of the 15 steps given the token before it; `0.7 ×` the scores plus `0.5 ×` the draw noise is the logit of the candidate following that token
 - **Draw noise**: the Gumbel noise that a sampled draw adds to each token's logit before it takes the largest of the nucleus. It is fixed by the seed, the number of the draw and the token, so the draft reads the noise of draws the target has yet to make. Zero when greedy
-- **Draft tree**: the 15 likeliest paths of a draft lattice, as drafts that each follow the anchor or an earlier draft. With `GLIMMER_DRAFT_TREE=0` it is the single greedy path, a chain
+- **Draft tree**: the 15 likeliest paths of a draft lattice, as drafts that each follow the anchor or an earlier draft.
 - **Taps**: post-residual outputs of target decoder layers 1, 13, 25, 37 and 49 for each row of the last batched forward pass, laid out `[rows, 5, hidden]`
 - **Verify**: one batched target pass over the 16 rows of a draft tree, each reading the context, its ancestors and itself at the position of its depth, that gives the target's next-token logits after each row
 - **Walk**: following the target's own draws through a verified draft tree from the anchor: a draw that is a drafted child of the current row moves to it, and the first draw that is not ends the walk and becomes the next anchor. Only walked rows consume draws

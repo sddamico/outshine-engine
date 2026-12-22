@@ -6,8 +6,8 @@
 //! hidden features, and each layer wraps attention and MLP in a grouped dynamic
 //! convolution along the block. The target head proposes the top candidates of
 //! every row, and a low-rank selector scores each candidate after each
-//! possible predecessor. The draft is either the greedy walk of that lattice
-//! or the tree of its likeliest paths.
+//! possible predecessor. The draft is the tree of that lattice's likeliest
+//! paths.
 //!
 //! Semantics follow vLLM `qwen3_dflash2.py` / `dflash2/speculator.py` and
 //! llama.cpp `models/dflash2.cpp`: block tokens embed through the target's raw
@@ -20,7 +20,7 @@ use crate::sampling::Sampler;
 use crate::{
     cache::Rows,
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, Projection, Storage, f32_bf16},
+    gpu::{Buffer, Gpu, Projection, f32_bf16},
     model::{Format, Matrix, Model},
     speculative::Tree,
 };
@@ -83,19 +83,6 @@ unsafe extern "C" {
         workspace: *mut c_void,
         values: *mut c_void,
         indices: *mut c_void,
-    ) -> i32;
-    fn dr_select(
-        hidden: *const c_void,
-        candidates: *const c_void,
-        unary: *const c_void,
-        predecessor: *const c_void,
-        successor: *const c_void,
-        anchor: i32,
-        steps: i32,
-        top_k: i32,
-        rank: i32,
-        tokens: *mut c_void,
-        workspace: *mut c_void,
     ) -> i32;
 }
 fn check(code: i32) -> Result<()> {
@@ -186,33 +173,11 @@ struct Block {
     candidate_scores: Buffer,
     candidates: Buffer,
     selector_hidden: Buffer,
-    draft: Buffer,
 }
 /// Activations of one tile of observed context rows.
 struct ContextTile {
     hidden: Buffer,
     kv: Vec<(Buffer, Buffer)>,
-}
-
-/// The selector's codebooks, where the chosen draft shape reads them.
-enum Selector {
-    /// The greedy walk, on the GPU.
-    Chain {
-        predecessor: Buffer,
-        successor: Buffer,
-    },
-    /// The tree of likeliest paths, on the host.
-    Tree {
-        predecessor: Codebook,
-        successor: Codebook,
-    },
-}
-
-/// What the drafter proposes after an anchor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shape {
-    Chain,
-    Tree,
 }
 
 pub struct Draft {
@@ -221,7 +186,8 @@ pub struct Draft {
     hidden_norm: Buffer,
     norm: Buffer,
     selector_projection: Matrix,
-    selector: Selector,
+    predecessor: Codebook,
+    successor: Codebook,
     layers: Vec<Layer>,
     block: Block,
     context: ContextTile,
@@ -233,14 +199,6 @@ pub struct Draft {
 }
 
 fn vector(ck: &mut Checkpoint, name: &str, shape: &[usize]) -> Result<Buffer> {
-    vector_in(ck, name, shape, crate::gpu::Storage::Device)
-}
-fn vector_in(
-    ck: &mut Checkpoint,
-    name: &str,
-    shape: &[usize],
-    storage: crate::gpu::Storage,
-) -> Result<Buffer> {
     let info = ck.info(name)?;
     ensure!(
         info.dtype == "BF16" && info.shape == shape,
@@ -248,7 +206,7 @@ fn vector_in(
         info.dtype,
         info.shape
     );
-    Buffer::upload_in(&ck.read(name)?, storage)
+    Buffer::upload(&ck.read(name)?)
 }
 fn matrix(
     ck: &mut Checkpoint,
@@ -303,7 +261,7 @@ pub(crate) fn gemm4_float(m: &Matrix, x: &Buffer, out: &Buffer, n: usize) -> Res
 }
 
 impl Draft {
-    pub fn load(root: &Path, model: &Model, shape: Shape) -> Result<Self> {
+    pub fn load(root: &Path, model: &Model) -> Result<Self> {
         let c: Config = serde_json::from_reader(File::open(root.join("config.json"))?)
             .context("reading DFlash2 config")?;
         let d = &c.dflash_config;
@@ -361,30 +319,16 @@ impl Draft {
             hidden,
         )?;
         let shape_of = [c.vocab_size, d.selector_rank];
-        let [predecessor, successor] = [
-            "candidate_selector.predecessor_codebook",
-            "candidate_selector.successor_codebook",
-        ];
-        let selector = match shape {
-            Shape::Chain => Selector::Chain {
-                predecessor: vector_in(&mut ck, predecessor, &shape_of, g.lookup_storage)?,
-                successor: vector_in(&mut ck, successor, &shape_of, g.lookup_storage)?,
-            },
-            Shape::Tree => {
-                let mut codebook = |name| -> Result<Codebook> {
-                    let info = ck.info(name)?;
-                    ensure!(
-                        info.dtype == "BF16" && info.shape == shape_of,
-                        "draft tensor {name} must be BF16 {shape_of:?}"
-                    );
-                    Ok(Codebook::new(ck.read(name)?, d.selector_rank))
-                };
-                Selector::Tree {
-                    predecessor: codebook(predecessor)?,
-                    successor: codebook(successor)?,
-                }
-            }
+        let mut codebook = |name: &str| -> Result<Codebook> {
+            let info = ck.info(name)?;
+            ensure!(
+                info.dtype == "BF16" && info.shape == shape_of,
+                "draft tensor {name} must be BF16 {shape_of:?}"
+            );
+            Ok(Codebook::new(ck.read(name)?, d.selector_rank))
         };
+        let predecessor = codebook("candidate_selector.predecessor_codebook")?;
+        let successor = codebook("candidate_selector.successor_codebook")?;
         let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let inter = c.intermediate_size;
         let taps = d.conv_kernel_size;
@@ -478,7 +422,6 @@ impl Draft {
             candidate_scores: Buffer::new(rows * top_k * 4)?,
             candidates: Buffer::new(rows * top_k * 4)?,
             selector_hidden: Buffer::zeros(rows * d.selector_rank)?,
-            draft: Buffer::new(rows * 4)?,
         };
         let context = ContextTile {
             hidden: Buffer::zeros(OBSERVE_TILE * hidden)?,
@@ -502,7 +445,8 @@ impl Draft {
             hidden_norm,
             norm,
             selector_projection,
-            selector,
+            predecessor,
+            successor,
             layers,
             block,
             context,
@@ -757,67 +701,26 @@ impl Draft {
             rows,
             hidden,
         )?;
-        let (predecessor, successor) = match &self.selector {
-            Selector::Chain {
-                predecessor,
-                successor,
-            } => (predecessor, successor),
-            Selector::Tree {
-                predecessor,
-                successor,
-            } => {
-                let candidates = b.candidates.read(steps * top_k * 4)?;
-                let unary = b.candidate_scores.read(steps * top_k * 4)?;
-                let hidden = b.selector_hidden.read((steps + 1) * rank * 2)?;
-                fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
-                    bytes.as_chunks().0.iter().copied().map(word).collect()
-                }
-                return Ok(Lattice {
-                    candidates: &words(&candidates, u32::from_le_bytes),
-                    unary: &words(&unary, f32::from_le_bytes),
-                    hidden: &hidden[rank * 2..]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| f32_bf16(u16::from_le_bytes(*b)))
-                        .collect::<Vec<_>>(),
-                    top_k,
-                    predecessor,
-                    successor,
-                }
-                .grow(token, steps + 1, |step, token| sampler.noise(step, token)));
-            }
-        };
-        let anchor = (token as usize).min(c.vocab_size - 1);
-        check(unsafe {
-            dr_select(
-                p(&b.selector_hidden).byte_add(rank * 2),
-                p(&b.candidates),
-                p(&b.candidate_scores),
-                p(predecessor),
-                p(successor),
-                anchor as _,
-                steps as _,
-                top_k as _,
-                rank as _,
-                p(&b.draft),
-                // The parallel walk reads every predecessor. Avoid those
-                // extra PCIe reads when the codebooks live in host memory.
-                match g.lookup_storage {
-                    Storage::Device => p(&b.topk_workspace),
-                    _ => std::ptr::null_mut(),
-                },
-            )
-        })?;
-        let drafts: Vec<u32> = b
-            .draft
-            .read(steps * 4)?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        Ok(Tree::chain(token, &drafts))
+        let candidates = b.candidates.read(steps * top_k * 4)?;
+        let unary = b.candidate_scores.read(steps * top_k * 4)?;
+        let hidden = b.selector_hidden.read((steps + 1) * rank * 2)?;
+        fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
+            bytes.as_chunks().0.iter().copied().map(word).collect()
+        }
+        Ok(Lattice {
+            candidates: &words(&candidates, u32::from_le_bytes),
+            unary: &words(&unary, f32::from_le_bytes),
+            hidden: &hidden[rank * 2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f32_bf16(u16::from_le_bytes(*b)))
+                .collect::<Vec<_>>(),
+            top_k,
+            predecessor: &self.predecessor,
+            successor: &self.successor,
+        }
+        .grow(token, steps + 1, |step, token| sampler.noise(step, token)))
     }
 
     /// W4A16 product of `n` BF16 rows at `x` into `out`.

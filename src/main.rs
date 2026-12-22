@@ -25,24 +25,14 @@ fn prefill_chunk() -> anyhow::Result<usize> {
         .unwrap_or(1024))
 }
 
-/// Directory of the DFlash2 assistant checkpoint. When set, greedy
-/// (`temperature: 0`) requests decode speculatively against it.
+/// Directory of the DFlash2 assistant checkpoint. When set, greedy requests
+/// and sampled ones with `top_k` up to 64 decode speculatively against it.
 fn dflash_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("GLIMMER_DFLASH_DIR").map(Into::into)
 }
 
-/// `GLIMMER_DRAFT_TREE=0` drafts a single chain of 15 tokens instead of the
-/// tree of likeliest continuations.
-fn draft_shape() -> anyhow::Result<draft::Shape> {
-    match std::env::var("GLIMMER_DRAFT_TREE").as_deref() {
-        Ok("1") | Err(std::env::VarError::NotPresent) => Ok(draft::Shape::Tree),
-        Ok("0") => Ok(draft::Shape::Chain),
-        _ => anyhow::bail!("GLIMMER_DRAFT_TREE must be 0 or 1"),
-    }
-}
-
-/// `GLIMMER_SEED` starts every request's sampler from the same state, for
-/// repeatable comparisons.
+/// `GLIMMER_SEED` gives every request's sampler the same seed, for repeatable
+/// comparisons.
 fn seed() -> anyhow::Result<Option<u64>> {
     Ok(std::env::var("GLIMMER_SEED")
         .ok()
@@ -146,7 +136,6 @@ fn main() -> anyhow::Result<()> {
                 port,
                 prefill_chunk: prefill_chunk()?,
                 draft_root: dflash_dir(),
-                draft_shape: draft_shape()?,
                 seed: seed()?,
                 memory_mode: memory_mode()?,
                 temperature: default_temperature()?,

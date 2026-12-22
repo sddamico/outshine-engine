@@ -164,7 +164,6 @@ pub struct Settings {
     pub prefill_chunk: usize,
     /// DFlash2 checkpoint; without one every token takes a full pass.
     pub draft_root: Option<PathBuf>,
-    pub draft_shape: crate::draft::Shape,
     pub seed: Option<u64>,
     pub memory_mode: MemoryMode,
     /// Temperature of requests that name none.
@@ -212,8 +211,8 @@ impl Engine {
         let draft = match &settings.draft_root {
             Some(draft_root) => {
                 model.enable_dflash()?;
-                let draft = Draft::load(draft_root, &model, settings.draft_shape)?;
-                tracing::info!(path = %draft_root.display(), shape = ?settings.draft_shape, "DFlash2 draft loaded");
+                let draft = Draft::load(draft_root, &model)?;
+                tracing::info!(path = %draft_root.display(), "DFlash2 draft loaded");
                 Some(draft)
             }
             None => None,
@@ -703,7 +702,6 @@ mod tests {
             port: 0,
             prefill_chunk: CHUNK,
             draft_root: Some("../Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
-            draft_shape: crate::draft::Shape::Tree,
             seed: None,
             memory_mode: MemoryMode::Device,
             temperature: 0.,

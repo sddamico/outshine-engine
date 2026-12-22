@@ -372,11 +372,7 @@ mod tests {
             let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
             let mut model = Model::load(root, 32768, batch)?;
             model.enable_dflash()?;
-            let draft = Draft::load(
-                Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant"),
-                &model,
-                crate::draft::Shape::Tree,
-            )?;
+            let draft = Draft::load(Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant"), &model)?;
             Ok(Self {
                 model,
                 draft,

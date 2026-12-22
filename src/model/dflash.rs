@@ -553,7 +553,7 @@ mod tests {
     #[test]
     #[ignore = "needs exclusive GPU access and both checkpoints"]
     fn a_sequence_decoded_through_trees_scores_as_its_chain() -> Result<()> {
-        use crate::draft::{Draft, Shape};
+        use crate::draft::Draft;
         use crate::prompt::{Effort, Prompt};
         use std::path::Path;
         let root = root();
@@ -569,7 +569,7 @@ mod tests {
         )?)?;
         let media = vec![None; ids.len()];
         let mut m = model_of(196608);
-        let mut draft = Draft::load(Path::new(&format!("{root}-assistant")), &m, Shape::Tree)?;
+        let mut draft = Draft::load(Path::new(&format!("{root}-assistant")), &m)?;
         m.cache_verify_head()?;
         let logits = m.prefill_observed(
             &ids,
