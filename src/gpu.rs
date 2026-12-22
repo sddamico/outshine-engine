@@ -42,6 +42,14 @@ unsafe extern "C" {
         m: i32,
         k: i32,
     ) -> i32;
+    fn gl_mlp_down16(
+        w: *const c_void,
+        ws: *const c_void,
+        x: *const c_void,
+        xs: *const c_void,
+        out: *mut c_void,
+        alpha: f32,
+    ) -> i32;
     fn gl_mlp_gate_up_packed(
         p: *const PackedMlp,
         x: *const c_void,
@@ -120,6 +128,7 @@ unsafe extern "C" {
     ) -> i32;
     fn gl_quant4_tiled(
         x: *const c_void,
+        up: *const c_void,
         packed: *mut c_void,
         scales: *mut c_void,
         width: i32,
@@ -1163,16 +1172,21 @@ impl Gpu {
             )
         })
     }
-    /// Encodes 16 rows in the order in which `mlp_gate_up_packed` reads them.
+    /// Encodes 16 rows, or their SwiGLU products with `up`, in the order in which
+    /// `mlp_gate_up_packed` and `mlp_down16` read them.
     pub fn quant4_tiled(
         &self,
         x: &Buffer,
+        up: Option<&Buffer>,
         packed: &Buffer,
         s: &Buffer,
         k: usize,
         g: f32,
     ) -> Result<()> {
         x.fits(16 * k)?;
+        if let Some(up) = up {
+            up.fits(16 * k)?;
+        }
         ensure!(
             g > 0.0 && g.is_finite() && k.is_multiple_of(64),
             "invalid activation quantization"
@@ -1181,7 +1195,7 @@ impl Gpu {
             packed.bytes >= 16 * k / 2 && s.bytes >= 128 * (k / 16).div_ceil(4) * 4,
             "activation buffers too small"
         );
-        check(unsafe { gl_quant4_tiled(x.p(), packed.p(), s.p(), k as _, g) })
+        check(unsafe { gl_quant4_tiled(x.p(), ptr(up), packed.p(), s.p(), k as _, g) })
     }
     /// Encodes each of `n` rows as two NVFP4 rows that add up to it, times a
     /// power of two whose inverse goes to `inverse`.
@@ -1339,6 +1353,28 @@ impl Gpu {
             return check(unsafe { launch(&tiled_proj, x.p(), xs.p(), ptr(next_q)) });
         }
         check(unsafe { gl_matmul4_packed(&proj, x.p(), xs.p(), m as _, k as _) })
+    }
+    /// Multiplies 16 rows from `quant4_tiled` by a down projection.
+    pub fn mlp_down16(
+        &self,
+        w: &Buffer,
+        ws: &Buffer,
+        x: &Buffer,
+        xs: &Buffer,
+        out: &Buffer,
+        alpha: f32,
+    ) -> Result<()> {
+        const M: usize = 6656;
+        const K: usize = 19968;
+        out.fits(16 * M)?;
+        ensure!(
+            w.bytes >= M * K / 2
+                && ws.bytes >= M * K / 16
+                && x.bytes >= 16 * K / 2
+                && xs.bytes >= 128 * K / 16,
+            "invalid 16-row down buffers"
+        );
+        check(unsafe { gl_mlp_down16(w.p(), ws.p(), x.p(), xs.p(), out.p(), alpha) })
     }
     pub fn mlp_gate_up_packed(
         &self,

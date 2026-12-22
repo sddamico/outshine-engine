@@ -665,6 +665,19 @@ def check_mlp(m, k):
                  ptr(single), m, 1, k, C.c_float(.013))
             assert torch.equal(single_p5, single), "tiled down differs after SwiGLU"
 
+        gate, up = activations.split(16)
+        call("gl_quant4", ptr(gate), ptr(packed), ptr(xs), 16, k, C.c_float(.125), ptr(up), None)
+        call("gl_matmul4", ctx, ptr(weights), ptr(swizzled), ptr(packed), ptr(xs),
+             ptr(batch), m, 16, k, C.c_float(.013))
+        row_scales = xs.view(k // 64, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, -1)[:16]
+        exact = nvfp4(packed[:16], row_scales).double() @ nvfp4(weights, scales).double().T
+        exact *= C.c_float(.013).value
+        direct = torch.empty_like(batch)
+        call("gl_quant4_tiled", ptr(gate), ptr(up), ptr(packed), ptr(xs), k, C.c_float(.125))
+        call("gl_mlp_down16", ptr(weights), ptr(swizzled), ptr(packed), ptr(xs), ptr(direct),
+             C.c_float(.013))
+        check_rounding(direct, batch, exact, "16-row down")
+
         stream = torch.empty(weights.numel() // 64 * 63, **u8)
         invalid = torch.zeros(1, device=device, dtype=torch.int32)
         call("gl_pack_down_radix15", ptr(weights), ptr(stream), ptr(invalid))
@@ -721,7 +734,7 @@ def check_mlp(m, k):
             PackedMlp(ptr(weights2), ptr(packed_scales2), ptr(scale_bases2),
                       ptr(swizzled2), ptr(out16_1), C.c_float(.019)),
         )
-        call("gl_quant4_tiled", ptr(activations), ptr(packed), ptr(xs), k, C.c_float(.125))
+        call("gl_quant4_tiled", ptr(activations), None, ptr(packed), ptr(xs), k, C.c_float(.125))
         call("gl_mlp_gate_up_packed", pair16, ptr(packed), ptr(xs), m, 16, k)
         assert torch.equal(out16_0, batch), "packed5 fused 16-row gate/up[0] differs"
         assert torch.equal(out16_1, batch2), "packed5 fused 16-row gate/up[1] differs"

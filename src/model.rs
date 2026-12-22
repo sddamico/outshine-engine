@@ -298,6 +298,25 @@ impl Layer {
         let input = m
             .input_scale
             .context("expected NVFP4 down activation scale")?;
+        if rows == 16 {
+            gpu.quant4_tiled(
+                gate,
+                Some(up),
+                &scratch.packed,
+                &scratch.scales,
+                m.cols,
+                input,
+            )?;
+            gpu.mark("swiglu")?;
+            return gpu.mlp_down16(
+                &m.weight,
+                m.swizzled.as_ref().unwrap(),
+                &scratch.packed,
+                &scratch.scales,
+                out,
+                m.global * input,
+            );
+        }
         gpu.quant4(
             gate,
             Some((up, self.tiled_down.as_ref().filter(|_| rows == 1))),
@@ -354,7 +373,14 @@ impl Layer {
             .zip(self.mlp_gate.packed_scales.as_ref())
             .filter(|_| matches!(rows, 1 | 16));
         if rows == 16 && packed_scales.is_some() {
-            gpu.quant4_tiled(x, &scratch.packed, &scratch.scales, self.up.cols, input)?;
+            gpu.quant4_tiled(
+                x,
+                None,
+                &scratch.packed,
+                &scratch.scales,
+                self.up.cols,
+                input,
+            )?;
         } else {
             gpu.quant4(
                 x,

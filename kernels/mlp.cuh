@@ -587,3 +587,42 @@ __global__ void __launch_bounds__(8 * 32, 5)
   mlp_mma_n16_reduce8<M>(partial, blk, t, warp, row, col, a, b, c, d, m.out,
                          m.alpha);
 }
+
+// All 832 blocks run at once, five to an SM, so that the four that read the same
+// sectors of swizzled scales do so together.
+__global__ void __launch_bounds__(8 * 32, 5)
+    mlp_mma_down16(const unsigned *__restrict__ w,
+                   const unsigned *__restrict__ ws, const uint4 *__restrict__ x,
+                   const unsigned *__restrict__ xs, bf16 *out, float alpha) {
+  constexpr int M = down_rows, K = down_width, Warps = 8;
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const int row = lane >> 2, col = lane & 3, abs_row = blockIdx.x * 8 + row;
+  // Read whole sectors, as in mlp_mma_p5_accum_d2.
+  w += size_t(abs_row & ~2) * (K / 8) + warp * 8 + col + ((row & 2) ? 4 : 0);
+  ws += scale_idx(abs_row, 0, K / 16) / 4 + warp * 128;
+  x += warp * 32 + lane;
+  xs += warp * 128 + (row + 8 * (col & 1)) * 4;
+
+  float a = 0, b = 0, c = 0, d = 0;
+  unsigned p0 = __ldcs(w), p4 = __ldcs(w + 2 * (K / 8)), sw = __ldg(ws);
+  for (int i = warp; i < K / 64; i += Warps) {
+    const unsigned own = (lane & 8) ? p4 : p0, scale = sw;
+    const unsigned other =
+        __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
+    w += Warps * 8;
+    ws += Warps * 128;
+    if (i + Warps < K / 64) {
+      p0 = __ldcs(w);
+      p4 = __ldcs(w + 2 * (K / 8));
+      sw = __ldg(ws);
+    }
+    const uint4 v = __ldg(x);
+    mma_n16_step(a, b, c, d, v.x, v.y, v.z, v.w, (lane & 8) ? other : own,
+                 (lane & 8) ? own : other, __ldg(xs), scale);
+    x += Warps * 32;
+    xs += Warps * 128;
+  }
+  __shared__ float partial[Warps][128];
+  mlp_mma_n16_reduce8<M>(partial, blockIdx.x, t, warp, row, col, a, b, c, d, out,
+                         alpha);
+}
