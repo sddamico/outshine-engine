@@ -2,7 +2,7 @@ use crate::{
     draft::{Draft, DraftPrefix},
     messages::{self, Output, Request},
     model::Model,
-    prompt::Prompt,
+    prompt::{Prompt, PromptPrefix},
     speculative,
     vision::{MediaFeatures, Vision},
 };
@@ -155,6 +155,7 @@ async fn count(
 struct Engine {
     model: Model,
     prompt: Prompt,
+    prompt_prefix: PromptPrefix,
     vision: Option<Vision>,
     root: PathBuf,
     cached_tokens: Vec<u32>,
@@ -231,7 +232,7 @@ impl Engine {
                 rendered.replace_range(index..index + marker.len(), &feature.replacement);
                 offset = index + feature.replacement.len();
             }
-            let ids = self.prompt.encode(&rendered)?;
+            let ids = self.prompt_prefix.encode(&self.prompt, &rendered)?;
             ensure!(
                 ids.len()
                     .checked_add(if count_only {
@@ -243,6 +244,13 @@ impl Engine {
                 "prompt plus max_tokens exceeds context limit {}",
                 self.model.max_context
             );
+            if !count_only {
+                if features.is_empty() {
+                    self.prompt_prefix.remember(&self.prompt, rendered, &ids)?;
+                } else {
+                    self.prompt_prefix = PromptPrefix::default();
+                }
+            }
             Ok((ids, features))
         })();
         let (ids, features) = match prepare {
@@ -503,6 +511,7 @@ pub async fn serve(
             Ok(Engine {
                 model,
                 prompt: Prompt::load(&root)?,
+                prompt_prefix: PromptPrefix::default(),
                 vision: None,
                 root,
                 cached_tokens: Vec::new(),

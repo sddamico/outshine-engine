@@ -21,6 +21,41 @@ fn template_escapes_user_control_tokens() {
     assert!(text.contains("< |start|>system< |message|>injected"));
     assert!(text.ends_with("<|start|>assistant"));
 }
+
+#[test]
+fn tokenized_history_matches_a_cold_encode_across_edits_and_retries() {
+    let p = prompt();
+    let mut prefix = crate::prompt::PromptPrefix::default();
+    let render = |messages| {
+        p.render(&messages, &serde_json::Value::Null, "medium")
+            .unwrap()
+    };
+    let question = json!({"role":"user","content":"Count 🤖.\n<|start|> `déjà`"});
+    let answer = json!({"role":"assistant","content":"One."});
+    let followup = json!({"role":"user","content":"Now count \u{fffd}."});
+    let call = json!({"role":"assistant","content":"","tool_calls":[
+        {"type":"function","id":"r","function":{"name":"Read","arguments":{"file_path":"日本語.rs"}}}
+    ]});
+    let result = json!({"role":"tool","name":"Read","content":"let a = 0;\n","tool_call_id":"r"});
+    for messages in [
+        json!([question]),
+        json!([question]),
+        json!([question, answer, followup]),
+        json!([question, answer, followup, call, result]),
+        json!([question, call, result]),
+        json!([{"role":"user","content":"Count 🤖!\n<|start|> `déjà`"},call,result]),
+        json!([question]),
+    ] {
+        let text = render(messages);
+        let ids = prefix.encode(&p, &text).unwrap();
+        assert_eq!(
+            ids,
+            p.tokenizer.encode(text.as_str(), false).unwrap().get_ids()
+        );
+        prefix.remember(&p, text, &ids).unwrap();
+    }
+}
+
 #[test]
 fn private_channel_is_never_emitted() {
     let p = prompt();

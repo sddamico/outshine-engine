@@ -6,6 +6,47 @@ pub struct Prompt {
     pub tokenizer: tokenizers::Tokenizer,
     template: String,
 }
+
+/// The Glimmer tokenizer treats <|start|> as a standalone token. Splitting
+/// after it lets the next turn retokenize the assistant header and its body
+/// together, even when the next recipient changes.
+#[derive(Default)]
+pub(crate) struct PromptPrefix {
+    text: String,
+    ids: Vec<u32>,
+}
+
+impl PromptPrefix {
+    pub fn encode(&self, prompt: &Prompt, text: &str) -> Result<Vec<u32>> {
+        if !self.ids.is_empty()
+            && let Some(tail) = text.strip_prefix(&self.text)
+        {
+            let suffix = prompt.encode(tail)?;
+            let mut ids = Vec::with_capacity(self.ids.len() + suffix.len());
+            ids.extend_from_slice(&self.ids);
+            ids.extend(suffix);
+            Ok(ids)
+        } else {
+            prompt.encode(text)
+        }
+    }
+
+    pub fn remember(&mut self, prompt: &Prompt, mut text: String, ids: &[u32]) -> Result<()> {
+        const START: &str = "<|start|>";
+        let start = prompt.token(START)?;
+        let byte = text.rfind(START).context("missing message header")?;
+        let token = ids
+            .iter()
+            .rposition(|&id| id == start)
+            .context("missing header token")?;
+        text.truncate(byte + START.len());
+        self.text = text;
+        self.ids.clear();
+        self.ids.extend_from_slice(&ids[..=token]);
+        Ok(())
+    }
+}
+
 impl Prompt {
     pub fn load(root: &Path) -> Result<Self> {
         let tokenizer = tokenizers::Tokenizer::from_file(root.join("tokenizer.json"))
@@ -36,7 +77,7 @@ impl Prompt {
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         Ok(self
             .tokenizer
-            .encode(text, false)
+            .encode_fast(text, false)
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .get_ids()
             .to_vec())
