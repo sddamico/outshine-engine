@@ -109,6 +109,7 @@ impl Conversation {
 }
 
 pub(crate) struct HostCache {
+    pin: fn() -> Result<Buffer>,
     conversations: Vec<Conversation>,
     spare: Vec<Rc<Buffer>>,
     allocated: usize,
@@ -131,6 +132,7 @@ fn rings<'a>(model: &'a Model, draft: Option<&'a Draft>) -> Layout<'a> {
 impl HostCache {
     pub fn new(bytes: usize) -> Self {
         Self {
+            pin: || Buffer::allocate(PAGE, Storage::Pinned),
             conversations: Vec::new(),
             spare: Vec::new(),
             allocated: 0,
@@ -175,15 +177,25 @@ impl HostCache {
             .max_by_key(|&(_, pages)| pages)
             .map_or(&[], |(c, pages)| &c.global[..pages])
     }
-    /// Adds a free page unless `count` are free or the limit is reached.
-    fn allocate(&mut self, count: usize) -> Result<bool> {
+    /// Adds a free page unless `count` are free or the limit is reached. The
+    /// limit drops to what the host has if it runs out first.
+    fn allocate(&mut self, count: usize) -> bool {
         if self.spare.len() >= count || self.allocated >= self.limit {
-            return Ok(false);
+            return false;
         }
-        self.spare
-            .push(Rc::new(Buffer::allocate(PAGE, Storage::Pinned)?));
-        self.allocated += 1;
-        Ok(true)
+        match (self.pin)() {
+            Ok(page) => {
+                self.spare.push(Rc::new(page));
+                self.allocated += 1;
+                true
+            }
+            Err(error) => {
+                let pages = self.allocated;
+                tracing::warn!(%error, pages, "no more host memory for conversations");
+                self.limit = self.allocated;
+                false
+            }
+        }
     }
     /// Allocates one of the pages that saving `transcript` will need. Pinning
     /// memory takes longer than the copy itself, so the server does it between
@@ -193,20 +205,19 @@ impl HostCache {
         model: &Model,
         draft: Option<&Draft>,
         transcript: &Transcript,
-    ) -> Result<bool> {
+    ) -> bool {
         let tokens = transcript.ids.len();
         let global = global(model);
         let shared = self.shared_pages(transcript, global.tokens_per_page).len();
         let ring_tokens = tokens.min(model.config.sliding_window + MARGIN);
         let ring_pages = rings(model, draft).pages(ring_tokens);
         if global.pages(tokens) + ring_pages > self.limit {
-            return Ok(false);
+            return false;
         }
         self.allocate(global.pages(tokens) - shared + ring_pages)
     }
     /// Free pages, displacing the least recently used conversations.
     fn take(&mut self, count: usize) -> Result<Vec<Rc<Buffer>>> {
-        while self.allocate(count)? {}
         while self.spare.len() < count {
             let (oldest, _) = self
                 .conversations
@@ -220,17 +231,26 @@ impl HostCache {
     }
 
     /// Keeps the conversation on the GPU, whose KV holds `transcript`, in place
-    /// of its own earlier states.
+    /// of its own earlier states. `draft` is the loaded drafter, whether or not
+    /// it saw the conversation.
     pub fn save(
         &mut self,
         model: &Model,
         draft: Option<&Draft>,
         transcript: Transcript,
         shared: bool,
-    ) -> Result<()> {
-        if self.limit == 0 {
-            return Ok(());
+    ) {
+        if let Err(error) = self.try_save(model, draft, transcript, shared) {
+            tracing::warn!(%error, "conversation not saved to host memory");
         }
+    }
+    fn try_save(
+        &mut self,
+        model: &Model,
+        draft: Option<&Draft>,
+        transcript: Transcript,
+        shared: bool,
+    ) -> Result<()> {
         let tokens = transcript.ids.len();
         ensure!(
             tokens == model.position,
@@ -243,16 +263,17 @@ impl HostCache {
             .oldest_ring_token()
             .max((tokens + 1).saturating_sub(window + MARGIN));
         let ring_pages = rings.pages(tokens - first);
-        if global.pages(tokens) + ring_pages > self.limit {
-            tracing::debug!(tokens, "conversation exceeds the host cache");
-            return Ok(());
-        }
         let common: Vec<usize> = self.transcripts().map(|t| t.common(&transcript)).collect();
         if let Some(i) = (0..common.len())
             .find(|&i| common[i] == tokens && self.conversations[i].can_resume(tokens, window))
         {
             self.touch(i);
             self.conversations[i].shared |= shared;
+            return Ok(());
+        }
+        while self.prepare(model, draft, &transcript) {}
+        if global.pages(tokens) + ring_pages > self.limit {
+            tracing::debug!(tokens, "conversation exceeds the host cache");
             return Ok(());
         }
         let mut pages = self
@@ -265,11 +286,16 @@ impl HostCache {
             }
         }
         let copied = pages.len() * global.tokens_per_page;
-        pages.extend(self.take(global.pages(tokens) - pages.len())?);
-        let ring_pages = self.take(ring_pages)?;
+        let mut ring_pages = self.take(global.pages(tokens) - pages.len() + ring_pages)?;
+        pages.extend(ring_pages.drain(..global.pages(tokens) - pages.len()));
         let gpu = &model.gpu;
-        global.copy(gpu, copied..tokens, 0, &pages, Direction::ToHost)?;
-        rings.copy(gpu, first..tokens, first, &ring_pages, Direction::ToHost)?;
+        let copy = global
+            .copy(gpu, copied..tokens, 0, &pages, Direction::ToHost)
+            .and_then(|()| rings.copy(gpu, first..tokens, first, &ring_pages, Direction::ToHost));
+        if copy.is_err() {
+            self.recycle(pages.into_iter().chain(ring_pages));
+            return copy;
+        }
         self.clock += 1;
         self.conversations.push(Conversation {
             transcript,
@@ -329,7 +355,7 @@ impl HostCache {
     }
 }
 
-/// GPU tests: `cargo test --release cache -- --ignored`.
+/// GPU tests: `cargo test --release cache -- --ignored --test-threads=1`.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,9 +433,9 @@ mod tests {
             rig.run(&long)?;
         }
 
-        while cache.prepare(&rig.model, Some(&rig.draft), &long)? {}
+        while cache.prepare(&rig.model, Some(&rig.draft), &long) {}
         let prepared = cache.allocated;
-        cache.save(&rig.model, Some(&rig.draft), long.clone(), false)?;
+        cache.save(&rig.model, Some(&rig.draft), long.clone(), false);
         assert_eq!(cache.allocated, prepared);
         let other = rig.text(700, 9000)?;
         rig.model.position = 0;
@@ -442,7 +468,7 @@ mod tests {
         let opening = rig.text(0, 6000)?;
         rig.run(&opening)?;
         let mut cache = HostCache::new(1 << 30);
-        cache.save(&rig.model, Some(&rig.draft), opening.clone(), true)?;
+        cache.save(&rig.model, Some(&rig.draft), opening.clone(), true);
         let alone = cache.allocated;
         let branch = |ids: std::ops::Range<u32>| {
             let mut t = opening.clone();
@@ -451,7 +477,7 @@ mod tests {
         };
         let first = branch(1000..2000);
         rig.run(&first)?;
-        cache.save(&rig.model, Some(&rig.draft), first.clone(), false)?;
+        cache.save(&rig.model, Some(&rig.draft), first.clone(), false);
         assert!(cache.allocated < 2 * alone);
         let grown = {
             let mut t = first.clone();
@@ -459,13 +485,13 @@ mod tests {
             t
         };
         rig.run(&grown)?;
-        cache.save(&rig.model, Some(&rig.draft), grown.clone(), false)?;
+        cache.save(&rig.model, Some(&rig.draft), grown.clone(), false);
         assert_eq!(cache.conversations.len(), 2, "the opening and one branch");
         for start in [3000, 7000, 11000, 15000] {
             rig.model.position = opening.ids.len();
             let next = branch(start..start + 1000);
             rig.run(&next)?;
-            cache.save(&rig.model, Some(&rig.draft), next.clone(), false)?;
+            cache.save(&rig.model, Some(&rig.draft), next.clone(), false);
             assert!(cache.allocated <= cache.limit);
             assert_eq!(cache.find(&rig.model, &next).unwrap().1, next.ids.len() - 1);
         }
@@ -474,6 +500,33 @@ mod tests {
                 .find(&rig.model, &grown)
                 .is_none_or(|(_, n)| n <= opening.ids.len())
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
+    fn exhausted_host_memory_displaces_conversations() -> Result<()> {
+        let mut rig = Rig::load(1024)?;
+        let texts = [(0, 6000), (700, 6000), (300, 14000)];
+        let [first, second, long] = texts.map(|(skip, tokens)| rig.text(skip, tokens).unwrap());
+        let mut cache = HostCache::new(4 << 30);
+        let mut save = |cache: &mut HostCache, t: &Transcript| {
+            rig.model.position = 0;
+            rig.run(t)?;
+            cache.save(&rig.model, Some(&rig.draft), t.clone(), false);
+            let found = cache.find(&rig.model, t);
+            Ok::<_, anyhow::Error>(found.is_some_and(|(_, n)| n == t.ids.len() - 1))
+        };
+        assert!(save(&mut cache, &first)?);
+        let pinned = cache.allocated;
+        cache.pin = || anyhow::bail!("out of host memory");
+        assert!(save(&mut cache, &second)?);
+        assert_eq!((cache.allocated, cache.limit), (pinned, pinned));
+        // A conversation that can never fit displaces nothing.
+        assert!(!save(&mut cache, &long)?);
+        assert_eq!(cache.conversations.len(), 1);
+        let held = cache.conversations[0].global.len() + cache.conversations[0].rings.len();
+        assert_eq!(held + cache.spare.len(), pinned);
         Ok(())
     }
 }

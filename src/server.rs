@@ -304,22 +304,16 @@ impl Engine {
     /// that another one can displace it at once. False when none is left.
     fn back_up(&mut self) -> bool {
         let (model, draft) = (&self.model, self.draft.as_ref());
+        if self.host_cache.prepare(model, draft, &self.live) {
+            return true;
+        }
         // A long reply pushes the window of its question out of the rings. If
         // the client then drops the reply, only an earlier copy leads back.
         let question = self.reply.saturating_sub(WORTH_SAVING);
-        let current = self.live.ids.len() >= WORTH_SAVING && model.can_resume(question);
-        let mut step = || {
-            let allocated = self.host_cache.prepare(model, draft, &self.live)?;
-            if current && !allocated {
-                self.host_cache
-                    .save(model, draft, self.live.clone(), false)?;
-            }
-            Ok(allocated)
-        };
-        step().unwrap_or_else(|error: anyhow::Error| {
-            tracing::warn!(%error, "no more host memory for conversations");
-            false
-        })
+        if self.live.ids.len() >= WORTH_SAVING && model.can_resume(question) {
+            self.host_cache.save(model, draft, self.live.clone(), false);
+        }
+        false
     }
     /// Brings the KV cache to the longest known beginning of `prompt` and
     /// returns its length. Conversations it displaces move to host memory.
@@ -338,7 +332,7 @@ impl Engine {
         let abandoned = common + WORTH_SAVING < self.reply;
         if abandoned {
             self.host_cache
-                .save(&self.model, self.draft.as_ref(), self.live.clone(), false)?;
+                .save(&self.model, self.draft.as_ref(), self.live.clone(), false);
         }
         let mut resident = common.min(prompt.ids.len() - 1);
         if !self.model.can_resume(resident) {
@@ -407,7 +401,7 @@ impl Engine {
             let mut transcript = prompt.clone();
             transcript.truncate(opening);
             self.host_cache
-                .save(&self.model, self.draft.as_ref(), transcript, true)?;
+                .save(&self.model, self.draft.as_ref(), transcript, true);
         }
         let draft = self.draft.as_mut().filter(|_| speculative);
         run(&mut self.model, draft, prompt.ids.len())

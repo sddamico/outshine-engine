@@ -159,8 +159,10 @@ replies the model generated.
   in case the client drops the reply. Conversations share the pages of a common
   beginning. The system prompt and tools are also kept on their own for
   new sessions and subagents. `GLIMMER_HOST_CACHE_MIB` sets the limit (default
-  8192, 0 turns it off); 100K tokens take about 1.5 GiB
-- An interrupted reply stays cached up to its last token
+  8192, 0 turns it off), and it drops to what the host can pin if that is less.
+  100K tokens take about 1.5 GiB
+- An interrupted reply, or one with a malformed tool call, stays cached up to its
+  last token
 - The template can spell a returned reply differently: it breaks control tokens in
   content, reformats JSON arguments and drops blank messages. The server recognises each
   finished message by its text in the next prompt and keeps the tokens the model
