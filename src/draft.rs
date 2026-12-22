@@ -572,6 +572,14 @@ impl Draft {
                 width,
             })
     }
+    /// The model continues at `position`. What it reads from there may never
+    /// reach the drafter, whose later rows belong to another continuation.
+    pub(crate) fn rewind(&mut self, position: usize) {
+        if position < self.observed {
+            self.first = self.oldest_context(position);
+            self.observed = position;
+        }
+    }
     pub(crate) fn resume_from(&mut self, position: usize, first: usize) {
         self.observed = position;
         self.first = first.min(position);

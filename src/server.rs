@@ -353,6 +353,9 @@ impl Engine {
             }
             _ => self.model.position = resident,
         }
+        if let Some(draft) = &mut self.draft {
+            draft.rewind(resident);
+        }
         tracing::info!(
             prompt_tokens = prompt.ids.len(),
             live_tokens,
@@ -758,5 +761,27 @@ mod tests {
         let (reused, cold, _) = engine.results(&prompt);
         assert_eq!(reused, 0);
         assert!(logits == cold, "logits differ after restoring the opening");
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn the_drafter_never_reads_rows_of_another_conversation() {
+        let mut engine = engine(0);
+        let long = engine.prompt(&request(source(0, 150), source(150, 100).into()));
+        let mut start = long.clone();
+        start.truncate(engine.prompt.first_message(&long.ids) + 2 * CHUNK);
+        let mut drafts = || {
+            engine.forget();
+            engine.read(&start, false, || false).unwrap();
+            let (reused, _, drafts) = engine.results(&long);
+            assert_eq!(reused, start.ids.len());
+            let displacing = engine.prompt(&other());
+            assert!(displacing.ids.len() > start.ids.len());
+            engine.forget();
+            engine.results(&displacing);
+            drafts
+        };
+        let alone = drafts();
+        assert_eq!(drafts(), alone);
     }
 }
