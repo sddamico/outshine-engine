@@ -232,6 +232,12 @@ impl Matrix {
         };
         gpu.matmul16(weight, x, out, self.rows, n, self.cols)
     }
+    /// Prepares a W4A16 matrix for `gpu.multiply_terms`.
+    pub(crate) fn with_swizzled_scales(mut self, gpu: &Gpu) -> Result<Self> {
+        let scales = self.scales.as_ref().context("expected a W4A16 matrix")?;
+        self.swizzled = Some(gpu.swizzle(scales, self.rows, self.cols)?);
+        Ok(self)
+    }
     fn multiplies_terms(&self, n: usize) -> bool {
         n > 16 && self.input_scale.is_none() && self.swizzled.is_some()
     }
@@ -536,13 +542,38 @@ impl Chunk {
         n: usize,
     ) -> Result<()> {
         let Scratch { packed, scales } = &self.scratch;
+        let terms = Terms {
+            packed,
+            scales,
+            inverse: &self.inverse,
+        };
+        terms.encode(gpu, x, n, m[0].0.cols)?;
+        terms.multiply(gpu, m, n)
+    }
+}
+/// Buffers for BF16 rows encoded as two NVFP4 terms.
+pub(crate) struct Terms<'a> {
+    packed: &'a Buffer,
+    scales: &'a Buffer,
+    inverse: &'a Buffer,
+}
+impl Terms<'_> {
+    pub fn encode(&self, gpu: &Gpu, x: &Buffer, n: usize, cols: usize) -> Result<()> {
+        gpu.quant4_terms(x, self.packed, self.scales, self.inverse, n, cols)
+    }
+    /// Multiplies the `n` encoded rows with W4A16 matrices of their width.
+    pub fn multiply<const N: usize>(
+        &self,
+        gpu: &Gpu,
+        m: [(&Matrix, &Buffer); N],
+        n: usize,
+    ) -> Result<()> {
         let cols = m[0].0.cols;
-        gpu.quant4_terms(x, packed, scales, &self.inverse, n, cols)?;
         let parts = m.map(|(m, out)| {
             let scales = m.swizzled.as_ref().unwrap();
             (&m.weight, scales, m.global, m.rows, out)
         });
-        gpu.multiply_terms(parts, packed, scales, &self.inverse, n, cols)
+        gpu.multiply_terms(parts, self.packed, self.scales, self.inverse, n, cols)
     }
 }
 enum StepToken {

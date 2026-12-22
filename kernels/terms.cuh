@@ -35,17 +35,18 @@ __device__ __forceinline__ uint2 encode_term(float (&x)[16], uint8_t *scale) {
   return packed;
 }
 
-// A block encodes one row. Second terms start at row `second`.
+// A block encodes one row, a thread up to `Most` groups of it. Second terms
+// start at row `second`.
+template <int Most>
 __global__ void __launch_bounds__(TERM_THREADS)
     quant4_terms(const bf16 *x, uint8_t *packed, uint8_t *scales,
                  float *inverse, int second, int groups) {
   __shared__ unsigned tops[TERM_THREADS / 32];
-  constexpr int most = 2; // groups of a thread, for up to 8192 columns
   const int row = blockIdx.x, tid = threadIdx.x;
-  uint4 data[most][2];
+  uint4 data[Most][2];
   unsigned top = 0; // BF16 magnitudes order as integers
 #pragma unroll
-  for (int g = 0; g < most; g++) {
+  for (int g = 0; g < Most; g++) {
     const int group = tid + g * TERM_THREADS;
     if (group >= groups)
       continue;
@@ -71,7 +72,7 @@ __global__ void __launch_bounds__(TERM_THREADS)
   if (tid == 0)
     inverse[row] = __int_as_float((exponent - 10) << 23);
 #pragma unroll
-  for (int g = 0; g < most; g++) {
+  for (int g = 0; g < Most; g++) {
     const int group = tid + g * TERM_THREADS;
     if (group >= groups)
       continue;
@@ -89,13 +90,17 @@ __global__ void __launch_bounds__(TERM_THREADS)
 }
 extern "C" int gl_quant4_terms(const void *x, void *packed, void *scales,
                                void *inverse, int rows, int width) {
-  if (width % 64 || width > 2 * TERM_THREADS * 16) {
+  constexpr int hidden = 2, taps = 9; // for 8,192 and 36,864 columns
+  const int groups = width / 16;
+  if (width % 64 || groups > taps * TERM_THREADS) {
     snprintf(error_text, sizeof(error_text), "invalid term width %d", width);
     return -1;
   }
-  quant4_terms<<<rows, TERM_THREADS>>>((const bf16 *)x, (uint8_t *)packed,
-                                       (uint8_t *)scales, (float *)inverse,
-                                       second_terms(rows), width / 16);
+  const auto kernel = groups <= hidden * TERM_THREADS ? quant4_terms<hidden>
+                                                      : quant4_terms<taps>;
+  kernel<<<rows, TERM_THREADS>>>((const bf16 *)x, (uint8_t *)packed,
+                                 (uint8_t *)scales, (float *)inverse,
+                                 second_terms(rows), groups);
   CU(cudaGetLastError());
   return 0;
 }

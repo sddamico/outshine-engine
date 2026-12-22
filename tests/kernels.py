@@ -259,6 +259,7 @@ def check_terms(rows, width, heights):
 for rows in (17, 100, 190, 250, 380, 500, 700, 1000):
     check_terms(rows, 6656, (4096, 4096, 256, 256))
     check_terms(rows, 4096, (6656,))
+    check_terms(rows, 33280, (6656,))
 
 
 class TreeRows(C.Structure):

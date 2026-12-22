@@ -126,9 +126,6 @@ struct DFlashConfig {
     selector_top_k: usize,
 }
 
-/// Context rows projected per pass when observing target features.
-const OBSERVE_TILE: usize = 64;
-
 /// Grouped dynamic convolution: `base` is [2 sides, taps, hidden] and the
 /// projection yields per-row deltas [2 sides, taps, groups].
 struct Conv {
@@ -174,8 +171,8 @@ struct Block {
     candidates: Buffer,
     selector_hidden: Buffer,
 }
-/// Activations of one tile of observed context rows.
-struct ContextTile {
+/// Activations of the context rows that a verify pass kept.
+struct ContextRows {
     hidden: Buffer,
     kv: Vec<(Buffer, Buffer)>,
 }
@@ -190,7 +187,7 @@ pub struct Draft {
     successor: Codebook,
     layers: Vec<Layer>,
     block: Block,
-    context: ContextTile,
+    context: ContextRows,
     capacity: usize,
     vocab: usize,
     /// Positions `first..observed` hold target context in the K/V ring.
@@ -307,7 +304,8 @@ impl Draft {
         let g = &model.gpu;
         let mut ck = Checkpoint::open(root)?;
         let features = d.target_layer_ids.len() * hidden;
-        let fc = matrix(&mut ck, g, "fc", Format::Nvfp4, hidden, features)?;
+        let fc =
+            matrix(&mut ck, g, "fc", Format::Nvfp4, hidden, features)?.with_swizzled_scales(g)?;
         let hidden_norm = vector(&mut ck, "hidden_norm.weight", &[hidden])?;
         let norm = vector(&mut ck, "norm.weight", &[hidden])?;
         let selector_projection = matrix(
@@ -366,8 +364,8 @@ impl Draft {
                 )
             };
             let q = nvfp4("self_attn.q_proj", qh * dim, hidden)?;
-            let k = nvfp4("self_attn.k_proj", kvh * dim, hidden)?;
-            let v = nvfp4("self_attn.v_proj", kvh * dim, hidden)?;
+            let k = nvfp4("self_attn.k_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
+            let v = nvfp4("self_attn.v_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
             let o = nvfp4("self_attn.o_proj", hidden, qh * dim)?;
             let gate = nvfp4("mlp.gate_proj", inter, hidden)?;
             let up = nvfp4("mlp.up_proj", inter, hidden)?;
@@ -423,11 +421,11 @@ impl Draft {
             candidates: Buffer::new(rows * top_k * 4)?,
             selector_hidden: Buffer::zeros(rows * d.selector_rank)?,
         };
-        let context = ContextTile {
-            hidden: Buffer::zeros(OBSERVE_TILE * hidden)?,
+        let context = ContextRows {
+            hidden: Buffer::zeros(rows * hidden)?,
             kv: (0..layers.len())
                 .map(|_| {
-                    let size = OBSERVE_TILE * kvh * dim;
+                    let size = rows * kvh * dim;
                     Ok((Buffer::zeros(size)?, Buffer::zeros(size)?))
                 })
                 .collect::<Result<_>>()?,
@@ -480,44 +478,59 @@ impl Draft {
             rows <= available && features.byte_len() >= available * width * 2,
             "observed rows exceed the target features"
         );
-        let features = Buffer::p(features);
-        let t = &self.context;
-        for first in (0..rows).step_by(OBSERVE_TILE) {
-            let n = OBSERVE_TILE.min(rows - first);
-            let pos = start + first;
-            let x = unsafe { features.byte_add(first * width * 2) };
-            self.nvfp4(&self.fc, x, &t.hidden, n, false)?;
+        let normalize = |x: &Buffer| {
             g.norm(
-                &t.hidden,
+                x,
                 Some(&self.hidden_norm),
                 None,
-                &t.hidden,
-                n,
+                x,
+                rows,
                 hidden,
                 c.rms_norm_eps,
                 0,
+            )
+        };
+        let store = |l: &Layer, k: &Buffer, v: &Buffer| {
+            let theta = c.rope_parameters.rope_theta;
+            g.norm(
+                k,
+                Some(&l.k_norm),
+                None,
+                k,
+                rows * kvh,
+                dim,
+                c.rms_norm_eps,
+                0,
             )?;
-            let x = Buffer::p(&t.hidden);
-            if n <= d.block_size {
-                let matrices: [Projection; 10] = std::array::from_fn(|i| {
-                    let l = &self.layers[i / 2];
-                    let (k, v) = &t.kv[i / 2];
-                    if i % 2 == 0 {
-                        projection(&l.k, k)
-                    } else {
-                        projection(&l.v, v)
-                    }
-                });
-                check(unsafe { dr_kv(matrices.as_ptr(), 10, x, n as _) })?;
+            g.rope_rows(k, rows, kvh, dim, start, theta, 1.)?;
+            g.cache_rows(k, v, &l.kc, &l.vc, start, rows, self.capacity, kvh * dim)
+        };
+        if rows > d.block_size {
+            let t = model.idle();
+            t.terms.encode(g, features, rows, width)?;
+            t.terms.multiply(g, [(&self.fc, t.hidden)], rows)?;
+            normalize(t.hidden)?;
+            t.terms.encode(g, t.hidden, rows, hidden)?;
+            for l in &self.layers {
+                t.terms.multiply(g, [(&l.k, t.k), (&l.v, t.v)], rows)?;
+                store(l, t.k, t.v)?;
             }
-            for (l, (k, v)) in self.layers.iter().zip(&t.kv) {
-                if n > d.block_size {
-                    self.nvfp4(&l.k, x, k, n, false)?;
-                    self.nvfp4(&l.v, x, v, n, false)?;
+        } else {
+            let t = &self.context;
+            self.nvfp4(&self.fc, Buffer::p(features), &t.hidden, rows, false)?;
+            normalize(&t.hidden)?;
+            let matrices: [Projection; 10] = std::array::from_fn(|i| {
+                let l = &self.layers[i / 2];
+                let (k, v) = &t.kv[i / 2];
+                if i % 2 == 0 {
+                    projection(&l.k, k)
+                } else {
+                    projection(&l.v, v)
                 }
-                g.norm(k, Some(&l.k_norm), None, k, n * kvh, dim, c.rms_norm_eps, 0)?;
-                g.rope_rows(k, n, kvh, dim, pos, c.rope_parameters.rope_theta, 1.)?;
-                g.cache_rows(k, v, &l.kc, &l.vc, pos, n, self.capacity, kvh * dim)?;
+            });
+            check(unsafe { dr_kv(matrices.as_ptr(), 10, Buffer::p(&t.hidden), rows as _) })?;
+            for (l, (k, v)) in self.layers.iter().zip(&t.kv) {
+                store(l, k, v)?;
             }
         }
         self.first = self.oldest_context(start);
@@ -794,5 +807,45 @@ impl Draft {
                 side,
             )
         })
+    }
+}
+
+/// GPU tests: `cargo test --release draft -- --ignored --test-threads=1`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn a_prompt_chunk_fills_the_context_as_single_blocks_do() -> Result<()> {
+        const CHUNK: usize = 400;
+        let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+        let mut model = Model::load(root, 4096, CHUNK)?;
+        model.enable_dflash()?;
+        let assistant = Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant");
+        let mut draft = Draft::load(assistant, &model)?;
+        let block = draft.config.dflash_config.block_size;
+        let ids: Vec<u32> = (1000..1000 + CHUNK as u32).collect();
+        model.prefill(&ids, &vec![None; CHUNK], || false)?;
+
+        let mut first_rows = |rows: usize| -> Result<Vec<Vec<f32>>> {
+            for r in draft.context_kv() {
+                r.buffer.write(&vec![0; block * r.width * 2])?;
+            }
+            model.position = rows;
+            draft.observe(&model, rows)?;
+            draft
+                .context_kv()
+                .map(|r| r.buffer.to_floats(block * r.width))
+                .collect()
+        };
+        let (blocks, chunk) = (first_rows(block)?, first_rows(CHUNK)?);
+        for (i, (expected, actual)) in blocks.iter().zip(&chunk).enumerate() {
+            let power = |x: &mut dyn Iterator<Item = f32>| x.map(|x| x * x).sum::<f32>();
+            let error = power(&mut expected.iter().zip(actual).map(|(a, b)| a - b));
+            let error = (error / power(&mut expected.iter().copied())).sqrt();
+            assert!(error < 0.03, "matrix {i} differs by {error}");
+        }
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 //! Target side of DFlash speculative decoding: tap capture for the draft and
 //! batched verification of a draft tree, keeping the rows on the walked path.
 
-use super::{Model, TextConfig};
+use super::{Model, Terms, TextConfig};
 use crate::gpu::{Buffer, Gpu, TreeRows};
 use crate::sampling::{Candidate, Sampler, VERIFY_TOP_K};
 use crate::speculative::{Tree, Walk};
@@ -52,6 +52,13 @@ impl Target {
     }
 }
 
+pub(crate) struct Idle<'a> {
+    pub hidden: &'a Buffer,
+    pub k: &'a Buffer,
+    pub v: &'a Buffer,
+    pub terms: Terms<'a>,
+}
+
 fn check_layers(c: &TextConfig) -> Result<()> {
     ensure!(
         TAPS.iter().all(|&l| l < c.num_hidden_layers),
@@ -95,6 +102,22 @@ impl Model {
     pub fn draft_features(&self) -> (&Buffer, usize) {
         let d = self.dflash.as_ref().expect("DFlash not enabled");
         (&d.features, d.rows)
+    }
+
+    /// Buffers of the batched pass that nothing reads once it is done, for the
+    /// drafter's projections of a whole chunk of features.
+    pub(crate) fn idle(&self) -> Idle<'_> {
+        let a = self.chunk.as_ref().expect("DFlash not enabled");
+        Idle {
+            hidden: &a.projected,
+            k: &a.q,
+            v: &a.gate,
+            terms: Terms {
+                packed: &a.up,
+                scales: &a.mlp_gate,
+                inverse: &a.inverse,
+            },
+        }
     }
 
     /// Projects every row of the tree in one pass. `keep` then leaves only the
