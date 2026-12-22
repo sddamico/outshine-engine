@@ -396,7 +396,7 @@ extern "C" int gl_residual_norm(const void *x, const void *w, void *residual,
     residual_norm_v2<true, 48, 64><<<33, 128>>>(
         (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
         (const bf16 *)next_w, (bf16 *)next, next_eps, up);
-  else if (rows == 1 || rows == 16)
+  else if (rows <= 64)
     residual_norm_v2<true><<<rows, 128>>>(
         (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
         (const bf16 *)next_w, (bf16 *)next, next_eps);

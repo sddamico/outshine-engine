@@ -48,7 +48,7 @@ for mode in [0, 1, 3]:
         expected = expected * (w.float() + (1 if mode == 1 else 0))
     torch.testing.assert_close(out, expected.to(dtype), atol=0.03125, rtol=0.008)
 
-for rows in (1, 16):
+for rows in (1, 24, 64):
     w = torch.randn(6656, device=device, dtype=dtype)
     gain = torch.randn_like(w)
     x = torch.randn(rows, 6656, device=device, dtype=dtype)
