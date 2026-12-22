@@ -70,6 +70,7 @@ struct Context {
   cublasHandle_t blas;
   void *workspace;
   size_t workspace_bytes = 32 << 20;
+  void *chunk_workspace = nullptr; // partial sums of chunk_attention
   int sms;
   int *host_ids;
   cudaEvent_t ready[2];
@@ -98,6 +99,7 @@ extern "C" int gl_init(Context **result) {
 extern "C" void gl_destroy(Context *c) {
   if (c) {
     cudaFree(c->workspace);
+    cudaFree(c->chunk_workspace);
     for (auto event : c->ready)
       cudaEventDestroy(event);
     cudaFreeHost(c->host_ids);
@@ -2321,6 +2323,7 @@ launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
                                                 capacity, qheads, kvheads, ml,
                                                 partial);
 }
+#include "chunk_attention.cuh"
 extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
                                     const void *kc, const void *vc, void *out,
                                     int pos, int rows, int capacity, int qheads,
@@ -2332,6 +2335,14 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
              "dividing %d",
              PA_DIM, PA_ROWS);
     return -1;
+  }
+  if (rows > 16 && qheads == CA_KV_HEADS * CA_HEADS && kvheads == CA_KV_HEADS) {
+    ChunkAttention a{(const bf16 *)q,  (const bf16 *)k,  (const bf16 *)v,
+                     (const bf16 *)kc, (const bf16 *)vc, nullptr,
+                     nullptr,          pos,              rows,
+                     capacity,         capacity,         1};
+    CU(launch_chunk_attention(ctx, a, (bf16 *)out, gate));
+    return 0;
   }
   int tokens = PA_ROWS / group;
   int blocks = (rows + tokens - 1) / tokens;

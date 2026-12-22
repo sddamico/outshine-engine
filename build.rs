@@ -37,6 +37,7 @@ fn main() {
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
     println!("cargo:rerun-if-changed=kernels/engine.cu");
+    println!("cargo:rerun-if-changed=kernels/chunk_attention.cuh");
     println!("cargo:rerun-if-changed=kernels/mlp.cuh");
     println!("cargo:rerun-if-changed=kernels/mlp_nibble.cuh");
     println!("cargo:rerun-if-changed=kernels/mlp_radix.cuh");
