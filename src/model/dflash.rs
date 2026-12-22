@@ -10,8 +10,9 @@ use anyhow::{Context, Result, ensure};
 /// Decoder layers whose post-residual output feeds the DFlash2 draft, from the
 /// assistant checkpoint's `dflash_config.target_layer_ids`.
 pub(crate) const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
-/// Rows of a verify pass: the anchor token plus 15 drafted tokens.
-const VERIFY_ROWS: usize = TreeRows::ROWS;
+/// Most rows of a verify pass, the anchor token's included. A pass that branches
+/// takes at most `TreeRows::ROWS`.
+const VERIFY_ROWS: usize = 64;
 
 pub(super) struct Target {
     /// `[chunk rows, TAPS, hidden]` from the last batched forward pass.
@@ -209,11 +210,11 @@ impl Model {
         Ok(ids)
     }
 
-    /// Scores `ids` as `Model::score` does, every row of it in verification passes.
-    pub fn score_verified(&mut self, ids: &[u32]) -> Result<Vec<(f64, usize)>> {
+    /// Scores `ids` as `Model::score` does, in verification passes of `rows`.
+    pub fn score_verified(&mut self, ids: &[u32], rows: usize) -> Result<Vec<(f64, usize)>> {
         let mut scores = Vec::new();
-        for first in (0..ids.len() - 1).step_by(VERIFY_ROWS) {
-            let next = &ids[first + 1..(first + 1 + VERIFY_ROWS).min(ids.len())];
+        for first in (0..ids.len() - 1).step_by(rows) {
+            let next = &ids[first + 1..(first + 1 + rows).min(ids.len())];
             let n = next.len();
             self.verify_logits(&Tree::chain(ids[first], &next[..n - 1]))?;
             let c = &self.config;

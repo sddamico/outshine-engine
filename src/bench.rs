@@ -17,7 +17,9 @@ use std::{path::Path, time::Instant};
 const SUFFIXES: [usize; 4] = [16, 64, 400, 1024];
 /// Score one row in this many. A row costs a full vocabulary download.
 const SCORE_STRIDE: usize = 8;
-const PASS_ROWS: [usize; 5] = [1, 4, 8, 12, 16];
+const PASS_ROWS: [usize; 11] = [1, 4, 8, 12, 16, 20, 24, 28, 32, 48, 64];
+/// Rows of the passes that score the text.
+const SCORED_ROWS: [usize; 2] = [16, 32];
 const PASS_SAMPLES: usize = 12;
 const ROUND_TOKENS: usize = 300;
 const VERIFIED_TOKENS: usize = 4096;
@@ -110,7 +112,7 @@ fn median(mut samples: Vec<f64>) -> f64 {
 
 /// Times plain decode steps, verify passes by row count and whole speculative
 /// rounds after `depths` tokens of the text, and scores the text after the last
-/// of them in verify passes.
+/// of them in verify passes of 16 and of 32 rows.
 pub fn rounds(
     root: &Path,
     draft_root: &Path,
@@ -184,9 +186,13 @@ pub fn rounds(
         }));
     }
     report.remove(0);
-    model.position = 0;
-    model.prefill(&ids[..deepest], &vec![None; deepest], || false)?;
-    let score = model.score_verified(&ids[deepest..=deepest + VERIFIED_TOKENS])?;
-    println!("{}", json!({"rounds": report, "score": scored(&score)}));
+    let mut scores = Vec::new();
+    for rows in SCORED_ROWS {
+        model.position = 0;
+        model.prefill(&ids[..deepest], &vec![None; deepest], || false)?;
+        let score = model.score_verified(&ids[deepest..=deepest + VERIFIED_TOKENS], rows)?;
+        scores.push(json!({"rows": rows, "score": scored(&score)}));
+    }
+    println!("{}", json!({"rounds": report, "scores": scores}));
     Ok(())
 }
