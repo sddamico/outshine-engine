@@ -1,5 +1,5 @@
 use crate::{
-    messages::{Output, Request, Tool, sample, tool_block},
+    messages::{Output, Request, Tool, tool_block},
     prompt::{Effort, Prompt},
     vision::smart_resize,
 };
@@ -380,9 +380,15 @@ fn resize_keeps_patch_grid_and_budget() {
 }
 #[test]
 fn greedy_selects_max_and_top_k_one_is_deterministic() {
-    let mut state = 123;
-    assert_eq!(sample(&[-2., 9., 1.], 0., 1., 3, &mut state).unwrap(), 1);
-    assert_eq!(sample(&[-2., 9., 1.], 1., 1., 1, &mut state).unwrap(), 1);
+    use crate::sampling::Sampler;
+    assert_eq!(
+        Sampler::new(0., 1., 3, 123).sample(&[-2., 9., 1.]).unwrap(),
+        1
+    );
+    assert_eq!(
+        Sampler::new(1., 1., 1, 123).sample(&[-2., 9., 1.]).unwrap(),
+        1
+    );
 }
 #[test]
 fn reuse_requires_resident_kv_and_matching_logits_for_the_last_token() {

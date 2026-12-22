@@ -2537,3 +2537,4 @@ extern "C" int gl_wait_argmax(Context *ctx, int slot, int *id) {
 }
 #include "w4a16_gemm.cuh"
 #include "draft.cuh"
+#include "sampling.cuh"

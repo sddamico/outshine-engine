@@ -4,6 +4,7 @@ mod gpu;
 mod messages;
 mod model;
 mod prompt;
+mod sampling;
 mod server;
 mod speculative;
 #[cfg(test)]

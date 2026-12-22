@@ -1,3 +1,4 @@
+use crate::sampling::{Candidate, VERIFY_TOP_K};
 use anyhow::{Result, bail, ensure};
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -284,6 +285,13 @@ unsafe extern "C" {
         n: i32,
     ) -> i32;
     fn gl_wait_argmax(ctx: *mut c_void, slot: i32, id: *mut u32) -> i32;
+    fn gl_top64(
+        ctx: *mut c_void,
+        logits: *const c_void,
+        vocab: i32,
+        rows: i32,
+        host: *mut Candidate,
+    ) -> i32;
     fn gl_greedy_rows(
         ctx: *mut c_void,
         w: *const c_void,
@@ -1574,6 +1582,32 @@ impl Gpu {
         check(unsafe { gl_wait_argmax(self.ctx.as_ptr(), (step % 2) as _, &mut token) })?;
         ensure!((token as usize) < width, "invalid greedy token");
         Ok(token)
+    }
+    pub fn top64(
+        &self,
+        logits: &Buffer,
+        vocab: usize,
+        rows: usize,
+    ) -> Result<Vec<[Candidate; VERIFY_TOP_K]>> {
+        logits.fits(rows * vocab)?;
+        let mut ranked = vec![[Candidate::default(); VERIFY_TOP_K]; rows];
+        check(unsafe {
+            gl_top64(
+                self.ctx.as_ptr(),
+                logits.p(),
+                vocab as _,
+                rows as _,
+                ranked.as_mut_ptr().cast(),
+            )
+        })?;
+        ensure!(
+            ranked
+                .iter()
+                .flatten()
+                .all(|c| c.logit.is_finite() && (c.id as usize) < vocab),
+            "invalid verification logits"
+        );
+        Ok(ranked)
     }
     /// Greedy next id for each of `n` activation rows through a W4A16 head of
     /// `m` rows, using `logits` as `[n, m]` scratch. `ids` receives `n` i32.

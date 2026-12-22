@@ -1,13 +1,12 @@
-//! Greedy DFlash2 speculative decode: the draft proposes a block after each
-//! anchor token, the target verifies anchor plus drafts in one pass, and the
-//! longest prefix matching the target's own greedy choices is kept along with
-//! the target's next token. Output is identical to plain greedy decode.
+//! DFlash2 keeps proposed tokens only while they match the target's own
+//! draws. The first differing draw (or the bonus draw) becomes the next anchor.
 
+use crate::sampling::Sampler;
 use anyhow::{Result, ensure};
 use std::time::Instant;
 
 pub trait Target {
-    fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>>;
+    fn verify(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<Vec<u32>>;
     fn rollback(&mut self, accepted: usize) -> Result<()>;
 }
 
@@ -17,8 +16,8 @@ pub trait Drafter<T> {
 }
 
 impl Target for crate::model::Model {
-    fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
-        crate::model::Model::verify(self, tokens)
+    fn verify(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<Vec<u32>> {
+        self.verify_sampled(tokens, sampler)
     }
     fn rollback(&mut self, accepted: usize) -> Result<()> {
         crate::model::Model::rollback(self, accepted)
@@ -60,7 +59,7 @@ impl Stats {
 }
 
 /// Drafts accepted: the leading run where each draft equals the target's
-/// greedy prediction for the row before it. `predicted[i]` is the target's
+/// prediction for the row before it. `predicted[i]` is the target's
 /// next token after input row `i`, whose row 0 is the anchor.
 pub fn accepted(drafts: &[u32], predicted: &[u32]) -> usize {
     drafts
@@ -71,11 +70,12 @@ pub fn accepted(drafts: &[u32], predicted: &[u32]) -> usize {
 }
 
 pub struct Decoded {
+    pub stats: Stats,
     pub tokens: usize,
     pub done: bool,
 }
 
-/// Emits `first` and every following greedy token through `feed` until it
+/// Emits `first` and every following target token through `feed` until it
 /// reports the turn is done or `max_tokens` have been emitted. The target and
 /// drafter must already hold the prompt, with the drafter observed up to the
 /// target's position.
@@ -84,20 +84,26 @@ pub fn decode<T: Target, D: Drafter<T>>(
     drafter: &mut D,
     first: u32,
     max_tokens: usize,
-    stats: &mut Stats,
+    sampler: &mut Sampler,
     cancelled: impl Fn() -> bool,
     mut feed: impl FnMut(u32) -> Result<bool>,
 ) -> Result<Decoded> {
+    let mut stats = Stats::default();
     let mut anchor = first;
     let mut tokens = 0;
     loop {
         ensure!(!cancelled(), "client disconnected");
         tokens += 1;
         if feed(anchor)? {
-            return Ok(Decoded { tokens, done: true });
+            return Ok(Decoded {
+                stats,
+                tokens,
+                done: true,
+            });
         }
         if tokens == max_tokens {
             return Ok(Decoded {
+                stats,
                 tokens,
                 done: false,
             });
@@ -110,14 +116,12 @@ pub fn decode<T: Target, D: Drafter<T>>(
 
         let started = Instant::now();
         let rows = [&[anchor][..], &drafts].concat();
-        let predicted = target.verify(&rows)?;
-        ensure!(
-            predicted.len() == rows.len(),
-            "verify returned {} predictions for {} rows",
-            predicted.len(),
-            rows.len()
-        );
+        let predicted = target.verify(&rows, sampler)?;
         let n = accepted(&drafts, &predicted);
+        ensure!(
+            n < predicted.len() && predicted.len() <= rows.len(),
+            "missing or extra verification predictions"
+        );
         target.rollback(n + 1)?;
         stats.verify_seconds += started.elapsed().as_secs_f64();
         drafter.observe(target, n + 1)?;
@@ -128,7 +132,11 @@ pub fn decode<T: Target, D: Drafter<T>>(
         for &token in &drafts[..n] {
             tokens += 1;
             if feed(token)? {
-                return Ok(Decoded { tokens, done: true });
+                return Ok(Decoded {
+                    stats,
+                    tokens,
+                    done: true,
+                });
             }
         }
         anchor = predicted[n];
@@ -171,7 +179,7 @@ mod tests {
         }
     }
     impl Target for FakeTarget {
-        fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        fn verify(&mut self, tokens: &[u32], _: &mut Sampler) -> Result<Vec<u32>> {
             self.verify_start = self.kv.len();
             let mut out = Vec::new();
             for &t in tokens {
@@ -236,14 +244,13 @@ mod tests {
     ) -> (Vec<u32>, Decoded, Stats, FakeTarget, FakeDraft) {
         let mut target = FakeTarget::new(truth.to_vec());
         let mut draft = FakeDraft::new(correct);
-        let mut stats = Stats::default();
         let mut emitted = Vec::new();
         let decoded = decode(
             &mut target,
             &mut draft,
             truth[0],
             max_tokens,
-            &mut stats,
+            &mut Sampler::new(0., 1., 1, 1),
             || false,
             |t| {
                 emitted.push(t);
@@ -251,6 +258,7 @@ mod tests {
             },
         )
         .unwrap();
+        let stats = decoded.stats;
         (emitted, decoded, stats, target, draft)
     }
 
@@ -338,7 +346,7 @@ mod tests {
             &mut draft,
             100,
             50,
-            &mut Stats::default(),
+            &mut Sampler::new(0., 1., 1, 1),
             || true,
             |_| {
                 fed += 1;

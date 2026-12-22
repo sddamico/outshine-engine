@@ -45,5 +45,6 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/verify_lane.cuh");
     println!("cargo:rerun-if-changed=kernels/w4a16_gemm.cuh");
     println!("cargo:rerun-if-changed=kernels/draft.cuh");
+    println!("cargo:rerun-if-changed=kernels/sampling.cuh");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
 }

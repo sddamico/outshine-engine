@@ -16,6 +16,13 @@ pub enum MemoryMode {
     LowVram,
 }
 
+impl TextConfig {
+    fn softcap(&self, logit: f32) -> f32 {
+        self.final_logit_softcapping
+            * (logit * self.output_multiplier / self.final_logit_softcapping).tanh()
+    }
+}
+
 mod dflash;
 pub(crate) use dflash::TAPS;
 
@@ -988,8 +995,7 @@ impl Model {
         let c = &self.config;
         let mut values = self.a.logits.to_floats(c.vocab_size)?;
         for value in &mut values {
-            *value = c.final_logit_softcapping
-                * (*value * c.output_multiplier / c.final_logit_softcapping).tanh();
+            *value = c.softcap(*value);
         }
         ensure!(
             values.iter().all(|v| v.is_finite()),

@@ -3,6 +3,7 @@ use crate::{
     messages::{self, Output, Request},
     model::Model,
     prompt::{Prompt, PromptPrefix},
+    sampling::Sampler,
     speculative,
     vision::{MediaFeatures, Vision},
 };
@@ -276,8 +277,15 @@ impl Engine {
         )?;
         let request = prepared.generation;
         let temperature = request.temperature;
-        let speculative = self.draft.is_some() && temperature == 0.;
         let run = (|| -> Result<_> {
+            let state = u64::from_le_bytes({
+                use std::io::Read;
+                let mut bytes = [0; 8];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                bytes
+            }) | 1;
+            let mut sampler = Sampler::new(temperature, request.top_p, request.top_k, state);
+            let speculative = self.draft.is_some() && sampler.can_verify();
             let cacheable = !speculative && features.is_empty();
             let checkpoint = speculative && features.is_empty();
             if !checkpoint {
@@ -345,14 +353,6 @@ impl Engine {
                 self.cached_tokens.extend_from_slice(&ids[reuse..]);
             }
             let prefill_seconds = started.elapsed().as_secs_f64();
-            let mut state = u64::from_le_bytes({
-                use std::io::Read;
-                let mut bytes = [0; 8];
-                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-                bytes
-            }) | 1;
-            let top_p = request.top_p;
-            let top_k = request.top_k;
             let mut output = Output::new(request.stream);
             let mut feed = |token| {
                 output.feed(
@@ -363,7 +363,7 @@ impl Engine {
                     &mut emit,
                 )
             };
-            let mut token = messages::sample(&logits, temperature, top_p, top_k, &mut state)?;
+            let mut token = sampler.sample(&logits)?;
             self.prompt_logits = cacheable.then_some((ids.len(), logits));
             let mut stats = speculative::Stats::default();
             let (count, done) = match draft {
@@ -373,10 +373,11 @@ impl Engine {
                         draft,
                         token,
                         request.max_tokens,
-                        &mut stats,
+                        &mut sampler,
                         || events.is_closed(),
                         feed,
                     )?;
+                    stats = decoded.stats;
                     (decoded.tokens, decoded.done)
                 }
                 None if temperature == 0. => {
@@ -414,7 +415,7 @@ impl Engine {
                         if cacheable {
                             self.cached_tokens.push(token);
                         }
-                        token = messages::sample(&logits, temperature, top_p, top_k, &mut state)?;
+                        token = sampler.sample(&logits)?;
                     }
                 }
             };

@@ -1,8 +1,9 @@
 //! Target side of DFlash speculative decoding: tap capture for the draft and
-//! batched greedy verification with KV rollback.
+//! batched verification with KV rollback.
 
 use super::{Model, TextConfig};
 use crate::gpu::{Buffer, Gpu, VerifyHead};
+use crate::sampling::Sampler;
 use anyhow::{Context, Result, ensure};
 
 /// Decoder layers whose post-residual output feeds the DFlash2 draft, from the
@@ -148,10 +149,8 @@ impl Model {
         (&d.features, d.rows)
     }
 
-    /// Runs `tokens` from the current position in one batched pass and returns
-    /// the target's greedy next id after each of them. The position advances
-    /// past all of them until `rollback` keeps the accepted prefix.
-    pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+    /// Project all target rows in one pass. Rollback subsequently keeps only the accepted prefix.
+    fn verify_logits(&mut self, tokens: &[u32]) -> Result<()> {
         let n = tokens.len();
         ensure!(
             (1..=VERIFY_ROWS).contains(&n),
@@ -199,7 +198,29 @@ impl Model {
             c.hidden_size,
             n,
         )?;
-        let ids = d.ids.read(n * 4)?;
+        Ok(())
+    }
+
+    pub fn verify_sampled(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<Vec<u32>> {
+        if sampler.greedy() {
+            return self.verify(tokens);
+        }
+        self.verify_logits(tokens)?;
+        let logits = &self.dflash.as_ref().unwrap().logits;
+        let mut rows = self
+            .gpu
+            .top64(logits, self.config.vocab_size, tokens.len())?;
+        for candidate in rows.iter_mut().flatten() {
+            candidate.logit = self.config.softcap(candidate.logit);
+        }
+        sampler.verify(&mut rows, &tokens[1..])
+    }
+
+    pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        self.verify_logits(tokens)?;
+        let d = self.dflash.as_ref().unwrap();
+        let c = &self.config;
+        let ids = d.ids.read(tokens.len() * 4)?;
         let ids: Vec<u32> = ids
             .as_chunks::<4>()
             .0
@@ -238,8 +259,8 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::sample;
     use crate::model::MemoryMode;
+    use crate::sampling::Sampler;
 
     fn model() -> Model {
         model_in(MemoryMode::Device)
@@ -284,6 +305,37 @@ mod tests {
         m.release_decode_caches();
         assert!(m.dflash.as_ref().unwrap().cached_head.is_none());
         assert!(replay(&mut m, VERIFY_ROWS)? == *reference.last().unwrap());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs exclusive GPU access and the target checkpoint"]
+    fn sampled_verify_matches_full_vocabulary_draws() -> Result<()> {
+        let mut m = model();
+        m.cache_verify_head()?;
+        let ids = prompt();
+        let new = || Sampler::new(1., 0.95, 64, 0x8ebbc34a88231d65);
+        let width = m.config.vocab_size;
+        for n in [1, 7, 12, 16] {
+            let tokens = &ids[..n];
+            let predicted = m.verify_sampled(tokens, &mut new())?;
+            let mut reference = new();
+            let buf = &m.dflash.as_ref().unwrap().logits;
+            let rows = buf.to_floats(n * width)?;
+            let mut winners = m.gpu.top64(buf, width, n)?;
+            for c in winners.iter_mut().flatten() {
+                c.logit = m.config.softcap(c.logit);
+            }
+            let mut draws = Vec::new();
+            for row in rows.chunks_exact(width) {
+                let logits: Vec<_> = row.iter().map(|&x| m.config.softcap(x)).collect();
+                draws.push(reference.sample(&logits)?);
+            }
+            let accepted = crate::speculative::accepted(&tokens[1..], &draws);
+            assert_eq!(predicted, draws[..=accepted]);
+            assert_eq!(new().verify(&mut winners, &draws[..n - 1])?, draws);
+            m.rollback(accepted + 1)?;
+        }
         Ok(())
     }
 
@@ -408,7 +460,7 @@ mod tests {
         let mut m = model();
         let ids = prompt();
         let logits = m.prefill(&ids, &vec![None; ids.len()], || false).unwrap();
-        let first = sample(&logits, 0., 1., 1, &mut 0).unwrap();
+        let first = Sampler::new(0., 1., 1, 1).sample(&logits).unwrap();
         let tokens: Vec<u32> = std::iter::once(first).chain(2000..2015).collect();
         let greedy = m.verify(&tokens).unwrap();
         assert_eq!(m.position, ids.len() + tokens.len());
@@ -418,7 +470,9 @@ mod tests {
             m.gpu
                 .copy(&chunk.x, row * hidden, &m.a.x, 0, hidden)
                 .unwrap();
-            let expected = sample(&m.logits().unwrap(), 0., 1., 1, &mut 0).unwrap();
+            let expected = Sampler::new(0., 1., 1, 1)
+                .sample(&m.logits().unwrap())
+                .unwrap();
             assert_eq!(id, expected, "row {row}");
         }
     }
