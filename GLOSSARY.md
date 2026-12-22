@@ -29,7 +29,8 @@
 - **Draw noise**: the Gumbel noise that a sampled draw adds to each token's logit before it takes the largest of the nucleus. It is fixed by the seed, the number of the draw and the token, so the draft reads the noise of draws the target has yet to make. Zero when greedy
 - **Draft tree**: the 15 likeliest paths of a draft lattice, as drafts that each follow the anchor or an earlier draft.
 - **Taps**: post-residual outputs of target decoder layers 1, 13, 25, 37 and 49 for each row of the last batched forward pass, laid out `[rows, 5, hidden]`
-- **Verify**: one batched target pass over the 16 rows of a draft tree, each reading the context, its ancestors and itself at the position of its depth, that gives the target's next-token logits after each row
+- **Verify**: one batched target pass over the 16 rows of a draft tree, each reading the context, its ancestors and itself at the position of its depth, that gives the target's next-token logits after each row. A chain with its copy is a chunk of up to 32 rows
+- **Copy**: the 16 tokens that followed an earlier occurrence of the request's last 8 tokens, the drafted chain included, drafted after that chain. Only a draft tree that is one chain is continued
 - **Walk**: following the target's own draws through a verified draft tree from the anchor: a draw that is a drafted child of the current row moves to it, and the first draw that is not ends the walk and becomes the next anchor. Only walked rows consume draws
 - **Keep**: moving the walked rows' keys, values and taps to the front of the pass, so the KV cache holds the emitted sequence
 - **History codes**: the keys and values of the KV cache as signed bytes, each vector with its own scale, in tiles of 128 positions, as batched attention multiplies them. A layer keeps them between passes. Every write to its cache states the first position it changes, and the codes from there on are computed again

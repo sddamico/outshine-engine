@@ -2,8 +2,12 @@
 //! draws. The drafter proposes a tree of continuations of the anchor; the
 //! target scores every row in one pass and its draws pick the path. The first
 //! draw the tree did not draft becomes the next anchor.
+//!
+//! A tree that is one chain is all the drafter is sure of for its whole block.
+//! Where the text and that chain repeat earlier text of the request, the
+//! tokens that followed there are drafted after it.
 
-use crate::sampling::Sampler;
+use crate::{copy::Text, sampling::Sampler};
 use anyhow::{Result, ensure};
 use std::time::Instant;
 
@@ -32,9 +36,7 @@ impl Tree {
     }
     pub fn chain(anchor: u32, drafts: &[u32]) -> Self {
         let mut tree = Self::new(anchor);
-        for &token in drafts {
-            tree.push(tree.rows() - 1, token);
-        }
+        tree.extend(drafts);
         tree
     }
     /// Adds a draft after row `parent` and returns its row.
@@ -59,6 +61,12 @@ impl Tree {
     }
     pub fn is_chain(&self) -> bool {
         self.parents.iter().skip(1).zip(0..).all(|(&p, i)| p == i)
+    }
+    /// Adds `drafts` as a chain after the last row.
+    pub fn extend(&mut self, drafts: &[u32]) {
+        for &token in drafts {
+            self.push(self.rows() - 1, token);
+        }
     }
     /// Drafts between the anchor and each row, the row included.
     pub fn depths(&self) -> Vec<usize> {
@@ -142,6 +150,9 @@ pub struct Stats {
     pub verifies: usize,
     pub drafted: usize,
     pub accepted: usize,
+    /// Drafts copied from the text, among `drafted`, and those of them accepted.
+    pub copied: usize,
+    pub copies_accepted: usize,
     pub draft_seconds: f64,
     pub verify_seconds: f64,
 }
@@ -157,6 +168,8 @@ impl Stats {
         self.verifies += other.verifies;
         self.drafted += other.drafted;
         self.accepted += other.accepted;
+        self.copied += other.copied;
+        self.copies_accepted += other.copies_accepted;
         self.draft_seconds += other.draft_seconds;
         self.verify_seconds += other.verify_seconds;
     }
@@ -171,10 +184,13 @@ pub struct Decoded {
 /// Emits `first` and every following target token through `feed` until it
 /// reports the turn is done or `max_tokens` have been emitted. The target and
 /// drafter must already hold the prompt, with the drafter observed up to the
-/// target's position.
+/// target's position, and `text` its tokens; the emitted ones join it. The
+/// target's context must have room for `max_tokens`, as a copy fits only them.
+#[allow(clippy::too_many_arguments)]
 pub fn decode<T: Target, D: Drafter<T>>(
     target: &mut T,
     drafter: &mut D,
+    text: &mut Text,
     first: u32,
     max_tokens: usize,
     sampler: &mut Sampler,
@@ -187,6 +203,7 @@ pub fn decode<T: Target, D: Drafter<T>>(
     loop {
         ensure!(!cancelled(), "client disconnected");
         tokens += 1;
+        text.push(anchor);
         if feed(anchor)? {
             return Ok(Decoded {
                 stats,
@@ -203,6 +220,10 @@ pub fn decode<T: Target, D: Drafter<T>>(
         }
         let started = Instant::now();
         let mut tree = drafter.propose(target, anchor, sampler)?;
+        let drafted = tree.drafts();
+        if tree.is_chain() {
+            tree.extend(text.after(&tree.tokens()[1..]));
+        }
         // The draw after the last kept draft is emitted too.
         tree.limit_depth(max_tokens - tokens - 1);
         stats.draft_seconds += started.elapsed().as_secs_f64();
@@ -215,9 +236,12 @@ pub fn decode<T: Target, D: Drafter<T>>(
         stats.verifies += 1;
         stats.drafted += tree.drafts();
         stats.accepted += walk.path.len() - 1;
+        stats.copied += tree.drafts().saturating_sub(drafted);
+        stats.copies_accepted += (walk.path.len() - 1).saturating_sub(drafted);
 
         for &row in &walk.path[1..] {
             tokens += 1;
+            text.push(tree.tokens()[row]);
             if feed(tree.tokens()[row])? {
                 return Ok(Decoded {
                     stats,
@@ -341,12 +365,26 @@ mod tests {
         max_tokens: usize,
         stop_at: Option<u32>,
     ) -> (Vec<u32>, Decoded, FakeTarget, FakeDraft) {
+        run_after(&[], truth, draft, max_tokens, stop_at)
+    }
+
+    /// Decodes `truth` as the reply to a request whose text is `prompt`.
+    fn run_after(
+        prompt: &[u32],
+        truth: &[u32],
+        draft: FakeDraft,
+        max_tokens: usize,
+        stop_at: Option<u32>,
+    ) -> (Vec<u32>, Decoded, FakeTarget, FakeDraft) {
         let mut target = FakeTarget::new(truth.to_vec());
         let mut draft = draft;
+        let mut text = Text::default();
+        text.resume(prompt);
         let mut emitted = Vec::new();
         let decoded = decode(
             &mut target,
             &mut draft,
+            &mut text,
             truth[0],
             max_tokens,
             &mut Sampler::new(0., 1., 1, 1),
@@ -407,6 +445,32 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_goes_on_from_a_chain_and_only_from_a_chain() {
+        let truth = truth();
+        let chains = || FakeDraft::new(vec![15; 10], false);
+        // The reply repeats the prompt's first 40 tokens: the first round
+        // drafts 15 and copies 16, and no later chain ends in the prompt.
+        let (emitted, decoded, _, _) = run_after(&truth[..40], &truth, chains(), 60, None);
+        assert_eq!(emitted, truth[..60]);
+        let stats = decoded.stats;
+        assert_eq!(
+            (stats.verifies, stats.copied, stats.copies_accepted),
+            (3, 16, 16)
+        );
+        // A copy that leaves the reply after 8 tokens keeps those.
+        let prompt = [&truth[..24], &[7; 30]].concat();
+        let (emitted, decoded, _, _) = run_after(&prompt, &truth, chains(), 60, None);
+        assert_eq!(emitted, truth[..60]);
+        assert_eq!(
+            (decoded.stats.copied, decoded.stats.copies_accepted),
+            (16, 8)
+        );
+        let trees = FakeDraft::new(vec![15; 10], true);
+        let (_, decoded, _, _) = run_after(&truth, &truth, trees, 60, None);
+        assert_eq!(decoded.stats.copied, 0);
+    }
+
+    #[test]
     fn stats_count_drafted_and_accepted_tokens() {
         let truth = truth();
         let draft = FakeDraft::new(vec![15, 4, 0], false);
@@ -424,10 +488,12 @@ mod tests {
     #[test]
     fn budget_caps_drafts_and_never_feeds_past_max_tokens() {
         let truth = truth();
-        for decoys in [false, true] {
-            for max_tokens in [1, 2, 3, 16, 17, 18, 33] {
+        // After a prompt that holds the reply, every chain goes on with a copy.
+        for (decoys, prompt) in [(false, &[][..]), (true, &[]), (false, &truth)] {
+            for max_tokens in [1, 2, 3, 16, 17, 18, 24, 32, 33, 34] {
                 let draft = FakeDraft::new(vec![15; 10], decoys);
-                let (emitted, decoded, target, _) = run(&truth, draft, max_tokens, None);
+                let (emitted, decoded, target, _) =
+                    run_after(prompt, &truth, draft, max_tokens, None);
                 assert_eq!(emitted, truth[..max_tokens]);
                 assert_eq!(decoded.tokens, max_tokens);
                 // Like plain decode, the last emitted token is never fed to the target.
@@ -439,18 +505,31 @@ mod tests {
     #[test]
     fn stop_inside_an_accepted_block_ends_the_turn_there() {
         let truth = truth();
-        let draft = FakeDraft::new(vec![15; 10], false);
-        let (emitted, decoded, _, _) = run(&truth, draft, 60, Some(truth[9]));
-        assert_eq!(emitted, truth[..10]);
-        assert!(decoded.done);
-        assert_eq!(decoded.tokens, 10);
+        // The 10th token is drafted, the 25th copied from the prompt.
+        for (prompt, stop) in [(&[][..], 9), (&truth, 24)] {
+            let draft = FakeDraft::new(vec![15; 10], false);
+            let (emitted, decoded, _, _) = run_after(prompt, &truth, draft, 60, Some(truth[stop]));
+            assert_eq!(emitted, truth[..=stop]);
+            assert!(decoded.done);
+            assert_eq!(decoded.tokens, stop + 1);
+        }
     }
 
     #[test]
     fn draft_observes_every_kept_row_once_in_order() {
         let truth = truth();
-        let draft = FakeDraft::new(vec![2, 15, 0, 5], true);
-        let (_, _, target, draft) = run(&truth, draft, 50, None);
+        let trees = FakeDraft::new(vec![2, 15, 0, 5], true);
+        let (_, _, target, draft) = run(&truth, trees, 50, None);
+        observes_in_order(&target, &draft);
+        // Chains whose copies the target follows for 16 tokens and for 8.
+        let prompt = [&truth[..32], &[7; 30], &truth[32..56]].concat();
+        let chains = FakeDraft::new(vec![15; 10], false);
+        let (_, _, target, draft) = run_after(&prompt, &truth, chains, 80, None);
+        assert_eq!(draft.observed[1..3], [(PROMPT, 32), (PROMPT + 32, 24)]);
+        observes_in_order(&target, &draft);
+    }
+
+    fn observes_in_order(target: &FakeTarget, draft: &FakeDraft) {
         let mut next = 0;
         for &(start, rows) in &draft.observed {
             assert_eq!(start, next);
@@ -471,6 +550,7 @@ mod tests {
         let result = decode(
             &mut target,
             &mut draft,
+            &mut Text::default(),
             100,
             50,
             &mut Sampler::new(0., 1., 1, 1),

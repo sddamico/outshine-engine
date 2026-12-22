@@ -1,5 +1,6 @@
 use crate::{
     cache::HostCache,
+    copy::Text,
     draft::Draft,
     messages::{self, GeneratedCalls, Output, Request},
     model::{MemoryMode, Model},
@@ -192,6 +193,8 @@ struct Engine {
     host_cache: HostCache,
     tool_calls: GeneratedCalls,
     draft: Option<Draft>,
+    /// The tokens of the last speculative request, which the next one usually extends.
+    text: Text,
     speculative_totals: speculative::Stats,
 }
 /// Fewer tokens than this are cheaper to compute again than to keep.
@@ -244,6 +247,7 @@ impl Engine {
             host_cache: HostCache::new(settings.host_cache),
             tool_calls: GeneratedCalls::default(),
             draft,
+            text: Text::default(),
             speculative_totals: speculative::Stats::default(),
         })
     }
@@ -556,9 +560,11 @@ impl Engine {
             let mut stats = speculative::Stats::default();
             let (count, done) = match self.draft.as_mut().filter(|_| speculative) {
                 Some(draft) => {
+                    self.text.resume(&prompt.ids);
                     let decoded = speculative::decode(
                         &mut self.model,
                         draft,
+                        &mut self.text,
                         token,
                         request.max_tokens,
                         &mut sampler,
@@ -629,6 +635,8 @@ impl Engine {
                     tokens_per_verify = stats.tokens_per_verify(),
                     draft_seconds = stats.draft_seconds,
                     verify_seconds = stats.verify_seconds,
+                    copied = stats.copied,
+                    copies_accepted = stats.copies_accepted,
                     total_verifies = totals.verifies,
                     total_acceptance_rate = totals.acceptance_rate(),
                     total_tokens_per_verify = totals.tokens_per_verify(),

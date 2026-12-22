@@ -4,6 +4,7 @@
 //! fast because they are wrong.
 
 use crate::{
+    copy::Text,
     draft::Draft,
     model::Model,
     prompt::Prompt,
@@ -164,10 +165,13 @@ pub fn rounds(
         }
         let mut sampler = sampler();
         let first = sampler.sample(&logits)?;
+        let mut text = Text::default();
+        text.resume(&ids[..depth]);
         let started = Instant::now();
         let stats = speculative::decode(
             &mut model,
             &mut draft,
+            &mut text,
             first,
             ROUND_TOKENS,
             &mut sampler,
@@ -182,6 +186,9 @@ pub fn rounds(
             "plain_ms": median(plain),
             "pass_ms": passes,
             "tokens_per_verify": stats.tokens_per_verify(),
+            "rounds": stats.verifies,
+            "copied": stats.copied,
+            "copies_accepted": stats.copies_accepted,
             "round_ms": elapsed / rounds,
             "verify_ms": stats.verify_seconds * 1e3 / rounds,
             "draft_ms": stats.draft_seconds * 1e3 / rounds,

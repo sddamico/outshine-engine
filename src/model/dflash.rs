@@ -269,6 +269,9 @@ mod tests {
     use crate::model::MemoryMode;
     use crate::sampling::Sampler;
 
+    /// Rows of a chain tree with its copy.
+    const COPIED: usize = TreeRows::ROWS + crate::copy::EXTENSION;
+
     fn model() -> Model {
         model_of(4096)
     }
@@ -301,8 +304,10 @@ mod tests {
         let ids = prompt();
         let new = || Sampler::new(1., 0.95, 64, 0x8ebbc34a88231d65);
         let width = m.config.vocab_size;
-        for n in [1, 7, 12, 16] {
+        for n in [1, 7, 12, 16, 17, COPIED] {
             let tokens = &ids[..n];
+            let greedy = m.verify(&chain(tokens))?;
+            m.keep(&[])?;
             let walk = m.verify_sampled(&chain(tokens), &mut new())?;
             let mut reference = new();
             let buf = &m.dflash.as_ref().unwrap().logits;
@@ -310,6 +315,9 @@ mod tests {
             let mut winners = m.gpu.top64(buf, width, n)?;
             for c in winners.iter_mut().flatten() {
                 c.logit = m.config.softcap(c.logit);
+            }
+            for (&id, row) in greedy.iter().zip(rows.chunks_exact(width)) {
+                assert!(row.iter().all(|&logit| logit <= row[id as usize]));
             }
             let mut draws = Vec::new();
             for row in rows.chunks_exact(width) {
@@ -554,6 +562,39 @@ mod tests {
             sound &= mean(&branch) * 2. < mean(&changed);
         }
         assert!(sound);
+        Ok(())
+    }
+
+    /// The rows a copy adds to a chain must score as they do in passes of a
+    /// tree's rows, within what two ways of cutting a sequence into such
+    /// passes differ by.
+    #[test]
+    #[ignore = "needs exclusive GPU access and the target checkpoint"]
+    fn rows_past_a_tree_score_as_in_shorter_passes() -> Result<()> {
+        let mut m = model_of(8192);
+        let ids = source();
+        let start = 2100;
+        m.prefill(&ids[..start], &vec![None; start], || false)?;
+        let tokens = &ids[start..start + COPIED];
+        let long = m.candidates(&chain(tokens))?;
+        m.keep(&[])?;
+        let mut passes = |rows: usize| -> Result<Vec<[Candidate; VERIFY_TOP_K]>> {
+            let mut scored = Vec::new();
+            for pass in tokens.chunks(rows) {
+                scored.extend(m.candidates(&chain(pass))?);
+                m.keep(&first(pass.len()))?;
+            }
+            m.position = start;
+            Ok(scored)
+        };
+        let (whole, short) = (passes(TreeRows::ROWS)?, passes(5)?);
+        let apart = |rows: &[[Candidate; VERIFY_TOP_K]]| -> Vec<f32> {
+            let pairs = rows.iter().zip(&whole).skip(TreeRows::ROWS);
+            pairs.map(|(a, b)| apart(a, b)).collect()
+        };
+        let (long, short) = (mean(&apart(&long)), mean(&apart(&short)));
+        println!("rows past 16 of a chain against passes of 16: {long}, passes of 5: {short}");
+        assert!(long < 3. * short);
         Ok(())
     }
 

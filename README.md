@@ -152,10 +152,23 @@ from the nucleus's probabilities. The noise is fixed by the seed, the number of
 the draw and the token, so the host adds it to the drafter's scores and the
 tree leans to the tokens the next draws favor. In coding sessions a tree yields
 4.0 tokens per pass where its greedy path alone yields 3.1, and 4.3 with the
-noise. `GLIMMER_SEED` seeds the first request's sampler, and each later
-request's one higher. Logs report acceptance and tokens per verification. The
-prefill chunk must be at least 16. Omit `GLIMMER_DFLASH_DIR` to run the target
-alone.
+noise.
+
+A tree that is one chain is all the drafter is sure of for its 15 tokens, and
+a round ends there however sure it is. Where the request's text and that chain
+end in 8 tokens that occurred before, the 16 tokens that followed them there
+are drafted after the chain, and the target verifies all of it as a chunk of
+up to 32 rows. Of the latest 8 such places the one that shares most text is
+copied. Tool calls repeat their wrapping, paths and the lines they edit:
+replayed on the drafts of 19 recorded replies, copies save 8% of the rounds of
+their tool calls, which makes those 1.06 times as fast. A chunk of 32 rows
+takes 0.8 ms longer than one of 16 after 8K tokens and 1.1 ms after 64K. In
+reasoning 1 round in 134 copies, and the replay takes the same time.
+
+`GLIMMER_SEED` seeds the first request's sampler, and each later request's one
+higher. Logs report acceptance, tokens per verification and the copies drafted
+and accepted. The prefill chunk must be at least 64. Omit `GLIMMER_DFLASH_DIR`
+to run the target alone.
 
 The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](docs/benchmarking.md).
 

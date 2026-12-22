@@ -815,15 +815,28 @@ impl Draft {
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires both checkpoints and exclusive GPU access"]
-    fn a_prompt_chunk_fills_the_context_as_single_blocks_do() -> Result<()> {
-        const CHUNK: usize = 400;
+    const CHUNK: usize = 400;
+
+    fn load() -> Result<(Model, Draft)> {
         let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
         let mut model = Model::load(root, 4096, CHUNK)?;
         model.enable_dflash()?;
         let assistant = Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant");
-        let mut draft = Draft::load(assistant, &model)?;
+        let draft = Draft::load(assistant, &model)?;
+        Ok((model, draft))
+    }
+
+    /// How far `actual` is from `expected`, as a share of its size.
+    fn error(expected: &[f32], actual: &[f32]) -> f32 {
+        let power = |x: &mut dyn Iterator<Item = f32>| x.map(|x| x * x).sum::<f32>();
+        let error = power(&mut expected.iter().zip(actual).map(|(a, b)| a - b));
+        (error / power(&mut expected.iter().copied())).sqrt()
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn a_prompt_chunk_fills_the_context_as_single_blocks_do() -> Result<()> {
+        let (mut model, mut draft) = load()?;
         let block = draft.config.dflash_config.block_size;
         let ids: Vec<u32> = (1000..1000 + CHUNK as u32).collect();
         model.prefill(&ids, &vec![None; CHUNK], || false)?;
@@ -841,9 +854,58 @@ mod tests {
         };
         let (blocks, chunk) = (first_rows(block)?, first_rows(CHUNK)?);
         for (i, (expected, actual)) in blocks.iter().zip(&chunk).enumerate() {
-            let power = |x: &mut dyn Iterator<Item = f32>| x.map(|x| x * x).sum::<f32>();
-            let error = power(&mut expected.iter().zip(actual).map(|(a, b)| a - b));
-            let error = (error / power(&mut expected.iter().copied())).sqrt();
+            let error = error(expected, actual);
+            assert!(error < 0.03, "matrix {i} differs by {error}");
+        }
+        Ok(())
+    }
+
+    /// Rounds that keep more rows than a block, a whole chain or the part
+    /// before a rejected copy, must leave the context that reading the kept
+    /// tokens as prompts of as many rows leaves.
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn kept_rows_of_long_chains_fill_the_context_as_prompts_do() -> Result<()> {
+        const PROMPT: usize = 100;
+        /// Rows that each round verifies and keeps.
+        const ROUNDS: [(usize, usize); 3] = [(32, 32), (32, 20), (16, 16)];
+        let (mut model, mut draft) = load()?;
+        let kept: usize = ROUNDS.iter().map(|round| round.1).sum();
+        let ids: Vec<u32> = (1000..(1000 + PROMPT + kept) as u32).collect();
+        let read = |model: &mut Model, draft: &mut Draft, ids: &[u32]| {
+            let observe = |m: &Model, rows| draft.observe(m, rows);
+            model.prefill_observed(ids, &vec![None; ids.len()], || false, observe)
+        };
+        // The context of the kept rows, which it then clears.
+        let context = |draft: &Draft| -> Result<Vec<Vec<f32>>> {
+            let rows = |r: Rows| {
+                let (first, all) = (PROMPT * r.width, ids.len() * r.width);
+                let rows = r.buffer.to_floats(all)?.split_off(first);
+                r.buffer.write_at(first * 2, &vec![0; rows.len() * 2])?;
+                Ok(rows)
+            };
+            draft.context_kv().map(rows).collect()
+        };
+        read(&mut model, &mut draft, &ids[..PROMPT])?;
+        let mut next = PROMPT;
+        for (rows, kept) in ROUNDS {
+            let rejected = std::iter::repeat_n(7, rows - kept);
+            let drafts = ids[next + 1..next + kept].iter().copied().chain(rejected);
+            model.verify(&Tree::chain(ids[next], &drafts.collect::<Vec<_>>()))?;
+            model.keep(&(0..kept).collect::<Vec<_>>())?;
+            draft.observe(&model, kept)?;
+            next += kept;
+        }
+        let rounds = context(&draft)?;
+        model.resume_from(PROMPT, 0);
+        draft.rewind(PROMPT);
+        let mut next = PROMPT;
+        for (_, kept) in ROUNDS {
+            read(&mut model, &mut draft, &ids[next..next + kept])?;
+            next += kept;
+        }
+        for (i, (expected, actual)) in context(&draft)?.iter().zip(&rounds).enumerate() {
+            let error = error(expected, actual);
             assert!(error < 0.03, "matrix {i} differs by {error}");
         }
         Ok(())

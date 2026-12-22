@@ -1,0 +1,183 @@
+//! A request repeats its own text: the wrapping of a tool call, a path, the
+//! lines an edit quotes. Where the last tokens occurred before, the tokens
+//! that followed them are drafts for what follows now.
+
+use std::{collections::HashMap, num::NonZeroU32};
+
+/// Tokens two places share before one counts as an occurrence of the other.
+const MATCH: usize = 8;
+/// Latest occurrences compared for the one that shares most.
+const OCCURRENCES: usize = 8;
+/// Tokens compared between occurrences.
+const SHARED: usize = 64;
+/// The most drafts a copy adds to a round. With a whole block they fill the
+/// 32 rows a chain pass takes at one price, and fewer than half are accepted.
+pub const EXTENSION: usize = 16;
+
+/// The number of tokens up to the end of an occurrence.
+type End = NonZeroU32;
+
+/// The tokens of a request, prompt and reply, and where every run of `MATCH`
+/// of them occurs.
+#[derive(Debug, Default, PartialEq)]
+pub struct Text {
+    tokens: Vec<u32>,
+    latest: HashMap<[u32; MATCH], End>,
+    /// For the run ending at each token, its occurrence before that one.
+    earlier: Vec<Option<End>>,
+}
+
+impl Text {
+    /// Makes `ids` the text, keeping what is known of the tokens it shares
+    /// with the last one unless forgetting the others takes longer than
+    /// reading the shared ones again.
+    pub fn resume(&mut self, ids: &[u32]) {
+        let mut shared = self
+            .tokens
+            .iter()
+            .zip(ids)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if shared < self.tokens.len() - shared {
+            *self = Self::default();
+            shared = 0;
+        }
+        while self.tokens.len() > shared {
+            self.pop();
+        }
+        ids[shared..].iter().for_each(|&token| self.push(token));
+    }
+
+    pub fn push(&mut self, token: u32) {
+        self.tokens.push(token);
+        let earlier = self
+            .tokens
+            .last_chunk()
+            .zip(End::new(self.tokens.len() as u32))
+            .and_then(|(&run, end)| self.latest.insert(run, end));
+        self.earlier.push(earlier);
+    }
+
+    fn pop(&mut self) {
+        if let Some(run) = self.tokens.last_chunk() {
+            match self.earlier[self.tokens.len() - 1] {
+                Some(end) => self.latest.insert(*run, end),
+                None => self.latest.remove(run),
+            };
+        }
+        self.tokens.pop();
+        self.earlier.pop();
+    }
+
+    /// The tokens that followed the text and `drafts` where their end occurred
+    /// before, at most `EXTENSION`: of the latest occurrences, the one that
+    /// shares most tokens with them. Empty without an occurrence.
+    pub fn after(&self, drafts: &[u32]) -> &[u32] {
+        let text = self.tokens.len().min(SHARED.saturating_sub(drafts.len()));
+        let end: Vec<u32> = self.tokens[self.tokens.len() - text..]
+            .iter()
+            .chain(&drafts[drafts.len().saturating_sub(SHARED)..])
+            .copied()
+            .collect();
+        let Some(run) = end.last_chunk() else {
+            return &[];
+        };
+        let shared = |occurrence: usize| {
+            self.tokens[..occurrence]
+                .iter()
+                .rev()
+                .zip(end.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        std::iter::successors(self.latest.get(run).copied(), |end| {
+            self.earlier[end.get() as usize - 1]
+        })
+        .map(|end| end.get() as usize)
+        .filter(|&end| end < self.tokens.len())
+        .take(OCCURRENCES)
+        .max_by_key(|&end| (shared(end), end))
+        .map_or(&[], |end| {
+            &self.tokens[end..self.tokens.len().min(end + EXTENSION)]
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(ids: &[u32]) -> Text {
+        let mut text = Text::default();
+        text.resume(ids);
+        text
+    }
+
+    /// A pseudo-random text over few tokens, so runs recur.
+    fn noisy(seed: u32, len: usize) -> Vec<u32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) % 2
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_copy_follows_the_occurrence_that_shares_most() {
+        let run: Vec<u32> = (10..18).collect();
+        let ids = [
+            &[1, 2][..],
+            &run,
+            &[30, 31],
+            &[3, 4],
+            &run,
+            &[40, 41],
+            &[1, 2],
+            &run,
+        ]
+        .concat();
+        // Both earlier occurrences end in the run; the first also shares 1, 2.
+        assert_eq!(
+            text(&ids).after(&[]),
+            [30, 31, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 40, 41, 1, 2]
+        );
+        // Among equals the latest is read.
+        let ids = [
+            &[5, 2][..],
+            &run,
+            &[30],
+            &[6, 2],
+            &run,
+            &[40],
+            &[7, 2],
+            &run,
+        ]
+        .concat();
+        assert_eq!(text(&ids).after(&[])[0], 40);
+    }
+
+    #[test]
+    fn drafts_count_as_text_but_are_never_copied() {
+        let run: Vec<u32> = (10..18).collect();
+        let ids = [&run[..], &[30, 31, 32], &run[..5]].concat();
+        let text = text(&ids);
+        assert_eq!(text.after(&[]), [0u32; 0]);
+        assert_eq!(text.after(&run[5..]), [30, 31, 32, 10, 11, 12, 13, 14]);
+        // The run the drafts complete occurs nowhere else.
+        assert_eq!(text.after(&[15, 16, 99]), [0u32; 0]);
+    }
+
+    #[test]
+    fn a_text_resumed_from_any_other_is_the_text_read_at_once() {
+        for seed in 0..40 {
+            let (a, b) = (noisy(seed, 300), noisy(seed + 1000, 300));
+            let shared = seed as usize * 7;
+            let next = [&a[..shared], &b[..]].concat();
+            let mut resumed = text(&a);
+            resumed.resume(&next);
+            assert_eq!(resumed, text(&next));
+        }
+    }
+}

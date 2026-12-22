@@ -1,6 +1,7 @@
 mod bench;
 mod cache;
 mod checkpoint;
+mod copy;
 mod draft;
 mod gpu;
 mod messages;
