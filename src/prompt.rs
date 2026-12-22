@@ -81,15 +81,19 @@ pub struct Prompt {
     pub tokenizer: tokenizers::Tokenizer,
     templates: minijinja::Environment<'static>,
     cuts: [u32; CUTS.len()],
+    assistant: u32,
+    /// Every control token comes after the plain ones.
+    first_control: u32,
 }
 
-/// Text of a conversation with the token ids it stands for. Generated turns
-/// keep the ids the model sampled, which the tokenizer could split differently.
+/// Text of a conversation, as the template renders it, with the token ids it
+/// stands for. Generated turns keep the ids the model sampled, even where they
+/// spell something else than the turn the client sends back.
 #[derive(Clone, Default)]
 pub struct Transcript {
     text: String,
     pub ids: Vec<u32>,
-    /// Ends of control tokens. The tokenizer never merges across them, so the
+    /// Edges of control tokens. The tokenizer never merges across them, so the
     /// text after a cut can be encoded on its own.
     cuts: Vec<Cut>,
     /// First token of each image or video, with a hash of its data.
@@ -101,6 +105,16 @@ struct Cut {
     token: usize,
 }
 const CUTS: [&str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+const ASSISTANT: &str = "assistant";
+
+/// A message the model finished.
+pub struct Generated {
+    /// End of its tokens in the turn.
+    pub end: usize,
+    /// The message in the next prompt, from its role on. Empty if clients leave
+    /// it out.
+    pub text: String,
+}
 
 impl Transcript {
     /// Leading tokens that both conversations agree on.
@@ -141,7 +155,15 @@ impl Transcript {
             .zip(text.bytes())
             .take_while(|(a, b)| a == b)
             .count();
-        self.cuts.partition_point(|c| c.byte <= shared)
+        // Content never spells a control token, because the template breaks "<|".
+        let control = |byte: usize| {
+            text[byte..].starts_with("<|") || CUTS.iter().any(|cut| text[..byte].ends_with(cut))
+        };
+        let within = &self.cuts[..self.cuts.partition_point(|c| c.byte <= shared)];
+        within
+            .iter()
+            .rposition(|c| control(c.byte))
+            .map_or(0, |last| last + 1)
     }
 }
 
@@ -173,6 +195,10 @@ impl Prompt {
                 .with_context(|| format!("missing token {text}"))?;
         }
         Ok(Self {
+            assistant: tokenizer
+                .token_to_id(ASSISTANT)
+                .context("missing assistant role")?,
+            first_control: tokenizer.get_vocab_size(false) as u32,
             tokenizer,
             templates,
             cuts,
@@ -208,11 +234,70 @@ impl Prompt {
         let [.., end] = self.cuts;
         ids.iter().position(|&id| id == end).map_or(0, |i| i + 1)
     }
-    /// Adds a turn the model generated.
-    pub fn append_generated(&self, transcript: &mut Transcript, ids: &[u32]) -> Result<()> {
-        let text = self.decode(ids)?;
-        self.append(transcript, &text, ids);
+    /// The text of each message of an assistant turn, from its role on.
+    pub fn render_turn(&self, messages: &[Option<Value>]) -> Result<Vec<String>> {
+        let present: Vec<_> = messages.iter().flatten().collect();
+        let text = self.render(&json!(present), &Value::Null, Effort::Low)?;
+        // The system message comes before the turn.
+        let mut texts = text.split(CUTS[0]).skip(2).map(str::to_owned);
+        let texts = messages
+            .iter()
+            .map(|m| m.as_ref().and_then(|_| texts.next()));
+        Ok(texts.map(Option::unwrap_or_default).collect())
+    }
+    /// Adds a turn the model generated, whose first messages are `finished`.
+    /// The next prompt that repeats their text gets the tokens in `ids`.
+    pub fn append_generated(
+        &self,
+        transcript: &mut Transcript,
+        ids: &[u32],
+        finished: &[Generated],
+    ) -> Result<()> {
+        // The prompt ends with the role of the first message.
+        let mut open = true;
+        let mut start = 0;
+        for &Generated { end, ref text } in finished {
+            let message = &ids[start..end];
+            if !self.is_message(message, start == 0) {
+                break;
+            }
+            let token = transcript.ids.len() + message.len();
+            if let Some(after_role) = text.strip_prefix(ASSISTANT) {
+                if !open {
+                    transcript.text.push_str(CUTS[0]);
+                    transcript.text.push_str(ASSISTANT);
+                }
+                open = false;
+                transcript.text.push_str(after_role);
+                // The KV cache often lacks the last token of a turn.
+                transcript.cuts.push(Cut {
+                    byte: transcript.text.rfind("<|").context("open message")?,
+                    token: token - 1,
+                });
+            }
+            transcript.ids.extend_from_slice(message);
+            transcript.cuts.push(Cut {
+                byte: transcript.text.len(),
+                token,
+            });
+            start = end;
+        }
+        let rest = &ids[start..];
+        self.append(transcript, &self.decode(rest)?, rest);
         Ok(())
+    }
+    /// Whether `ids` are one assistant message without control tokens in its
+    /// content. The client gets those as text, and sending that text back must
+    /// not turn it into control tokens.
+    fn is_message(&self, ids: &[u32], role_in_prompt: bool) -> bool {
+        let [start, message, ..] = self.cuts;
+        let ids = match ids {
+            ids if role_in_prompt => ids,
+            [first, role, ids @ ..] if (*first, *role) == (start, self.assistant) => ids,
+            _ => return false,
+        };
+        let mut control = ids.iter().filter(|&&id| id >= self.first_control);
+        control.next() == Some(&message) && control.next() == ids.last() && control.next().is_none()
     }
     fn append(&self, transcript: &mut Transcript, text: &str, ids: &[u32]) {
         let (bytes, tokens) = (transcript.text.len(), transcript.ids.len());

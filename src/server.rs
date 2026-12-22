@@ -411,7 +411,7 @@ impl Engine {
         )?;
         let request = prepared.generation;
         let temperature = request.temperature;
-        let mut generated = Vec::new();
+        let mut output = Output::new(request.stream, request.reasoning);
         let mut reuse = 0;
         let run = (|| -> Result<_> {
             let state = u64::from_le_bytes({
@@ -430,9 +430,7 @@ impl Engine {
             self.live = prompt.clone();
             let logits = self.prefill(&prompt, speculative, || events.is_closed())?;
             let prefill_seconds = started.elapsed().as_secs_f64();
-            let mut output = Output::new(request.stream, request.reasoning);
             let mut feed = |token| {
-                generated.push(token);
                 output.feed(
                     token,
                     &self.prompt,
@@ -539,7 +537,11 @@ impl Engine {
         })();
         // An interrupted turn keeps everything computed so far.
         let run = if run.is_ok() || events.is_closed() {
-            run.and(self.prompt.append_generated(&mut self.live, &generated))
+            let finished = output.finished(&self.prompt);
+            run.and(finished.and_then(|finished| {
+                self.prompt
+                    .append_generated(&mut self.live, &output.ids, &finished)
+            }))
         } else {
             self.model.position = 0;
             run

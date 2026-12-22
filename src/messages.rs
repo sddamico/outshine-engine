@@ -1,4 +1,4 @@
-use crate::prompt::Effort;
+use crate::prompt::{Effort, Generated, Prompt};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
@@ -395,11 +395,24 @@ impl GeneratedCalls {
             let arguments = &mut call["function"]["arguments"];
             if let Some(written) = written
                 && let Some(mut fields) = written.as_object().map(|w| w.iter())
-                && fields.all(|(name, value)| arguments.get(name) == Some(value))
+                && fields.all(|(name, value)| arguments.get(name).is_some_and(|v| same(v, value)))
             {
                 *arguments = written.clone();
             }
         }
+    }
+}
+/// Equal once JavaScript has parsed and printed both, which turns `1.0` into `1`.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| same(a, b)))
+        }
+        _ => a == b,
     }
 }
 /// Claude Code opens its system prompt with accounting for Anthropic. It holds
@@ -407,51 +420,50 @@ impl GeneratedCalls {
 const BILLING_HEADER: &str = "x-anthropic-billing-header:";
 
 /// Renders each block as the separate Glimmer message it was generated as, so
-/// the prompt repeats the tokens already in the KV cache.
+/// the prompt repeats the tokens already in the KV cache. Blocks without
+/// content have no message.
 fn assistant_turn(
     blocks: Vec<Block>,
     calls: &mut BTreeMap<String, String>,
-    messages: &mut Vec<Value>,
-) -> Result<()> {
+) -> Result<Vec<Option<Value>>> {
     let last_call = blocks
         .iter()
         .rposition(|b| matches!(b, Block::ToolUse { .. }));
-    for (i, block) in blocks.into_iter().enumerate() {
-        messages.push(match block {
-            Block::Text { text } if text.is_empty() => continue,
+    let message = |(i, block)| {
+        Ok(match block {
+            // Clients drop blank text, which the Messages API rejects.
+            Block::Text { text } if text.trim().is_empty() => None,
             Block::Text { text } => {
                 let recipient = if last_call.is_some_and(|call| i < call) {
                     "commentary"
                 } else {
                     "user"
                 };
-                json!({"role":Role::Assistant,"content":text,"recipient":recipient})
+                Some(json!({"role":Role::Assistant,"content":text,"recipient":recipient}))
             }
             Block::Thinking {
                 thinking,
                 signature,
             } => {
                 let reasoning = signed_reasoning(&signature)?.unwrap_or(thinking);
-                if reasoning.is_empty() {
-                    continue;
-                }
-                json!({"role":Role::Assistant,"reasoning_content":reasoning})
+                (!reasoning.is_empty())
+                    .then(|| json!({"role":Role::Assistant,"reasoning_content":reasoning}))
             }
-            Block::RedactedThinking {} => continue,
+            Block::RedactedThinking {} => None,
             Block::ToolUse { id, name, input } => {
                 ensure!(valid_name(&name) && input.is_object(), "invalid tool_use");
                 ensure!(
                     calls.insert(id.clone(), name.clone()).is_none(),
                     "duplicate tool_use id"
                 );
-                json!({"role":Role::Assistant,"tool_calls":[
+                Some(json!({"role":Role::Assistant,"tool_calls":[
                     {"id":id,"type":"function","function":{"name":name,"arguments":input}}
-                ]})
+                ]}))
             }
             _ => bail!("assistant messages take text, thinking and tool_use"),
-        });
-    }
-    Ok(())
+        })
+    };
+    blocks.into_iter().enumerate().map(message).collect()
 }
 impl Request {
     pub fn prepare(self, default_temperature: f32) -> Result<Prepared> {
@@ -502,7 +514,7 @@ impl Request {
                 Content::Blocks(b) => b,
             };
             if message.role == Role::Assistant {
-                assistant_turn(blocks, &mut calls, &mut messages)?;
+                messages.extend(assistant_turn(blocks, &mut calls)?.into_iter().flatten());
                 continue;
             }
             let mut content = Vec::new();
@@ -644,6 +656,10 @@ pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: String) -> Re
 pub struct Output {
     stream: bool,
     reasoning: Reasoning,
+    /// Every token of the turn.
+    pub ids: Vec<u32>,
+    /// Ends of the messages that the client can send back, and their blocks.
+    finished: Vec<(usize, Option<usize>)>,
     pub blocks: Vec<Value>,
     pub stop: Option<String>,
     header: String,
@@ -660,6 +676,8 @@ impl Output {
         Self {
             stream,
             reasoning,
+            ids: Vec::new(),
+            finished: Vec::new(),
             blocks: Vec::new(),
             stop: None,
             header: String::new(),
@@ -674,11 +692,12 @@ impl Output {
     pub fn feed(
         &mut self,
         id: u32,
-        p: &crate::prompt::Prompt,
+        p: &Prompt,
         tools: &[Tool],
         stops: &[String],
         emit: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<bool> {
+        self.ids.push(id);
         if id == p.token("<|start|>")? {
             self.header.clear();
             return Ok(false);
@@ -737,16 +756,34 @@ impl Output {
             self.opened = true;
         }
         if end || self.stop.is_some() {
+            // The client never gets dropped reasoning or text after a stop.
+            if self.stop.is_none() && !(private && self.reasoning == Reasoning::Dropped) {
+                let block = self.opened.then(|| self.blocks.len() - 1);
+                self.finished.push((self.ids.len(), block));
+            }
             self.close_block(emit)?;
             self.recipient = None;
             self.header.clear();
         }
         Ok(self.stop.is_some() || id == p.token("<|eot|>")? || id == 200001)
     }
+    /// The finished messages as they will read once the client returns them.
+    pub fn finished(&self, p: &Prompt) -> Result<Vec<Generated>> {
+        let blocks = Deserialize::deserialize(Value::Array(self.blocks.clone()))?;
+        let turn = assistant_turn(blocks, &mut BTreeMap::new())?;
+        let mut texts = p.render_turn(&turn)?;
+        let finished = self.finished.iter().map(|&(end, block)| Generated {
+            end,
+            text: block
+                .map(|i| std::mem::take(&mut texts[i]))
+                .unwrap_or_default(),
+        });
+        Ok(finished.collect())
+    }
     /// Moves the text of `body` to `pending`. Glimmer's byte-level tokens can
     /// end in the middle of a code point. Decode that tail again with the next
     /// token, but publish its valid prefix once.
-    fn decode_body(&mut self, p: &crate::prompt::Prompt, end: bool) -> Result<()> {
+    fn decode_body(&mut self, p: &Prompt, end: bool) -> Result<()> {
         if !self.body.is_empty() {
             let decoded = p.decode(&self.body)?;
             let valid = decoded.trim_end_matches('\u{fffd}');
@@ -776,7 +813,7 @@ impl Output {
     }
     fn flush_reasoning(
         &mut self,
-        p: &crate::prompt::Prompt,
+        p: &Prompt,
         end: bool,
         emit: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
@@ -809,7 +846,7 @@ impl Output {
     }
     fn flush_text(
         &mut self,
-        p: &crate::prompt::Prompt,
+        p: &Prompt,
         stops: &[String],
         end: bool,
         emit: &mut impl FnMut(Value) -> Result<()>,
@@ -854,11 +891,7 @@ impl Output {
         }
         Ok(())
     }
-    pub fn finish(
-        &mut self,
-        p: &crate::prompt::Prompt,
-        emit: &mut impl FnMut(Value) -> Result<()>,
-    ) -> Result<()> {
+    pub fn finish(&mut self, p: &Prompt, emit: &mut impl FnMut(Value) -> Result<()>) -> Result<()> {
         match self.recipient.as_deref() {
             Some("self") => self.flush_reasoning(p, true, emit)?,
             Some("user" | "commentary") if self.stop.is_none() => {
