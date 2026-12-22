@@ -20,7 +20,7 @@ Each run restarts the server, so both runs start from an empty prefix cache. Opt
 
 - **Warmup**: one short untimed request, so first-use costs stay out of the trials
 - **Cold**: a unique prompt per length and trial, generated from a seed and calibrated with `count_tokens` to within 1% of the target. Only the chat template header before the user content can match the previous request; the server log reports the reused count, and prefill rate is computed over the remaining tokens
-- **Warm**: a prime request with a unique document and one question, then the same document with a different question. The warm request is the one timed; the prime is stored but not summarized. Prompt plus output must stay inside the 2,048-token sliding window, or the server drops the cache and the run warns that the prefix was evicted
+- **Warm**: a prime request with a unique document and one question, then the same document with a different question. The warm request is the one timed; the prime is stored but not summarized. A run warns when the server reused less than the prefix
 
 Prompts depend only on the seed, length and trial, so two runs send byte-identical requests in the same order. Every request asks for a long list so that it uses the whole output budget; a run warns when a request stops early.
 
@@ -35,7 +35,7 @@ Prompts depend only on the seed, length and trial, so two runs send byte-identic
 | `public_intertoken_median_s` | client | gap between public deltas; a gap can span tokens that produce no delta |
 | `private_tokens_estimate` | both | `output_tokens` minus public deltas |
 
-The server buffers the private reasoning channel and never streams it, so `ttft_public_s` covers prefill and all private decode before the answer. It is the delay a user sees, not prefill time. `message_start` is sent before prefill and is recorded but not judged. Prefill and decode are taken from the server's `request completed` log line, which the harness matches to each request by its input token count. Server `prefill_seconds` starts when the engine thread takes the request, so it includes template rendering and tokenization. Without `--server-log` only client timings are available and the run says so.
+These requests leave `thinking` off, so the server sends no reasoning and `ttft_public_s` covers prefill and all private decode before the answer. It is the delay a user sees, not prefill time. `message_start` is sent before prefill and is recorded but not judged. Prefill and decode are taken from the server's `request completed` log line, which the harness matches to each request by its input token count. Server `prefill_seconds` starts when the engine thread takes the request, so it includes template rendering and tokenization. Without `--server-log` only client timings are available and the run says so.
 
 Raw JSON stores the public response text and its hash for the correctness check. Markdown reports contain numbers only.
 
@@ -50,6 +50,24 @@ Raw JSON stores the public response text and its hash for the correctness check.
 5. Better by more than the band in a primary metric (`--primary`, default prefill rate, decode rate and public TTFT) accepts it; otherwise the result is NO-GAIN
 
 To check the noise band on its own, benchmark the baseline twice and compare the runs; the result should be NO-GAIN.
+
+## Prefill and quality without a server
+
+```sh
+./target/release/glimmer-engine bench ../Muse-Glimmer-1.5-30B-NVFP4 code.txt 4096,32768,131072 32768 profile
+```
+
+The text file must hold 1,024 tokens more than the longest length. The run
+prints one line of JSON:
+
+- `cold`: time to read a prompt of each length
+- `warm`: time for 16, 64, 400 and 1,024 more tokens at each length
+- `score`: the negative log-likelihood and most likely token at every eighth of
+  the given number of tokens. Kernels that change rounding are judged by the
+  mean difference to an earlier run and its standard error
+- `profile_*`: milliseconds per stage of one chunk, with the GPU synchronized
+  after each
+
 ## Comparing local decode against llama.cpp
 
 Run from the release checkout with the GPU free. The Python environment needs

@@ -133,6 +133,13 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 126 | `065ea2d` | Alternate 64 KiB hints for the first 56 MiB of up and gate | 123 | kept | Ordinary 111.20 → 111.47 and 109.84 → 110.44 tok/s | Two layer sweeps followed by eight requests per mode and length. All 9,472 IDs matched |
 | 127 | local | Store one scale bit in each lane’s 64-bit radix-15 weight word to align down, gate and up loads | 121 | dropped | Best mean layer saving 0.22 µs for down and 0.18 µs for gate and up | 26 down variants and 24 gate and up variants. No server measurement |
 | 128 | local | Interleave gate and up compute blocks and change the radix-15 weight tile grouping | 126 | dropped | Best 162.45 → 162.13 and 165.03 → 165.06 µs | Interleaving the compute blocks failed to improve both lengths |
+| 129 | `11586b2` | Run both prompt attention products on BF16 Tensor Cores, 16 tokens and one KV head per block | 128 | kept | Cold 32K 5.32 → 3.80 s, 131K 43.47 → 22.59 s | Offline bench. NLL −0.0023 ± 0.0038 |
+| 130 | `f3f98b2` | Match prompts with whole conversations, replies included, and keep displaced ones in host memory | 129 | kept | A Claude Code follow-up at 146K tokens prefills in 31 ms. A 39.7K conversation returns in 0.16 s after a side request | Earlier reasoning stays in the prompt through signed `thinking` blocks |
+| 131 | local | Attention on INT8 Tensor Cores, quantizing each 64-key tile in the block that reads it | 129 | dropped | Global layer at 131K, 1,024 rows: 11.88 → 13.33 ms | 408 bytes of spills, two barriers per tile, and every block quantizes the same history |
+| 132 | `43f3ca1` | Split the BF16 input of attention projections into two NVFP4 terms | 129 | kept | Projections 46.2 → 23.6 ms per 1,024 rows | Takes 276 MB for swizzled scales |
+| 133 | `43f3ca1` | Quantize SwiGLU with one thread per 16-value scale above 16 rows | 129 | kept | `down` with SwiGLU 18.8 → 14.1 ms per 1,024 rows | Bitwise equal |
+| 134 | `43f3ca1` | Quantize the history once per call and give an SM eight warps with 255 registers and 128-key tiles | 129 | kept | Global layer at 131K, 1,024 rows: 11.86 → 4.51 ms. Cold 32K 3.80 → 2.42 s, 131K 22.59 → 12.48 s | With 132 and 133. NLL −0.0017 ± 0.0040 against 128, top-1 agreement 97.3% |
+| 135 | `43f3ca1` | Use 134 for verify passes once the history has 4,096 tokens | 134 | kept | Global layer, 16 rows: 0.270 → 0.097 ms at 65K, 0.532 → 0.210 ms at 131K | BF16 stays faster below that |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.

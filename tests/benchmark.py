@@ -425,7 +425,7 @@ def main(argv=None):
     r.add_argument("--out", help="raw JSON path (default artifacts/bench/<label>.json)")
     r.add_argument("--lengths", default="128,512,2048", help="cold prompt input-token targets")
     r.add_argument("--warm-tokens", type=int, default=1024,
-                   help="shared prefix for the warm case; prompt plus output must fit the 2,048-token window")
+                   help="shared prefix for the warm case")
     r.add_argument("--trials", type=int, default=3)
     r.add_argument("--max-tokens", type=int, default=128)
     r.add_argument("--effort", default="low")

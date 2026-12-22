@@ -347,6 +347,18 @@ def eight_bits(x):
     return (x.double() * scale.double()).round().float() * top / 127
 
 
+def attend(q, k, v, hidden):
+    ks, vs = (t.repeat_interleave(qh // kvh, dim=1) for t in (k, v))
+    scores = torch.einsum("qhd,khd->hqk", q, ks) / dim**0.5
+    return torch.einsum("hqk,khd->qhd", scores.masked_fill(hidden, -torch.inf).softmax(-1), vs)
+
+
+# Eight-bit products add only the rounding of the attention weights.
+def check_eight_bits(out, expected):
+    error = (out.float() - expected).norm(dim=-1) / expected.norm(dim=-1)
+    assert error.max() < 0.02 and error.mean() < 0.007, (error.max(), error.mean())
+
+
 # Windows end inside a 128-key tile, chunks inside an 8-token block, and the ring
 # wraps. Long chunks after a long history divide the keys over many blocks.
 for window, capacity, chunks in [(40, 128, [7, 50, 3, 33, 1, 40, 17]), (200, 320, [64, 1, 100, 120]),
@@ -371,23 +383,29 @@ for window, capacity, chunks in [(40, 128, [7, 50, 3, 33, 1, 40, 17]), (200, 320
     position = torch.arange(total, device=device)
     distance = position[:, None] - position[None, :]
     hidden = (distance < 0) | (distance >= window)
-    def attend(q, k, v):
-        ks, vs = (t.repeat_interleave(qh // kvh, dim=1) for t in (k, v))
-        scores = torch.einsum("qhd,khd->hqk", q, ks) / dim**0.5
-        return torch.einsum("hqk,khd->qhd", scores.masked_fill(hidden, -torch.inf).softmax(-1), vs)
     # Long chunks, and short ones after a long history, are computed from
-    # eight-bit vectors. Rounding the attention weights as well adds an error of
-    # its own.
+    # eight-bit vectors.
     exact = [t.float() for t in (q_all, k_all, v_all)]
     starts = [sum(chunks[:i]) for i in range(len(chunks))]
     coarse = torch.cat([torch.full((n,), n > 16 or min(start, window) >= 4096, device=device)
                         for start, n in zip(starts, chunks)])
-    expected = torch.where(coarse[:, None, None], attend(*map(eight_bits, exact)), attend(*exact))
-    error = (out.float() - expected).norm(dim=-1) / expected.norm(dim=-1)
-    assert error.max() < 0.02 and error.mean() < 0.007, (error.max(), error.mean())
+    expected = torch.where(coarse[:, None, None], attend(*map(eight_bits, exact), hidden), attend(*exact, hidden))
+    check_eight_bits(out, expected)
     slots = torch.arange(max(0, total - capacity), total, device=device) % capacity
     assert torch.equal(kc[slots], k_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
     assert torch.equal(vc[slots], v_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
+
+# The codes of a history this long do not fit the scratch memory at once.
+pos, n, capacity = 260_000, 33, 262_144
+kv = [torch.randn(capacity, kvh, dim, device=device, dtype=dtype) for _ in range(2)]
+q = (torch.randn(n, qh, dim, device=device) * sharpness).to(dtype)
+out = torch.empty_like(q)
+call("gl_prefill_attention", ptr(q), *(ptr(t[pos:].contiguous()) for t in kv), *map(ptr, kv), ptr(out),
+     pos, n, capacity, capacity, qh, kvh, dim, ctx, None)
+hidden = torch.arange(pos, pos + n, device=device)[:, None] < torch.arange(pos + n, device=device)
+expected = attend(*(eight_bits(t.float()) for t in (q, *(t[:pos + n] for t in kv))), hidden)
+check_eight_bits(out, expected)
+del kv, expected
 
 for window in [0, 1]:
     # Cross both spatial window boundaries with a rectangular grid.
