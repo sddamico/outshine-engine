@@ -762,8 +762,8 @@ def check_mlp(m, k):
             return outs
 
         direct = gate_up(48)
-        for name, new, old, true in zip(("gate", "up"), direct, batch, exact):
-            check_rounding(new, old, true, f"tiled {name}")
+        # Together, as each alone has only about ten misrounded outputs to compare.
+        check_rounding(direct, batch, torch.stack(exact), "tiled gate and up")
         for rows in (16, 32):
             assert torch.equal(gate_up(rows), direct[:, :rows]), f"gate/up depends on having {rows} rows"
 
