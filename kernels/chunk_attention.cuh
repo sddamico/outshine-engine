@@ -39,6 +39,7 @@ struct ChunkAttention {
   int window;   // newest keys a query may read, itself included
   int first_tile, tile_count; // those of this launch
   int splits, first_split, records; // records of a row over all launches
+  ChunkTree tree;
 };
 
 // Offset of 16 codes. The eight lanes that load one 8x8 matrix read eight
@@ -163,10 +164,15 @@ __global__ void __launch_bounds__(CA_THREADS)
   const int kh = blockIdx.y, first = a.first_row + blockIdx.x * CA_WARPS;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int group = lane / 4, part = lane % 4;
-  const bool live = first + warp < a.rows;
+  const bool live = first + warp < a.rows, tree = a.tree.on && live;
   const int query = a.pos + first + warp;
+  // Oldest position the row reads. A tree row can sit nearer the context
+  // than its slot.
+  const int oldest =
+      (tree ? a.pos + a.tree.depth[first + warp] : query) - a.window + 1;
+  const uint32_t reads = tree ? a.tree.reads[first + warp] : 0;
   const int last = a.pos + min(first + CA_WARPS, a.rows) - 1;
-  const int low = max(0, a.pos + first - a.window + 1);
+  const int low = max(0, a.pos + (a.tree.on ? 0 : first) - a.window + 1);
   const int tile0 = max(low / CA_KEYS, a.first_tile);
   const int count =
       max(0, min(last / CA_KEYS + 1, a.first_tile + a.tile_count) - tile0);
@@ -237,7 +243,7 @@ __global__ void __launch_bounds__(CA_THREADS)
     const ChunkTile &keys = shared.tiles[step % CA_STAGES],
                     &values = shared.tiles[(step + 1) % CA_STAGES];
     shared.ring.wait(step);
-    if (base > query || base + CA_KEYS <= query - a.window + 1) {
+    if (base > query || base + CA_KEYS <= oldest) {
       leave(step);
       shared.ring.wait(step + 1);
       leave(step + 1);
@@ -265,13 +271,15 @@ __global__ void __launch_bounds__(CA_THREADS)
       }
     }
     leave(step);
-    if (base + CA_KEYS - 1 > query || base <= query - a.window) {
+    const bool branches = tree && base + CA_KEYS > a.pos;
+    if (base + CA_KEYS - 1 > query || base < oldest || branches) {
 #pragma unroll
       for (int n = 0; n < key_tiles; n++)
 #pragma unroll
         for (int i = 0; i < 2; i++) {
           const int t = base + 8 * n + 2 * part + i;
-          if (t > query || t <= query - a.window)
+          if (t > query || t < oldest ||
+              (branches && t >= a.pos && !(reads >> (t - a.pos) & 1)))
             s[n][i] = s[n][i + 2] = -INFINITY;
         }
     }

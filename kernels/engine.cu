@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -1180,11 +1182,28 @@ __device__ __forceinline__ void rotate_pair(float lo, float hi, int position,
   dst[j] = bf16(lo * co - hi * si);
   dst[j + 64] = bf16(hi * co + lo * si);
 }
+// Rows of a verify pass that form a draft tree instead of a chain. Row i keeps
+// slot pos + i of the chunk, sits `depth[i]` positions after row 0 and reads
+// the chunk rows in `reads[i]`: its ancestors and itself.
+constexpr int TREE_ROWS = 16;
+struct ChunkTree {
+  uint16_t reads[TREE_ROWS];
+  uint8_t depth[TREE_ROWS];
+  bool on;
+};
+static ChunkTree chunk_tree(const void *rows) {
+  ChunkTree t{};
+  if (rows) {
+    memcpy(&t, rows, offsetof(ChunkTree, on));
+    t.on = true;
+  }
+  return t;
+}
 // One block per head. Four warps reproduce the generic RMS reduction
 // because the other four warps in the 256-thread version contribute zero.
 __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
                            int qh, int kvh, int pos, int capacity, float eps,
-                           float theta, float multiplier) {
+                           float theta, float multiplier, ChunkTree tree) {
   int row = blockIdx.y, head = blockIdx.x, j = threadIdx.x;
   bool query = head < qh;
   int offset = query ? (row * qh + head) * 128 : (row * kvh + head - qh) * 128;
@@ -1201,21 +1220,34 @@ __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
     dst = kc + slot;
   }
   if (j < 64) {
-    rotate_pair(normalized[j], normalized[j + 64], pos + row, j, theta, dst);
+    rotate_pair(normalized[j], normalized[j + 64],
+                pos + (tree.on ? tree.depth[row] : row), j, theta, dst);
     if (dst != x) {
       x[j] = dst[j];
       x[j + 64] = dst[j + 64];
     }
   }
 }
+extern "C" int gl_prepare_tree_qk(void *q, void *k, const void *v, void *kc,
+                                  void *vc, int rows, int qh, int kvh, int pos,
+                                  int capacity, float eps, float theta,
+                                  float multiplier, const void *tree) {
+  if (tree && rows > TREE_ROWS) {
+    snprintf(error_text, sizeof(error_text), "a draft tree has at most %d rows",
+             TREE_ROWS);
+    return -1;
+  }
+  prepare_qk<<<dim3(qh + kvh, rows), 128>>>(
+      (bf16 *)q, (bf16 *)k, (const bf16 *)v, (bf16 *)kc, (bf16 *)vc, qh, kvh,
+      pos, capacity, eps, theta, multiplier, chunk_tree(tree));
+  CU(cudaGetLastError());
+  return 0;
+}
 extern "C" int gl_prepare_qk(void *q, void *k, const void *v, void *kc, void *vc,
                              int rows, int qh, int kvh, int pos, int capacity,
                              float eps, float theta, float multiplier) {
-  prepare_qk<<<dim3(qh + kvh, rows), 128>>>(
-      (bf16 *)q, (bf16 *)k, (const bf16 *)v, (bf16 *)kc, (bf16 *)vc, qh, kvh,
-      pos, capacity, eps, theta, multiplier);
-  CU(cudaGetLastError());
-  return 0;
+  return gl_prepare_tree_qk(q, k, v, kc, vc, rows, qh, kvh, pos, capacity, eps,
+                            theta, multiplier, nullptr);
 }
 constexpr int attention_dim = 128, attention_streams = 16,
               attention_max_splits = 64, attention_min_chunk = 128,
@@ -2178,7 +2210,7 @@ __global__ void __launch_bounds__(Rows * 4)
     prefill_attention(const bf16 *q, const bf16 *k, const bf16 *v,
                       const bf16 *kc, const bf16 *vc, bf16 *out, int pos,
                       int rows, int capacity, int window, int qheads,
-                      int kvheads, float *ml, float *partial) {
+                      int kvheads, float *ml, float *partial, ChunkTree tree) {
   using namespace nvcuda;
   constexpr int threads = Rows * 4, divisions = PA_ROWS / Rows;
   constexpr int loads = PA_KEYS * PA_DIM / 8 / threads;
@@ -2203,7 +2235,8 @@ __global__ void __launch_bounds__(Rows * 4)
   if (first + row0 / group >= rows)
     return;
   int last = pos + min(first + tokens, rows) - 1;
-  int begin = Linear ? 0 : max(0, pos + first - window + 1);
+  // A tree row can sit nearer the context than its slot.
+  int begin = Linear ? 0 : max(0, pos + (tree.on ? 0 : first) - window + 1);
   if constexpr (Split) {
     int tiles = (last - begin + PA_KEYS) / PA_KEYS;
     int end = begin + PA_KEYS * ((blockIdx.z + 1) * tiles / gridDim.z);
@@ -2296,6 +2329,9 @@ __global__ void __launch_bounds__(Rows * 4)
     for (int i = 0; i < PA_KEYS / 4; i++) {
       int t = base + part * (PA_KEYS / 4) + i;
       bool valid = active && t <= query && (Linear || t > query - window);
+      if (tree.on)
+        valid = active && (t < pos ? t > pos + tree.depth[token] - window
+                                   : t <= query && tree.reads[token] >> (t - pos) & 1);
       score[i] = valid ? ss[r * PA_SPAD + part * (PA_KEYS / 4) + i] * scale
                        : -INFINITY;
       tile_max = fmaxf(tile_max, score[i]);
@@ -2391,38 +2427,45 @@ static void
 launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
                          const bf16 *v, const bf16 *kc, const bf16 *vc,
                          bf16 *out, int pos, int rows, int capacity, int window,
-                         int qheads, int kvheads, float *ml, float *partial) {
+                         int qheads, int kvheads, float *ml, float *partial,
+                         ChunkTree tree) {
   grid.x *= divisions;
   // A full DFlash2 block before ring wrap has a fixed GQA ratio and
   // contiguous cache indices. Tail blocks still use the general masks.
   if (Split && rows == 16 && qheads == 32 && kvheads == 2 &&
-      pos + rows <= window && divisions != 4) {
+      pos + rows <= window && divisions != 4 && !tree.on) {
     if (divisions == 2)
       prefill_attention<true, 32, true><<<grid, 128>>>(
-          q, k, v, kc, vc, out, pos, rows, capacity, window, qheads, kvheads, ml, partial);
+          q, k, v, kc, vc, out, pos, rows, capacity, window, qheads, kvheads, ml, partial, tree);
     else
       prefill_attention<true, 64, true><<<grid, 256>>>(
-          q, k, v, kc, vc, out, pos, rows, capacity, window, qheads, kvheads, ml, partial);
+          q, k, v, kc, vc, out, pos, rows, capacity, window, qheads, kvheads, ml, partial, tree);
   } else if (divisions == 4)
     prefill_attention<Split, 16><<<grid, 64>>>(q, k, v, kc, vc, out, pos, rows,
                                                capacity, window, qheads, kvheads, ml,
-                                               partial);
+                                               partial, tree);
   else if (divisions == 2)
     prefill_attention<Split, 32><<<grid, 128>>>(q, k, v, kc, vc, out, pos, rows,
                                                 capacity, window, qheads, kvheads, ml,
-                                                partial);
+                                                partial, tree);
   else
     prefill_attention<Split, 64><<<grid, 256>>>(q, k, v, kc, vc, out, pos, rows,
                                                 capacity, window, qheads, kvheads, ml,
-                                                partial);
+                                                partial, tree);
 }
 #include "chunk_attention.cuh"
-extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
-                                    const void *kc, const void *vc, void *out,
-                                    int pos, int rows, int capacity, int window,
-                                    int qheads,
-                                    int kvheads, int dim, Context *ctx, const bf16 *gate = nullptr) {
+extern "C" int gl_tree_attention(const void *q, const void *k, const void *v,
+                                 const void *kc, const void *vc, void *out,
+                                 int pos, int rows, int capacity, int window,
+                                 int qheads, int kvheads, int dim, Context *ctx,
+                                 const bf16 *gate, const void *tree_rows) {
   int group = qheads / kvheads;
+  if (tree_rows && rows > TREE_ROWS) {
+    snprintf(error_text, sizeof(error_text), "a draft tree has at most %d rows",
+             TREE_ROWS);
+    return -1;
+  }
+  ChunkTree tree = chunk_tree(tree_rows);
   if (dim != PA_DIM || qheads % kvheads || PA_ROWS % group) {
     snprintf(error_text, sizeof(error_text),
              "prefill attention requires head dim %d and grouped heads "
@@ -2437,6 +2480,7 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
     a.q = (const bf16 *)q, a.k = (const bf16 *)k, a.v = (const bf16 *)v;
     a.kc = (const bf16 *)kc, a.vc = (const bf16 *)vc;
     a.pos = pos, a.rows = rows, a.capacity = capacity, a.window = window;
+    a.tree = tree;
     CU(launch_chunk_attention(ctx, a, (bf16 *)out, gate));
     return 0;
   }
@@ -2455,7 +2499,7 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
         dim3(blocks, kvheads, splits),
         attention_divisions(blocks * kvheads * splits, rows, ctx->sms), qp, kp,
         vp, kcp, vcp, (bf16 *)out, pos, rows, capacity, window, qheads, kvheads, ml,
-        partial);
+        partial, tree);
     CU(cudaGetLastError());
     launch_combine<16>(rows * qheads, splits, ml, partial, (bf16 *)out, gate);
   } else {
@@ -2463,10 +2507,54 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
         dim3(blocks, kvheads),
         attention_divisions(blocks * kvheads, rows, ctx->sms), qp, kp, vp, kcp,
         vcp, (bf16 *)out, pos, rows, capacity, window, qheads, kvheads, nullptr,
-        nullptr);
+        nullptr, tree);
     if (gate)
       return gl_element(out, gate, out, rows * qheads * dim, 2, 1.f);
   }
+  CU(cudaGetLastError());
+  return 0;
+}
+extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
+                                    const void *kc, const void *vc, void *out,
+                                    int pos, int rows, int capacity, int window,
+                                    int qheads,
+                                    int kvheads, int dim, Context *ctx, const bf16 *gate = nullptr) {
+  return gl_tree_attention(q, k, v, kc, vc, out, pos, rows, capacity, window,
+                           qheads, kvheads, dim, ctx, gate, nullptr);
+}
+
+// Moves the kept rows of a verify pass to the front of its chunk in every
+// buffer. Kept rows ascend, so a thread never reads a slot it has written.
+constexpr int KEEP_BUFFERS = 128;
+struct KeptRows {
+  bf16 *rows[KEEP_BUFFERS];
+  int slots[KEEP_BUFFERS];
+  uint8_t kept[TREE_ROWS];
+  int count, pos, width;
+};
+__global__ void keep_rows(KeptRows a) {
+  bf16 *x = a.rows[blockIdx.y];
+  int slots = a.slots[blockIdx.y], j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= a.width)
+    return;
+  for (int i = 0; i < a.count; i++)
+    if (a.kept[i] != i)
+      x[size_t((a.pos + i) % slots) * a.width + j] =
+          x[size_t((a.pos + a.kept[i]) % slots) * a.width + j];
+}
+extern "C" int gl_keep_rows(void *const *buffers, const int *slots, int count,
+                            int pos, int width, const uint8_t *kept, int rows) {
+  if (count > KEEP_BUFFERS || rows > TREE_ROWS) {
+    snprintf(error_text, sizeof(error_text),
+             "keeping %d rows of %d buffers is unsupported", rows, count);
+    return -1;
+  }
+  KeptRows a{};
+  for (int i = 0; i < count; i++)
+    a.rows[i] = (bf16 *)buffers[i], a.slots[i] = slots[i];
+  memcpy(a.kept, kept, rows);
+  a.count = rows, a.pos = pos, a.width = width;
+  keep_rows<<<dim3((width + 255) / 256, count), 256>>>(a);
   CU(cudaGetLastError());
   return 0;
 }

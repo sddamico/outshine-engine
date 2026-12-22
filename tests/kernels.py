@@ -222,6 +222,17 @@ for rows in (17, 100, 190, 250, 380, 500, 700, 1000):
     check_terms(rows, 4096, (6656,))
 
 
+class TreeRows(C.Structure):
+    _fields_ = [("reads", C.c_uint16 * 16), ("depth", C.c_uint8 * 16)]
+
+def tree_rows(parents):
+    tree = TreeRows()
+    tree.reads[0] = 1
+    for row in range(1, len(parents)):
+        tree.reads[row] = tree.reads[parents[row]] | 1 << row
+        tree.depth[row] = tree.depth[parents[row]] + 1
+    return tree
+
 def check_gated_attention(name, out, *args):
     gate, expected = torch.randn_like(out), torch.empty_like(out)
     call(name, *args, None)
@@ -310,6 +321,20 @@ for theta in (0., 500000.):
              1, heads, 2, pos, 4, *args)
         assert torch.equal(q[i], expected_q[i])
         assert torch.equal(kc[pos % 4], expected_k[i]) and torch.equal(vc[pos % 4], v[i])
+    # A tree row keeps its slot and takes the position of its depth.
+    parents = [0, 0, 1, 0, 2, 3, 3, 6, 4]
+    depth = [0] * 9
+    for row in range(1, 9):
+        depth[row] = depth[parents[row]] + 1
+    tree = tree_rows(parents)
+    rows, keys = q.clone(), k.clone()
+    kc = torch.zeros(46, 2, dim, device=device, dtype=dtype)
+    vc = torch.zeros_like(kc)
+    call("gl_prepare_tree_qk", ptr(rows), ptr(keys), ptr(v), ptr(kc), ptr(vc), 9, heads, 2, 37, 46, *args, C.byref(tree))
+    for i in range(9):
+        alone_q, alone_k = q[i].clone(), k[i].clone()
+        call("gl_prepare_qk", ptr(alone_q), ptr(alone_k), None, None, None, 1, heads, 2, 37 + depth[i], 0, *args)
+        assert torch.equal(rows[i], alone_q) and torch.equal(kc[37 + i], alone_k) and torch.equal(vc[37 + i], v[i])
 
 # Fused decode must match prepare_qk followed by attention bit for bit.
 qh, kvh, capacity, window = 32, 2, 2368, 2048
@@ -446,6 +471,47 @@ expected = attend(*(eight_bits(t.float()) for t in (q[some], *kv)), hidden)
 check_eight_bits(out[some], expected)
 check_eight_bits(gated[some], expected * gate[some].float().sigmoid())
 del kv, expected
+
+# Rows of a draft tree read the history their depth allows and, of the chunk,
+# their ancestors and themselves. The chunk straddles a key tile, the window
+# starts inside the history and the ring wraps.
+parents = [0, 0, 1, 0, 2, 3, 3, 6, 4, 8, 5, 10, 0, 12, 13, 9]
+tree = tree_rows(parents)
+depth = torch.tensor(list(tree.depth), device=device)
+reads = torch.tensor([[tree.reads[row] >> key & 1 for key in range(16)] for row in range(16)], device=device, dtype=torch.bool)
+for window, capacity, pos in [(2048, 2368, 2300), (2048, 2368, 9), (8192, 8192, 4470), (8192, 8192, 8176), (4200, 4300, 9000)]:
+    history = min(pos, capacity - 16)
+    q = (torch.randn(16, qh, dim, device=device) * sharpness).to(dtype)
+    k, v = (torch.randn(16, kvh, dim, device=device, dtype=dtype) for _ in range(2))
+    kc = torch.randn(capacity, kvh, dim, device=device, dtype=dtype)
+    vc = torch.randn_like(kc)
+    # Row 5 would pick row 4, which is on another branch. Row 12 picks the
+    # oldest key its depth of 1 allows, which its slot would not.
+    k[4, 0] = (q[5, 0].float() * 4).to(dtype)
+    edge = pos + 3 - window
+    if edge >= 0:
+        kc[edge % capacity, 0] = (q[12, 0].float() * 4).to(dtype)
+    out = torch.empty_like(q)
+    call("gl_tree_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), pos, 16, capacity, window, qh, kvh, dim, ctx, None, C.byref(tree))
+    past = torch.arange(pos - history, pos, device=device)
+    hidden = torch.cat([pos + depth[:, None] - past[None, :] >= window, ~reads], 1)
+    keys, values = (torch.cat([cache[past % capacity], chunk]).float() for cache, chunk in ((kc, k), (vc, v)))
+    exact = (q.float(), keys, values)
+    coarse = min(pos, window) >= 4096
+    check_eight_bits(out, attend(*map(eight_bits, exact), hidden) if coarse else attend(*exact, hidden))
+
+# Keeping rows 0, 3, 6 and 7 of a pass moves them to its first four slots.
+buffers = [torch.randn(slots, 300, device=device, dtype=dtype) for slots in (40, 16, 23)]
+before = [b.clone() for b in buffers]
+kept = (C.c_uint8 * 4)(0, 3, 6, 7)
+pointers = (C.c_void_p * 3)(*(b.data_ptr() for b in buffers))
+call("gl_keep_rows", pointers, (C.c_int * 3)(40, 16, 23), 3, 13, 300, kept, 4)
+for b, original in zip(buffers, before):
+    slots = b.size(0)
+    expected = original.clone()
+    for i, row in enumerate(kept):
+        expected[(13 + i) % slots] = original[(13 + row) % slots]
+    assert torch.equal(b, expected), "keep_rows moved the wrong rows"
 
 for window in [0, 1]:
     # Cross both spatial window boundaries with a rectangular grid.

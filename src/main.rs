@@ -31,6 +31,25 @@ fn dflash_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("GLIMMER_DFLASH_DIR").map(Into::into)
 }
 
+/// `GLIMMER_DRAFT_TREE=0` drafts a single chain of 15 tokens instead of the
+/// tree of likeliest continuations.
+fn draft_shape() -> anyhow::Result<draft::Shape> {
+    match std::env::var("GLIMMER_DRAFT_TREE").as_deref() {
+        Ok("1") | Err(std::env::VarError::NotPresent) => Ok(draft::Shape::Tree),
+        Ok("0") => Ok(draft::Shape::Chain),
+        _ => anyhow::bail!("GLIMMER_DRAFT_TREE must be 0 or 1"),
+    }
+}
+
+/// `GLIMMER_SEED` starts every request's sampler from the same state, for
+/// repeatable comparisons.
+fn seed() -> anyhow::Result<Option<u64>> {
+    Ok(std::env::var("GLIMMER_SEED")
+        .ok()
+        .map(|v| v.parse())
+        .transpose()?)
+}
+
 fn memory_mode() -> anyhow::Result<model::MemoryMode> {
     match std::env::var("GLIMMER_LOW_VRAM").as_deref() {
         Ok("1") => Ok(model::MemoryMode::LowVram),
@@ -127,6 +146,8 @@ fn main() -> anyhow::Result<()> {
                 port,
                 prefill_chunk: prefill_chunk()?,
                 draft_root: dflash_dir(),
+                draft_shape: draft_shape()?,
+                seed: seed()?,
                 memory_mode: memory_mode()?,
                 temperature: default_temperature()?,
                 reasoning_guard: reasoning_guard()?,

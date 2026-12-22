@@ -164,6 +164,8 @@ pub struct Settings {
     pub prefill_chunk: usize,
     /// DFlash2 checkpoint; without one every token takes a full pass.
     pub draft_root: Option<PathBuf>,
+    pub draft_shape: crate::draft::Shape,
+    pub seed: Option<u64>,
     pub memory_mode: MemoryMode,
     /// Temperature of requests that name none.
     pub temperature: f32,
@@ -175,6 +177,7 @@ pub struct Settings {
 
 struct Engine {
     reasoning_guard: bool,
+    seed: Option<u64>,
     model: Model,
     prompt: Prompt,
     vision: Option<Vision>,
@@ -209,8 +212,8 @@ impl Engine {
         let draft = match &settings.draft_root {
             Some(draft_root) => {
                 model.enable_dflash()?;
-                let draft = Draft::load(draft_root, &model)?;
-                tracing::info!(path = %draft_root.display(), "DFlash2 draft loaded");
+                let draft = Draft::load(draft_root, &model, settings.draft_shape)?;
+                tracing::info!(path = %draft_root.display(), shape = ?settings.draft_shape, "DFlash2 draft loaded");
                 Some(draft)
             }
             None => None,
@@ -224,6 +227,7 @@ impl Engine {
         }
         Ok(Self {
             reasoning_guard: settings.reasoning_guard,
+            seed: settings.seed,
             model,
             prompt: Prompt::with_escapes(root, settings.escapes)?,
             vision: None,
@@ -481,12 +485,15 @@ impl Engine {
         let mut output = Output::new(request.stream, request.reasoning);
         let mut malformed = false;
         let run = (|| -> Result<_> {
-            let state = u64::from_le_bytes({
-                use std::io::Read;
-                let mut bytes = [0; 8];
-                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-                bytes
-            }) | 1;
+            let state = match self.seed {
+                Some(seed) => seed,
+                None => u64::from_le_bytes({
+                    use std::io::Read;
+                    let mut bytes = [0; 8];
+                    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                    bytes
+                }),
+            } | 1;
             let mut sampler = Sampler::new(temperature, request.top_p, request.top_k, state);
             if self.reasoning_guard && !sampler.greedy() {
                 sampler.guard = Some(ReasoningGuard::new(&self.prompt)?);
@@ -696,6 +703,8 @@ mod tests {
             port: 0,
             prefill_chunk: CHUNK,
             draft_root: Some("../Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
+            draft_shape: crate::draft::Shape::Tree,
+            seed: None,
             memory_mode: MemoryMode::Device,
             temperature: 0.,
             reasoning_guard: false,
@@ -727,7 +736,7 @@ mod tests {
             self.transcribe(&prepare(request)).unwrap()
         }
         /// Logits after `prompt` and the drafts for a token there.
-        fn results(&mut self, prompt: &Transcript) -> (usize, Vec<f32>, Vec<u32>) {
+        fn results(&mut self, prompt: &Transcript) -> (usize, Vec<f32>, speculative::Tree) {
             let (reused, logits) = self.read(prompt, true, || false).unwrap();
             let drafts = self.draft.as_mut().unwrap().propose(&self.model, 42);
             (reused, logits, drafts.unwrap())

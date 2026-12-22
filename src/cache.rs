@@ -372,7 +372,11 @@ mod tests {
             let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
             let mut model = Model::load(root, 32768, batch)?;
             model.enable_dflash()?;
-            let draft = Draft::load(Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant"), &model)?;
+            let draft = Draft::load(
+                Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant"),
+                &model,
+                crate::draft::Shape::Tree,
+            )?;
             Ok(Self {
                 model,
                 draft,
@@ -390,7 +394,7 @@ mod tests {
         }
         /// Runs the model up to the end of `t` and returns the logits and
         /// drafts there.
-        fn run(&mut self, t: &Transcript) -> Result<(Vec<f32>, Vec<u32>)> {
+        fn run(&mut self, t: &Transcript) -> Result<(Vec<f32>, crate::speculative::Tree)> {
             let ids = &t.ids[self.model.position..];
             let draft = &mut self.draft;
             let logits = self.model.prefill_observed(

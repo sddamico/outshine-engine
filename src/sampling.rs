@@ -1,5 +1,6 @@
 //! Target sampling shared by ordinary decode and DFlash2 verification.
 use crate::reasoning::ReasoningGuard;
+use crate::speculative::{Tree, Walk};
 use anyhow::{Context, Result, ensure};
 
 pub const VERIFY_TOP_K: usize = 64;
@@ -111,26 +112,14 @@ impl Sampler {
         Ok(token)
     }
 
-    /// Sample each target conditional once, through the first mismatch or
-    /// the bonus row. Rejected suffixes must not advance the random stream.
-    pub fn verify(
-        &mut self,
-        rows: &mut [[Candidate; VERIFY_TOP_K]],
-        drafts: &[u32],
-    ) -> Result<Vec<u32>> {
+    /// Walks the tree by this sampler's draws from the target's rows. Each
+    /// walked row is drawn once, in output order; other rows consume no draws.
+    pub fn walk(&mut self, rows: &mut [[Candidate; VERIFY_TOP_K]], tree: &Tree) -> Result<Walk> {
         ensure!(
-            !self.greedy() && self.can_verify() && self.top_k > 0,
+            !self.greedy() && self.can_verify() && self.top_k > 0 && rows.len() == tree.rows(),
             "invalid verification settings"
         );
-        let mut predictions = Vec::with_capacity(rows.len());
-        for (i, row) in rows.iter_mut().enumerate() {
-            let token = self.draw(&mut row[..self.top_k])?;
-            predictions.push(token);
-            if drafts.get(i) != Some(&token) {
-                break;
-            }
-        }
-        Ok(predictions)
+        tree.walk(|row| self.draw(&mut rows[row][..self.top_k]))
     }
 }
 
@@ -139,7 +128,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sampled_verification_consumes_one_draw_per_retained_prediction() -> Result<()> {
+    fn a_walk_draws_once_per_emitted_token_whatever_was_drafted() -> Result<()> {
         let logits: Vec<f32> = (0..257).map(|id| -((id * 23 % 73) as f32) / 16.).collect();
         let mut order = (0..logits.len()).collect::<Vec<_>>();
         order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
@@ -153,13 +142,19 @@ mod tests {
             let truth: Vec<_> = (0..17)
                 .map(|_| sequential.sample(&logits).unwrap())
                 .collect();
-            for n in 0..=15 {
-                let mut drafts = truth[..15].to_vec();
-                if n < 15 {
-                    drafts[n] = u32::MAX;
+            for n in 0..=7 {
+                // The true continuation for n tokens, each after a wrong sibling.
+                let mut tree = Tree::new(0);
+                let mut path = vec![0];
+                for &token in &truth[..n] {
+                    let parent = *path.last().unwrap();
+                    tree.push(parent, u32::MAX);
+                    path.push(tree.push(parent, token));
                 }
+                tree.push(*path.last().unwrap(), u32::MAX);
                 let mut sampler = new();
-                assert_eq!(sampler.verify(&mut [row; 16], &drafts)?, truth[..=n]);
+                let walk = sampler.walk(&mut vec![row; tree.rows()], &tree)?;
+                assert_eq!((walk.path, walk.next), (path, truth[n]));
                 assert_eq!(sampler.sample(&logits)?, truth[n + 1]);
             }
         }

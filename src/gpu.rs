@@ -199,7 +199,7 @@ unsafe extern "C" {
         mode: i32,
         scale: f32,
     ) -> i32;
-    fn gl_prepare_qk(
+    fn gl_prepare_tree_qk(
         q: *mut c_void,
         k: *mut c_void,
         v: *const c_void,
@@ -213,6 +213,7 @@ unsafe extern "C" {
         eps: f32,
         theta: f32,
         multiplier: f32,
+        tree: *const TreeRows,
     ) -> i32;
     fn gl_attention_workspace(qheads: i32) -> usize;
     fn gl_decode_attention(
@@ -272,7 +273,7 @@ unsafe extern "C" {
         capacity: i32,
         width: i32,
     ) -> i32;
-    fn gl_prefill_attention(
+    fn gl_tree_attention(
         q: *const c_void,
         k: *const c_void,
         v: *const c_void,
@@ -288,6 +289,16 @@ unsafe extern "C" {
         dim: i32,
         ctx: *mut c_void,
         gate: *const c_void,
+        tree: *const TreeRows,
+    ) -> i32;
+    fn gl_keep_rows(
+        buffers: *const *mut c_void,
+        slots: *const i32,
+        count: i32,
+        pos: i32,
+        width: i32,
+        kept: *const u8,
+        rows: i32,
     ) -> i32;
     fn gl_argmax(
         ctx: *mut c_void,
@@ -850,6 +861,35 @@ impl Gpu {
                 rows as _,
             )
         })
+    }
+}
+
+/// The rows of a verify pass that form a draft tree: the chunk rows each row
+/// reads (its ancestors and itself, as bits) and how many positions it sits
+/// after the first.
+#[repr(C)]
+pub struct TreeRows {
+    reads: [u16; Self::ROWS],
+    depth: [u8; Self::ROWS],
+}
+impl TreeRows {
+    pub const ROWS: usize = 16;
+    /// `parents[row]` precedes `row`; row 0 is the root.
+    pub fn new(parents: &[usize]) -> Result<Self> {
+        ensure!(
+            (1..=Self::ROWS).contains(&parents.len())
+                && parents.iter().zip(0..).skip(1).all(|(&p, row)| p < row),
+            "invalid draft tree"
+        );
+        let mut tree = Self {
+            reads: [1; Self::ROWS],
+            depth: [0; Self::ROWS],
+        };
+        for (row, &parent) in parents.iter().enumerate().skip(1) {
+            tree.reads[row] = tree.reads[parent] | 1 << row;
+            tree.depth[row] = tree.depth[parent] + 1;
+        }
+        Ok(tree)
     }
 }
 
@@ -1462,6 +1502,7 @@ impl Gpu {
         eps: f32,
         theta: f32,
         multiplier: f32,
+        tree: Option<&TreeRows>,
     ) -> Result<()> {
         ensure!(dim == 128, "unsupported rotary head size");
         q.fits(rows * qh * dim)?;
@@ -1473,7 +1514,7 @@ impl Gpu {
         kc.fits(ring.slots * kvh * dim)?;
         vc.fits(ring.slots * kvh * dim)?;
         check(unsafe {
-            gl_prepare_qk(
+            gl_prepare_tree_qk(
                 q.p(),
                 k.p(),
                 v.p(),
@@ -1487,6 +1528,7 @@ impl Gpu {
                 eps,
                 theta,
                 multiplier,
+                tree.map_or(std::ptr::null(), std::ptr::from_ref),
             )
         })
     }
@@ -1668,6 +1710,7 @@ impl Gpu {
         kvh: usize,
         dim: usize,
         gate: &Buffer,
+        tree: Option<&TreeRows>,
     ) -> Result<()> {
         ensure!(ring.valid(), "invalid KV ring");
         q.fits(rows * qh * dim)?;
@@ -1678,7 +1721,7 @@ impl Gpu {
         kc.fits(ring.slots * kvh * dim)?;
         vc.fits(ring.slots * kvh * dim)?;
         check(unsafe {
-            gl_prefill_attention(
+            gl_tree_attention(
                 q.p(),
                 k.p(),
                 v.p(),
@@ -1694,6 +1737,42 @@ impl Gpu {
                 dim as _,
                 self.ctx.as_ptr(),
                 gate.p(),
+                tree.map_or(std::ptr::null(), std::ptr::from_ref),
+            )
+        })
+    }
+    /// Moves rows `pos + kept[i]` of every buffer to `pos + i`. Each buffer
+    /// holds `width` elements per row in the given number of reused slots.
+    pub fn keep_rows(
+        &self,
+        buffers: &[(&Buffer, usize)],
+        pos: usize,
+        width: usize,
+        kept: &[usize],
+    ) -> Result<()> {
+        ensure!(
+            kept.is_sorted_by(|a, b| a < b) && kept.iter().zip(0..).all(|(&row, i)| row >= i),
+            "kept rows must ascend"
+        );
+        for (buffer, slots) in buffers {
+            ensure!(
+                kept.iter().all(|row| row < slots),
+                "kept row outside buffer"
+            );
+            buffer.fits(slots * width)?;
+        }
+        let pointers: Vec<_> = buffers.iter().map(|(b, _)| b.p()).collect();
+        let slots: Vec<_> = buffers.iter().map(|&(_, slots)| slots as i32).collect();
+        let kept: Vec<_> = kept.iter().map(|&row| row as u8).collect();
+        check(unsafe {
+            gl_keep_rows(
+                pointers.as_ptr(),
+                slots.as_ptr(),
+                buffers.len() as _,
+                pos as _,
+                width as _,
+                kept.as_ptr(),
+                kept.len() as _,
             )
         })
     }

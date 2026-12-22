@@ -1144,7 +1144,7 @@ impl Model {
         let mut done = 0;
         for (tokens, features) in ids.chunks(rows).zip(media.chunks(rows)) {
             ensure!(!cancelled(), "client disconnected");
-            self.forward_chunk(tokens, features)?;
+            self.forward_chunk(tokens, features, None)?;
             observe(self, tokens.len())?;
             done += tokens.len();
             tracing::debug!(tokens = done, total = ids.len(), "prefill");
@@ -1174,7 +1174,7 @@ impl Model {
         let mut scores = Vec::new();
         for (index, tokens) in ids[..ids.len() - 1].chunks(rows).enumerate() {
             let base = index * rows;
-            self.forward_chunk(tokens, &vec![None; tokens.len()])?;
+            self.forward_chunk(tokens, &vec![None; tokens.len()], None)?;
             let chunk = self.chunk.as_ref().unwrap();
             self.gpu.norm(
                 &chunk.x,
@@ -1238,7 +1238,13 @@ impl Model {
         }
         Ok(scores)
     }
-    fn forward_chunk(&mut self, ids: &[u32], media: &[Option<&[f32]>]) -> Result<()> {
+    /// One batched pass over consecutive tokens, or over the rows of `tree`.
+    fn forward_chunk(
+        &mut self,
+        ids: &[u32],
+        media: &[Option<&[f32]>],
+        tree: Option<&crate::gpu::TreeRows>,
+    ) -> Result<()> {
         let c = &self.config;
         let a = self.chunk.as_ref().unwrap();
         let g = &self.gpu;
@@ -1315,10 +1321,12 @@ impl Model {
                 c.rms_norm_eps,
                 c.layer_rope_theta[i],
                 c.qk_scale_factor,
+                tree,
             )?;
             g.mark("rope")?;
             g.prefill_attention(
                 &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.ring, qh, kvh, dim, &a.gate,
+                tree,
             )?;
             g.mark(if l.ring.window == self.max_context {
                 "attention_global"

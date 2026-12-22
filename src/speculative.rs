@@ -1,31 +1,129 @@
-//! DFlash2 keeps proposed tokens only while they match the target's own
-//! draws. The first differing draw (or the bonus draw) becomes the next anchor.
+//! DFlash2 keeps drafted tokens only while they match the target's own
+//! draws. The drafter proposes a tree of continuations of the anchor; the
+//! target scores every row in one pass and its draws pick the path. The first
+//! draw the tree did not draft becomes the next anchor.
 
 use crate::sampling::Sampler;
 use anyhow::{Result, ensure};
 use std::time::Instant;
 
+/// Drafted continuations of an anchor, in verification order: row 0 is the
+/// anchor and every later row follows its parent, which precedes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tree {
+    tokens: Vec<u32>,
+    parents: Vec<usize>,
+}
+
+/// The rows the target's draws passed through, anchor first, and the draw
+/// that left the tree.
+#[derive(Debug, PartialEq)]
+pub struct Walk {
+    pub path: Vec<usize>,
+    pub next: u32,
+}
+
+impl Tree {
+    pub fn new(anchor: u32) -> Self {
+        Self {
+            tokens: vec![anchor],
+            parents: vec![0],
+        }
+    }
+    pub fn chain(anchor: u32, drafts: &[u32]) -> Self {
+        let mut tree = Self::new(anchor);
+        for &token in drafts {
+            tree.push(tree.rows() - 1, token);
+        }
+        tree
+    }
+    /// Adds a draft after row `parent` and returns its row.
+    pub fn push(&mut self, parent: usize, token: u32) -> usize {
+        assert!(parent < self.rows(), "a draft follows an earlier row");
+        self.tokens.push(token);
+        self.parents.push(parent);
+        self.rows() - 1
+    }
+    pub fn rows(&self) -> usize {
+        self.tokens.len()
+    }
+    pub fn drafts(&self) -> usize {
+        self.rows() - 1
+    }
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+    /// Parent of each row; the anchor is its own.
+    pub fn parents(&self) -> &[usize] {
+        &self.parents
+    }
+    pub fn is_chain(&self) -> bool {
+        self.parents.iter().skip(1).zip(0..).all(|(&p, i)| p == i)
+    }
+    /// Drafts between the anchor and each row, the row included.
+    pub fn depths(&self) -> Vec<usize> {
+        let mut depths = vec![0; self.rows()];
+        for row in 1..self.rows() {
+            depths[row] = depths[self.parents[row]] + 1;
+        }
+        depths
+    }
+    /// Drops drafts more than `depth` tokens after the anchor.
+    pub fn limit_depth(&mut self, depth: usize) {
+        let depths = self.depths();
+        if depths.iter().all(|&d| d <= depth) {
+            return;
+        }
+        let mut rows = vec![0; self.rows()];
+        let mut kept = Self::new(self.tokens[0]);
+        for row in 1..self.rows() {
+            if depths[row] <= depth {
+                rows[row] = kept.push(rows[self.parents[row]], self.tokens[row]);
+            }
+        }
+        *self = kept;
+    }
+    /// Follows `next`, the target's token after a row, from the anchor through
+    /// the drafts that match it.
+    pub fn walk(&self, mut next: impl FnMut(usize) -> Result<u32>) -> Result<Walk> {
+        let mut path = vec![0];
+        loop {
+            let row = *path.last().unwrap();
+            let token = next(row)?;
+            let child =
+                (row + 1..self.rows()).find(|&r| self.parents[r] == row && self.tokens[r] == token);
+            match child {
+                Some(child) => path.push(child),
+                None => return Ok(Walk { path, next: token }),
+            }
+        }
+    }
+}
+
 pub trait Target {
-    fn verify(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<Vec<u32>>;
-    fn rollback(&mut self, accepted: usize) -> Result<()>;
+    /// Scores every row of the tree in one pass and walks it by the target's
+    /// own draws.
+    fn verify(&mut self, tree: &Tree, sampler: &mut Sampler) -> Result<Walk>;
+    /// Keeps the walked rows of the last verify, in order, as the sequence.
+    fn keep(&mut self, path: &[usize]) -> Result<()>;
 }
 
 pub trait Drafter<T> {
-    fn propose(&mut self, target: &T, token: u32) -> Result<Vec<u32>>;
+    fn propose(&mut self, target: &T, token: u32) -> Result<Tree>;
     fn observe(&mut self, target: &T, rows: usize) -> Result<()>;
 }
 
 impl Target for crate::model::Model {
-    fn verify(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<Vec<u32>> {
-        self.verify_sampled(tokens, sampler)
+    fn verify(&mut self, tree: &Tree, sampler: &mut Sampler) -> Result<Walk> {
+        self.verify_sampled(tree, sampler)
     }
-    fn rollback(&mut self, accepted: usize) -> Result<()> {
-        crate::model::Model::rollback(self, accepted)
+    fn keep(&mut self, path: &[usize]) -> Result<()> {
+        crate::model::Model::keep(self, path)
     }
 }
 
 impl Drafter<crate::model::Model> for crate::draft::Draft {
-    fn propose(&mut self, target: &crate::model::Model, token: u32) -> Result<Vec<u32>> {
+    fn propose(&mut self, target: &crate::model::Model, token: u32) -> Result<Tree> {
         crate::draft::Draft::propose(self, target, token)
     }
     fn observe(&mut self, target: &crate::model::Model, rows: usize) -> Result<()> {
@@ -56,17 +154,6 @@ impl Stats {
         self.draft_seconds += other.draft_seconds;
         self.verify_seconds += other.verify_seconds;
     }
-}
-
-/// Drafts accepted: the leading run where each draft equals the target's
-/// prediction for the row before it. `predicted[i]` is the target's
-/// next token after input row `i`, whose row 0 is the anchor.
-pub fn accepted(drafts: &[u32], predicted: &[u32]) -> usize {
-    drafts
-        .iter()
-        .zip(predicted)
-        .take_while(|(d, p)| d == p)
-        .count()
 }
 
 pub struct Decoded {
@@ -109,29 +196,23 @@ pub fn decode<T: Target, D: Drafter<T>>(
             });
         }
         let started = Instant::now();
-        let mut drafts = drafter.propose(target, anchor)?;
-        // The bonus token makes a fully accepted block emit one more than it drafted.
-        drafts.truncate(max_tokens - tokens - 1);
+        let mut tree = drafter.propose(target, anchor)?;
+        // The draw after the last kept draft is emitted too.
+        tree.limit_depth(max_tokens - tokens - 1);
         stats.draft_seconds += started.elapsed().as_secs_f64();
 
         let started = Instant::now();
-        let rows = [&[anchor][..], &drafts].concat();
-        let predicted = target.verify(&rows, sampler)?;
-        let n = accepted(&drafts, &predicted);
-        ensure!(
-            n < predicted.len() && predicted.len() <= rows.len(),
-            "missing or extra verification predictions"
-        );
-        target.rollback(n + 1)?;
+        let walk = target.verify(&tree, sampler)?;
+        target.keep(&walk.path)?;
         stats.verify_seconds += started.elapsed().as_secs_f64();
-        drafter.observe(target, n + 1)?;
+        drafter.observe(target, walk.path.len())?;
         stats.verifies += 1;
-        stats.drafted += drafts.len();
-        stats.accepted += n;
+        stats.drafted += tree.drafts();
+        stats.accepted += walk.path.len() - 1;
 
-        for &token in &drafts[..n] {
+        for &row in &walk.path[1..] {
             tokens += 1;
-            if feed(token)? {
+            if feed(tree.tokens()[row])? {
                 return Ok(Decoded {
                     stats,
                     tokens,
@@ -139,7 +220,7 @@ pub fn decode<T: Target, D: Drafter<T>>(
                 });
             }
         }
-        anchor = predicted[n];
+        anchor = walk.next;
     }
 }
 
@@ -150,67 +231,70 @@ mod tests {
     const GARBAGE: u32 = u32::MAX;
     const PROMPT: usize = 7;
 
-    /// Greedy target whose continuation is `truth`: the token after the one at
-    /// position `PROMPT + j` is `truth[j + 1]`, provided every token it has
-    /// seen so far is on that path.
+    /// Greedy target whose continuation is `truth`: after a sequence that is
+    /// a prefix of `truth` it predicts the token that follows.
     struct FakeTarget {
         truth: Vec<u32>,
         kv: Vec<u32>,
-        verify_start: usize,
-        max_kv: usize,
+        /// Tokens from the anchor to each row of the last verify.
+        verified: Vec<Vec<u32>>,
+        deepest: usize,
     }
     impl FakeTarget {
         fn new(truth: Vec<u32>) -> Self {
             Self {
                 truth,
                 kv: vec![0; PROMPT],
-                verify_start: PROMPT,
-                max_kv: PROMPT,
+                verified: Vec::new(),
+                deepest: PROMPT,
             }
         }
         fn position(&self) -> usize {
             self.kv.len()
         }
-        fn on_path(&self) -> bool {
-            self.kv[PROMPT..]
-                .iter()
-                .zip(&self.truth)
-                .all(|(a, b)| a == b)
-        }
     }
     impl Target for FakeTarget {
-        fn verify(&mut self, tokens: &[u32], _: &mut Sampler) -> Result<Vec<u32>> {
-            self.verify_start = self.kv.len();
-            let mut out = Vec::new();
-            for &t in tokens {
-                self.kv.push(t);
-                let next = self.truth.get(self.kv.len() - PROMPT).copied();
-                out.push(match next {
-                    Some(n) if self.on_path() => n,
-                    _ => GARBAGE,
-                });
+        fn verify(&mut self, tree: &Tree, _: &mut Sampler) -> Result<Walk> {
+            self.verified.clear();
+            for row in 0..tree.rows() {
+                let mut tokens = match row {
+                    0 => Vec::new(),
+                    _ => self.verified[tree.parents()[row]].clone(),
+                };
+                tokens.push(tree.tokens()[row]);
+                self.deepest = self.deepest.max(self.kv.len() + tokens.len());
+                self.verified.push(tokens);
             }
-            self.max_kv = self.max_kv.max(self.kv.len());
-            Ok(out)
+            tree.walk(|row| {
+                let seen = [&self.kv[PROMPT..], &self.verified[row][..]].concat();
+                Ok(match self.truth.get(seen.len()) {
+                    Some(&next) if self.truth.starts_with(&seen) => next,
+                    _ => GARBAGE,
+                })
+            })
         }
-        fn rollback(&mut self, accepted: usize) -> Result<()> {
-            ensure!(accepted >= 1 && self.verify_start + accepted <= self.kv.len());
-            self.kv.truncate(self.verify_start + accepted);
+        fn keep(&mut self, path: &[usize]) -> Result<()> {
+            let last = *path.last().unwrap();
+            ensure!(self.verified[last].len() == path.len(), "not a path");
+            self.kv.extend(&self.verified[last]);
             Ok(())
         }
     }
 
     /// Proposes the true continuation, corrupted after `correct[call]` tokens.
+    /// With `decoys`, a wrong draft precedes every true one.
     struct FakeDraft {
         correct: Vec<usize>,
+        decoys: bool,
         calls: usize,
         observed: Vec<(usize, usize)>,
         anchors: Vec<usize>,
     }
     impl FakeDraft {
-        fn new(correct: Vec<usize>) -> Self {
+        fn new(correct: Vec<usize>, decoys: bool) -> Self {
             Self {
                 correct,
+                decoys,
                 calls: 0,
                 observed: vec![(0, PROMPT)],
                 anchors: Vec::new(),
@@ -218,17 +302,26 @@ mod tests {
         }
     }
     impl Drafter<FakeTarget> for FakeDraft {
-        fn propose(&mut self, target: &FakeTarget, _token: u32) -> Result<Vec<u32>> {
+        fn propose(&mut self, target: &FakeTarget, token: u32) -> Result<Tree> {
             let j = target.position() - PROMPT;
             self.anchors.push(target.position());
             let good = self.correct.get(self.calls).copied().unwrap_or(15);
             self.calls += 1;
-            Ok((0..15)
-                .map(|i| match target.truth.get(j + 1 + i) {
-                    Some(&t) if i < good => t,
-                    _ => GARBAGE - 1,
-                })
-                .collect())
+            let mut tree = Tree::new(token);
+            let mut row = 0;
+            for i in 0..if self.decoys { 7 } else { 15 } {
+                if self.decoys {
+                    tree.push(row, GARBAGE - 2);
+                }
+                row = tree.push(
+                    row,
+                    match target.truth.get(j + 1 + i) {
+                        Some(&t) if i < good => t,
+                        _ => GARBAGE - 1,
+                    },
+                );
+            }
+            Ok(tree)
         }
         fn observe(&mut self, target: &FakeTarget, rows: usize) -> Result<()> {
             self.observed.push((target.position() - rows, rows));
@@ -238,12 +331,12 @@ mod tests {
 
     fn run(
         truth: &[u32],
-        correct: Vec<usize>,
+        draft: FakeDraft,
         max_tokens: usize,
         stop_at: Option<u32>,
-    ) -> (Vec<u32>, Decoded, Stats, FakeTarget, FakeDraft) {
+    ) -> (Vec<u32>, Decoded, FakeTarget, FakeDraft) {
         let mut target = FakeTarget::new(truth.to_vec());
-        let mut draft = FakeDraft::new(correct);
+        let mut draft = draft;
         let mut emitted = Vec::new();
         let decoded = decode(
             &mut target,
@@ -258,8 +351,7 @@ mod tests {
             },
         )
         .unwrap();
-        let stats = decoded.stats;
-        (emitted, decoded, stats, target, draft)
+        (emitted, decoded, target, draft)
     }
 
     fn truth() -> Vec<u32> {
@@ -267,28 +359,53 @@ mod tests {
     }
 
     #[test]
-    fn accepted_counts_only_the_matching_prefix() {
-        assert_eq!(accepted(&[5, 6, 7], &[5, 6, 7, 8]), 3);
-        assert_eq!(accepted(&[5, 9, 7], &[5, 6, 7, 8]), 1);
-        assert_eq!(accepted(&[9, 6, 7], &[5, 6, 7, 8]), 0);
-        assert_eq!(accepted(&[], &[5]), 0);
+    fn walk_takes_the_drafted_branch_the_target_draws() {
+        let mut tree = Tree::new(1);
+        let a = tree.push(0, 10);
+        let b = tree.push(0, 20);
+        tree.push(a, 11);
+        let c = tree.push(b, 21);
+        let next = [20, 0, 21, 0, 22];
+        let walk = tree.walk(|row| Ok(next[row])).unwrap();
+        assert_eq!(walk.path, [0, b, c]);
+        assert_eq!(walk.next, 22);
+        // A draw matching a draft under another parent leaves the tree.
+        let walk = tree.walk(|_| Ok(21)).unwrap();
+        assert_eq!((walk.path, walk.next), (vec![0], 21));
     }
 
     #[test]
-    fn output_matches_greedy_whatever_the_draft_gets_right() {
+    fn limit_depth_drops_deeper_drafts_and_keeps_their_siblings() {
+        let mut tree = Tree::new(1);
+        let a = tree.push(0, 10);
+        let deep = tree.push(a, 11);
+        tree.push(deep, 12);
+        tree.push(0, 20);
+        tree.limit_depth(2);
+        assert_eq!(tree.tokens(), [1, 10, 11, 20]);
+        assert_eq!(tree.parents(), [0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn output_matches_the_target_whatever_the_draft_gets_right() {
         let truth = truth();
-        for correct in [vec![15; 10], vec![0; 60], vec![3, 0, 15, 7, 1, 0, 2, 15]] {
-            let (emitted, decoded, _, _, _) = run(&truth, correct, 60, None);
-            assert_eq!(emitted, truth[..60]);
-            assert_eq!(decoded.tokens, 60);
-            assert!(!decoded.done);
+        for decoys in [false, true] {
+            for correct in [vec![15; 10], vec![0; 60], vec![3, 0, 15, 7, 1, 0, 2, 15]] {
+                let draft = FakeDraft::new(correct, decoys);
+                let (emitted, decoded, _, _) = run(&truth, draft, 60, None);
+                assert_eq!(emitted, truth[..60]);
+                assert_eq!(decoded.tokens, 60);
+                assert!(!decoded.done);
+            }
         }
     }
 
     #[test]
     fn stats_count_drafted_and_accepted_tokens() {
         let truth = truth();
-        let (emitted, _, stats, _, _) = run(&truth, vec![15, 4, 0], 40, None);
+        let draft = FakeDraft::new(vec![15, 4, 0], false);
+        let (emitted, decoded, _, _) = run(&truth, draft, 40, None);
+        let stats = decoded.stats;
         // Blocks accept 15, 4, 0, then 15; the fifth verify has no budget left
         // for drafts and only yields the final token.
         assert_eq!(emitted.len(), 40);
@@ -301,20 +418,23 @@ mod tests {
     #[test]
     fn budget_caps_drafts_and_never_feeds_past_max_tokens() {
         let truth = truth();
-        for max_tokens in [1, 2, 3, 16, 17, 18, 33] {
-            let (emitted, decoded, stats, target, _) = run(&truth, vec![15; 10], max_tokens, None);
-            assert_eq!(emitted, truth[..max_tokens]);
-            assert_eq!(decoded.tokens, max_tokens);
-            // Like plain decode, the last emitted token is never fed to the target.
-            assert_eq!(target.max_kv, PROMPT + max_tokens - 1);
-            assert_eq!(stats.accepted, stats.drafted);
+        for decoys in [false, true] {
+            for max_tokens in [1, 2, 3, 16, 17, 18, 33] {
+                let draft = FakeDraft::new(vec![15; 10], decoys);
+                let (emitted, decoded, target, _) = run(&truth, draft, max_tokens, None);
+                assert_eq!(emitted, truth[..max_tokens]);
+                assert_eq!(decoded.tokens, max_tokens);
+                // Like plain decode, the last emitted token is never fed to the target.
+                assert_eq!(target.deepest, PROMPT + max_tokens - 1);
+            }
         }
     }
 
     #[test]
     fn stop_inside_an_accepted_block_ends_the_turn_there() {
         let truth = truth();
-        let (emitted, decoded, _, _, _) = run(&truth, vec![15; 10], 60, Some(truth[9]));
+        let draft = FakeDraft::new(vec![15; 10], false);
+        let (emitted, decoded, _, _) = run(&truth, draft, 60, Some(truth[9]));
         assert_eq!(emitted, truth[..10]);
         assert!(decoded.done);
         assert_eq!(decoded.tokens, 10);
@@ -323,7 +443,8 @@ mod tests {
     #[test]
     fn draft_observes_every_kept_row_once_in_order() {
         let truth = truth();
-        let (_, _, _, target, draft) = run(&truth, vec![2, 15, 0, 5], 50, None);
+        let draft = FakeDraft::new(vec![2, 15, 0, 5], true);
+        let (_, _, target, draft) = run(&truth, draft, 50, None);
         let mut next = 0;
         for &(start, rows) in &draft.observed {
             assert_eq!(start, next);
@@ -339,7 +460,7 @@ mod tests {
     #[test]
     fn cancellation_stops_before_the_next_token() {
         let mut target = FakeTarget::new(truth());
-        let mut draft = FakeDraft::new(vec![15]);
+        let mut draft = FakeDraft::new(vec![15], false);
         let mut fed = 0;
         let result = decode(
             &mut target,

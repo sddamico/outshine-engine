@@ -1,16 +1,17 @@
 //! Target side of DFlash speculative decoding: tap capture for the draft and
-//! batched verification with KV rollback.
+//! batched verification of a draft tree, keeping the rows on the walked path.
 
 use super::{Model, TextConfig};
-use crate::gpu::{Buffer, Gpu, VerifyHead};
-use crate::sampling::Sampler;
+use crate::gpu::{Buffer, Gpu, TreeRows, VerifyHead};
+use crate::sampling::{Candidate, Sampler, VERIFY_TOP_K};
+use crate::speculative::{Tree, Walk};
 use anyhow::{Context, Result, ensure};
 
 /// Decoder layers whose post-residual output feeds the DFlash2 draft, from the
 /// assistant checkpoint's `dflash_config.target_layer_ids`.
 pub(crate) const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
-/// Draft block size: the anchor token plus 15 drafted tokens.
-const VERIFY_ROWS: usize = 16;
+/// Rows of a verify pass: the anchor token plus 15 drafted tokens.
+const VERIFY_ROWS: usize = TreeRows::ROWS;
 
 pub(super) struct Target {
     /// `[chunk rows, TAPS, hidden]` from the last batched forward pass.
@@ -117,12 +118,13 @@ impl Model {
         (&d.features, d.rows)
     }
 
-    /// Project all target rows in one pass. Rollback subsequently keeps only the accepted prefix.
-    fn verify_logits(&mut self, tokens: &[u32]) -> Result<()> {
-        let n = tokens.len();
+    /// Projects every row of the tree in one pass. `keep` then leaves only the
+    /// walked path in the KV cache.
+    fn verify_logits(&mut self, tree: &Tree) -> Result<()> {
+        let n = tree.rows();
         ensure!(
-            (1..=VERIFY_ROWS).contains(&n),
-            "verify takes 1 to {VERIFY_ROWS} tokens"
+            n <= VERIFY_ROWS,
+            "verify takes at most {VERIFY_ROWS} tokens"
         );
         ensure!(
             self.position + n <= self.max_context,
@@ -131,7 +133,11 @@ impl Model {
         let start = self.position;
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
         d.pending = None;
-        self.forward_chunk(tokens, &vec![None; n])?;
+        // A chain is an ordinary chunk of consecutive tokens.
+        let rows = (!tree.is_chain())
+            .then(|| TreeRows::new(tree.parents()))
+            .transpose()?;
+        self.forward_chunk(tree.tokens(), &vec![None; n], rows.as_ref())?;
         let c = &self.config;
         let chunk = self.chunk.as_ref().unwrap();
         let d = self.dflash.as_mut().unwrap();
@@ -161,26 +167,35 @@ impl Model {
         Ok(())
     }
 
-    pub fn verify_sampled(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<Vec<u32>> {
+    pub fn verify_sampled(&mut self, tree: &Tree, sampler: &mut Sampler) -> Result<Walk> {
         if sampler.greedy() {
-            return self.verify(tokens);
+            let ids = self.verify(tree)?;
+            return tree.walk(|row| Ok(ids[row]));
         }
-        self.verify_logits(tokens)?;
+        let mut rows = self.candidates(tree)?;
+        sampler.walk(&mut rows, tree)
+    }
+
+    /// The 64 likeliest next tokens after each row of the tree, with their
+    /// capped logits.
+    fn candidates(&mut self, tree: &Tree) -> Result<Vec<[Candidate; VERIFY_TOP_K]>> {
+        self.verify_logits(tree)?;
         let logits = &self.dflash.as_ref().unwrap().logits;
         let mut rows = self
             .gpu
-            .top64(logits, self.config.vocab_size, tokens.len())?;
+            .top64(logits, self.config.vocab_size, tree.rows())?;
         for candidate in rows.iter_mut().flatten() {
             candidate.logit = self.config.softcap(candidate.logit);
         }
-        sampler.verify(&mut rows, &tokens[1..])
+        Ok(rows)
     }
 
-    pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
-        self.verify_logits(tokens)?;
+    /// The target's greedy next token after each row of the tree.
+    pub fn verify(&mut self, tree: &Tree) -> Result<Vec<u32>> {
+        self.verify_logits(tree)?;
         let d = self.dflash.as_ref().unwrap();
         let c = &self.config;
-        let ids = d.ids.read(tokens.len() * 4)?;
+        let ids = d.ids.read(tree.rows() * 4)?;
         let ids: Vec<u32> = ids
             .as_chunks::<4>()
             .0
@@ -194,13 +209,30 @@ impl Model {
         Ok(ids)
     }
 
-    /// Keeps the first `accepted` rows of the last `verify`. The rejected rows
+    /// Keeps rows `path` of the last `verify`, in order, as the sequence: their
+    /// keys, values and taps move to the front of the chunk. The other rows
     /// only overwrote keys that had already left the window.
-    pub fn rollback(&mut self, accepted: usize) -> Result<()> {
+    pub fn keep(&mut self, path: &[usize]) -> Result<()> {
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
-        let p = d.pending.take().context("rollback without verify")?;
-        ensure!(accepted <= p.rows, "accepted more rows than verified");
-        self.position = p.start + accepted;
+        let p = d.pending.take().context("keep without verify")?;
+        ensure!(
+            path.last().is_none_or(|&row| row < p.rows),
+            "kept more rows than verified"
+        );
+        if path.iter().zip(0..).any(|(&row, i)| row != i) {
+            let c = &self.config;
+            let caches: Vec<_> = self
+                .layers
+                .iter()
+                .flat_map(|l| [(&l.kc, l.ring.slots), (&l.vc, l.ring.slots)])
+                .collect();
+            let width = c.num_key_value_heads * c.head_dim;
+            self.gpu.keep_rows(&caches, p.start, width, path)?;
+            let chunk = self.chunk.as_ref().unwrap().rows;
+            let taps = TAPS.len() * c.hidden_size;
+            self.gpu.keep_rows(&[(&d.features, chunk)], 0, taps, path)?;
+        }
+        self.position = p.start + path.len();
         Ok(())
     }
 }
@@ -214,16 +246,28 @@ mod tests {
     use crate::sampling::Sampler;
 
     fn model() -> Model {
-        model_in(MemoryMode::Device)
+        model_of(4096)
     }
 
-    fn model_in(storage: MemoryMode) -> Model {
+    fn model_of(context: usize) -> Model {
         let root = std::env::var("GLIMMER_MODEL")
             .unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4".into());
-        let mut m =
-            Model::load_with_storage(std::path::Path::new(&root), 4096, 512, storage).unwrap();
+        let mut m = Model::load_with_storage(
+            std::path::Path::new(&root),
+            context,
+            512,
+            MemoryMode::Device,
+        )
+        .unwrap();
         m.enable_dflash().unwrap();
         m
+    }
+
+    fn chain(tokens: &[u32]) -> Tree {
+        Tree::chain(tokens[0], &tokens[1..])
+    }
+    fn first(rows: usize) -> Vec<usize> {
+        (0..rows).collect()
     }
 
     #[test]
@@ -232,14 +276,14 @@ mod tests {
         let mut m = model();
         let tokens = prompt();
         let replay = |m: &mut Model, n: usize| -> Result<(Vec<u32>, Vec<u8>)> {
-            let ids = m.verify(&tokens[..n])?;
+            let ids = m.verify(&chain(&tokens[..n]))?;
             let logits = m
                 .dflash
                 .as_ref()
                 .unwrap()
                 .logits
                 .read(n * m.config.vocab_size * 2)?;
-            m.rollback(0)?;
+            m.keep(&[])?;
             Ok((ids, logits))
         };
         let mut reference = Vec::new();
@@ -269,7 +313,7 @@ mod tests {
         let width = m.config.vocab_size;
         for n in [1, 7, 12, 16] {
             let tokens = &ids[..n];
-            let predicted = m.verify_sampled(tokens, &mut new())?;
+            let walk = m.verify_sampled(&chain(tokens), &mut new())?;
             let mut reference = new();
             let buf = &m.dflash.as_ref().unwrap().logits;
             let rows = buf.to_floats(n * width)?;
@@ -282,10 +326,19 @@ mod tests {
                 let logits: Vec<_> = row.iter().map(|&x| m.config.softcap(x)).collect();
                 draws.push(reference.sample(&logits)?);
             }
-            let accepted = crate::speculative::accepted(&tokens[1..], &draws);
-            assert_eq!(predicted, draws[..=accepted]);
-            assert_eq!(new().verify(&mut winners, &draws[..n - 1])?, draws);
-            m.rollback(accepted + 1)?;
+            let accepted = tokens[1..]
+                .iter()
+                .zip(&draws)
+                .take_while(|(drafted, drawn)| drafted == drawn)
+                .count();
+            assert_eq!(
+                (walk.path, walk.next),
+                (first(accepted + 1), draws[accepted])
+            );
+            let drawn = Tree::chain(tokens[0], &draws[..n - 1]);
+            let walk = new().walk(&mut winners, &drawn)?;
+            assert_eq!((walk.path, walk.next), (first(n), draws[n - 1]));
+            m.keep(&first(accepted + 1))?;
         }
         Ok(())
     }
@@ -346,7 +399,7 @@ mod tests {
         let logits = m.prefill(&ids, &vec![None; ids.len()], || false).unwrap();
         let first = Sampler::new(0., 1., 1, 1).sample(&logits).unwrap();
         let tokens: Vec<u32> = std::iter::once(first).chain(2000..2015).collect();
-        let greedy = m.verify(&tokens).unwrap();
+        let greedy = m.verify(&chain(&tokens)).unwrap();
         assert_eq!(m.position, ids.len() + tokens.len());
         let hidden = m.config.hidden_size;
         for (row, &id) in greedy.iter().enumerate() {
@@ -368,14 +421,211 @@ mod tests {
         let ids = prompt();
         m.prefill(&ids, &vec![None; ids.len()], || false).unwrap();
         let tokens: Vec<u32> = (3000..3016).collect();
-        let greedy = m.verify(&tokens).unwrap();
+        let greedy = m.verify(&chain(&tokens)).unwrap();
         let taps = features(&m);
-        m.rollback(0).unwrap();
+        m.keep(&[]).unwrap();
         assert_eq!(m.position, ids.len());
-        assert_eq!(m.verify(&tokens).unwrap(), greedy);
+        assert_eq!(m.verify(&chain(&tokens)).unwrap(), greedy);
         assert_eq!(features(&m), taps);
-        m.rollback(5).unwrap();
+        m.keep(&first(5)).unwrap();
         assert_eq!(m.position, ids.len() + 5);
-        assert!(m.rollback(0).is_err());
+        assert!(m.keep(&[]).is_err());
+    }
+
+    /// What a sampler at temperature 1 draws from after a row.
+    fn distribution(row: &[Candidate]) -> Vec<(u32, f32)> {
+        let sum: f32 = row.iter().map(|c| (c.logit - row[0].logit).exp()).sum();
+        row.iter()
+            .map(|c| (c.id, (c.logit - row[0].logit).exp() / sum))
+            .collect()
+    }
+    /// Total variation distance between the draws after two rows.
+    fn apart(a: &[Candidate], b: &[Candidate]) -> f32 {
+        let (a, b) = (distribution(a), distribution(b));
+        let of = |d: &[(u32, f32)], id| d.iter().find(|x| x.0 == id).map_or(0., |x| x.1);
+        let shared: f32 = a.iter().map(|&(id, p)| p.min(of(&b, id))).sum();
+        1. - shared
+    }
+    fn mean(x: &[f32]) -> f32 {
+        x.iter().sum::<f32>() / x.len() as f32
+    }
+    fn relative(a: &[f32], b: &[f32]) -> f32 {
+        let norm = |x: &mut dyn Iterator<Item = f32>| x.map(|v| v * v).sum::<f32>().sqrt();
+        norm(&mut a.iter().zip(b).map(|(x, y)| x - y)) / norm(&mut b.iter().copied())
+    }
+    fn root() -> String {
+        std::env::var("GLIMMER_MODEL").unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4".into())
+    }
+    /// This repository's own source as tokens.
+    fn source() -> Vec<u32> {
+        let prompt = crate::prompt::Prompt::load(std::path::Path::new(&root())).unwrap();
+        prompt
+            .encode(include_str!("../../kernels/engine.cu"))
+            .unwrap()
+    }
+    /// Three branches of different depth under the anchor, 16 rows in all,
+    /// over consecutive tokens of `text`.
+    fn bushy(text: &[u32]) -> Tree {
+        let mut tree = Tree::new(text[0]);
+        let parents = [0, 1, 0, 2, 3, 0, 4, 6, 5, 7, 9, 8, 11, 10, 13];
+        for (&parent, &token) in parents.iter().zip(&text[1..]) {
+            tree.push(parent, token);
+        }
+        tree
+    }
+    fn path(tree: &Tree, mut row: usize) -> Vec<usize> {
+        let mut path = vec![row];
+        while row != 0 {
+            row = tree.parents()[row];
+            path.push(row);
+        }
+        path.reverse();
+        path
+    }
+    /// The tokens on `path`, then the tree's other tokens: a chain pass of the
+    /// tree's size whose first rows are the path.
+    fn laid_out(tree: &Tree, path: &[usize]) -> Vec<u32> {
+        let rest = (0..tree.rows()).filter(|row| !path.contains(row));
+        let rows = path.iter().copied().chain(rest);
+        rows.map(|row| tree.tokens()[row]).collect()
+    }
+
+    /// A tree row must score as the last row of the chain of its path: it
+    /// reads its ancestors and nothing else of the pass. Two passes round
+    /// differently, so the bounds are what a chain differs by between a short
+    /// pass and a full one, and what it changes by without one of its tokens.
+    #[test]
+    #[ignore = "needs exclusive GPU access and the target checkpoint"]
+    fn tree_rows_score_as_the_chains_of_their_paths() -> Result<()> {
+        let mut m = model_of(8192);
+        let ids = source();
+        let width = TAPS.len() * m.config.hidden_size;
+        // Before 4,096 tokens every layer multiplies in BF16; after, global
+        // attention reads its history as bytes.
+        for end in [2100, 4600] {
+            let start = m.position;
+            m.prefill(&ids[start..end], &vec![None; end - start], || false)?;
+            let tree = bushy(&ids[end..]);
+            let scored = m.candidates(&tree)?;
+            let taps = features(&m);
+            m.keep(&[])?;
+            let (mut branch, mut batch, mut changed, mut hidden) = (vec![], vec![], vec![], vec![]);
+            for row in 1..tree.rows() {
+                let path = path(&tree, row);
+                let last = path.len() - 1;
+                let tokens = laid_out(&tree, &path);
+                let full = m.candidates(&chain(&tokens))?;
+                branch.push(apart(&scored[row], &full[last]));
+                hidden.push(relative(
+                    &taps[row * width..][..width],
+                    &features(&m)[last * width..][..width],
+                ));
+                m.keep(&[])?;
+                let alone = m.candidates(&chain(&tokens[..=last]))?;
+                batch.push(apart(&alone[last], &full[last]));
+                m.keep(&[])?;
+                if last > 1 {
+                    let fewer = [&tokens[..1], &tokens[2..]].concat();
+                    let other = m.candidates(&chain(&fewer))?;
+                    changed.push(apart(&other[last - 1], &full[last]));
+                    m.keep(&[])?;
+                }
+            }
+            println!(
+                "{end} tokens: tree row against chain row {} (most {}), taps {}, \
+                 short pass against full {}, one token fewer {}",
+                mean(&branch),
+                branch.iter().copied().fold(0., f32::max),
+                mean(&hidden),
+                mean(&batch),
+                mean(&changed),
+            );
+            assert!(mean(&branch) < 2. * mean(&batch) && mean(&branch) * 4. < mean(&changed));
+        }
+        Ok(())
+    }
+
+    /// A sequence decoded through draft trees must score as the same tokens
+    /// fed in chain passes: every token was drawn after exactly the tokens
+    /// before it. Passes round differently, so the bound is what two ways of
+    /// cutting the sequence into chain passes differ by. Runs as the coding
+    /// server does.
+    #[test]
+    #[ignore = "needs exclusive GPU access and both checkpoints"]
+    fn a_sequence_decoded_through_trees_scores_as_its_chain() -> Result<()> {
+        use crate::draft::{Draft, Shape};
+        use crate::prompt::{Effort, Prompt};
+        use std::path::Path;
+        let root = root();
+        let prompt = Prompt::load(Path::new(&root))?;
+        let question = format!(
+            "{}\n\nExplain step by step what this code does and how you would test it.",
+            &include_str!("../../kernels/engine.cu")[..40000]
+        );
+        let ids = prompt.encode(&prompt.render(
+            &serde_json::json!([{"role": "user", "content": question}]),
+            &serde_json::Value::Null,
+            Effort::High,
+        )?)?;
+        let media = vec![None; ids.len()];
+        let mut m = model_of(196608);
+        let mut draft = Draft::load(Path::new(&format!("{root}-assistant")), &m, Shape::Tree)?;
+        m.cache_verify_head()?;
+        let logits = m.prefill_observed(
+            &ids,
+            &media,
+            || false,
+            |m, rows| draft.observe_prompt(m, rows, ids.len()),
+        )?;
+        let mut sampler = Sampler::new(1., 0.95, 64, 0x9e3779b97f4a7c15);
+        let mut tokens = vec![sampler.sample(&logits)?];
+        // What the token after each one was drawn from.
+        let mut drawn = Vec::new();
+        let mut branched = 0;
+        for _ in 0..200 {
+            let tree = draft.propose(&m, *tokens.last().unwrap())?;
+            let rows = m.candidates(&tree)?;
+            let walk = sampler.walk(&mut rows.clone(), &tree)?;
+            m.keep(&walk.path)?;
+            draft.observe(&m, walk.path.len())?;
+            drawn.extend(walk.path.iter().map(|&row| rows[row]));
+            tokens.extend(walk.path[1..].iter().map(|&row| tree.tokens()[row]));
+            tokens.push(walk.next);
+            branched += usize::from(walk.path.iter().zip(0..).any(|(&row, i)| row != i));
+        }
+        let mut chained = |rows: usize| -> Result<Vec<[Candidate; VERIFY_TOP_K]>> {
+            m.position = 0;
+            m.prefill(&ids, &media, || false)?;
+            let mut scored = Vec::new();
+            for pass in tokens[..drawn.len()].chunks(rows) {
+                scored.extend(m.candidates(&chain(pass))?);
+                m.keep(&first(pass.len()))?;
+            }
+            Ok(scored)
+        };
+        let (whole, short) = (chained(16)?, chained(5)?);
+        let draw = |row: &[Candidate; VERIFY_TOP_K], i: usize| {
+            let seed = (i as u64 * 0x2545f4914f6cdd1d) | 1;
+            let walk = Sampler::new(1., 0.95, 64, seed).walk(&mut [*row], &Tree::new(0));
+            walk.unwrap().next
+        };
+        let compare = |rows: &[[Candidate; VERIFY_TOP_K]]| {
+            let pairs = rows.iter().zip(&whole);
+            let apart: Vec<f32> = pairs.clone().map(|(a, b)| apart(a, b)).collect();
+            let differ = pairs
+                .zip(0..)
+                .filter(|((a, b), i)| draw(a, *i) != draw(b, *i));
+            (mean(&apart), differ.count())
+        };
+        let (trees, tree_draws) = compare(&drawn);
+        let (passes, pass_draws) = compare(&short);
+        println!(
+            "{} tokens in 200 passes, {branched} on a branch: trees against chain passes \
+             {trees} ({tree_draws} draws differ), chain passes of 5 against 16 {passes} \
+             ({pass_draws} draws differ)",
+            drawn.len(),
+        );
+        assert!(trees < 3. * passes && tree_draws <= 3 * pass_draws + 3);
+        Ok(())
     }
 }

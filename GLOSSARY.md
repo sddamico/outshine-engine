@@ -24,14 +24,17 @@
 - **Public TTFT**: time from sending a request to its first streamed public text; it includes prefill and any private reasoning
 - **Baseline and candidate**: the reference commit and the commit being judged against it by `tests/benchmark.py compare`
 - **Optimization ledger**: `docs/optimization-ledger.md`, the record of every attempted optimization and its verdict
-- **DFlash2 draft**: the Muse Glimmer assistant checkpoint that proposes a block of 15 tokens after an anchor token from target hidden taps
+- **DFlash2 draft**: the Muse Glimmer assistant checkpoint that scores 16 candidates for each of the 15 tokens after an anchor token from target hidden taps
+- **Draft lattice**: the draft's score for each candidate at each of the 15 steps given the token before it; `0.7 ×` the scores is the logit of the candidate following that token
+- **Draft tree**: the 15 likeliest paths of a draft lattice, as drafts that each follow the anchor or an earlier draft. With `GLIMMER_DRAFT_TREE=0` it is the single greedy path, a chain
 - **Taps**: post-residual outputs of target decoder layers 1, 13, 25, 37 and 49 for each row of the last batched forward pass, laid out `[rows, 5, hidden]`
-- **Verify**: one batched target pass over the anchor and drafted tokens that returns the target's greedy next token after each
-- **Rollback**: keeping the accepted prefix of a verify pass and restoring the sliding-window KV slots its rejected rows overwrote
-- **Speculative decode**: greedy (`temperature: 0`) decoding where the target verifies a drafted block in one pass
+- **Verify**: one batched target pass over the 16 rows of a draft tree, each reading the context, its ancestors and itself at the position of its depth, that gives the target's next-token logits after each row
+- **Walk**: following the target's own draws through a verified draft tree from the anchor: a draw that is a drafted child of the current row moves to it, and the first draw that is not ends the walk and becomes the next anchor. Only walked rows consume draws
+- **Keep**: moving the walked rows' keys, values and taps to the front of the pass, so the KV cache holds the emitted sequence
+- **Speculative decode**: decoding where the target verifies a draft tree in one pass and emits one token per walked row
 - **Draft prefix checkpoint** records the tokens and both models’ sliding KV rings at a prefill chunk boundary. A matching text follow-up can resume there because full-attention keys and values remain in place
-- **Anchor**: the last emitted token, not yet in the KV cache, that a drafted block continues from
-- **Accepted drafts**: the leading drafts that match the target's greedy choices; the target's prediction after the last of them is the bonus token, which becomes the next anchor
+- **Anchor**: the last emitted token, not yet in the KV cache, that a draft tree continues from
+- **Accepted drafts**: the drafts on a walk
 - **Observe**: feeding the draft the target's hidden features for rows kept in the KV cache
 - **Decode weight prefetch** uses asynchronous L2 hints. The previous layer’s down projection stages query weights and its residual normalization stages the first 4 MiB of compressed up weights. The output projection alternates between 64 KiB chunks of up and gate weights for the first 56 MiB of each matrix, residual normalization refreshes a second up window, and SwiGLU packing stages down weights
 - **Packed scales**: lossless 5-bit per-row delta-encoded NVFP4 weight scales stored as 20-byte coalesced 8×4 MMA tiles alongside a per-row base byte for `n=1` decode, falling back on sentinel `0xFFFFF` to the swizzled prefill scales
