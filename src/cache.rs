@@ -181,7 +181,7 @@ impl HostCache {
             return Ok(false);
         }
         self.spare
-            .push(Rc::new(Buffer::allocate(PAGE, Storage::Mapped)?));
+            .push(Rc::new(Buffer::allocate(PAGE, Storage::Pinned)?));
         self.allocated += 1;
         Ok(true)
     }
@@ -244,7 +244,7 @@ impl HostCache {
             .max((tokens + 1).saturating_sub(window + MARGIN));
         let ring_pages = rings.pages(tokens - first);
         if global.pages(tokens) + ring_pages > self.limit {
-            tracing::warn!(tokens, "conversation exceeds the host cache");
+            tracing::debug!(tokens, "conversation exceeds the host cache");
             return Ok(());
         }
         let common: Vec<usize> = self.transcripts().map(|t| t.common(&transcript)).collect();

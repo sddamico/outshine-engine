@@ -727,7 +727,7 @@ impl Draft {
                 // extra PCIe reads when the codebooks live in host memory.
                 match g.lookup_storage {
                     Storage::Device => p(&b.topk_workspace),
-                    Storage::Mapped => std::ptr::null_mut(),
+                    _ => std::ptr::null_mut(),
                 },
             )
         })?;

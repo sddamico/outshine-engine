@@ -89,6 +89,8 @@ unsafe extern "C" {
     fn gl_free(ptr: *mut c_void);
     fn gl_alloc_mapped(ptr: *mut *mut c_void, bytes: usize) -> i32;
     fn gl_free_mapped(ptr: *mut c_void);
+    fn gl_alloc_pinned(ptr: *mut *mut c_void, bytes: usize) -> i32;
+    fn gl_free_pinned(ptr: *mut c_void);
     fn gl_upload(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     fn gl_download(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     fn gl_sync() -> i32;
@@ -381,7 +383,10 @@ pub fn f32_bf16(x: u16) -> f32 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Storage {
     Device,
+    /// Host memory that kernels read.
     Mapped,
+    /// Host memory that only copies touch. It takes less time to allocate.
+    Pinned,
 }
 
 pub struct Buffer {
@@ -401,6 +406,7 @@ impl Buffer {
             match storage {
                 Storage::Device => gl_alloc(&mut p, bytes),
                 Storage::Mapped => gl_alloc_mapped(&mut p, bytes),
+                Storage::Pinned => gl_alloc_pinned(&mut p, bytes),
             }
         })?;
         Ok(Self {
@@ -471,6 +477,7 @@ impl Drop for Buffer {
             match self.storage {
                 Storage::Device => gl_free(self.p()),
                 Storage::Mapped => gl_free_mapped(self.p()),
+                Storage::Pinned => gl_free_pinned(self.p()),
             }
         }
     }

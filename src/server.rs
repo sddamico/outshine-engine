@@ -262,15 +262,26 @@ impl Engine {
         }
         Ok(transcript)
     }
-    /// Readies some memory for the live conversation, in case another one
-    /// displaces it. False when there is enough.
-    fn prepare_host_cache(&mut self) -> bool {
-        self.host_cache
-            .prepare(&self.model, self.draft.as_ref(), &self.live)
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "no more host memory for conversations");
-                false
-            })
+    /// Takes a step towards a copy of the live conversation in host memory, so
+    /// that another one can displace it at once. False when none is left.
+    fn back_up(&mut self) -> bool {
+        let (model, draft) = (&self.model, self.draft.as_ref());
+        // A long reply pushes the window of its question out of the rings. If
+        // the client then drops the reply, only an earlier copy leads back.
+        let question = self.reply.saturating_sub(WORTH_SAVING);
+        let current = self.live.ids.len() >= WORTH_SAVING && model.can_resume(question);
+        let mut step = || {
+            let allocated = self.host_cache.prepare(model, draft, &self.live)?;
+            if current && !allocated {
+                self.host_cache
+                    .save(model, draft, self.live.clone(), false)?;
+            }
+            Ok(allocated)
+        };
+        step().unwrap_or_else(|error: anyhow::Error| {
+            tracing::warn!(%error, "no more host memory for conversations");
+            false
+        })
     }
     /// Brings the KV cache to the longest known beginning of `prompt` and
     /// returns its length. Conversations it displaces move to host memory.
@@ -284,8 +295,9 @@ impl Engine {
             };
             tracing::debug!(common, live = ?text(&self.live), prompt = ?text(prompt), "conversations part");
         }
-        // A client that rewords a reply only needs its question again.
-        let abandoned = common < self.reply && live_tokens > common + WORTH_SAVING;
+        // A client that rewords the last question or drops its reply does not
+        // need either again.
+        let abandoned = common + WORTH_SAVING < self.reply;
         if abandoned {
             self.host_cache
                 .save(&self.model, self.draft.as_ref(), self.live.clone(), false)?;
@@ -613,7 +625,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
                 loop {
                     let job = match rx.try_recv() {
                         Ok(job) => job,
-                        Err(TryRecvError::Empty) if engine.prepare_host_cache() => continue,
+                        Err(TryRecvError::Empty) if engine.back_up() => continue,
                         Err(_) => match rx.recv() {
                             Ok(job) => job,
                             Err(_) => break,
