@@ -20,14 +20,14 @@ __global__ void __launch_bounds__(WM * 128,
                     const uint8_t *__restrict__ scales, float global,
                     const bf16 *__restrict__ x, Out *__restrict__ out, int m,
                     int n, int k) {
-  w4a16_tile<WM, MR, N8, Out, Unroll2>(blockIdx.x, w, scales, global, x, out, m, n, k);
+  w4a16_tile<WM, MR, N8 ? 8 : 16, Out, Unroll2>(blockIdx.x, w, scales, global, x, out, m, n, k);
 }
 
 template <bool N8>
 __global__ void __launch_bounds__(128, 8)
     draft_kv(const __grid_constant__ DraftKv kv, const bf16 *x, int n) {
   const auto &p = kv.matrices[blockIdx.y];
-  w4a16_tile<1, 1, N8, bf16>(blockIdx.x, p.w, p.scales, p.global, x,
+  w4a16_tile<1, 1, N8 ? 8 : 16, bf16>(blockIdx.x, p.w, p.scales, p.global, x,
                                    p.out, 1024, n, 6656);
 }
 

@@ -106,18 +106,11 @@ __device__ __forceinline__ void dg_transpose_w16x64(
   r1_hi = hi2 ? hi_23 : peer2_hi;
 }
 
-template <int D, bool N8>
-__device__ __forceinline__ void dg_mma_step(
-    float acc0[4], float acc1[4], uint32_t r0_lo, uint32_t r1_lo,
-    uint32_t r0_hi, uint32_t r1_hi, float sa, float sb, uint32_t xb,
-    int ldm_c0) {
-  uint32_t addr = xb + (((D << 1) ^ ldm_c0) << 4);
-  uint32_t b0, b1, b2 = 0, b3 = 0;
-  if constexpr (N8) {
-    dg_ldmatrix_x2(b0, b1, addr);
-  } else {
-    dg_ldmatrix_x4(b0, b1, b2, b3, addr);
-  }
+template <int D, int NR>
+__device__ __forceinline__ void
+dg_mma_step(float (&acc)[NR / 8][4], uint32_t r0_lo, uint32_t r1_lo,
+            uint32_t r0_hi, uint32_t r1_hi, float sa, float sb, uint32_t xb,
+            int ldm_c0) {
   float s_src = (D & 1) ? sb : sa;
   constexpr int src0 = D >> 1;
   float s0 = __shfl_sync(0xffffffff, s_src, src0, 4);
@@ -126,11 +119,22 @@ __device__ __forceinline__ void dg_mma_step(
   uint32_t a1 = dg_dequant_byte_e2m1x2<D>(r1_lo, s1);
   uint32_t a2 = dg_dequant_byte_e2m1x2<D>(r0_hi, s0);
   uint32_t a3 = dg_dequant_byte_e2m1x2<D>(r1_hi, s1);
-  dg_mma_m16n8k16_bf16(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, b0,
-                       b1);
-  if constexpr (!N8) {
-    dg_mma_m16n8k16_bf16(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, b2,
-                         b3);
+  const auto multiply = [&](float (&c)[4], uint32_t b0, uint32_t b1) {
+    dg_mma_m16n8k16_bf16(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
+  };
+  uint32_t addr = xb + (((D << 1) ^ ldm_c0) << 4);
+  if constexpr (NR == 8) {
+    uint32_t b0, b1;
+    dg_ldmatrix_x2(b0, b1, addr);
+    multiply(acc[0], b0, b1);
+  } else {
+#pragma unroll
+    for (int h = 0; h < NR / 8; h += 2) {
+      uint32_t b0, b1, b2, b3;
+      dg_ldmatrix_x4(b0, b1, b2, b3, addr + h * 8 * 8 * sizeof(uint4));
+      multiply(acc[h], b0, b1);
+      multiply(acc[h + 1], b2, b3);
+    }
   }
 }
 
@@ -142,26 +146,26 @@ __device__ __forceinline__ void compensated_add(float &sum, float &error,
   sum = next;
 }
 
-// Output tile `tile` of a GEMM over n <= 16 rows, or 8 with N8. Four warps split
+// Output tile `tile` of a GEMM over n <= NR rows, 8, 16 or 32. Four warps split
 // K. WM groups of them share double-buffered activations, and each warp owns MR
 // tiles of 16 outputs, whose NVFP4 weights stay in registers.
 //
 // An MMA that adds to a long sum rounds worse than an FMA. `Compensated` starts
 // every pair of MMAs from zero and adds the pairs up by Kahan summation, which
 // ends closer to the exact product than gemv4.
-template <int WM, int MR, bool N8, typename Out,
+template <int WM, int MR, int NR, typename Out,
           bool Unroll2 = (WM != 2 || MR != 2), bool Compensated = false>
 __device__ __forceinline__ void w4a16_tile(int tile,
                     const uint8_t *__restrict__ w,
                     const uint8_t *__restrict__ scales, float global,
                     const bf16 *__restrict__ x, Out *__restrict__ out, int m,
                     int n, int k) {
-  constexpr int NR = N8 ? 8 : 16;
+  constexpr int SUM_ROWS = NR < 16 ? NR : 16; // reduced at a time
   constexpr int EP_STRIDE = 20;
   constexpr uint32_t X_STAGE_BYTES = sizeof(uint4) * DG_WARPS * NR * 8;
   union Shared {
     uint4 x_buf[2][DG_WARPS][NR][8];
-    float sum[WM][DG_WARPS][NR][EP_STRIDE];
+    float sum[WM][DG_WARPS][SUM_ROWS][EP_STRIDE];
   };
   __shared__ __align__(32) Shared shared;
 
@@ -180,17 +184,7 @@ __device__ __forceinline__ void w4a16_tile(int tile,
 
   const int m_base = (tile * WM * MR + warp_m * MR) * 16;
 
-  float acc0[MR][4];
-  float acc1[MR][4];
-#pragma unroll
-  for (int mr = 0; mr < MR; mr++) {
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      acc0[mr][i] = 0.0f;
-      if constexpr (!N8)
-        acc1[mr][i] = 0.0f;
-    }
-  }
+  float acc[MR][NR / 8][4]{};
 
   auto sync_k = [&]() {
     if constexpr (WM == 1) {
@@ -228,7 +222,7 @@ __device__ __forceinline__ void w4a16_tile(int tile,
     cp_async_commit();
   };
 
-  const int ldm_r = N8 ? (lane & 7) : ((lane & 7) + ((lane >> 4) << 3));
+  const int ldm_r = NR == 8 ? (lane & 7) : ((lane & 7) + ((lane >> 4) << 3));
   const int ldm_c0 = ((lane >> 3) & 1) ^ (lane & 7);
   const uint32_t x_smem_base0 = static_cast<uint32_t>(
       __cvta_generic_to_shared(&shared.x_buf[0][warp_k][ldm_r][0]));
@@ -262,14 +256,13 @@ __device__ __forceinline__ void w4a16_tile(int tile,
     }
   };
 
-  constexpr int halves = N8 ? 1 : 2;
-  float error[MR][2][4]{};
-  auto collect = [&](int mr, float (&pair)[2][4]) {
+  float error[MR][NR / 8][4]{};
+  auto collect = [&](int mr, float (&pair)[NR / 8][4]) {
 #pragma unroll
-    for (int h = 0; h < halves; h++)
+    for (int h = 0; h < NR / 8; h++)
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        compensated_add((h ? acc1 : acc0)[mr][i], error[mr][h][i], pair[h][i]);
+        compensated_add(acc[mr][h][i], error[mr][h][i], pair[h][i]);
         pair[h][i] = 0.0f;
       }
   };
@@ -280,15 +273,14 @@ __device__ __forceinline__ void w4a16_tile(int tile,
     float2 sv = dg_fp8x2_to_float2(ps);
     float sa = sv.x * global;
     float sb = sv.y * global;
-    float pair[2][4]{};
-    float *to0 = Compensated ? pair[0] : acc0[mr];
-    float *to1 = Compensated ? pair[1] : acc1[mr];
-    dg_mma_step<0, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
-    dg_mma_step<1, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    float pair[NR / 8][4]{};
+    auto &to = Compensated ? pair : acc[mr];
+    dg_mma_step<0, NR>(to, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    dg_mma_step<1, NR>(to, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
     if constexpr (Compensated)
       collect(mr, pair);
-    dg_mma_step<2, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
-    dg_mma_step<3, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    dg_mma_step<2, NR>(to, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    dg_mma_step<3, NR>(to, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
     if constexpr (Compensated)
       collect(mr, pair);
   };
@@ -370,49 +362,44 @@ __device__ __forceinline__ void w4a16_tile(int tile,
   }
 
 #pragma unroll
-  for (int mr = 0; mr < MR; mr++) {
-    __syncthreads();
-    int m0 = m_base + mr * 16;
-    if (valid_m[mr]) {
-      int c0 = tid * 2;
-      shared.sum[warp_m][warp_k][c0][group_id] = acc0[mr][0];
-      shared.sum[warp_m][warp_k][c0 + 1][group_id] = acc0[mr][1];
-      shared.sum[warp_m][warp_k][c0][group_id + 8] = acc0[mr][2];
-      shared.sum[warp_m][warp_k][c0 + 1][group_id + 8] = acc0[mr][3];
-      if constexpr (!N8) {
-        shared.sum[warp_m][warp_k][c0 + 8][group_id] = acc1[mr][0];
-        shared.sum[warp_m][warp_k][c0 + 9][group_id] = acc1[mr][1];
-        shared.sum[warp_m][warp_k][c0 + 8][group_id + 8] = acc1[mr][2];
-        shared.sum[warp_m][warp_k][c0 + 9][group_id + 8] = acc1[mr][3];
-      }
-    }
-    __syncthreads();
-    int group_tid = (warp_k << 5) | lane;
-    if (valid_m[mr]) {
+  for (int mr = 0; mr < MR; mr++)
 #pragma unroll
-      for (int e = group_tid; e < NR * 16; e += 128) {
-        int c = e >> 4;
-        int r = e & 15;
-        if (c >= n)
-          continue;
-        float value = 0.0f, lost = 0.0f;
+    for (int first = 0; first < NR; first += SUM_ROWS) {
+      __syncthreads();
+      if (valid_m[mr])
 #pragma unroll
-        for (int i = 0; i < DG_WARPS; i++) {
-          if constexpr (Compensated)
-            compensated_add(value, lost, shared.sum[warp_m][i][c][r]);
-          else
-            value += shared.sum[warp_m][i][c][r];
+        for (int h = 0; h < SUM_ROWS / 8; h++)
+#pragma unroll
+          for (int i = 0; i < 4; i++)
+            shared.sum[warp_m][warp_k][8 * h + tid * 2 + i % 2]
+                      [group_id + i / 2 * 8] = acc[mr][first / 8 + h][i];
+      __syncthreads();
+      int group_tid = (warp_k << 5) | lane;
+      if (valid_m[mr]) {
+#pragma unroll
+        for (int e = group_tid; e < SUM_ROWS * 16; e += 128) {
+          int c = e >> 4;
+          int r = e & 15;
+          if (first + c >= n)
+            continue;
+          float value = 0.0f, lost = 0.0f;
+#pragma unroll
+          for (int i = 0; i < DG_WARPS; i++) {
+            if constexpr (Compensated)
+              compensated_add(value, lost, shared.sum[warp_m][i][c][r]);
+            else
+              value += shared.sum[warp_m][i][c][r];
+          }
+          out[size_t(first + c) * m + m_base + mr * 16 + r] = Out(value);
         }
-        out[size_t(c) * m + m0 + r] = Out(value);
       }
     }
-  }
 }
 
 template <bool N8>
 __global__ void __launch_bounds__(128, 5)
     w4a16_rows(Projection p, const bf16 *__restrict__ x, int m, int n, int k) {
-  w4a16_tile<1, 1, N8, bf16, true, true>(blockIdx.x, p.w, p.scales, p.global, x,
+  w4a16_tile<1, 1, N8 ? 8 : 16, bf16, true, true>(blockIdx.x, p.w, p.scales, p.global, x,
                                          p.out, m, n, k);
 }
 extern "C" int gl_gemm4_rows(const Projection *p, const void *x, int m, int n,
@@ -441,7 +428,7 @@ __global__ void __launch_bounds__(WM * 128, 8 / WM)
   const int block = blockIdx.x, kv = block - 2 * large;
   const Projection &p = kv < 0 ? (block < large ? a.q : a.gate)
                                : (kv < small ? a.k : a.v);
-  w4a16_tile<WM, 1, N8, bf16, true, true>(
+  w4a16_tile<WM, 1, N8 ? 8 : 16, bf16, true, true>(
       kv < 0 ? block % large : kv % small, p.w, p.scales, p.global, x, p.out,
       kv < 0 ? 4096 : 256, n, 6656);
 }

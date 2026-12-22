@@ -186,18 +186,20 @@ def check_verify_head():
     vocab, width, scale = 65536 + 16, 6656, .00171
     packed = torch.randint(256, (vocab, width // 2), dtype=torch.uint8, device=device)
     scales = torch.randint(127, (vocab, width // 16), dtype=torch.uint8, device=device)
-    x = torch.randn(16, width, dtype=dtype, device=device)
+    x = torch.randn(40, width, dtype=dtype, device=device)
     # Every token ties on this row.
     x[1].zero_()
+    # One context in three places of a pass, two of them in one batch.
+    x[17] = x[39] = x[2]
     exact = torch.cat([x.double() @ (nvfp4(w, s) * scale).to(dtype).double().T
                        for w, s in zip(packed.split(8192), scales.split(8192))], 1)
-    decoded = torch.empty(16, vocab, dtype=dtype, device=device)
+    decoded = torch.empty(40, vocab, dtype=dtype, device=device)
     for row, out in zip(x, decoded):
         call("gl_gemv4", ptr(packed), ptr(scales), C.c_float(scale), ptr(row), ptr(out), vocab, width)
 
     def verify(n):
         logits = torch.full_like(decoded, float("nan"))
-        ids = torch.full((16,), -1, dtype=torch.int32, device=device)
+        ids = torch.full((40,), -1, dtype=torch.int32, device=device)
         call("gl_greedy_rows", ctx, ptr(packed), ptr(scales), C.c_float(scale), ptr(x), ptr(logits),
              ptr(ids), vocab, width, n)
         assert logits[n:].isnan().all() and (ids[n:] == -1).all()
@@ -205,9 +207,10 @@ def check_verify_head():
         assert torch.equal(ids[:n], vocab - 1 - logits[:n].flip(1).argmax(1))
         return logits[:n]
 
-    logits = verify(16)
+    logits = verify(40)
     check_rounding(logits, decoded, exact, "head")
-    for n in (1, 2, 8, 9, 15):
+    assert torch.equal(logits[2], logits[17]) and torch.equal(logits[2], logits[39])
+    for n in (1, 2, 8, 9, 15, 16, 31, 32):
         assert torch.equal(verify(n), logits[:n]), f"logits depend on verifying {n} rows"
 
 
