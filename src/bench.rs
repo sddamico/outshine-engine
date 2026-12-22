@@ -129,7 +129,6 @@ pub fn rounds(
     let mut model = Model::load(root, deepest + VERIFIED_TOKENS + chunk, chunk)?;
     model.enable_dflash()?;
     let mut draft = Draft::load(draft_root, &model)?;
-    model.cache_verify_head()?;
     let mut report = Vec::new();
     for &depth in [WARM_UP].iter().chain(depths) {
         model.position = 0;

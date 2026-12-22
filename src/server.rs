@@ -219,12 +219,8 @@ impl Engine {
             }
             None => None,
         };
-        if matches!(memory_mode, MemoryMode::Device) {
-            if draft.is_some() {
-                model.cache_verify_head()?;
-            } else {
-                model.cache_decode_weights()?;
-            }
+        if draft.is_none() && matches!(memory_mode, MemoryMode::Device) {
+            model.cache_decode_weights()?;
         }
         Ok(Self {
             reasoning_guard: settings.reasoning_guard,

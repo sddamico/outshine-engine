@@ -262,17 +262,14 @@ the session finished. Only `reward: 1` means the task passed all required
 tests. Client turns can include parallel tool calls. Use fixed request
 replays when measuring inference changes in isolation.
 
-## DFlash2 projection microbenchmarks
+## DFlash2 projection microbenchmark
 
-Use the same CUDA toolkit as the Rust build. Each benchmark compares the
-candidate with the previous kernel before timing. The verification test checks
-every BF16 logit for 2–16 tokens. The draft test checks BF16 projections and
+Use the same CUDA toolkit as the Rust build. The benchmark compares the
+candidate with the previous kernel before timing, over BF16 projections and
 the FP32 head. Pass `--sweep` after the repetition count to compare draft
 tile sizes.
 
 ```sh
-/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/verify_head_bench.cu -lcublasLt -lcublas -o artifacts/verify_head_bench
-./artifacts/verify_head_bench 10
 /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/draft_gemm4_bench.cu -lcublasLt -lcublas -o artifacts/draft_gemm4_bench
 ./artifacts/draft_gemm4_bench 5 --sweep
 ```

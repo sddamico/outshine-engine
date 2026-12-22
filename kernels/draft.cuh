@@ -17,6 +17,12 @@ __device__ __forceinline__ void dg_cp_async_ca_16(void *dst, const void *src) {
                : "r"(addr), "l"(src)
                : "memory");
 }
+__device__ __forceinline__ void cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template <int N> __device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
+}
 __device__ __forceinline__ void dg_ldmatrix_x4(uint32_t &r0, uint32_t &r1,
                                                uint32_t &r2, uint32_t &r3,
                                                uint32_t smem_addr) {
@@ -136,6 +142,14 @@ __device__ __forceinline__ void dg_mma_step(
   }
 }
 
+// Kahan summation: `error` is what rounding has added to `sum` so far.
+__device__ __forceinline__ void compensated_add(float &sum, float &error,
+                                                float value) {
+  float y = value - error, next = sum + y;
+  error = (next - sum) - y;
+  sum = next;
+}
+
 struct DraftKv {
   Projection matrices[10];
 };
@@ -144,8 +158,12 @@ struct DraftKv {
 // 4-way K reduction, per-step HMMA.16816.F32.BF16 order and FP32 weight
 // scaling of draft_gemm4 while sharing double-buffered activations across WM
 // warp groups and MR output tiles per warp, keeping NVFP4 weights in registers.
+//
+// An MMA that adds to a long sum rounds worse than an FMA. `Compensated` starts
+// every pair of MMAs from zero and adds the pairs up by Kahan summation, which
+// ends closer to the exact product than gemv4.
 template <int WM, int MR, bool N8, typename Out,
-          bool Unroll2 = (WM != 2 || MR != 2)>
+          bool Unroll2 = (WM != 2 || MR != 2), bool Compensated = false>
 __device__ __forceinline__ void draft_gemm4_tile(const uint8_t *__restrict__ w,
                     const uint8_t *__restrict__ scales, float global,
                     const bf16 *__restrict__ x, Out *__restrict__ out, int m,
@@ -256,20 +274,35 @@ __device__ __forceinline__ void draft_gemm4_tile(const uint8_t *__restrict__ w,
     }
   };
 
+  constexpr int halves = N8 ? 1 : 2;
+  float error[MR][2][4]{};
+  auto collect = [&](int mr, float (&pair)[2][4]) {
+#pragma unroll
+    for (int h = 0; h < halves; h++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        compensated_add((h ? acc1 : acc0)[mr][i], error[mr][h][i], pair[h][i]);
+        pair[h][i] = 0.0f;
+      }
+  };
+
   auto compute_tile = [&](int mr, uint4 pw, uint16_t ps, uint32_t xb) {
     uint32_t r0_lo, r1_lo, r0_hi, r1_hi;
     dg_transpose_w16x64(pw, odd, hi2, r0_lo, r1_lo, r0_hi, r1_hi);
     float2 sv = dg_fp8x2_to_float2(ps);
     float sa = sv.x * global;
     float sb = sv.y * global;
-    dg_mma_step<0, N8>(acc0[mr], acc1[mr], r0_lo, r1_lo, r0_hi, r1_hi, sa, sb,
-                       xb, ldm_c0);
-    dg_mma_step<1, N8>(acc0[mr], acc1[mr], r0_lo, r1_lo, r0_hi, r1_hi, sa, sb,
-                       xb, ldm_c0);
-    dg_mma_step<2, N8>(acc0[mr], acc1[mr], r0_lo, r1_lo, r0_hi, r1_hi, sa, sb,
-                       xb, ldm_c0);
-    dg_mma_step<3, N8>(acc0[mr], acc1[mr], r0_lo, r1_lo, r0_hi, r1_hi, sa, sb,
-                       xb, ldm_c0);
+    float pair[2][4]{};
+    float *to0 = Compensated ? pair[0] : acc0[mr];
+    float *to1 = Compensated ? pair[1] : acc1[mr];
+    dg_mma_step<0, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    dg_mma_step<1, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    if constexpr (Compensated)
+      collect(mr, pair);
+    dg_mma_step<2, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    dg_mma_step<3, N8>(to0, to1, r0_lo, r1_lo, r0_hi, r1_hi, sa, sb, xb, ldm_c0);
+    if constexpr (Compensated)
+      collect(mr, pair);
   };
 
   const int k_start = warp_k * DG_K;
@@ -374,10 +407,14 @@ __device__ __forceinline__ void draft_gemm4_tile(const uint8_t *__restrict__ w,
         int r = e & 15;
         if (c >= n)
           continue;
-        float value = 0.0f;
+        float value = 0.0f, lost = 0.0f;
 #pragma unroll
-        for (int i = 0; i < DG_WARPS; i++)
-          value += shared.sum[warp_m][i][c][r];
+        for (int i = 0; i < DG_WARPS; i++) {
+          if constexpr (Compensated)
+            compensated_add(value, lost, shared.sum[warp_m][i][c][r]);
+          else
+            value += shared.sum[warp_m][i][c][r];
+        }
         out[size_t(c) * m + m0 + r] = Out(value);
       }
     }

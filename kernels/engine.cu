@@ -2579,8 +2579,6 @@ extern "C" int gl_keep_rows(void *const *buffers, const int *slots, int count,
   return 0;
 }
 
-#include "verify.cuh"
-
 // Greedy id per logits row. Softcapping is monotonic, so the maximum raw
 // logit is the maximum capped one. Ties go to the highest id, as in the
 // host-side greedy sampler.
@@ -2649,54 +2647,6 @@ static int select_rows(Context *ctx, const bf16 *logits, int *ids, int width,
   return 0;
 }
 
-#include "verify_lane.cuh"
-
-extern "C" size_t gl_verify_head_bytes(int rows) {
-  return verify_lane::LaneLayout::bytes(rows);
-}
-extern "C" int gl_pack_verify_head(const uint8_t *w, const uint8_t *scales,
-                                    int rows, uint8_t *packed) {
-  return verify_lane::pack(w, scales, rows, packed);
-}
-extern "C" int gl_verify_packed(Context *ctx, const uint8_t *packed, float global,
-                                const bf16 *x, bf16 *logits, int *ids, int rows,
-                                int n) {
-  if (rows <= 0 || rows % head_tile || n < 13 || n > verify_rows) {
-    snprintf(error_text, sizeof(error_text), "invalid packed verification dimensions");
-    return -1;
-  }
-  if (verify_lane::launch_lane(packed, global, x, logits, rows, n,
-                               (float *)ctx->workspace))
-    return -1;
-  return select_rows<128>(ctx, logits, ids, rows, n);
-}
-
-extern "C" int gl_greedy_rows(Context *ctx, const void *w, const void *scales, float global,
-                              const void *x, void *logits, void *ids, int rows,
-                              int width, int n) {
-  if (width != 6656 || rows % head_tile || n < 1 || n > verify_rows) {
-    snprintf(error_text, sizeof(error_text),
-             "expected width 6656, vocab divisible by %d and 1..%d tokens, got "
-             "%d/%d/%d",
-             head_tile, verify_rows, width, rows, n);
-    return -1;
-  }
-  auto wp = (const uint8_t *)w, sp = (const uint8_t *)scales;
-  auto xp = (const bf16 *)x;
-  auto lp = (bf16 *)logits;
-  if (n == 1) {
-    launch_gemv4<26>(wp, sp, global, xp, lp, rows);
-    CU(cudaGetLastError());
-  } else {
-    auto launch = n <= 4    ? verify_head::launch_rows<4>
-                  : n <= 8  ? verify_head::launch_rows<8>
-                  : n <= 12 ? verify_head::launch_rows<12>
-                            : verify_head::launch_rows<16>;
-    if (launch(wp, sp, global, xp, lp, rows, n, (float *)ctx->workspace))
-      return -1;
-  }
-  return select_rows<128>(ctx, lp, (int *)ids, rows, n);
-}
 extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
                                size_t src_pitch, size_t bytes, size_t rows) {
   CU(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, bytes, rows,
@@ -2719,4 +2669,5 @@ extern "C" int gl_wait_argmax(Context *ctx, int slot, int *id) {
 }
 #include "w4a16_gemm.cuh"
 #include "draft.cuh"
+#include "verify.cuh"
 #include "sampling.cuh"

@@ -7,7 +7,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 lib = C.CDLL(str(ROOT / "artifacts/libglimmer_cuda.so"))
 lib.gl_error.restype = C.c_char_p
 lib.gl_attention_workspace.restype = C.c_size_t
-lib.gl_verify_head_bytes.restype = C.c_size_t
 
 def call(name, *args):
     status = getattr(lib, name)(*args)
@@ -131,49 +130,50 @@ def check_projections():
 
 check_projections()
 
-# Compare every verification logit against ordinary decode, including tail
-# tiles, finite subnormal scales and short batches at dispatch boundaries.
 ctx = C.c_void_p()
 call("gl_init", C.byref(ctx))
-vocab, width = 1092, 6656
-packed = torch.randint(256, (vocab, width // 2), dtype=torch.uint8, device=device)
-scales = torch.randint(127, (vocab, width // 16), dtype=torch.uint8, device=device)
-inputs = torch.randn(16, width, dtype=dtype, device=device)
-# Every token ties on this row, including the final partial partition.
-inputs[1].zero_()
-reference = torch.empty(16, vocab, dtype=dtype, device=device)
-logits = torch.empty_like(reference)
-ids = torch.empty(16, dtype=torch.int32, device=device)
-scale = C.c_float(.00171)
-for x, row in zip(inputs, reference):
-    call("gl_gemv4", ptr(packed), ptr(scales), scale, ptr(x), ptr(row), vocab, width)
-cached_head = torch.empty(lib.gl_verify_head_bytes(vocab), dtype=torch.uint8, device=device)
-call("gl_pack_verify_head", ptr(packed), ptr(scales), vocab, ptr(cached_head))
-for n in (1, 2, 4, 5, 8, 9, 12, 13, 14, 15, 16):
-    logits.fill_(float("nan"))
-    call("gl_greedy_rows", ctx, ptr(packed), ptr(scales), scale, ptr(inputs), ptr(logits),
-         ptr(ids), vocab, width, n)
-    assert torch.equal(logits[:n], reference[:n]), f"verification differs for {n} tokens"
-    assert logits[n:].isnan().all()
-    # Ties go to the largest id.
-    expected = vocab - 1 - reference[:n].flip(1).argmax(1)
-    assert torch.equal(ids[:n], expected)
-    if n >= 13:
-        logits.fill_(float("nan"))
-        ids.fill_(-1)
-        call("gl_verify_packed", ctx, ptr(cached_head), scale, ptr(inputs), ptr(logits),
-             ptr(ids), vocab, n)
-        assert torch.equal(logits[:n].view(torch.int16), reference[:n].view(torch.int16))
-        assert torch.equal(ids[:n], expected)
-        assert logits[n:].isnan().all() and (ids[n:] == -1).all()
-
-
 levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], device=device)
 
 
 def nvfp4(packed, scales):
     codes = torch.stack([packed & 15, packed >> 4], -1).flatten(1)
     return levels[codes.long()] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
+
+
+def check_verify_head():
+    """Verification may round differently from decode, but not more often wrongly."""
+    # The last block of vocabulary is incomplete.
+    vocab, width, scale = 65536 + 16, 6656, .00171
+    packed = torch.randint(256, (vocab, width // 2), dtype=torch.uint8, device=device)
+    scales = torch.randint(127, (vocab, width // 16), dtype=torch.uint8, device=device)
+    x = torch.randn(16, width, dtype=dtype, device=device)
+    # Every token ties on this row.
+    x[1].zero_()
+    exact = torch.cat([x.double() @ (nvfp4(w, s) * scale).to(dtype).double().T
+                       for w, s in zip(packed.split(8192), scales.split(8192))], 1)
+    nearest = exact.float().to(dtype)
+    decoded = torch.empty(16, vocab, dtype=dtype, device=device)
+    for row, out in zip(x, decoded):
+        call("gl_gemv4", ptr(packed), ptr(scales), C.c_float(scale), ptr(row), ptr(out), vocab, width)
+
+    def verify(n):
+        logits = torch.full_like(decoded, float("nan"))
+        ids = torch.full((16,), -1, dtype=torch.int32, device=device)
+        call("gl_greedy_rows", ctx, ptr(packed), ptr(scales), C.c_float(scale), ptr(x), ptr(logits),
+             ptr(ids), vocab, width, n)
+        assert logits[n:].isnan().all() and (ids[n:] == -1).all()
+        # Ties go to the largest id, as in decode.
+        assert torch.equal(ids[:n], vocab - 1 - logits[:n].flip(1).argmax(1))
+        return logits[:n]
+
+    logits = verify(16)
+    assert (logits != nearest).sum() <= (decoded != nearest).sum()
+    assert (logits - exact).abs().max() <= (decoded - exact).abs().max()
+    for n in (1, 2, 8, 9, 15):
+        assert torch.equal(verify(n), logits[:n]), f"logits depend on verifying {n} rows"
+
+
+check_verify_head()
 
 
 def check_terms(rows, width, heights):
@@ -382,6 +382,7 @@ for i, t in enumerate(tokens.tolist()):
     call("gl_embed", ptr(weights), ptr(scales), C.c_float(0.5), ptr(single), t, width)
     assert torch.equal(single, embedded[i]), "embed_rows differs from embed"
 
+ids = torch.empty(1, dtype=torch.int32, device=device)
 for width in (103, 202752):
     scores = torch.full((width,), -float("inf"), device=device, dtype=dtype)
     for maximum in (-float("inf"), -0.5, 1.0):
