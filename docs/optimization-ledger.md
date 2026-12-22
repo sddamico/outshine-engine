@@ -141,6 +141,7 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 134 | `43f3ca1` | Quantize the history once per call and give an SM eight warps with 255 registers and 128-key tiles | 129 | kept | Global layer at 131K, 1,024 rows: 11.86 → 4.51 ms. Cold 32K 3.80 → 2.42 s, 131K 22.59 → 12.48 s | With 132 and 133. NLL −0.0017 ± 0.0040 against 128, top-1 agreement 97.3% |
 | 135 | `43f3ca1` | Use 134 for verify passes once the history has 4,096 tokens | 134 | kept | Global layer, 16 rows: 0.270 → 0.097 ms at 65K, 0.532 → 0.210 ms at 131K. Verify passes in coding sessions 16.1 → 13.8 ms at 60–80K, 17.1 → 14.1 ms at 80–100K | BF16 stays faster below that. Two coding tasks, two runs each |
 | 136 | `1010e65` | Let rows take turns when their sums do not fit the scratch memory | 134 | kept | A cold 1,048,065-token prompt reads in 391 s and a follow-up in 61 ms | Fixes writes past the scratch memory after 888,832 tokens. Unchanged at 131K |
+| 137 | `d8d4586` | Break up only strings that spell a control token, not every `<\|`, `<image>` and `<video>` | `9fc3c0a` | kept | Exact edits in code with such text: 11 of 80 → 78 of 80. Without such text 8 of 8 with both | Ten files, eight samples each at temperature 1. The other two samples read the file again first. `GLIMMER_ESCAPES=template` restores the old form |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
