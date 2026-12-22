@@ -170,6 +170,12 @@ One row per attempted optimization, accepted or not. Measure with the procedure 
 | 163 | local | Read a short tail with the last full chunk, up to 1,280 or 1,536 rows | 160 | dropped | 4,107 tokens: 246 → 241 ms, and 241 ms for plain chunks of 1,280 | Larger chunks gain as much without moving the chunk borders that resumed prompts rely on |
 | 164 | local | Let the drafter read the prompt after the first token | 160 | dropped | Not built | After 160 only 0.9 ms per 1,024 rows are left to defer |
 | 165 | local | Copy a displaced conversation on a second CUDA stream, next to the first pass | 162 | kept | Cold 4K after 131K 316 → 254 ms, 4K after 4K unchanged at 248 ms | Rows that the first pass overwrites are copied before it, and the second pass waits for the rest. One GPU test fails without the first rule, another without the second |
+| 166 | `8cdc6aa` | Run the paired norms at 2 to 64 rows, not only at 1 and 16 | 157 | kept | 104 norms of a 32-row pass 0.55 → 0.27 ms | Bits unchanged |
+| 167 | `cf7f804` | Score up to 32 rows for each read of the head's weights | 166 | kept | Head for 32 rows 1,020 → 650 µs | Bits of the 16-row head. One block an SM, as the sums of 32 rows take twice the registers. More warps, fewer warps and deeper weight prefetch took 654–1,450 µs |
+| 168 | `ed0e495` | Multiply up to 48 rows for each read of the MLP weights, in blocks of 16 weight rows | 167 | kept | Gate and up for 32 rows 122.9 → 90.1 µs, down 64.4 → 51.2 (88.1 and 49.5 for 16). With 166 and 167, passes of 32 rows 14.82 → 12.72 ms at 8K and 16.09 → 13.96 at 64K, of 48 rows 14.37 → 13.90 and 15.97 → 15.45; 16 rows 11.60 → 11.56 and 12.62 → 12.56 | Rows have the bits of 16-row passes. By an FP64 reference 36 of 958,464 outputs of up are misrounded, 101 with cuBLASLt. NLL of 32-row passes against 16-row ones +0.0004 ± 0.0027 |
+| 169 | local | The kernels of 168 with eight weight rows a block, or for 64 rows | 168 | dropped | Down for 32 rows 67–80 µs; gate and up for 64 rows 182 µs against 98 for cuBLASLt | Blocks of eight rows read the activations from L2 twice as often |
+| 170 | local | Two-term products for the attention projections of 16 rows, and exact ones for 32 | 168 | dropped | 16 rows: 45.7 µs a layer against 42.3. 32 rows: 57.7 µs against 46.9 | Two terms leave a relative error of 0.0086, exact products 0.0017 |
+| 171 | `be25074` | Read the draft tree from constant memory and give chunk attention an instance without its masks | 168 | kept | 131,072-token prompt 11.11 → 10.70 s, global attention of a 1,024-token chunk 58.3 → 54.7 ms, rotary embedding 2.6 → 1.4 ms | Undoes a slowdown from row 146: the kernels copied the tree to every thread's stack. 10.65 s before row 146. Bits unchanged. 32-row pass 12.72 → 12.60 ms at 8K |
 
 The first four experiments used the same RTX 5090 and one server at a time.
 Decode numbers use server logs for 64 output tokens, including private tokens.
@@ -208,7 +214,7 @@ of 0.29 in the gap between its two best logits. Requests with the same seed
 therefore part within about 15 tokens, so a fixed seed does not pair two
 builds, and greedy text shifts with the cache's state. The kernels and tiles
 chosen by row count and history cause it, not randomness. It costs no speed and
-is not fixed.
+is not fixed. Since row 155, passes of up to 16 rows agree bit for bit.
 
 ## Recording an entry
 

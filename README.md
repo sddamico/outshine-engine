@@ -17,7 +17,7 @@ The ordinary text server builds optional GPU caches for single-token decode in t
 
 The model keeps its original weights for prefill. During loading, the radix-15 packer decodes every word and compares it with the checkpoint. If the checkpoint uses both zero codes, down falls back to the 3.22 GiB tiled layout and gate and up can use the original weights. Each cache is validated independently.
 
-DFlash2 verification scores up to 16 rows in one pass over the packed vocabulary head on BF16 Tensor Cores. Its logits can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
+DFlash2 verification scores up to 32 rows in one pass over the packed vocabulary head on BF16 Tensor Cores. Its logits can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
 
 Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes once per call and multiplies them on INT8 Tensor Cores. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer chunks split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
 
