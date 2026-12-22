@@ -2,7 +2,7 @@
 # Use the same context limit on both sides of the local Messages connection.
 set -euo pipefail
 port=${PORT:-8001}
-context=${GLIMMER_CONTEXT:-196608}
+context=${GLIMMER_CONTEXT:-262144}
 native_context=1048576
 
 case ${1:-} in
