@@ -224,145 +224,46 @@ extern "C" int dr_conv(const void *x, const void *coeff, const void *base,
 
 // Bidirectional block attention. The block's queries at pos..pos+rows-1 see
 // every key of the block and the context keys of the draft ring that lie
-// inside their sliding window. Each block of the grid holds one KV head with
-// its rows x grouped heads (at most 64) query rows over one key range; ranges
-// are merged by draft_attention_combine.
-constexpr int DA_DIM = 128, DA_ROWS = 64, DA_KEYS = 32, DA_THREADS = 64,
-              DA_CHUNK = 128, DA_PAD = DA_DIM + 8;
-__global__ void __launch_bounds__(DA_THREADS)
-    draft_attention_split(const bf16 *q, const bf16 *k, const bf16 *v,
-                          const bf16 *kc, const bf16 *vc, float *partial_ml,
-                          float *partial_acc, int pos, int rows, int capacity,
-                          int window, int qheads, int kvheads, int first) {
-  __shared__ __align__(16) bf16 ks[DA_KEYS * DA_PAD];
-  __shared__ __align__(16) bf16 vs[DA_KEYS * DA_PAD];
-  int group = qheads / kvheads, kh = blockIdx.x, split = blockIdx.y;
-  // Distribute query rows across SMs without changing the online softmax order.
-  int tid = threadIdx.x, part = tid % 4;
-  int r = (blockIdx.z * DA_THREADS + tid) / 4;
-  int token = r / group, head = kh * group + r % group, width = kvheads * DA_DIM;
-  bool active = token < rows;
-  int query = pos + token, last = pos + rows - 1;
-  int begin = first + split * DA_CHUNK, end = min(last + 1, begin + DA_CHUNK);
-  float scale = rsqrtf(float(DA_DIM)), query_part[32], acc[32];
-  for (int d = 0; d < 32; d++) {
-    query_part[d] =
-        active ? float(q[(size_t(token) * qheads + head) * DA_DIM + part * 32 + d]) * scale
-               : 0.f;
-    acc[d] = 0;
-  }
-  float maximum = -INFINITY, denom = 0;
-  for (int base = begin; base < end; base += DA_KEYS) {
-    __syncthreads();
-    for (int e = tid; e < DA_KEYS * DA_DIM / 8; e += DA_THREADS) {
-      int j = e / (DA_DIM / 8), c = e % (DA_DIM / 8) * 8, t = base + j;
-      uint4 kv = make_uint4(0, 0, 0, 0), vv = kv;
-      if (t < end) {
-        size_t offset = kh * DA_DIM + c;
-        if (t >= pos) {
-          offset += size_t(t - pos) * width;
-          kv = *(const uint4 *)(k + offset);
-          vv = *(const uint4 *)(v + offset);
-        } else {
-          offset += size_t(t % capacity) * width;
-          kv = *(const uint4 *)(kc + offset);
-          vv = *(const uint4 *)(vc + offset);
-        }
-      }
-      *(uint4 *)(ks + j * DA_PAD + c) = kv;
-      *(uint4 *)(vs + j * DA_PAD + c) = vv;
-    }
-    __syncthreads();
-    float score[DA_KEYS], tile_max = -INFINITY;
-#pragma unroll 4
-    for (int j = 0; j < DA_KEYS; j++) {
-      const bf16 *key = ks + j * DA_PAD + part * 32;
-      float dot = 0;
-      for (int d = 0; d < 32; d++)
-        dot += query_part[d] * float(key[d]);
-      dot += __shfl_xor_sync(0xffffffff, dot, 1);
-      dot += __shfl_xor_sync(0xffffffff, dot, 2);
-      int t = base + j;
-      bool valid = active && t < end && t > query - window;
-      score[j] = valid ? dot : -INFINITY;
-      tile_max = fmaxf(tile_max, score[j]);
-    }
-    float next = fmaxf(maximum, tile_max);
-    if (next == -INFINITY)
-      continue;
-    float old = maximum == -INFINITY ? 0.f : expf(maximum - next);
-    denom *= old;
-    for (int d = 0; d < 32; d++)
-      acc[d] *= old;
-#pragma unroll 4
-    for (int j = 0; j < DA_KEYS; j++) {
-      if (score[j] == -INFINITY)
-        continue;
-      float weight = expf(score[j] - next);
-      denom += weight;
-      const bf16 *value = vs + j * DA_PAD + part * 32;
-      for (int d = 0; d < 32; d++)
-        acc[d] += weight * float(value[d]);
-    }
-    maximum = next;
-  }
-  size_t index = (size_t(kh) * gridDim.y + split) * DA_ROWS + r;
-  if (part == 0) {
-    partial_ml[index * 2] = maximum;
-    partial_ml[index * 2 + 1] = denom;
-  }
-  for (int d = 0; d < 32; d++)
-    partial_acc[index * DA_DIM + part * 32 + d] = acc[d];
-}
-__global__ void draft_attention_combine(const float *partial_ml,
-                                        const float *partial_acc, bf16 *out,
-                                        int qheads, int kvheads, int splits) {
-  int token = blockIdx.x / qheads, head = blockIdx.x % qheads, d = threadIdx.x;
-  int group = qheads / kvheads, kh = head / group, r = token * group + head % group;
-  float m = -INFINITY;
-  for (int s = 0; s < splits; s++)
-    m = fmaxf(m, partial_ml[((size_t(kh) * splits + s) * DA_ROWS + r) * 2]);
-  float l = 0, a = 0;
-  for (int s = 0; s < splits; s++) {
-    size_t index = (size_t(kh) * splits + s) * DA_ROWS + r;
-    float ms = partial_ml[index * 2];
-    if (ms == -INFINITY)
-      continue;
-    float w = expf(ms - m);
-    l += partial_ml[index * 2 + 1] * w;
-    a += partial_acc[index * DA_DIM + d] * w;
-  }
-  out[(size_t(token) * qheads + head) * DA_DIM + d] = bf16(a / l);
+// inside their sliding window: the attention of a tree whose rows all read
+// each other.
+constexpr int DA_SPLITS = 32;
+static int draft_attention_splits(int keys) {
+  return std::min(DA_SPLITS, (keys + PA_KEYS - 1) / PA_KEYS);
 }
 extern "C" size_t dr_attention_workspace(int kvheads, int window, int rows) {
-  int splits = (window + rows + DA_CHUNK - 1) / DA_CHUNK;
-  return size_t(kvheads) * splits * DA_ROWS * (DA_DIM + 2) * sizeof(float);
+  return size_t(kvheads) * draft_attention_splits(window + rows) * PA_ROWS *
+         (PA_DIM + 2) * sizeof(float);
 }
 extern "C" int dr_attention(const void *q, const void *k, const void *v,
                             const void *kc, const void *vc, void *out,
                             void *workspace, int pos, int rows, int capacity,
                             int window, int low, int qheads, int kvheads,
                             int dim) {
-  int group = qheads / kvheads;
-  if (dim != DA_DIM || qheads % kvheads || rows * group > DA_ROWS ||
-      window > capacity) {
+  if (dim != PA_DIM || qheads % kvheads || rows > TREE_ROWS ||
+      rows * (qheads / kvheads) > PA_ROWS || window > capacity) {
     snprintf(error_text, sizeof(error_text),
              "draft attention requires head dim %d, at most %d query rows and "
              "a window inside the ring",
-             DA_DIM, DA_ROWS);
+             PA_DIM, PA_ROWS);
     return -1;
   }
-  int first = std::max(low, pos - window + 1);
-  int splits = (pos + rows - first + DA_CHUNK - 1) / DA_CHUNK;
-  float *partial_ml = (float *)workspace,
-        *partial_acc = partial_ml + size_t(kvheads) * splits * DA_ROWS * 2;
-  draft_attention_split<<<dim3(kvheads, splits, DA_ROWS * 4 / DA_THREADS), DA_THREADS>>>(
-      (const bf16 *)q, (const bf16 *)k, (const bf16 *)v, (const bf16 *)kc,
-      (const bf16 *)vc, partial_ml, partial_acc, pos, rows, capacity, window,
-      qheads, kvheads, first);
+  ChunkTree block{};
+  block.on = true;
+  block.first = low;
+  for (int i = 0; i < rows; i++) {
+    block.reads[i] = (1u << rows) - 1;
+    block.depth[i] = i;
+  }
+  int splits =
+      draft_attention_splits(pos + rows - std::max(low, pos - window + 1));
+  float *ml = (float *)workspace;
+  float *partial = ml + size_t(rows) * qheads * splits * 2;
+  launch_prefill_attention<true>(
+      dim3(1, kvheads, splits), 1, (const bf16 *)q, (const bf16 *)k,
+      (const bf16 *)v, (const bf16 *)kc, (const bf16 *)vc, (bf16 *)out, pos,
+      rows, capacity, window, qheads, kvheads, ml, partial, block);
   CU(cudaGetLastError());
-  draft_attention_combine<<<rows * qheads, DA_DIM>>>(
-      partial_ml, partial_acc, (bf16 *)out, qheads, kvheads, splits);
+  launch_combine<16>(rows * qheads, splits, ml, partial, (bf16 *)out, nullptr);
   CU(cudaGetLastError());
   return 0;
 }

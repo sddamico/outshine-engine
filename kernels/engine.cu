@@ -1228,6 +1228,7 @@ struct ChunkTree {
   uint16_t reads[TREE_ROWS];
   uint8_t depth[TREE_ROWS];
   bool on;
+  int first; // position of the oldest key in the cache
 };
 static ChunkTree chunk_tree(const void *rows) {
   ChunkTree t{};
@@ -2274,7 +2275,9 @@ __global__ void __launch_bounds__(Rows * 4)
     return;
   int last = pos + min(first + tokens, rows) - 1;
   // A tree row can sit nearer the context than its slot.
-  int begin = Linear ? 0 : max(0, pos + (tree.on ? 0 : first) - window + 1);
+  int begin = Linear    ? 0
+              : tree.on ? max(tree.first, pos - window + 1)
+                        : max(0, pos + first - window + 1);
   if constexpr (Split) {
     int tiles = (last - begin + PA_KEYS) / PA_KEYS;
     int end = begin + PA_KEYS * ((blockIdx.z + 1) * tiles / gridDim.z);
@@ -2369,7 +2372,7 @@ __global__ void __launch_bounds__(Rows * 4)
       bool valid = active && t <= query && (Linear || t > query - window);
       if (tree.on)
         valid = active && (t < pos ? t > pos + tree.depth[token] - window
-                                   : t <= query && tree.reads[token] >> (t - pos) & 1);
+                                   : t <= last && tree.reads[token] >> (t - pos) & 1);
       score[i] = valid ? ss[r * PA_SPAD + part * (PA_KEYS / 4) + i] * scale
                        : -INFINITY;
       tile_max = fmaxf(tile_max, score[i]);
