@@ -192,6 +192,35 @@ extra VRAM.
 ./artifacts/mlp_scale_bench
 ```
 
+## Claude Code on the local Hard12 tasks
+
+Use [the coding server](../README.md#claude-code) with the native Claude
+Code executable, Python 3.11+, Docker and `socat`. The harness uses the
+`termenv-preserve-ansi-resets` and `sqlfmt-create-table-ddl-formatting` tasks
+from the local ctxctl copy of Hard12.
+It needs their exact Docker images already present. It never pulls images.
+The default dataset path is `~/.local/state/ctxctl/harbor-datasets/hard12`.
+Pass `--dataset PATH`, `--claude PATH` or `--port PORT` to change the paths or port.
+
+```sh
+python3 tests/claude_harbor.py --effort medium --output artifacts/hard12-medium
+python3 tests/claude_harbor.py --effort high --output artifacts/hard12-high
+```
+
+Choose a fresh output directory for each run. Use `--task` to run just one
+task and `--turns` to change the 100-turn limit. The client gets the original
+instructions, the pinned checkout and six tools (Read, Edit, Write, Bash,
+Glob and Grep). It runs in an offline container with only the local Messages
+socket and read-only launcher, client and socket forwarding script mounted.
+The verifier gets a fresh container and the binary Git diff from the specified
+base commit to the agent's HEAD. Uncommitted edits do not count.
+
+Every task directory contains the event stream, stderr, status, committed
+patch, verifier log and `result.json`. A successful Claude Code exit means
+the session finished. Only `reward: 1` means the task passed all required
+tests. Client turns can include parallel tool calls. Use fixed request
+replays when measuring inference changes in isolation.
+
 ## DFlash2 projection microbenchmarks
 
 Use the same CUDA toolkit as the Rust build. Each benchmark compares the
