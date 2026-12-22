@@ -753,6 +753,20 @@ fn edited_turns_replace_the_sampled_tokens() {
     );
 }
 
+#[test]
+fn a_reply_cut_where_it_spells_a_control_token_loses_its_rest() {
+    let mut session = Session::new(prompt());
+    let p = &session.prompt;
+    let mut ids = p.encode(" to=user<|message|>One").unwrap();
+    ids.extend(Random(1).sample(p, "<|eot|>two"));
+    ids.extend(p.encode("<|patch|><|eot|>").unwrap());
+    session.turn(&ids, true);
+    session.request["messages"][1]["content"][0]["text"] = json!("One");
+    let (next, _) = session.next_prompt();
+    session.live = Transcript::default();
+    assert_eq!(next.ids, session.next_prompt().0.ids);
+}
+
 /// Sampled tokens stand for text that the client controls, so they must not
 /// bring control tokens into places where the template escapes their names.
 #[test]

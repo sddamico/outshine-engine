@@ -340,8 +340,8 @@ impl Prompt {
             });
             start = end;
         }
-        let rest = &ids[start..];
-        self.append(transcript, &self.decode(rest)?, rest);
+        // No cuts in the rest, whose plain tokens can spell control tokens.
+        transcript.ids.extend_from_slice(&ids[start..]);
         Ok(())
     }
     /// Whether `ids` are one assistant message without control tokens in its
