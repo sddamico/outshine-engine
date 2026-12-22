@@ -412,6 +412,7 @@ impl Engine {
         let request = prepared.generation;
         let temperature = request.temperature;
         let mut output = Output::new(request.stream, request.reasoning);
+        let mut malformed = false;
         let mut reuse = 0;
         let run = (|| -> Result<_> {
             let state = u64::from_le_bytes({
@@ -431,13 +432,15 @@ impl Engine {
             let logits = self.prefill(&prompt, speculative, || events.is_closed())?;
             let prefill_seconds = started.elapsed().as_secs_f64();
             let mut feed = |token| {
-                output.feed(
+                let fed = output.feed(
                     token,
                     &self.prompt,
                     &request.tools,
                     &request.stop_sequences,
                     &mut emit,
-                )
+                );
+                malformed = fed.is_err();
+                fed
             };
             let mut token = sampler.sample(&logits)?;
             let mut stats = speculative::Stats::default();
@@ -535,8 +538,8 @@ impl Engine {
             );
             Ok(())
         })();
-        // An interrupted turn keeps everything computed so far.
-        let run = if run.is_ok() || events.is_closed() {
+        // An interrupted or malformed turn keeps everything computed so far.
+        let run = if run.is_ok() || malformed || events.is_closed() {
             let finished = output.finished(&self.prompt);
             run.and(finished.and_then(|finished| {
                 self.prompt
