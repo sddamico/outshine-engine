@@ -146,12 +146,18 @@ replies the model generated.
 - The GPU holds the last conversation. Sliding layers keep 16,384 tokens
   instead of their 2,048-token window, so a client can edit or retry recent
   turns
-- When another conversation takes its place, its keys and values move to pinned
-  host memory and return when it continues. Conversations share the pages of a
-  common beginning. The system prompt and tools are also kept on their own for
+- Between requests the server copies its keys and values to pinned host memory,
+  from where they return after another conversation has taken its place. After a
+  reply of more than about 13,000 tokens the copy from before the question stays,
+  in case the client drops the reply. Conversations share the pages of a common
+  beginning. The system prompt and tools are also kept on their own for
   new sessions and subagents. `GLIMMER_HOST_CACHE_MIB` sets the limit (default
   8192, 0 turns it off); 100K tokens take about 1.5 GiB
 - An interrupted reply stays cached up to its last token
+- The template can spell a returned reply differently: it breaks `<|` in content,
+  reformats JSON arguments and drops blank messages. The server recognises each
+  finished message by its text in the next prompt and keeps the tokens the model
+  sampled. A message with control tokens in its content is encoded again
 - Claude Code adds default arguments to tool calls and a different billing
   header to every system prompt. The server restores the call the model wrote
   and drops the header
