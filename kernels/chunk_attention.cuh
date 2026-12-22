@@ -3,7 +3,8 @@
 //
 // The cache stays BF16. chunk_codes first turns the keys and values a chunk
 // reads into signed bytes, each against its own largest magnitude, laid out as
-// the MMAs load them.
+// the MMAs load them. A layer with HistoryCodes keeps them for later passes, which
+// encode only what is new.
 //
 // A chunk_attention block serves one KV head and CA_WARPS consecutive tokens.
 // Warp w holds the 16 grouped heads of token w as the 16 rows of its MMAs, so
@@ -29,9 +30,17 @@ struct ChunkTile {
   uint8_t codes[CA_KEYS * CA_DIM];
   float scales[CA_KEYS];
 };
+// The kept codes of a layer cover positions `first` to `end`. Whoever overwrites
+// one of these in the cache moves `end` back to it.
+struct HistoryCodes {
+  ChunkTile *tiles; // [KV head][keys, values][slot]
+  int slots;        // tile t takes slot t % slots
+  int first, end;
+};
 struct ChunkAttention {
   const bf16 *q, *k, *v, *kc, *vc;
-  ChunkTile *tiles; // [KV head][keys, values][tile]
+  ChunkTile *tiles; // as in HistoryCodes
+  int slots;
   float *ml, *partial;
   int pos, rows;
   int first_row; // of this launch
@@ -111,16 +120,17 @@ __global__ void __launch_bounds__(CA_THREADS) chunk_codes(const __grid_constant_
   const int kh = blockIdx.y / 2, lane = threadIdx.x % 32;
   const bool values = blockIdx.y % 2;
   const int base = (a.first_tile + blockIdx.x) * CA_KEYS;
-  const int low = max(0, a.pos - a.window + 1), end = a.pos + a.rows;
+  const int end = a.pos + a.rows;
   const bf16 *cache = values ? a.vc : a.kc, *chunk = values ? a.v : a.k;
-  ChunkTile &out = a.tiles[size_t(blockIdx.y) * a.tile_count + blockIdx.x];
+  ChunkTile &out = a.tiles[size_t(blockIdx.y) * a.slots +
+                           (a.first_tile + blockIdx.x) % a.slots];
   for (int group = threadIdx.x / 32; group < CA_KEYS / 4; group += CA_WARPS) {
     uint32_t code[4][4];
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       const int key = ca_key(group / 4, group % 4, i), t = base + key;
       float x[4] = {0, 0, 0, 0};
-      if (t >= low && t < end) {
+      if (t < end) {
         const bf16 *row = t < a.pos ? cache + size_t(t % a.capacity) * 2 * CA_DIM
                                     : chunk + size_t(t - a.pos) * 2 * CA_DIM;
         ca_read(x, row + kh * CA_DIM + 4 * lane);
@@ -182,10 +192,10 @@ __global__ void __launch_bounds__(CA_THREADS)
 
   const int warps = min(CA_WARPS, a.rows - first), steps = 2 * (end - begin);
   const auto fill = [&](int step) {
-    const int tile = begin + step / 2 - a.first_tile, kind = step % 2;
+    const int slot = (begin + step / 2) % a.slots, kind = step % 2;
     shared.ring.expect(step, sizeof(ChunkTile));
     bulk_copy(&shared.tiles[step % CA_STAGES],
-              &a.tiles[size_t(2 * kh + kind) * a.tile_count + tile],
+              &a.tiles[size_t(2 * kh + kind) * a.slots + slot],
               sizeof(ChunkTile), shared.ring.barrier(step));
   };
   const auto leave = [&](int step) {
@@ -382,8 +392,21 @@ static int chunk_attention_splits(int blocks, int tiles, int limit, int sms) {
   return best;
 }
 
+// Moves the ends of `codes` past a pass that reads `tiles` tiles from tile `first`
+// on. Returns the first of them to encode.
+static int extend_codes(HistoryCodes &codes, int end, int first, int tiles) {
+  const int begin = first * CA_KEYS;
+  if (begin < codes.first || begin > codes.end)
+    codes.first = codes.end = begin;
+  const int missing = codes.end / CA_KEYS;
+  codes.end = end;
+  codes.first = std::max(codes.first, (first + tiles - codes.slots) * CA_KEYS);
+  return missing;
+}
+
 static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
-                                          bf16 *out, const bf16 *gate) {
+                                          bf16 *out, const bf16 *gate,
+                                          HistoryCodes *codes) {
   if (!c->chunk_workspace)
     if (auto e = cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL))
       return e;
@@ -402,7 +425,15 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
   constexpr int row_heads = CA_KV_HEADS * CA_HEADS;
   const int most_rows =
       int(CA_PARTIAL / (row_heads * CA_RECORD * launches)) & -CA_WARPS;
-  a.tiles = (ChunkTile *)c->chunk_workspace;
+  // Without kept codes every launch encodes its own tiles.
+  HistoryCodes scratch{(ChunkTile *)c->chunk_workspace, longest, 0, 0};
+  int missing = first;
+  if (codes && tiles <= codes->slots) {
+    missing = extend_codes(*codes, a.pos + a.rows, first, tiles);
+  } else {
+    codes = &scratch;
+  }
+  a.tiles = codes->tiles, a.slots = codes->slots;
   a.ml = (float *)((char *)c->chunk_workspace + CA_CODES);
   for (; a.first_row < a.rows; a.first_row += most_rows) {
     const int rows = std::min(most_rows, a.rows - a.first_row);
@@ -417,7 +448,11 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
       a.first_split = i * a.splits;
       a.first_tile = first + i * longest;
       a.tile_count = std::min(longest, tiles - i * longest);
-      chunk_codes<<<dim3(a.tile_count, 2 * CA_KV_HEADS), CA_THREADS>>>(a);
+      ChunkAttention coded = a;
+      coded.first_tile = std::max(a.first_tile, missing);
+      coded.tile_count -= coded.first_tile - a.first_tile;
+      if (coded.tile_count > 0)
+        chunk_codes<<<dim3(coded.tile_count, 2 * CA_KV_HEADS), CA_THREADS>>>(coded);
       attend<<<dim3(blocks, CA_KV_HEADS, a.splits), CA_THREADS, smem>>>(a);
     }
     const size_t done = size_t(a.first_row) * row_heads * CA_DIM;

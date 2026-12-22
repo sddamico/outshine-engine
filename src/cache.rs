@@ -8,7 +8,7 @@
 
 use crate::{
     draft::Draft,
-    gpu::{Buffer, Gpu, Storage},
+    gpu::{Access, Buffer, Gpu, Storage},
     model::Model,
     prompt::Transcript,
 };
@@ -166,13 +166,13 @@ pub(crate) struct HostCache {
     clock: u64,
 }
 
-fn global<'a>(model: &'a Model) -> Layout<'a> {
-    Layout::new(model.global_kv().collect())
+fn global<'a>(model: &'a Model, access: Access) -> Layout<'a> {
+    Layout::new(model.global_kv(access).collect())
 }
-fn rings<'a>(model: &'a Model, draft: Option<&'a Draft>) -> Layout<'a> {
+fn rings<'a>(model: &'a Model, draft: Option<&'a Draft>, access: Access) -> Layout<'a> {
     Layout::new(
         model
-            .sliding_kv()
+            .sliding_kv(access)
             .chain(draft.into_iter().flat_map(Draft::context_kv))
             .collect(),
     )
@@ -258,10 +258,10 @@ impl HostCache {
         transcript: &Transcript,
     ) -> bool {
         let tokens = transcript.ids.len();
-        let global = global(model);
+        let global = global(model, Access::Read);
         let shared = self.shared_pages(transcript, global.tokens_per_page).len();
         let ring_tokens = tokens.min(model.config.sliding_window + MARGIN);
-        let ring_pages = rings(model, draft).pages(ring_tokens);
+        let ring_pages = rings(model, draft, Access::Read).pages(ring_tokens);
         if global.pages(tokens) + ring_pages > self.limit {
             return false;
         }
@@ -312,7 +312,10 @@ impl HostCache {
         };
         let gpu = &model.gpu;
         let beside = Direction::ToHost(When::Beside);
-        let (global, rings) = (global(model), rings(model, draft));
+        let (global, rings) = (
+            global(model, Access::Read),
+            rings(model, draft, Access::Read),
+        );
         let copied = tokens
             .into_iter()
             .try_for_each(|t| global.copy(gpu, t, 0, &c.global, beside))
@@ -342,8 +345,8 @@ impl HostCache {
             "transcript differs from the KV cache"
         );
         let window = model.config.sliding_window;
-        let global = global(model);
-        let rings = rings(model, draft);
+        let global = global(model, Access::Read);
+        let rings = rings(model, draft, Access::Read);
         let first = model
             .oldest_ring_token()
             .max((tokens + 1).saturating_sub(window + MARGIN));
@@ -443,8 +446,14 @@ impl HostCache {
         let present = c.transcript.common(live).min(tokens);
         // A failed copy must not leave a sequence that mixes both.
         model.position = 0;
-        global(model).copy(&model.gpu, present..tokens, 0, &c.global, Direction::ToGpu)?;
-        rings(model, draft.as_deref()).copy(
+        global(model, Access::WriteFrom(present)).copy(
+            &model.gpu,
+            present..tokens,
+            0,
+            &c.global,
+            Direction::ToGpu,
+        )?;
+        rings(model, draft.as_deref(), Access::WriteFrom(c.first)).copy(
             &model.gpu,
             c.first..c.position(),
             c.first,
@@ -463,7 +472,7 @@ impl HostCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prompt::Prompt;
+    use crate::{model::TAPS, prompt::Prompt, speculative::Tree};
     use std::path::Path;
 
     #[test]
@@ -497,6 +506,7 @@ mod tests {
             let mut model = Model::load(root, 32768, batch)?;
             model.enable_dflash()?;
             let draft = Draft::load(Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant"), &model)?;
+            model.keep_history_codes()?;
             Ok(Self {
                 model,
                 draft,
@@ -531,6 +541,78 @@ mod tests {
             cache.save(model, draft, t.clone(), shared, 0);
             cache.finish(model, draft);
         }
+    }
+
+    /// Taps of a pass that reads codes in every layer. It leaves rows behind that
+    /// the next pass has to overwrite.
+    fn probe(model: &mut Model) -> Result<Vec<u8>> {
+        let drafts: Vec<u32> = (1000..1031).collect();
+        let tree = Tree::chain(999, &drafts);
+        model.verify(&tree)?;
+        let (taps, rows) = model.draft_features();
+        let bytes = rows * TAPS.len() * model.config.hidden_size * 2;
+        let taps = taps.read(bytes)?;
+        model.keep(&[])?;
+        Ok(taps)
+    }
+
+    /// Kept codes must be those that the KV cache would give now, whatever wrote
+    /// to it since. A pass encodes the tile of 128 positions that it starts in
+    /// afresh, so what is written before it has to reach into an earlier one.
+    #[test]
+    #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
+    fn history_codes_follow_every_write_to_the_kv_cache() -> Result<()> {
+        let mut rig = Rig::load(512)?;
+        let mut stale = Vec::new();
+        let mut check = |model: &mut Model, write: &'static str| -> Result<()> {
+            if probe(model)? != model.without_history_codes(probe)? {
+                stale.push(write);
+            }
+            Ok(())
+        };
+        const TILE: usize = 128;
+        let long = rig.text(0, 71 * TILE - 3)?;
+        rig.run(&long)?;
+        check(&mut rig.model, "prompt")?;
+        let mut cache = HostCache::new(4 << 30);
+        rig.keep(&mut cache, &long, false);
+
+        let mut tree = Tree::new(6000);
+        for row in 1..16 {
+            tree.push(row / 2, 6000 + row as u32);
+        }
+        rig.model.verify(&tree)?;
+        rig.model.keep(&[0, 1, 3, 7, 15])?;
+        check(&mut rig.model, "tree walk")?;
+        rig.model.position = long.ids.len();
+        while !rig.model.position.is_multiple_of(TILE) {
+            rig.model.step(5000, None, false)?;
+        }
+        check(&mut rig.model, "single tokens")?;
+
+        // Longer than the first text, so that its codes cover every position that
+        // the restored one reads.
+        let mut other = rig.text(700, 9500)?;
+        rig.model.position = 6001;
+        let rows = &other.ids[..700];
+        rig.model.prefill(rows, &vec![None; rows.len()], || false)?;
+        check(&mut rig.model, "rewind")?;
+        rig.model.position = 0;
+        rig.run(&other)?;
+        check(&mut rig.model, "other prompt")?;
+
+        let (index, tokens) = cache.find(&rig.model, &long).unwrap();
+        cache.restore(&mut rig.model, Some(&mut rig.draft), index, tokens, &other)?;
+        check(&mut rig.model, "restore")?;
+        // Only the rings come back whole when the texts share their beginning.
+        other.ids = [&long.ids[..9000], &other.ids[9000..]].concat();
+        rig.model.position = 0;
+        rig.run(&other)?;
+        check(&mut rig.model, "common beginning")?;
+        cache.restore(&mut rig.model, Some(&mut rig.draft), index, tokens, &other)?;
+        check(&mut rig.model, "partial restore")?;
+        assert!(stale.is_empty(), "stale codes after {stale:?}");
+        Ok(())
     }
     #[test]
     #[ignore = "requires the 30B checkpoint and exclusive GPU access"]

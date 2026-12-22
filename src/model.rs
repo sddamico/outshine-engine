@@ -2,8 +2,8 @@ use crate::{
     cache::Rows,
     checkpoint::Checkpoint,
     gpu::{
-        Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, RadixWeights, Ring, Storage,
-        TiledDown, UpPrefetch, is_tiled,
+        Access, Buffer, CompressedHeadScales, Gpu, KvCache, NibbleScales, PackedScales,
+        RadixWeights, Ring, Storage, TiledDown, UpPrefetch, is_tiled,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -286,9 +286,7 @@ struct Layer {
     post_attn_norm: Buffer,
     pre_ffn_norm: Buffer,
     post_ffn_norm: Buffer,
-    kc: Buffer,
-    vc: Buffer,
-    ring: Ring,
+    kv: KvCache,
 }
 impl Layer {
     fn down(
@@ -606,6 +604,9 @@ pub struct Model {
 /// Free VRAM that optional decode caches leave for lazy CUDA allocations
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
+/// Free VRAM that the history codes leave. The vision encoder takes 1.7 GiB, its
+/// workspace for the largest image 2.2 GiB and that of long prompts 192 MiB.
+const HISTORY_CODES_HEADROOM: usize = 6 << 30;
 /// Negative log-likelihood of `next[i]` and the likeliest token for each row
 /// `i` of `width` raw logits.
 fn score_rows(
@@ -657,25 +658,25 @@ impl Model {
             .evicted
             .max(self.position.saturating_sub(self.ring_slots));
     }
-    fn kv(&self, sliding: bool) -> impl Iterator<Item = Rows<'_>> {
+    fn kv(&self, sliding: bool, access: Access) -> impl Iterator<Item = Rows<'_>> {
         let c = &self.config;
         let width = c.num_key_value_heads * c.head_dim;
         self.layers
             .iter()
-            .filter(move |l| (l.ring.window < self.max_context) == sliding)
+            .filter(move |l| (l.kv.ring().window < self.max_context) == sliding)
             .flat_map(move |l| {
-                [&l.kc, &l.vc].map(|buffer| Rows {
+                l.kv.buffers(access).map(|buffer| Rows {
                     buffer,
-                    slots: l.ring.slots,
+                    slots: l.kv.ring().slots,
                     width,
                 })
             })
     }
-    pub(crate) fn global_kv(&self) -> impl Iterator<Item = Rows<'_>> {
-        self.kv(false)
+    pub(crate) fn global_kv(&self, access: Access) -> impl Iterator<Item = Rows<'_>> {
+        self.kv(false, access)
     }
-    pub(crate) fn sliding_kv(&self) -> impl Iterator<Item = Rows<'_>> {
-        self.kv(true)
+    pub(crate) fn sliding_kv(&self, access: Access) -> impl Iterator<Item = Rows<'_>> {
+        self.kv(true, access)
     }
     pub(crate) fn oldest_ring_token(&self) -> usize {
         self.evicted
@@ -802,6 +803,37 @@ impl Model {
         Ok(())
     }
 
+    /// Keeps the bytes in which batched attention reads the KV cache, so that a pass
+    /// encodes only the positions since the last one. Everything else that stays
+    /// on the GPU must be loaded by now.
+    pub fn keep_history_codes(&mut self) -> Result<()> {
+        let rows = self.pass_rows();
+        let bytes = self
+            .layers
+            .iter()
+            .map(|l| l.kv.code_bytes(rows))
+            .sum::<usize>();
+        if self.gpu.free_bytes()? < bytes + HISTORY_CODES_HEADROOM {
+            tracing::info!(bytes, "no room for history codes");
+            return Ok(());
+        }
+        for layer in &mut self.layers {
+            layer.kv.keep_codes(rows)?;
+        }
+        tracing::info!(bytes, "kept history codes");
+        Ok(())
+    }
+    /// Runs `pass` as a model that keeps no history codes.
+    #[cfg(test)]
+    pub(crate) fn without_history_codes<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
+        let kept: Vec<_> = self.layers.iter_mut().map(|l| l.kv.codes.take()).collect();
+        let result = pass(self);
+        for (layer, codes) in self.layers.iter_mut().zip(kept) {
+            layer.kv.codes = codes;
+        }
+        result
+    }
+
     /// Make room for the vision encoder before its first use.
     pub fn release_decode_caches(&mut self) {
         for layer in &mut self.layers {
@@ -893,8 +925,7 @@ impl Model {
                     window: max_context,
                 }
             };
-            let kc = Buffer::zeros(ring.slots * c.num_key_value_heads * c.head_dim)?;
-            let vc = Buffer::zeros(ring.slots * c.num_key_value_heads * c.head_dim)?;
+            let kv = KvCache::new(ring, c.num_key_value_heads * c.head_dim)?;
             layers.push(Layer {
                 q,
                 k,
@@ -911,9 +942,7 @@ impl Model {
                 post_attn_norm,
                 pre_ffn_norm,
                 post_ffn_norm,
-                kc,
-                vc,
-                ring,
+                kv,
             });
             if (i + 1) % 8 == 0 {
                 tracing::info!(
@@ -1048,13 +1077,11 @@ impl Model {
                 &a.q,
                 &a.k,
                 &a.v,
-                &l.kc,
-                &l.vc,
+                &l.kv,
                 &a.attn,
                 &a.attn_partials,
                 &a.gate,
                 pos,
-                l.ring,
                 c.num_attention_heads,
                 c.num_key_value_heads,
                 c.head_dim,
@@ -1378,7 +1405,7 @@ impl Model {
                 &a.q,
                 &a.k,
                 &a.v,
-                (&l.kc, &l.vc, l.ring),
+                &l.kv,
                 n,
                 qh,
                 kvh,
@@ -1391,10 +1418,9 @@ impl Model {
             )?;
             g.mark("rope")?;
             g.prefill_attention(
-                &a.q, &a.k, &a.v, &l.kc, &l.vc, &a.attn, pos, n, l.ring, qh, kvh, dim, &a.gate,
-                tree,
+                &a.q, &a.k, &a.v, &l.kv, &a.attn, pos, n, qh, kvh, dim, &a.gate, tree,
             )?;
-            g.mark(if l.ring.window == self.max_context {
+            g.mark(if l.kv.ring().window == self.max_context {
                 "attention_global"
             } else {
                 "attention_local"

@@ -2,7 +2,7 @@
 //! batched verification of a draft tree, keeping the rows on the walked path.
 
 use super::{Model, Terms, TextConfig};
-use crate::gpu::{Buffer, Gpu, TreeRows};
+use crate::gpu::{Access, Buffer, Gpu, TreeRows};
 use crate::sampling::{Candidate, Sampler, VERIFY_TOP_K};
 use crate::speculative::{Tree, Walk};
 use anyhow::{Context, Result, ensure};
@@ -245,7 +245,10 @@ impl Model {
             let caches: Vec<_> = self
                 .layers
                 .iter()
-                .flat_map(|l| [(&l.kc, l.ring.slots), (&l.vc, l.ring.slots)])
+                .flat_map(|l| {
+                    let buffers = l.kv.buffers(Access::WriteFrom(p.start));
+                    buffers.map(|b| (b, l.kv.ring().slots))
+                })
                 .collect();
             let width = c.num_key_value_heads * c.head_dim;
             self.gpu.keep_rows(&caches, p.start, width, path)?;

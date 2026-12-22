@@ -47,6 +47,7 @@ pub fn run(root: &Path, text: &Path, chunk: usize, options: &Options) -> Result<
         ids.len()
     );
     let mut model = Model::load(root, deepest + 2 * margin, chunk)?;
+    model.keep_history_codes()?;
     // cuBLAS plans and first touches stay out of the measurement.
     model.prefill(&ids[..2 * chunk], &vec![None; 2 * chunk], || false)?;
     let mut depths = options.depths.clone();
@@ -131,6 +132,7 @@ pub fn rounds(
     let mut model = Model::load(root, deepest + VERIFIED_TOKENS + chunk, chunk)?;
     model.enable_dflash()?;
     let mut draft = Draft::load(draft_root, &model)?;
+    model.keep_history_codes()?;
     let mut report = Vec::new();
     for &depth in [WARM_UP].iter().chain(depths) {
         model.position = 0;

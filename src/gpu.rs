@@ -10,6 +10,10 @@ use std::{
     time::Instant,
 };
 
+mod kv_cache;
+use kv_cache::HistoryCodes;
+pub use kv_cache::{Access, KvCache};
+
 #[repr(C)]
 pub(crate) struct Projection {
     pub weight: *const c_void,
@@ -311,7 +315,9 @@ unsafe extern "C" {
         ctx: *mut c_void,
         gate: *const c_void,
         tree: *const TreeRows,
+        codes: *mut HistoryCodes,
     ) -> i32;
+    fn gl_history_codes(codes: *mut HistoryCodes, positions: i32) -> usize;
     fn gl_keep_rows(
         buffers: *const *mut c_void,
         slots: *const i32,
@@ -1533,7 +1539,7 @@ impl Gpu {
         q: &Buffer,
         k: &Buffer,
         v: &Buffer,
-        cache: (&Buffer, &Buffer, Ring),
+        cache: &KvCache,
         rows: usize,
         qh: usize,
         kvh: usize,
@@ -1547,9 +1553,10 @@ impl Gpu {
         ensure!(dim == 128, "unsupported rotary head size");
         q.fits(rows * qh * dim)?;
         k.fits(rows * kvh * dim)?;
-        let (kc, vc, ring) = cache;
+        let ring = cache.ring();
         // Longer chunks would evict keys that their first rows still read.
         ensure!(ring.holds(pos, rows), "chunk exceeds KV ring");
+        let [kc, vc] = cache.buffers(Access::WriteFrom(pos));
         v.fits(rows * kvh * dim)?;
         kc.fits(ring.slots * kvh * dim)?;
         vc.fits(ring.slots * kvh * dim)?;
@@ -1582,13 +1589,11 @@ impl Gpu {
         q: &Buffer,
         k: &Buffer,
         v: &Buffer,
-        kc: &Buffer,
-        vc: &Buffer,
+        cache: &KvCache,
         out: &Buffer,
         workspace: &Buffer,
         gate: &Buffer,
         pos: usize,
-        ring: Ring,
         qh: usize,
         kvh: usize,
         dim: usize,
@@ -1596,6 +1601,7 @@ impl Gpu {
         theta: f32,
         multiplier: f32,
     ) -> Result<()> {
+        let ring = cache.ring();
         ensure!(
             dim == 128 && ring.valid() && kvh > 0 && qh.is_multiple_of(kvh),
             "unsupported attention dimensions"
@@ -1609,6 +1615,7 @@ impl Gpu {
         v.fits(kvh * dim)?;
         gate.fits(qh * dim)?;
         out.fits(qh * dim)?;
+        let [kc, vc] = cache.buffers(Access::WriteFrom(pos));
         kc.fits(ring.slots * kvh * dim)?;
         vc.fits(ring.slots * kvh * dim)?;
         check(unsafe {
@@ -1771,24 +1778,24 @@ impl Gpu {
         q: &Buffer,
         k: &Buffer,
         v: &Buffer,
-        kc: &Buffer,
-        vc: &Buffer,
+        cache: &KvCache,
         out: &Buffer,
         pos: usize,
         rows: usize,
-        ring: Ring,
         qh: usize,
         kvh: usize,
         dim: usize,
         gate: &Buffer,
         tree: Option<&TreeRows>,
     ) -> Result<()> {
+        let ring = cache.ring();
         ensure!(ring.valid(), "invalid KV ring");
         q.fits(rows * qh * dim)?;
         gate.fits(rows * qh * dim)?;
         out.fits(rows * qh * dim)?;
         k.fits(rows * kvh * dim)?;
         v.fits(rows * kvh * dim)?;
+        let [kc, vc] = cache.buffers(Access::Read);
         kc.fits(ring.slots * kvh * dim)?;
         vc.fits(ring.slots * kvh * dim)?;
         check(unsafe {
@@ -1809,6 +1816,7 @@ impl Gpu {
                 self.ctx.as_ptr(),
                 gate.p(),
                 tree.map_or(std::ptr::null(), std::ptr::from_ref),
+                cache.codes(),
             )
         })
     }

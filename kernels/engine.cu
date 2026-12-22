@@ -2549,11 +2549,18 @@ launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
                                                 partial, tree);
 }
 #include "chunk_attention.cuh"
+// Sizes the codes of any `positions` consecutive positions. Returns the bytes that
+// `tiles` needs.
+extern "C" size_t gl_history_codes(HistoryCodes *codes, int positions) {
+  *codes = {nullptr, (positions + CA_KEYS - 1) / CA_KEYS + 1, 0, 0};
+  return size_t(codes->slots) * 2 * CA_KV_HEADS * sizeof(ChunkTile);
+}
 extern "C" int gl_tree_attention(const void *q, const void *k, const void *v,
                                  const void *kc, const void *vc, void *out,
                                  int pos, int rows, int capacity, int window,
                                  int qheads, int kvheads, int dim, Context *ctx,
-                                 const bf16 *gate, const void *tree_rows) {
+                                 const bf16 *gate, const void *tree_rows,
+                                 HistoryCodes *codes) {
   int group = qheads / kvheads;
   if (tree_rows && rows > TREE_ROWS) {
     snprintf(error_text, sizeof(error_text), "a draft tree has at most %d rows",
@@ -2576,7 +2583,7 @@ extern "C" int gl_tree_attention(const void *q, const void *k, const void *v,
     a.kc = (const bf16 *)kc, a.vc = (const bf16 *)vc;
     a.pos = pos, a.rows = rows, a.capacity = capacity, a.window = window;
     a.tree = tree;
-    CU(launch_chunk_attention(ctx, a, (bf16 *)out, gate));
+    CU(launch_chunk_attention(ctx, a, (bf16 *)out, gate, codes));
     return 0;
   }
   int tokens = PA_ROWS / group;
@@ -2615,7 +2622,7 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
                                     int qheads,
                                     int kvheads, int dim, Context *ctx, const bf16 *gate = nullptr) {
   return gl_tree_attention(q, k, v, kc, vc, out, pos, rows, capacity, window,
-                           qheads, kvheads, dim, ctx, gate, nullptr);
+                           qheads, kvheads, dim, ctx, gate, nullptr, nullptr);
 }
 
 // Moves the kept rows of a verify pass to the front of its chunk in every

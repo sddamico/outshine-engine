@@ -1,12 +1,14 @@
 """Compare the CUDA ABI against independent Torch calculations on the actual GPU."""
 import ctypes as C
 import pathlib
+import random
 import torch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 lib = C.CDLL(str(ROOT / "artifacts/libglimmer_cuda.so"))
 lib.gl_error.restype = C.c_char_p
 lib.gl_attention_workspace.restype = C.c_size_t
+lib.gl_history_codes.restype = C.c_size_t
 
 def call(name, *args):
     status = getattr(lib, name)(*args)
@@ -276,6 +278,17 @@ def tree_rows(parents):
         tree.depth[row] = tree.depth[parents[row]] + 1
     return tree
 
+class HistoryCodes(C.Structure):
+    _fields_ = [("tiles", C.c_void_p), ("slots", C.c_int), ("first", C.c_int), ("end", C.c_int)]
+
+# The tensor owns the tiles.
+def history_codes(positions):
+    codes = HistoryCodes()
+    size = lib.gl_history_codes(C.byref(codes), positions)
+    tiles = torch.randint(256, (size,), device=device, dtype=torch.uint8)
+    codes.tiles = tiles.data_ptr()
+    return codes, tiles
+
 def check_gated_attention(name, out, *args):
     gate, expected = torch.randn_like(out), torch.empty_like(out)
     call(name, *args, None)
@@ -514,7 +527,40 @@ hidden = pos + some[:, None] < torch.arange(capacity, device=device)
 expected = attend(*(eight_bits(t.float()) for t in (q[some], *kv)), hidden)
 check_eight_bits(out[some], expected)
 check_eight_bits(gated[some], expected * gate[some].float().sigmoid())
-del kv, expected
+codes, tiles = history_codes(capacity)
+call("gl_tree_attention", ptr(q), *(ptr(t[pos:].contiguous()) for t in kv), *map(ptr, kv),
+     ptr(gated), pos, n, capacity, capacity, qh, kvh, dim, ctx, None, None, C.byref(codes))
+assert torch.equal(gated, out), "kept codes of a long history"
+del kv, expected, codes, tiles
+
+# Codes kept between passes must be those of the cache, through rewinds, writes that
+# no batched pass sees, and wraps of both rings.
+random.seed(5)
+for window, capacity, longest in [(300, 700, 150), (517, 4000, 600), (9000, 9000, 1024)]:
+    codes, tiles = history_codes(min(window + longest, capacity))
+    kc = torch.randn(capacity, kvh, dim, device=device, dtype=dtype)
+    vc = torch.randn_like(kc)
+    pos = newest = 0
+    for _ in range(150):
+        n = random.choice([1, 3, 16, 17, 32, random.randint(17, longest), longest])
+        if pos + n > capacity and window == capacity:
+            pos = newest = 0
+        q = (torch.randn(n, qh, dim, device=device) * sharpness).to(dtype)
+        k, v = (torch.randn(n, kvh, dim, device=device, dtype=dtype) for _ in range(2))
+        codes.end = min(codes.end, pos)
+        slots = torch.arange(pos, pos + n, device=device) % capacity
+        kc[slots], vc[slots] = k, v
+        results = []
+        for kept in (C.byref(codes), None):
+            results.append(torch.empty_like(q))
+            call("gl_tree_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(results[-1]), pos, n, capacity, window, qh, kvh, dim, ctx, None, None, kept)
+        assert torch.equal(*results), (window, pos, n, codes.first, codes.end)
+        pos += n
+        newest = max(newest, pos)
+        if random.random() < 0.4:
+            # The ring still has to hold the window.
+            oldest = max(0, newest - capacity + window) if newest > capacity else 0
+            pos = random.choice([random.randint(oldest, pos), max(oldest, pos - n)])
 
 # Rows of a draft tree read the history their depth allows and, of the chunk,
 # their ancestors and themselves. The chunk straddles a key tile, the window
@@ -536,7 +582,7 @@ for window, capacity, pos in [(2048, 2368, 2300), (2048, 2368, 9), (8192, 8192, 
     if edge >= 0:
         kc[edge % capacity, 0] = (q[12, 0].float() * 4).to(dtype)
     out = torch.empty_like(q)
-    call("gl_tree_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), pos, 16, capacity, window, qh, kvh, dim, ctx, None, C.byref(tree))
+    call("gl_tree_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), pos, 16, capacity, window, qh, kvh, dim, ctx, None, C.byref(tree), None)
     past = torch.arange(pos - history, pos, device=device)
     hidden = torch.cat([pos + depth[:, None] - past[None, :] >= window, ~reads], 1)
     keys, values = (torch.cat([cache[past % capacity], chunk]).float() for cache, chunk in ((kc, k), (vc, v)))
