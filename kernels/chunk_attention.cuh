@@ -1,34 +1,54 @@
-// Causal attention for prompt chunks, with both products on BF16 Tensor Cores.
+// Causal attention for prompt chunks, with both products on INT8 Tensor Cores,
+// which multiply four times as fast as BF16's.
 //
-// A block serves one KV head and `Warps` consecutive tokens. Warp w holds the
-// 16 grouped heads of token w as the 16 rows of its MMAs, so every warp reads
-// the same 64-key tiles and one load of the history feeds 16 * Warps rows. The
-// K and V tiles take turns: one is copied in while the other is multiplied.
-// Softmax runs online in base 2 on the score fragments, which already have the
-// layout the weights need as the left operand of the value product.
+// The cache stays BF16. chunk_codes first turns the keys and values a chunk
+// reads into signed bytes, each against its own largest magnitude, laid out as
+// the MMAs load them.
 //
-// Key tiles are divided over `splits` blocks to fill the GPU's SMs. Each block
-// publishes a maximum, a weight sum and a value sum per row, and
-// attention_combine folds them.
-constexpr int CA_DIM = 128, CA_HEADS = 16, CA_KV_HEADS = 2, CA_KEYS = 64;
-constexpr int CA_VECS = CA_DIM / 8; // 16-byte vectors in a row
-constexpr int CA_WARPS = 16;
-constexpr size_t CA_WORKSPACE = size_t(128) << 20;
+// A chunk_attention block serves one KV head and CA_WARPS consecutive tokens.
+// Warp w holds the 16 grouped heads of token w as the 16 rows of its MMAs, so
+// every warp reads the same 128-key tiles. Two tiles take turns: one is copied
+// in while the other is multiplied. Softmax runs online in base 2 on the score
+// fragments. A tile's weights, times the scales of their values, become
+// unsigned bytes against the row's largest one in that tile, so keys far below
+// the global maximum keep their precision.
+//
+// Key tiles are divided over `splits` blocks to fill the GPU's SMs, and a history
+// too long for the scratch memory over several launches. Each block publishes a
+// maximum, a weight sum and a value sum per row, and attention_combine folds
+// them.
+constexpr int CA_DIM = 128, CA_HEADS = 16, CA_KV_HEADS = 2, CA_KEYS = 128;
+constexpr int CA_WARPS = 8, CA_THREADS = CA_WARPS * 32;
+constexpr size_t CA_CODES = size_t(64) << 20, CA_PARTIAL = size_t(128) << 20;
 constexpr size_t CA_RECORD = (CA_DIM + 2) * sizeof(float);
 
+// Keys by [key][dimension] or values by [dimension][column], both swizzled.
+// ca_key orders the columns. A code of 1 stands for the key's scale.
+struct ChunkTile {
+  uint8_t codes[CA_KEYS * CA_DIM];
+  float scales[CA_KEYS];
+};
 struct ChunkAttention {
   const bf16 *q, *k, *v, *kc, *vc;
+  ChunkTile *tiles; // [KV head][keys, values][tile]
   float *ml, *partial;
   int pos, rows;
   int capacity; // slots of the KV ring
   int window;   // newest keys a query may read, itself included
-  int splits;
+  int first_tile, tile_count; // those of this launch
+  int splits, first_split, records; // records of a row over all launches
 };
 
-// Tile rows are XOR-swizzled, so the eight lanes that load one 8x8 matrix
-// read eight different shared-memory banks.
-__device__ __forceinline__ unsigned ca_offset(int row, int vec) {
-  return unsigned(row * CA_VECS + (vec ^ (row & 7))) * 16;
+// Offset of 16 codes. The eight lanes that load one 8x8 matrix read eight
+// different shared-memory banks.
+__device__ __forceinline__ unsigned ca_codes(int row, int vec) {
+  return unsigned(row * 8 + (vec ^ (row & 7))) * 16;
+}
+// Lane 4g + part holds the scores of keys 8n + 2 part and the next one, but an
+// MMA takes four adjacent columns from it. Column 16b + 4 part + i of the value
+// product is therefore this key.
+__device__ __forceinline__ int ca_key(int b, int part, int i) {
+  return 16 * b + 8 * (i / 2) + 2 * part + i % 2;
 }
 __device__ __forceinline__ unsigned ca_address(const void *p) {
   return unsigned(__cvta_generic_to_shared(p));
@@ -41,87 +61,165 @@ __device__ __forceinline__ void ca_copies_done() {
   asm volatile("cp.async.wait_all;" ::: "memory");
   __syncthreads();
 }
-template <bool Transposed>
 __device__ __forceinline__ void ca_load(uint32_t (&r)[4], unsigned address) {
-  if constexpr (Transposed)
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 "
-                 "{%0, %1, %2, %3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(address) : "memory");
-  else
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
-                 "{%0, %1, %2, %3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(address) : "memory");
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
+               "{%0, %1, %2, %3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(address) : "memory");
 }
-__device__ __forceinline__ void ca_mma(float (&c)[4], const uint32_t (&a)[4],
-                                       uint32_t b0, uint32_t b1) {
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+__device__ __forceinline__ void ca_mma_s8(int (&c)[4], const uint32_t (&a)[4],
+                                          uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
                "{%0, %1, %2, %3};"
-               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ uint32_t ca_pack(float lo, float hi) {
-  __nv_bfloat162 pair = __floats2bfloat162_rn(lo, hi);
-  return *reinterpret_cast<const uint32_t *>(&pair);
+__device__ __forceinline__ void ca_mma_u8(int (&c)[4], const uint32_t (&a)[4],
+                                          uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+               "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+               "{%0, %1, %2, %3};"
+               : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// The low byte of the result is x * scale, rounded.
+__device__ __forceinline__ uint32_t ca_code(float x, float scale) {
+  return __float_as_uint(__fmaf_rn(x, scale, 12582912.f));
+}
+__device__ __forceinline__ uint32_t ca_bytes(uint32_t a, uint32_t b,
+                                             uint32_t c, uint32_t d) {
+  return __byte_perm(__byte_perm(a, b, 0x0040), __byte_perm(c, d, 0x0040),
+                     0x5410);
+}
+__device__ __forceinline__ float ca_top(float x, int lanes) {
+#pragma unroll
+  for (int delta = lanes / 2; delta; delta /= 2)
+    x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, delta));
+  return x;
+}
+
+__device__ __forceinline__ void ca_read(float (&x)[4], const bf16 *p) {
+  const uint2 data = *reinterpret_cast<const uint2 *>(p);
+  const float2 low = __bfloat1622float2(
+                   reinterpret_cast<const __nv_bfloat162 &>(data.x)),
+               high = __bfloat1622float2(
+                   reinterpret_cast<const __nv_bfloat162 &>(data.y));
+  x[0] = low.x, x[1] = low.y, x[2] = high.x, x[3] = high.y;
+}
+__device__ __forceinline__ float ca_largest(const float (&x)[4]) {
+  return fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])),
+               fmaxf(fabsf(x[2]), fabsf(x[3])));
+}
+
+// Grid: [tiles, keys and values of each KV head]. A warp encodes the four keys of
+// one MMA column group, a lane four dimensions of each.
+__global__ void __launch_bounds__(CA_THREADS) chunk_codes(ChunkAttention a) {
+  __shared__ __align__(16) uint8_t tile[CA_KEYS * CA_DIM];
+  const int kh = blockIdx.y / 2, lane = threadIdx.x % 32;
+  const bool values = blockIdx.y % 2;
+  const int base = (a.first_tile + blockIdx.x) * CA_KEYS;
+  const int low = max(0, a.pos - a.window + 1), end = a.pos + a.rows;
+  const bf16 *cache = values ? a.vc : a.kc, *chunk = values ? a.v : a.k;
+  ChunkTile &out = a.tiles[size_t(blockIdx.y) * a.tile_count + blockIdx.x];
+  for (int group = threadIdx.x / 32; group < CA_KEYS / 4; group += CA_WARPS) {
+    uint32_t code[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const int key = ca_key(group / 4, group % 4, i), t = base + key;
+      float x[4] = {0, 0, 0, 0};
+      if (t >= low && t < end) {
+        const bf16 *row = t < a.pos ? cache + size_t(t % a.capacity) * 2 * CA_DIM
+                                    : chunk + size_t(t - a.pos) * 2 * CA_DIM;
+        ca_read(x, row + kh * CA_DIM + 4 * lane);
+      }
+      const float top = ca_top(ca_largest(x), 32);
+      const float scale = top > 0 ? 127 / top : 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        code[i][j] = ca_code(x[j], scale);
+      if (lane == i)
+        out.scales[key] = top * (1.f / 127);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const unsigned at =
+          values ? ca_codes(4 * lane + i, group / 4) + group % 4 * 4
+                 : ca_codes(ca_key(group / 4, group % 4, i), lane / 4) +
+                       lane % 4 * 4;
+      *reinterpret_cast<uint32_t *>(tile + at) =
+          values ? ca_bytes(code[0][i], code[1][i], code[2][i], code[3][i])
+                 : ca_bytes(code[i][0], code[i][1], code[i][2], code[i][3]);
+    }
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < int(sizeof(tile)) / 16; i += CA_THREADS)
+    reinterpret_cast<uint4 *>(out.codes)[i] =
+        reinterpret_cast<const uint4 *>(tile)[i];
 }
 
 // Grid: [token blocks, KV heads, splits].
-template <int Warps>
-__global__ void __launch_bounds__(Warps * 32, 1)
+__global__ void __launch_bounds__(CA_THREADS)
     chunk_attention(ChunkAttention a) {
-  extern __shared__ __align__(16) uint8_t tiles[];
-  constexpr int threads = Warps * 32, q_rows = Warps * CA_HEADS;
-  uint8_t *qs = tiles, *ks = qs + q_rows * CA_DIM * 2,
-          *vs = ks + CA_KEYS * CA_DIM * 2;
-  const int kh = blockIdx.y, first = blockIdx.x * Warps;
+  // Tiles of keys and values, two of each.
+  extern __shared__ __align__(16) uint8_t chunk_smem[];
+  auto shared = reinterpret_cast<ChunkTile (*)[2]>(chunk_smem);
+  const int kh = blockIdx.y, first = blockIdx.x * CA_WARPS;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int group = lane / 4, part = lane % 4;
   const bool live = first + warp < a.rows;
   const int query = a.pos + first + warp;
-  const int last = a.pos + min(first + Warps, a.rows) - 1;
+  const int last = a.pos + min(first + CA_WARPS, a.rows) - 1;
   const int low = max(0, a.pos + first - a.window + 1);
-  const int tile0 = low / CA_KEYS, count = last / CA_KEYS - tile0 + 1;
+  const int tile0 = max(low / CA_KEYS, a.first_tile);
+  const int count =
+      max(0, min(last / CA_KEYS + 1, a.first_tile + a.tile_count) - tile0);
   const int begin = tile0 + int(blockIdx.z) * count / a.splits;
   const int end = tile0 + int(blockIdx.z + 1) * count / a.splits;
 
-  auto stage = [&](uint8_t *tile, const bf16 *cache, const bf16 *chunk,
-                   int index) {
-    const int base = index * CA_KEYS, slot = base % a.capacity;
+  auto stage = [&](int tile) {
 #pragma unroll
-    for (int e = tid; e < CA_KEYS * CA_VECS; e += threads) {
-      const int key = e / CA_VECS, vec = e % CA_VECS, t = base + key;
-      uint8_t *dst = tile + ca_offset(key, vec);
-      if (t < low || t > last) {
-        *reinterpret_cast<uint4 *>(dst) = make_uint4(0, 0, 0, 0);
-        continue;
-      }
-      const bf16 *src = t < a.pos ? cache + size_t(slot + key) * 2 * CA_DIM
-                                  : chunk + size_t(t - a.pos) * 2 * CA_DIM;
-      ca_copy(dst, src + kh * CA_DIM + vec * 8);
+    for (int kind = 0; kind < 2; kind++) {
+      const auto src = reinterpret_cast<const uint4 *>(
+          &a.tiles[size_t(2 * kh + kind) * a.tile_count + tile - a.first_tile]);
+      const auto dst = reinterpret_cast<uint4 *>(&shared[tile % 2][kind]);
+#pragma unroll
+      for (int i = tid; i < int(sizeof(ChunkTile)) / 16; i += CA_THREADS)
+        ca_copy(dst + i, src + i);
     }
   };
-  for (int e = tid; e < q_rows * CA_VECS; e += threads) {
-    const int row = e / CA_VECS, vec = e % CA_VECS;
-    const int token = first + row / CA_HEADS;
-    if (token >= a.rows)
-      continue;
-    const int head = kh * CA_HEADS + row % CA_HEADS;
-    ca_copy(qs + ca_offset(row, vec),
-            a.q + (size_t(token) * CA_KV_HEADS * CA_HEADS + head) * CA_DIM +
-                vec * 8);
-  }
   if (begin < end)
-    stage(ks, a.kc, a.k, begin);
+    stage(begin);
 
-  // A lane's part of fragment n covers rows group and group + 8, and columns
-  // 8n + 2 part and the next one.
+  // A lane's part of an MMA covers rows group and group + 8.
+  uint32_t qf[CA_DIM / 32][4] = {};
+  float qs[2] = {0, 0};
+  if (live) {
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      const size_t head = size_t(first + warp) * CA_KV_HEADS * CA_HEADS +
+                          kh * CA_HEADS + group + h * 8;
+      float x[CA_DIM / 16][4], top = 0;
+#pragma unroll
+      for (int b = 0; b < CA_DIM / 16; b++) {
+        ca_read(x[b], a.q + head * CA_DIM + 16 * b + 4 * part);
+        top = fmaxf(top, ca_largest(x[b]));
+      }
+      top = ca_top(top, 4);
+      const float scale = top > 0 ? 127 / top : 0;
+#pragma unroll
+      for (int b = 0; b < CA_DIM / 16; b++)
+        qf[b / 2][b % 2 * 2 + h] =
+            ca_bytes(ca_code(x[b][0], scale), ca_code(x[b][1], scale),
+                     ca_code(x[b][2], scale), ca_code(x[b][3], scale));
+      // Scores in units of log2, divided by sqrt(CA_DIM).
+      qs[h] = top * (0.08838834764831845f * 1.4426950408889634f / 127);
+    }
+  }
+
   constexpr int key_tiles = CA_KEYS / 8, dim_tiles = CA_DIM / 8;
-  constexpr float scale = 0.08838834764831845f * 1.4426950408889634f;
-  const int mat = lane / 8, r8 = lane % 8;
-  const unsigned q_base = ca_address(qs), k_base = ca_address(ks),
-                 v_base = ca_address(vs);
+  // The row and the 16 codes a lane loads for its part of four 8x8 matrices.
+  const int load_row = lane % 8 + lane / 16 * 8, load_vec = lane / 8 % 2;
   float maximum[2] = {-INFINITY, -INFINITY}, sum[2] = {0, 0};
   float acc[dim_tiles][4];
 #pragma unroll
@@ -133,36 +231,32 @@ __global__ void __launch_bounds__(Warps * 32, 1)
   for (int tile = begin; tile < end; tile++) {
     const int base = tile * CA_KEYS;
     ca_copies_done();
-    stage(vs, a.vc, a.v, tile);
-    const bool reads =
-        live && base <= query && base + CA_KEYS > query - a.window + 1;
+    if (tile + 1 < end)
+      stage(tile + 1);
+    if (!live || base > query || base + CA_KEYS <= query - a.window + 1)
+      continue;
+    const ChunkTile &keys = shared[tile % 2][0], &values = shared[tile % 2][1];
     float s[key_tiles][4];
-    if (reads) {
 #pragma unroll
-      for (int n = 0; n < key_tiles; n++)
+    for (int n = 0; n < key_tiles; n += 2) {
+      int dot[2][4] = {};
+#pragma unroll
+      for (int d = 0; d < CA_DIM / 32; d++) {
+        uint32_t kf[4];
+        ca_load(kf, ca_address(keys.codes) +
+                        ca_codes(n * 8 + load_row, 2 * d + load_vec));
+        ca_mma_s8(dot[0], qf[d], kf[0], kf[1]);
+        ca_mma_s8(dot[1], qf[d], kf[2], kf[3]);
+      }
+#pragma unroll
+      for (int m = 0; m < 2; m++) {
+        const float2 ks = *reinterpret_cast<const float2 *>(
+            &keys.scales[8 * (n + m) + 2 * part]);
 #pragma unroll
         for (int i = 0; i < 4; i++)
-          s[n][i] = 0;
-#pragma unroll
-      for (int d = 0; d < CA_VECS; d += 2) {
-        uint32_t qf[4], kf[4];
-        ca_load<false>(qf, q_base + ca_offset(warp * CA_HEADS + r8 +
-                                                  mat % 2 * 8,
-                                              d + mat / 2));
-#pragma unroll
-        for (int n = 0; n < key_tiles; n += 2) {
-          ca_load<false>(
-              kf, k_base + ca_offset(n * 8 + r8 + mat / 2 * 8, d + mat % 2));
-          ca_mma(s[n], qf, kf[0], kf[1]);
-          ca_mma(s[n + 1], qf, kf[2], kf[3]);
-        }
+          s[n + m][i] = float(dot[m][i]) * (qs[i / 2] * (i % 2 ? ks.y : ks.x));
       }
     }
-    ca_copies_done();
-    if (tile + 1 < end)
-      stage(ks, a.kc, a.k, tile + 1);
-    if (!reads)
-      continue;
     if (base + CA_KEYS - 1 > query || base <= query - a.window) {
 #pragma unroll
       for (int n = 0; n < key_tiles; n++)
@@ -179,46 +273,61 @@ __global__ void __launch_bounds__(Warps * 32, 1)
 #pragma unroll
       for (int i = 0; i < 4; i++)
         top[i / 2] = fmaxf(top[i / 2], s[n][i]);
-    float keep[2], added[2] = {0, 0};
+    float keep[2], largest[2] = {0, 0};
 #pragma unroll
     for (int h = 0; h < 2; h++) {
-      top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffff, top[h], 1));
-      top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffff, top[h], 2));
       // A tile that is read holds a key of every row, so `next` is finite.
-      const float next = fmaxf(maximum[h], top[h] * scale);
+      const float next = fmaxf(maximum[h], ca_top(top[h], 4));
       keep[h] = exp2f(maximum[h] - next);
       maximum[h] = next;
+      sum[h] *= keep[h];
     }
-    uint32_t weights[key_tiles / 2][4];
 #pragma unroll
     for (int n = 0; n < key_tiles; n++) {
-      float w[4];
+      const float2 vs =
+          *reinterpret_cast<const float2 *>(&values.scales[8 * n + 2 * part]);
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        w[i] = exp2f(__fmaf_rn(s[n][i], scale, -maximum[i / 2]));
-        added[i / 2] += w[i];
+        const float w = exp2f(s[n][i] - maximum[i / 2]);
+        sum[i / 2] += w;
+        s[n][i] = w * (i % 2 ? vs.y : vs.x);
+        largest[i / 2] = fmaxf(largest[i / 2], s[n][i]);
       }
-      weights[n / 2][n % 2 * 2] = ca_pack(w[0], w[1]);
-      weights[n / 2][n % 2 * 2 + 1] = ca_pack(w[2], w[3]);
     }
+    float unit[2], scale[2];
 #pragma unroll
-    for (int h = 0; h < 2; h++)
-      sum[h] = __fmaf_rn(sum[h], keep[h], added[h]);
+    for (int h = 0; h < 2; h++) {
+      largest[h] = ca_top(largest[h], 4);
+      scale[h] = largest[h] > 0 ? 255 / largest[h] : 0;
+      unit[h] = largest[h] * (1.f / 255);
+    }
+    uint32_t weights[CA_KEYS / 32][4];
 #pragma unroll
-    for (int n = 0; n < dim_tiles; n++)
+    for (int b = 0; b < CA_KEYS / 16; b++)
 #pragma unroll
-      for (int i = 0; i < 4; i++)
-        acc[n][i] *= keep[i / 2];
+      for (int h = 0; h < 2; h++)
+        weights[b / 2][b % 2 * 2 + h] =
+            ca_bytes(ca_code(s[2 * b][2 * h], scale[h]),
+                     ca_code(s[2 * b][2 * h + 1], scale[h]),
+                     ca_code(s[2 * b + 1][2 * h], scale[h]),
+                     ca_code(s[2 * b + 1][2 * h + 1], scale[h]));
 #pragma unroll
-    for (int j = 0; j < key_tiles / 2; j++)
+    for (int n = 0; n < dim_tiles; n += 2) {
+      int part_sum[2][4] = {};
 #pragma unroll
-      for (int n = 0; n < dim_tiles; n += 2) {
+      for (int j = 0; j < CA_KEYS / 32; j++) {
         uint32_t vf[4];
-        ca_load<true>(
-            vf, v_base + ca_offset(j * 16 + r8 + mat % 2 * 8, n + mat / 2));
-        ca_mma(acc[n], weights[j], vf[0], vf[1]);
-        ca_mma(acc[n + 1], weights[j], vf[2], vf[3]);
+        ca_load(vf, ca_address(values.codes) +
+                        ca_codes(n * 8 + load_row, 2 * j + load_vec));
+        ca_mma_u8(part_sum[0], weights[j], vf[0], vf[1]);
+        ca_mma_u8(part_sum[1], weights[j], vf[2], vf[3]);
       }
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        acc[n + i / 4][i % 4] =
+            __fmaf_rn(float(part_sum[i / 4][i % 4]), unit[i % 4 / 2],
+                      acc[n + i / 4][i % 4] * keep[i % 4 / 2]);
+    }
   }
   if (!live)
     return;
@@ -228,7 +337,7 @@ __global__ void __launch_bounds__(Warps * 32, 1)
     sum[h] += __shfl_xor_sync(0xffffffff, sum[h], 2);
     const size_t head = size_t(first + warp) * CA_KV_HEADS * CA_HEADS +
                         kh * CA_HEADS + group + h * 8;
-    const size_t record = head * a.splits + blockIdx.z;
+    const size_t record = head * a.records + a.first_split + blockIdx.z;
     if (part == 0)
       *reinterpret_cast<float2 *>(a.ml + record * 2) =
           make_float2(maximum[h], sum[h]);
@@ -241,11 +350,8 @@ __global__ void __launch_bounds__(Warps * 32, 1)
 }
 
 // The fewest splits that leave few SMs idle in the last round of blocks.
-static int chunk_attention_splits(int blocks, int tiles, int rows, int sms) {
-  const size_t split_bytes =
-      size_t(rows) * CA_KV_HEADS * CA_HEADS * CA_RECORD;
-  const int limit = std::min(
-      {64, std::max(1, tiles / 2), int(CA_WORKSPACE / split_bytes)});
+static int chunk_attention_splits(int blocks, int tiles, int limit, int sms) {
+  limit = std::min({128, std::max(1, tiles / 2), limit});
   int best = 1;
   float filled = 0;
   for (int s = 1; s <= limit; s++) {
@@ -260,24 +366,37 @@ static int chunk_attention_splits(int blocks, int tiles, int rows, int sms) {
 static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
                                           bf16 *out, const bf16 *gate) {
   if (!c->chunk_workspace)
-    if (auto e = cudaMalloc(&c->chunk_workspace, CA_WORKSPACE))
+    if (auto e = cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL))
       return e;
-  const int blocks = (a.rows + CA_WARPS - 1) / CA_WARPS;
-  const int keys = std::min(a.pos + CA_WARPS, a.window);
-  a.splits = chunk_attention_splits(blocks * CA_KV_HEADS, keys / CA_KEYS,
-                                    a.rows, c->sms);
-  const int heads = a.rows * CA_KV_HEADS * CA_HEADS;
-  a.ml = (float *)c->chunk_workspace;
-  a.partial = a.ml + size_t(heads) * a.splits * 2;
-  constexpr size_t smem =
-      (CA_WARPS * CA_HEADS + 2 * CA_KEYS) * CA_DIM * sizeof(bf16);
+  constexpr int smem = 4 * sizeof(ChunkTile);
   static const cudaError_t sized = cudaFuncSetAttribute(
-      chunk_attention<CA_WARPS>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-      int(smem));
+      chunk_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   if (sized != cudaSuccess)
     return sized;
-  chunk_attention<CA_WARPS>
-      <<<dim3(blocks, CA_KV_HEADS, a.splits), CA_WARPS * 32, smem>>>(a);
-  launch_combine<16>(heads, a.splits, a.ml, a.partial, out, gate);
+
+  constexpr int longest = CA_CODES / (2 * CA_KV_HEADS * sizeof(ChunkTile));
+  const int first = std::max(0, a.pos - a.window + 1) / CA_KEYS;
+  const int tiles = (a.pos + a.rows - 1) / CA_KEYS - first + 1;
+  const int launches = (tiles + longest - 1) / longest;
+  const int blocks = (a.rows + CA_WARPS - 1) / CA_WARPS;
+  const int heads = a.rows * CA_KV_HEADS * CA_HEADS;
+  // A block reads fewer tiles than the chunk once the window is full.
+  const int read = std::min(a.pos + CA_WARPS, a.window) / CA_KEYS;
+  a.splits = chunk_attention_splits(
+      blocks * CA_KV_HEADS, read / launches,
+      int(CA_PARTIAL / (heads * CA_RECORD)) / launches, c->sms);
+  a.records = a.splits * launches;
+  a.tiles = (ChunkTile *)c->chunk_workspace;
+  a.ml = (float *)((char *)c->chunk_workspace + CA_CODES);
+  a.partial = a.ml + size_t(heads) * a.records * 2;
+  for (int i = 0; i < launches; i++) {
+    a.first_split = i * a.splits;
+    a.first_tile = first + i * longest;
+    a.tile_count = std::min(longest, tiles - i * longest);
+    chunk_codes<<<dim3(a.tile_count, 2 * CA_KV_HEADS), CA_THREADS>>>(a);
+    chunk_attention<<<dim3(blocks, CA_KV_HEADS, a.splits), CA_THREADS, smem>>>(
+        a);
+  }
+  launch_combine<16>(heads, a.records, a.ml, a.partial, out, gate);
   return cudaGetLastError();
 }

@@ -110,7 +110,10 @@ impl Matrix {
         } else {
             None
         };
-        let swizzled = if input_scale.is_some() {
+        let attention = matches!((rows, cols), (4096 | 256, 6656) | (6656, 4096));
+        let swizzled = if input_scale.is_some()
+            || (format == Format::Nvfp4 && attention && gpu.lookup_storage == Storage::Device)
+        {
             Some(gpu.swizzle(scales.as_ref().unwrap(), rows, cols)?)
         } else {
             None
@@ -123,7 +126,7 @@ impl Matrix {
         } else {
             None
         };
-        let scales = if swizzled.is_some() { None } else { scales };
+        let scales = scales.filter(|_| input_scale.is_none());
         Ok(Self {
             weight,
             scales,
@@ -231,6 +234,32 @@ impl Matrix {
         };
         gpu.matmul16(weight, x, out, self.rows, n, self.cols)
     }
+    fn multiplies_terms(&self, n: usize) -> bool {
+        n > 16 && self.input_scale.is_none() && self.swizzled.is_some()
+    }
+    /// Multiplies the `n` rows that `quant4_terms` left in `scratch`.
+    fn forward_terms(
+        &self,
+        gpu: &Gpu,
+        scratch: &Scratch,
+        inverse: &Buffer,
+        products: &Buffer,
+        out: &Buffer,
+        n: usize,
+    ) -> Result<()> {
+        gpu.matmul4(
+            &self.weight,
+            self.swizzled.as_ref().context("expected tiled scales")?,
+            &scratch.packed,
+            &scratch.scales,
+            products,
+            self.rows,
+            2 * n,
+            self.cols,
+            self.global,
+        )?;
+        gpu.add_terms(products, out, inverse, n, self.rows)
+    }
     /// Whether `n` rows go through `gemm4_n16`, padded to 16. cuBLAS uses the
     /// same K partitions for 9–16 rows. Smaller Q, gate and O batches need a
     /// different reduction order.
@@ -311,6 +340,7 @@ impl Layer {
             m.cols,
             input,
         )?;
+        gpu.mark("swiglu")?;
         if rows == 1
             && let Some(packed) = &m.packed_scales
         {
@@ -464,6 +494,8 @@ struct Chunk {
     mlp_gate: Buffer,
     dense: Buffer,
     scratch: Scratch,
+    /// Scales of the rows in a two-term product.
+    inverse: Buffer,
 }
 impl Chunk {
     fn new(c: &TextConfig, rows: usize, dense: usize) -> Result<Self> {
@@ -485,6 +517,7 @@ impl Chunk {
             up: Buffer::zeros(padded * c.intermediate_size)?,
             mlp_gate: Buffer::zeros(padded * c.intermediate_size)?,
             dense: Buffer::zeros(dense)?,
+            inverse: Buffer::new(padded * 4)?,
             scratch: Scratch {
                 packed: Buffer::new(padded * widest / 2)?,
                 scales: Buffer::new(
@@ -1215,6 +1248,7 @@ impl Model {
         let g = &self.gpu;
         let n = ids.len();
         let pos = self.position;
+        let padded = n.next_multiple_of(16);
         let hidden = c.hidden_size;
         let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         ensure!(n > 0 && n <= a.rows, "invalid prefill chunk");
@@ -1264,6 +1298,19 @@ impl Model {
                     qkvg.map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), m.global, out)),
                     &a.normalized,
                 )?;
+            } else if qkvg.iter().all(|(m, _)| m.multiplies_terms(n)) {
+                let s = &a.scratch;
+                g.quant4_terms(
+                    &a.normalized,
+                    &s.packed,
+                    &s.scales,
+                    &a.inverse,
+                    padded,
+                    hidden,
+                )?;
+                for (m, out) in qkvg {
+                    m.forward_terms(g, s, &a.inverse, &a.up, out, padded)?;
+                }
             } else {
                 for (m, out) in qkvg {
                     m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
@@ -1293,7 +1340,13 @@ impl Model {
             } else {
                 "attention_local"
             })?;
-            l.o.forward_rows(g, &a.attn, &a.projected, n, &a.scratch, &a.dense)?;
+            if l.o.multiplies_terms(n) {
+                let s = &a.scratch;
+                g.quant4_terms(&a.attn, &s.packed, &s.scales, &a.inverse, padded, qh * dim)?;
+                l.o.forward_terms(g, s, &a.inverse, &a.up, &a.projected, padded)?;
+            } else {
+                l.o.forward_rows(g, &a.attn, &a.projected, n, &a.scratch, &a.dense)?;
+            }
             g.mark("o")?;
             g.post_norm(
                 &a.projected,
@@ -1308,21 +1361,14 @@ impl Model {
                 None,
             )?;
             g.mark("norm")?;
-            l.gate_up(
-                g,
-                &a.normalized,
-                &a.up,
-                &a.mlp_gate,
-                n.next_multiple_of(16),
-                &a.scratch,
-            )?;
+            l.gate_up(g, &a.normalized, &a.up, &a.mlp_gate, padded, &a.scratch)?;
             g.mark("gate_up")?;
             l.down(
                 g,
                 [&a.mlp_gate, &a.up],
                 None,
                 &a.projected,
-                n.next_multiple_of(16),
+                padded,
                 &a.scratch,
             )?;
             g.mark("down")?;

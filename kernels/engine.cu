@@ -70,7 +70,7 @@ struct Context {
   cublasHandle_t blas;
   void *workspace;
   size_t workspace_bytes = 32 << 20;
-  void *chunk_workspace = nullptr; // partial sums of chunk_attention
+  void *chunk_workspace = nullptr; // of chunk_attention
   int sms;
   int *host_ids;
   cudaEvent_t ready[2];
@@ -871,6 +871,45 @@ __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
   packed[i] = __nv_cvt_float2_to_fp4x2(make_float2(x / s, y / s), __NV_E2M1,
                                         cudaRoundNearest);
 }
+// Bitwise equal to quant_swiglu, with one thread for each 16-value scale. That
+// needs an eighth of the threads, which pays once many rows keep them busy.
+__global__ void __launch_bounds__(256)
+    quant_swiglu_rows(const uint4 *gate, const uint4 *up, uint2 *packed,
+                      uint8_t *scales, int rows, int groups, float global) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * groups)
+    return;
+  float2 values[8];
+  float amax = 0;
+#pragma unroll
+  for (int half = 0; half < 2; half++) {
+    const uint4 g4 = gate[2 * size_t(i) + half], u4 = up[2 * size_t(i) + half];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const float2 g =
+          __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(&g4)[j]);
+      const float2 u =
+          __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(&u4)[j]);
+      const float2 silu = __bfloat1622float2(__floats2bfloat162_rn(
+          g.x / (1 + expf(-g.x)), g.y / (1 + expf(-g.y))));
+      const float2 x = __bfloat1622float2(
+          __floats2bfloat162_rn(silu.x * u.x, silu.y * u.y));
+      values[4 * half + j] = x;
+      amax = fmaxf(amax, fmaxf(fabsf(x.x), fabsf(x.y)));
+    }
+  }
+  const __nv_fp8_e4m3 scale(
+      fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+  const float s = float(scale) * global;
+  scales[scale_idx(i / groups, i % groups, groups)] = scale.__x;
+  uint2 codes;
+#pragma unroll
+  for (int j = 0; j < 8; j++)
+    reinterpret_cast<uint8_t *>(&codes)[j] = __nv_cvt_float2_to_fp4x2(
+        make_float2(values[j].x / s, values[j].y / s), __NV_E2M1,
+        cudaRoundNearest);
+  packed[i] = codes;
+}
 extern "C" int gl_swiglu_radix15(const bf16 *gate, const bf16 *up,
                                   uint8_t *packed, uint8_t *scales, float global,
                                   const uint8_t *down) {
@@ -889,6 +928,10 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
       quant_swiglu<true><<<(pairs + 63) / 64, 64>>>(
           (const bf16 *)x, up, (uint8_t *)packed, (uint8_t *)scales, pairs,
           width / 16, global, down);
+    else if (rows > 16)
+      quant_swiglu_rows<<<(rows * (width / 16) + 255) / 256, 256>>>(
+          (const uint4 *)x, (const uint4 *)up, (uint2 *)packed,
+          (uint8_t *)scales, rows, width / 16, global);
     else
       quant_swiglu<false><<<(pairs + 63) / 64, 64>>>(
           (const bf16 *)x, up, (uint8_t *)packed, (uint8_t *)scales, pairs,
@@ -909,6 +952,7 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
   CU(cudaGetLastError());
   return 0;
 }
+#include "terms.cuh"
 #include "mlp_nibble.cuh"
 #include "mlp_radix.cuh"
 #include "head_f4e.cuh"
@@ -2338,16 +2382,13 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
              PA_DIM, PA_ROWS);
     return -1;
   }
-  if (rows > 16 && qheads == CA_KV_HEADS * CA_HEADS && kvheads == CA_KV_HEADS) {
-    if (pos + rows > capacity && capacity % CA_KEYS) {
-      snprintf(error_text, sizeof(error_text),
-               "a wrapped KV ring needs a multiple of %d slots", CA_KEYS);
-      return -1;
-    }
-    ChunkAttention a{(const bf16 *)q,  (const bf16 *)k,  (const bf16 *)v,
-                     (const bf16 *)kc, (const bf16 *)vc, nullptr,
-                     nullptr,          pos,              rows,
-                     capacity,         window,           1};
+  // Quantizing the history first does not pay for a few rows over a short one.
+  if ((rows > 16 || std::min(pos, window) >= 4096) &&
+      qheads == CA_KV_HEADS * CA_HEADS && kvheads == CA_KV_HEADS) {
+    ChunkAttention a{};
+    a.q = (const bf16 *)q, a.k = (const bf16 *)k, a.v = (const bf16 *)v;
+    a.kc = (const bf16 *)kc, a.vc = (const bf16 *)vc;
+    a.pos = pos, a.rows = rows, a.capacity = capacity, a.window = window;
     CU(launch_chunk_attention(ctx, a, (bf16 *)out, gate));
     return 0;
   }

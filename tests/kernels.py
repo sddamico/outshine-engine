@@ -168,6 +168,28 @@ for n in (1, 2, 4, 5, 8, 9, 12, 13, 14, 15, 16):
         assert logits[n:].isnan().all() and (ids[n:] == -1).all()
 
 
+# Two NVFP4 terms add up to the row within a thirtieth of each group's largest
+# value, whatever the magnitude of the row.
+rows, width = 48, 6656
+x = torch.randn(rows, width, device=device) * torch.logspace(-3, 3, rows, device=device)[:, None]
+x = (x * torch.logspace(-2, 0, width // 16, device=device).repeat_interleave(16)).to(dtype)
+packed = torch.empty(2 * rows, width // 2, device=device, dtype=torch.uint8)
+xs = torch.empty(128, width // 16, device=device, dtype=torch.uint8)
+inverse = torch.empty(rows, device=device)
+call("gl_quant4_terms", ptr(x), ptr(packed), ptr(xs), ptr(inverse), rows, width)
+levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], device=device)
+codes = torch.stack([packed & 15, packed >> 4], -1).view(2 * rows, width)
+row_scales = xs.view(-1, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, -1)[: 2 * rows]
+decoded = levels[codes.long()] * row_scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
+error = (decoded.view(2, rows, width).sum(0) * inverse[:, None] - x.float()).view(rows, -1, 16)
+assert (error.abs().amax(-1) <= x.float().view(rows, -1, 16).abs().amax(-1) / 30).all()
+products = torch.randn(2 * rows, 256, device=device, dtype=dtype)
+added = torch.empty(rows, 256, device=device, dtype=dtype)
+call("gl_add_terms", ptr(products), ptr(added), ptr(inverse), rows, 256)
+expected = products.float().view(2, rows, 256).sum(0) * inverse[:, None]
+assert torch.equal(added, expected.to(dtype))
+
+
 def check_gated_attention(name, out, *args):
     gate, expected = torch.randn_like(out), torch.empty_like(out)
     call(name, *args, None)
@@ -317,12 +339,22 @@ for width in (103, 202752):
         assert first.value == expected
         assert second.value == ids[0].item() == 5
         scores[5] = -float("inf")
-# Windows end inside a 64-key tile, chunks inside a 16-token block, and the ring
+def eight_bits(x):
+    # BF16 values often fall halfway between two codes, so the scale has to round
+    # as the kernel's does. Torch would evaluate 127 / top as a reciprocal.
+    top = x.abs().amax(-1, keepdim=True)
+    scale = torch.full_like(top, 127) / top
+    return (x.double() * scale.double()).round().float() * top / 127
+
+
+# Windows end inside a 128-key tile, chunks inside an 8-token block, and the ring
 # wraps. Long chunks after a long history divide the keys over many blocks.
 for window, capacity, chunks in [(40, 128, [7, 50, 3, 33, 1, 40, 17]), (200, 320, [64, 1, 100, 120]),
-                                 (517, 1088, [512, 16, 1, 7, 500, 300]), (4096, 4096, [1024, 16, 1000, 64, 1024, 33])]:
+                                 (517, 1088, [512, 16, 1, 7, 500, 300]), (4096, 4096, [1024, 16, 1000, 64, 1024, 33, 1000, 16, 5])]:
     total = sum(chunks)
-    q_all = torch.randn(total, qh, dim, device=device, dtype=dtype)
+    # Heads range from flat averages to nearly picking one key.
+    sharpness = torch.linspace(0.5, 6, qh, device=device)[:, None]
+    q_all = (torch.randn(total, qh, dim, device=device) * sharpness).to(dtype)
     k_all = torch.randn(total, kvh, dim, device=device, dtype=dtype)
     v_all = torch.randn_like(k_all)
     kc = torch.zeros(capacity, kvh, dim, device=device, dtype=dtype)
@@ -336,14 +368,23 @@ for window, capacity, chunks in [(40, 128, [7, 50, 3, 33, 1, 40, 17]), (200, 320
         call("gl_cache_rows", ptr(k), ptr(v), ptr(kc), ptr(vc), pos, n, capacity, kvh * dim)
         out[pos:pos + n] = chunk_out
         pos += n
-    ks = k_all.float().repeat_interleave(qh // kvh, dim=1)
-    vs = v_all.float().repeat_interleave(qh // kvh, dim=1)
-    scores = torch.einsum("qhd,khd->hqk", q_all.float(), ks) / dim**0.5
     position = torch.arange(total, device=device)
     distance = position[:, None] - position[None, :]
-    scores.masked_fill_((distance < 0) | (distance >= window), -torch.inf)
-    expected = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vs).to(dtype)
-    torch.testing.assert_close(out, expected, atol=0.03125, rtol=0.015625)
+    hidden = (distance < 0) | (distance >= window)
+    def attend(q, k, v):
+        ks, vs = (t.repeat_interleave(qh // kvh, dim=1) for t in (k, v))
+        scores = torch.einsum("qhd,khd->hqk", q, ks) / dim**0.5
+        return torch.einsum("hqk,khd->qhd", scores.masked_fill(hidden, -torch.inf).softmax(-1), vs)
+    # Long chunks, and short ones after a long history, are computed from
+    # eight-bit vectors. Rounding the attention weights as well adds an error of
+    # its own.
+    exact = [t.float() for t in (q_all, k_all, v_all)]
+    starts = [sum(chunks[:i]) for i in range(len(chunks))]
+    coarse = torch.cat([torch.full((n,), n > 16 or min(start, window) >= 4096, device=device)
+                        for start, n in zip(starts, chunks)])
+    expected = torch.where(coarse[:, None, None], attend(*map(eight_bits, exact)), attend(*exact))
+    error = (out.float() - expected).norm(dim=-1) / expected.norm(dim=-1)
+    assert error.max() < 0.02 and error.mean() < 0.007, (error.max(), error.mean())
     slots = torch.arange(max(0, total - capacity), total, device=device) % capacity
     assert torch.equal(kc[slots], k_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
     assert torch.equal(vc[slots], v_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"

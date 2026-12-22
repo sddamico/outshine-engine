@@ -116,6 +116,21 @@ unsafe extern "C" {
         rows: i32,
         width: i32,
     ) -> i32;
+    fn gl_quant4_terms(
+        x: *const c_void,
+        packed: *mut c_void,
+        scales: *mut c_void,
+        inverse: *mut c_void,
+        rows: i32,
+        width: i32,
+    ) -> i32;
+    fn gl_add_terms(
+        terms: *const c_void,
+        out: *mut c_void,
+        inverse: *const c_void,
+        rows: i32,
+        width: i32,
+    ) -> i32;
     fn gl_quant4(
         x: *const c_void,
         packed: *mut c_void,
@@ -1116,6 +1131,42 @@ impl Gpu {
                 ptr(tiled_down),
             )
         })
+    }
+    /// Encodes each of `n` rows as two NVFP4 rows that add up to it, times a
+    /// power of two whose inverse goes to `inverse`.
+    pub fn quant4_terms(
+        &self,
+        x: &Buffer,
+        packed: &Buffer,
+        scales: &Buffer,
+        inverse: &Buffer,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        x.fits(n * k)?;
+        ensure!(
+            packed.bytes >= n * k
+                && scales.bytes >= (2 * n).div_ceil(128) * 128 * (k / 16).next_multiple_of(4)
+                && inverse.bytes >= n * 4,
+            "activation term buffers too small"
+        );
+        check(unsafe {
+            gl_quant4_terms(x.p(), packed.p(), scales.p(), inverse.p(), n as _, k as _)
+        })
+    }
+    /// Adds the products of the two terms of every row.
+    pub fn add_terms(
+        &self,
+        terms: &Buffer,
+        out: &Buffer,
+        inverse: &Buffer,
+        n: usize,
+        m: usize,
+    ) -> Result<()> {
+        terms.fits(2 * n * m)?;
+        out.fits(n * m)?;
+        ensure!(inverse.bytes >= n * 4, "missing term scales");
+        check(unsafe { gl_add_terms(terms.p(), out.p(), inverse.p(), n as _, m as _) })
     }
     pub fn matmul4(
         &self,
