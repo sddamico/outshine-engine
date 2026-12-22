@@ -1,6 +1,43 @@
 # Local validation
 
-Validated on December 19–21, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
+Validated on December 19–22, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
+
+## Claude Code via Messages at `483dfe5`
+
+Claude Code 2.1.354 ran with an isolated home and project. On the 196,608
+token server at temperature zero and medium effort it read and fixed
+`square`, ran the unit test, and reported success in 2.998 s. A separate
+test run passed with the original test file. Resume recalled the original
+return statement in 472 ms. ToolSearch found TaskStop. A separate session
+used ToolSearch and the installed FFF MCP server to find `72223` in
+`config.rs`. Read identified a red rectangle and blue circle in a PNG.
+The edit and resume also worked through an isolated copy of the local
+Claude router with cloud access disabled.
+
+| Local measurement | Before | After |
+| --- | ---: | ---: |
+| Streaming 1,024 code tokens | 56.20 ms | 0.99 ms |
+| Streaming 4,096 code tokens | 811.83 ms | 3.28 ms |
+| Streaming 8,192 code tokens | 3,092.83 ms | 7.59 ms |
+| Tokenize a follow-up at 12,309 tokens | 10.55 ms | 0.07 ms |
+| Tokenize a follow-up at 145,165 tokens | 148.73 ms | 0.21 ms |
+| CLI edit starting at 145,219 tokens | 56.921 s | 56.744 s |
+| CLI resume at 145,633 tokens | 770 ms | 642 ms |
+
+The first three rows time CPU event generation before and after `5dbc69b`,
+excluding inference and HTTP. Six output and event traces matched, including
+two-stop runs. Tokenization medians over nine runs compare full encoding
+with `f163937` on captured client follow-ups, excluding template rendering.
+The last two rows are single end-to-end measurements on the same source
+snapshot before and after prompt caching. The client edited two constants
+correctly and retrieved `1073741824` without tools on resume.
+
+Replaying 34 fixed tool requests from the two ctxctl tasks took 21.06 s
+over HTTP. The server reused 504,832 of 568,177 input tokens and generated
+2,168 tokens. Across the seven short workloads all 5,373 reference IDs
+and 18 sets of draft counters matched. All 29 regular and nine GPU Rust
+tests, 11 Python tests, CUDA and vision comparisons and the HTTP suites
+with and without the assistant passed.
 
 ## Greedy pipeline, weight prefetch and DFlash2 head at `065ea2d`
 
