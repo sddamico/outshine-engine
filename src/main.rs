@@ -210,6 +210,24 @@ fn main() -> anyhow::Result<()> {
                 },
             )
         }
+        Some("rounds") => {
+            let root = args.get(2).context("rounds requires a checkpoint")?;
+            let text = args.get(3).context("rounds requires a text file")?;
+            let depths: Vec<_> = args
+                .get(4)
+                .map_or("8192,65536", String::as_str)
+                .split(',')
+                .map(str::parse)
+                .collect::<Result<_, _>>()?;
+            let drafter = dflash_dir().context("rounds requires GLIMMER_DFLASH_DIR")?;
+            bench::rounds(
+                root.as_ref(),
+                &drafter,
+                text.as_ref(),
+                prefill_chunk()?,
+                &depths,
+            )
+        }
         Some("self-test") => gpu::self_test(),
         Some("inspect") => {
             let root = args
@@ -221,7 +239,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: glimmer-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
+            "usage: glimmer-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
         ),
     }
 }

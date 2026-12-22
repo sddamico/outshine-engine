@@ -68,6 +68,23 @@ prints one line of JSON:
 - `profile_*`: milliseconds per stage of one chunk, with the GPU synchronized
   after each
 
+## Speculative rounds without a server
+
+```sh
+GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glimmer-engine rounds ../Muse-Glimmer-1.5-30B-NVFP4 code.txt 8192,65536
+```
+
+The run prints one line of JSON. `rounds` holds, for each number of tokens
+already read, in milliseconds:
+
+- `plain_ms`: the median decode step without drafts
+- `pass_ms`: the median verification pass of 1, 4, 8, 12 and 16 rows
+- `round_ms`, `verify_ms`, `draft_ms` and `tokens_per_verify`: the means of 300
+  tokens decoded with draft trees
+
+`score` holds what `bench` reports under the same name, for the 4,096 tokens
+after the longest length, all read in passes of 16 rows.
+
 ## Comparing local decode against llama.cpp
 
 Run from the release checkout with the GPU free. The Python environment needs

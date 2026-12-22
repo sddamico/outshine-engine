@@ -549,6 +549,47 @@ pub struct Model {
 /// Free VRAM that optional decode caches leave for lazy CUDA allocations
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
+/// Negative log-likelihood of `next[i]` and the likeliest token for each row
+/// `i` of `width` raw logits.
+fn score_rows(
+    c: &TextConfig,
+    logits: &[f32],
+    width: usize,
+    next: &[u32],
+) -> Result<Vec<(f64, usize)>> {
+    let row = |logits: &[f32], next: u32| {
+        let (mut best, mut top) = (f64::NEG_INFINITY, 0);
+        let (mut total, mut wanted) = (0., 0.);
+        for (id, &logit) in logits[..c.vocab_size].iter().enumerate() {
+            let value = f64::from(c.softcap(logit));
+            if value > best {
+                (best, top) = (value, id);
+            }
+            if id == next as usize {
+                wanted = value;
+            }
+            total += value.exp();
+        }
+        (total.ln() - wanted, top)
+    };
+    let row = &row;
+    let scores: Vec<_> = std::thread::scope(|scope| {
+        logits
+            .chunks(width)
+            .zip(next)
+            .map(|(logits, &next)| scope.spawn(move || row(logits, next)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|worker| worker.join().expect("scoring thread"))
+            .collect()
+    });
+    ensure!(
+        scores.iter().all(|(nll, _)| nll.is_finite()),
+        "non-finite score"
+    );
+    Ok(scores)
+}
+
 impl Model {
     fn advance(&mut self, rows: usize) {
         if self.position == 0 {
@@ -1167,7 +1208,6 @@ impl Model {
     pub fn score(&mut self, ids: &[u32], stride: usize) -> Result<Vec<(f64, usize)>> {
         const ROWS: usize = 64;
         let c = self.config.clone();
-        let head = c.vocab_size;
         let rows = self.chunk.as_ref().context("scoring needs batches")?.rows;
         let gathered = Buffer::zeros(ROWS * c.hidden_size)?;
         let logits = Buffer::new(ROWS * self.head.rows * 4)?;
@@ -1200,39 +1240,14 @@ impl Model {
                 )?;
                 crate::draft::gemm4_float(&self.head, &gathered, &logits, n)?;
                 let bytes = logits.read(n * self.head.rows * 4)?;
-                let row = |i: usize, data: &[u8]| {
-                    let values = data.as_chunks::<4>().0[..head]
-                        .iter()
-                        .map(|b| f64::from(c.softcap(f32::from_le_bytes(*b))));
-                    let (mut best, mut top) = (f64::NEG_INFINITY, 0);
-                    let mut total = 0.;
-                    let mut wanted = 0.;
-                    for (id, value) in values.enumerate() {
-                        if value > best {
-                            (best, top) = (value, id);
-                        }
-                        if id == ids[base + first + i * stride + 1] as usize {
-                            wanted = value;
-                        }
-                        total += value.exp();
-                    }
-                    (total.ln() - wanted, top)
-                };
-                let row = &row;
-                let scored: Vec<_> = std::thread::scope(|scope| {
-                    bytes
-                        .chunks(self.head.rows * 4)
-                        .enumerate()
-                        .map(|(i, data)| scope.spawn(move || row(i, data)))
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .map(|worker| worker.join().expect("scoring thread"))
-                        .collect()
-                });
-                ensure!(
-                    scored.iter().all(|(nll, _)| nll.is_finite()),
-                    "non-finite score"
-                );
+                let next: Vec<_> = (0..n).map(|i| ids[base + first + i * stride + 1]).collect();
+                let values: Vec<_> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                let scored = score_rows(&c, &values, self.head.rows, &next)?;
                 scores.extend(scored);
             }
         }

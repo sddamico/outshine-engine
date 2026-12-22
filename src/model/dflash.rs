@@ -208,6 +208,26 @@ impl Model {
         Ok(ids)
     }
 
+    /// Scores `ids` as `Model::score` does, every row of it in verification passes.
+    pub fn score_verified(&mut self, ids: &[u32]) -> Result<Vec<(f64, usize)>> {
+        let mut scores = Vec::new();
+        for first in (0..ids.len() - 1).step_by(VERIFY_ROWS) {
+            let next = &ids[first + 1..(first + 1 + VERIFY_ROWS).min(ids.len())];
+            let n = next.len();
+            self.verify_logits(&Tree::chain(ids[first], &next[..n - 1]))?;
+            let c = &self.config;
+            let logits = self
+                .dflash
+                .as_ref()
+                .unwrap()
+                .logits
+                .to_floats(n * c.vocab_size)?;
+            scores.extend(super::score_rows(c, &logits, c.vocab_size, next)?);
+            self.keep(&(0..n).collect::<Vec<_>>())?;
+        }
+        Ok(scores)
+    }
+
     /// Keeps rows `path` of the last `verify`, in order, as the sequence: their
     /// keys, values and taps move to the front of the chunk. The other rows
     /// only overwrote keys that had already left the window.
