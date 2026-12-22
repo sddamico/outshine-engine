@@ -112,7 +112,7 @@ to run the two local ctxctl tasks in isolated containers.
 With the native text server, use `GLIMMER_CONTEXT=1048576 python3 tests/claude_code.py --native`
 for the same edit with generated Rust page tables on both sides of the
 source snapshot. This checks for at least a million input tokens on every
-turn in the second session. Allow tens of minutes for the first prefill.
+turn in the second session. Allow ten minutes for the first prefill.
 
 ```sh
 python3 tests/claude_code.py
@@ -174,7 +174,7 @@ On a dedicated 5090, try `GLIMMER_LOW_VRAM=embeddings` to map just the 721 MiB i
 
 With the desktop on the 5090 and the default 1,024-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `GLIMMER_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
 
-Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request can take tens of minutes.
+Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request takes about 6.5 minutes and the follow-up 0.7 s.
 
 ## Messages contract
 

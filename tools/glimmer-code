@@ -31,7 +31,7 @@ case ${1:-} in
     export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$context
     export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
     if [[ $context == "$native_context" ]]; then
-      # A cold million-token prefill can take 38 minutes between SSE events.
+      # A cold million-token prefill takes minutes between SSE events.
       export CLAUDE_STREAM_IDLE_TIMEOUT_MS=${CLAUDE_STREAM_IDLE_TIMEOUT_MS:-3600000}
     fi
     exec claude --effort "${GLIMMER_EFFORT:-high}" "$@"
