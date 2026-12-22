@@ -430,6 +430,25 @@ impl Request {
     }
 }
 
+fn atem_parameter(schema: &Value, raw: &str) -> serde_json::Result<Value> {
+    // ATEM leaves strings unquoted, including nullable MCP parameters.
+    let kind = &schema["type"];
+    let string = match kind.as_array() {
+        None => kind == "string",
+        Some(types) => {
+            types.iter().any(|t| t == "string")
+                && types
+                    .iter()
+                    .all(|t| t == "string" || (t == "null" && raw != "null"))
+        }
+    };
+    if string {
+        Ok(Value::String(raw.into()))
+    } else {
+        serde_json::from_str(raw)
+    }
+}
+
 pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: String) -> Result<Value> {
     let tool = tools
         .iter()
@@ -461,11 +480,8 @@ pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: String) -> Re
         rest = tail;
         ensure!(!input.contains_key(name), "duplicate tool parameter");
         let schema = &tool.input_schema["properties"][name];
-        let parsed = if schema["type"] == "string" {
-            Value::String(value.into())
-        } else {
-            serde_json::from_str(value).with_context(|| format!("invalid JSON parameter {name}"))?
-        };
+        let parsed =
+            atem_parameter(schema, value).with_context(|| format!("invalid parameter {name}"))?;
         input.insert(name.into(), parsed);
     }
     if let Some(required) = tool.input_schema["required"].as_array() {

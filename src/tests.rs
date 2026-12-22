@@ -146,6 +146,37 @@ fn repeated_tool_namespace_must_be_unambiguous() {
 }
 
 #[test]
+fn mcp_nullable_strings_accept_unquoted_atem_values() {
+    let tool: Tool = serde_json::from_value(json!({
+        "name":"mcp__fff__grep",
+        "input_schema":{"type":"object","required":["query"],"properties":{
+            "query":{"type":"string"},
+            "output_mode":{"type":["string","null"]},
+            "cursor":{"type":["null","string"]},
+            "context":{"type":["number","null"]}
+        }}
+    }))
+    .unwrap();
+    let atem = r#"<atem:invoke name="mcp__fff__grep">
+<atem:parameter name="query">null</atem:parameter>
+<atem:parameter name="output_mode">content</atem:parameter>
+<atem:parameter name="cursor">00123</atem:parameter>
+<atem:parameter name="context">2</atem:parameter>
+</atem:invoke>"#;
+    let parse =
+        |text: &str| tool_block(text, &tool.name, std::slice::from_ref(&tool), "fff".into());
+    assert_eq!(
+        parse(atem).unwrap()["input"],
+        json!({
+            "query":"null","output_mode":"content","cursor":"00123","context":2
+        })
+    );
+    let null = parse(&atem.replace("00123", "null")).unwrap();
+    assert_eq!(null["input"].get("cursor"), Some(&serde_json::Value::Null));
+    assert!(parse(&atem.replace(">2<", ">two<")).is_err());
+}
+
+#[test]
 fn orphan_tool_result_is_rejected() {
     let request:Request=serde_json::from_value(json!({"model":"muse-glimmer-1.5","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"oops"}]}]})).unwrap();
     assert!(request.prepare(1.).is_err());
