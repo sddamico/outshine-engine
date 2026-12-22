@@ -198,8 +198,9 @@ impl HostCache {
         }
     }
     /// Allocates one of the pages that saving `transcript` will need. Pinning
-    /// memory takes longer than the copy itself, so the server does it between
-    /// requests. False when nothing is left to allocate.
+    /// memory takes longer than the copy itself, so the server does it while the
+    /// GPU reads a prompt and between requests. False when nothing is left to
+    /// allocate.
     pub fn prepare(
         &mut self,
         model: &Model,

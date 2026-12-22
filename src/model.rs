@@ -1196,24 +1196,10 @@ impl Model {
         media: &[Option<&[f32]>],
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<f32>> {
-        ensure!(!ids.is_empty(), "empty prompt");
-        ensure!(media.len() == ids.len(), "media does not match prompt");
-        ensure!(
-            self.position + ids.len() <= self.max_context,
-            "prompt exceeds context"
-        );
-        if self.chunk.is_some() {
-            return self.prefill_observed(ids, media, cancelled, |_, _| Ok(()));
-        }
-        let mut result = None;
-        for (i, (&id, feature)) in ids.iter().zip(media).enumerate() {
-            ensure!(!cancelled(), "client disconnected");
-            result = self.step(id, *feature, i + 1 == ids.len())?;
-        }
-        result.context("missing prefill logits")
+        self.prefill_observed(ids, media, cancelled, |_, _| Ok(()))
     }
-    /// Batched prefill that calls `observe` with the row count after each
-    /// chunk, while `draft_features` holds that chunk's taps.
+    /// `prefill` that calls `observe` with the row count of each pass once it is
+    /// queued. `draft_features` holds the taps of a batched pass until the next.
     pub fn prefill_observed(
         &mut self,
         ids: &[u32],
@@ -1227,11 +1213,15 @@ impl Model {
             self.position + ids.len() <= self.max_context,
             "prompt exceeds context"
         );
-        let rows = self
-            .chunk
-            .as_ref()
-            .map(|c| c.rows)
-            .context("observed prefill requires batched prefill")?;
+        let Some(rows) = self.chunk.as_ref().map(|c| c.rows) else {
+            let mut result = None;
+            for (i, (&id, feature)) in ids.iter().zip(media).enumerate() {
+                ensure!(!cancelled(), "client disconnected");
+                result = self.step(id, *feature, i + 1 == ids.len())?;
+                observe(self, 1)?;
+            }
+            return result.context("missing prefill logits");
+        };
         let started = std::time::Instant::now();
         let mut done = 0;
         for (tokens, features) in ids.chunks(rows).zip(media.chunks(rows)) {

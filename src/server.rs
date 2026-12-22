@@ -29,9 +29,9 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, TryRecvError},
+        mpsc::{self, RecvTimeoutError, TryRecvError},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
@@ -196,6 +196,12 @@ struct Engine {
 }
 /// Fewer tokens than this are cheaper to compute again than to keep.
 const WORTH_SAVING: usize = 1024;
+/// Host pages pinned during each pass of a prompt that another one follows, for
+/// its conversation. Pinning one takes 1 ms, and a full pass 60 ms or more.
+const PAGES_PER_PASS: usize = 8;
+/// How long the server waits for the next turn before it copies a conversation to
+/// host memory. The copy would hold that turn up, by 60 ms at 131K tokens.
+const QUIET: Duration = Duration::from_millis(200);
 /// Requests that wait for the GPU, such as those of parallel subagents.
 const QUEUE: usize = 32;
 const IMAGE: u32 = 200092;
@@ -301,20 +307,37 @@ impl Engine {
         }
         Ok(transcript)
     }
-    /// Takes a step towards a copy of the live conversation in host memory, so
-    /// that another one can displace it at once. False when none is left.
-    fn back_up(&mut self) -> bool {
-        let (model, draft) = (&self.model, self.draft.as_ref());
-        if self.host_cache.prepare(model, draft, &self.live) {
-            return true;
+    /// Waits for a request. Meanwhile it copies the live conversation to host
+    /// memory, so that another one can displace it at once.
+    fn next_job(&mut self, jobs: &mpsc::Receiver<Job>) -> Option<Job> {
+        loop {
+            match jobs.try_recv() {
+                Ok(job) => return Some(job),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => {
+                    let draft = self.draft.as_ref();
+                    if !self.host_cache.prepare(&self.model, draft, &self.live) {
+                        break;
+                    }
+                }
+            }
         }
+        match jobs.recv_timeout(QUIET) {
+            Err(RecvTimeoutError::Timeout) => {
+                self.back_up();
+                jobs.recv().ok()
+            }
+            job => job.ok(),
+        }
+    }
+    fn back_up(&mut self) {
+        let (model, draft) = (&self.model, self.draft.as_ref());
         // A long reply pushes the window of its question out of the rings. If
         // the client then drops the reply, only an earlier copy leads back.
         let question = self.reply.saturating_sub(WORTH_SAVING);
         if self.live.ids.len() >= WORTH_SAVING && model.can_resume(question) {
             self.host_cache.save(model, draft, self.live.clone(), false);
         }
-        false
     }
     /// Brings the KV cache to the longest known beginning of `prompt` and
     /// returns its length. Conversations it displaces move to host memory.
@@ -376,7 +399,8 @@ impl Engine {
         speculative: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<f32>> {
-        let mut embeddings = self.features.iter().flat_map(|(_, f)| &f.embeddings);
+        let features = self.features.clone();
+        let mut embeddings = features.iter().flat_map(|(_, f)| &f.embeddings);
         let media = prompt
             .ids
             .iter()
@@ -388,27 +412,33 @@ impl Engine {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(embeddings.next().is_none(), "unused media embeddings");
-        let run = |model: &mut Model, draft: Option<&mut Draft>, end: usize| {
-            let rows = model.position..end;
+        let run = |this: &mut Self, end: usize| {
+            let rows = this.model.position..end;
             let (ids, media) = (&prompt.ids[rows.clone()], &media[rows]);
-            match draft {
-                Some(draft) => model.prefill_observed(ids, media, &cancelled, |model, rows| {
-                    draft.observe_prompt(model, rows, end)
-                }),
-                None => model.prefill(ids, media, &cancelled),
-            }
+            let (draft, host_cache) = (&mut this.draft, &mut this.host_cache);
+            let observe = |model: &Model, rows: usize| {
+                if let Some(draft) = draft.as_mut().filter(|_| speculative) {
+                    draft.observe_prompt(model, rows, end)?;
+                }
+                // Pinning would delay the answer after the last pass.
+                if model.position < end {
+                    (0..PAGES_PER_PASS)
+                        .take_while(|_| host_cache.prepare(model, draft.as_ref(), prompt))
+                        .for_each(drop);
+                }
+                Ok(())
+            };
+            this.model.prefill_observed(ids, media, &cancelled, observe)
         };
         let opening = self.prompt.first_message(&prompt.ids);
         if opening >= WORTH_SAVING && self.model.position < opening && opening < prompt.ids.len() {
-            let draft = self.draft.as_mut().filter(|_| speculative);
-            run(&mut self.model, draft, opening)?;
+            run(self, opening)?;
             let mut transcript = prompt.clone();
             transcript.truncate(opening);
             self.host_cache
                 .save(&self.model, self.draft.as_ref(), transcript, true);
         }
-        let draft = self.draft.as_mut().filter(|_| speculative);
-        run(&mut self.model, draft, prompt.ids.len())
+        run(self, prompt.ids.len())
     }
     /// Makes `prompt` the live conversation. Returns how many of its tokens were
     /// already computed, and the logits after it.
@@ -642,15 +672,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
     std::thread::spawn(move || match Engine::load(&settings) {
         Ok(mut engine) => {
             let _ = startup_tx.send(Ok(()));
-            loop {
-                let job = match rx.try_recv() {
-                    Ok(job) => job,
-                    Err(TryRecvError::Empty) if engine.back_up() => continue,
-                    Err(_) => match rx.recv() {
-                        Ok(job) => job,
-                        Err(_) => break,
-                    },
-                };
+            while let Some(job) = engine.next_job(&rx) {
                 if let Err(e) = engine.execute(job) {
                     tracing::warn!(error=%e,"request cancelled");
                 }
