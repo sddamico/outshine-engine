@@ -90,7 +90,9 @@ on Linux. The test requires `bwrap`, `socat`, Git and Python 3. It uses an
 isolated home and project, and a socket to the local model. It verifies
 streamed tool calls, a real edit, independent unit tests, session resume
 and ToolSearch. Add `--image` after preparing the media fixtures to test
-reading a PNG. Pass `--claude PATH` if the native executable is elsewhere.
+reading a PNG. Use `--fff` to discover and invoke `mcp__fff__grep` with the
+installed `fff-mcp` executable. Pass `--claude PATH` if the native Claude Code
+executable is elsewhere.
 With `--long`, a second session edits a file using about 145,000 tokens
 of Rust and CUDA code from commit `9928cc9` and answers a follow-up
 after resuming. See [coding benchmarks](docs/benchmarking.md#claude-code-on-the-local-hard12-tasks)

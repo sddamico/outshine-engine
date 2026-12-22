@@ -47,7 +47,7 @@ def bridge(socket, port):
             proxy.terminate()
 
 
-def sandbox(root, cli):
+def sandbox(root, cli, fff=None):
     # fmt: off
     return [
         "bwrap", "--die-with-parent", "--new-session", "--unshare-all",
@@ -58,7 +58,8 @@ def sandbox(root, cli):
         "--bind", root / "home", "/home/test",
         "--ro-bind", cli, "/opt/claude",
         "--ro-bind", ROOT / "tools/glimmer-code", "/opt/glimmer-code",
-        "--ro-bind", root / "api", "/run/api", "--",
+        "--ro-bind", root / "api", "/run/api",
+        *(["--ro-bind", fff, "/opt/fff-mcp"] if fff else []), "--",
     ]
     # fmt: on
 
@@ -87,14 +88,21 @@ def run(box, *args, input_text=None, timeout=180):
     )
 
 
-def ask(box, prompt, session=None, *, minimum_input=0):
+def ask(box, prompt, session=None, *, minimum_input=0, fff=False):
+    allowed = "ToolSearch,Read,Edit,Bash(python3 -m unittest -v)"
+    servers = []
+    if fff:
+        box = [*box, "env", "ENABLE_TOOL_SEARCH=true"]
+        allowed = "ToolSearch,mcp__fff__grep"
+        config = {"mcpServers": {"fff": {"command": "/opt/fff-mcp"}}}
+        servers = ["--mcp-config", json.dumps(config)]
     # fmt: off
     result = run(
         box, "bash", "-c",
         'socat TCP4-LISTEN:8001,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/api & exec glimmer-code claude "$@"',
-        "client", "-p", "--strict-mcp-config", "--setting-sources", "",
+        "client", "-p", "--strict-mcp-config", *servers, "--setting-sources", "",
         "--max-turns", "8",
-        "--allowedTools", "ToolSearch,Read,Edit,Bash(python3 -m unittest -v)",
+        "--allowedTools", allowed,
         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         *(["--resume", session] if session else []),
         input_text=prompt, timeout=5400 if minimum_input else 180,
@@ -200,12 +208,16 @@ def long_context(box, work, *, native):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", action="store_true", help="also test Read with artifacts/shapes.png")
+    parser.add_argument("--fff", action="store_true", help="also load and call the installed fff-mcp")
     length = parser.add_mutually_exclusive_group()
     length.add_argument("--long", action="store_true", help="also edit from a pinned source snapshot")
     length.add_argument(
         "--native", action="store_true", help="pad the snapshot past one million input tokens"
     )
     args = client_args(parser)
+    fff = shutil.which("fff-mcp") if args.fff else None
+    if args.fff and not fff:
+        parser.error("--fff requires fff-mcp on PATH")
     if args.native and os.getenv("GLIMMER_CONTEXT") != "1048576":
         parser.error("--native requires GLIMMER_CONTEXT=1048576 for both client and server")
     with tempfile.TemporaryDirectory() as tmp:
@@ -218,7 +230,7 @@ def main():
         if args.image:
             shutil.copyfile(ROOT / "artifacts/shapes.png", work / "shapes.png")
         with bridge(root / "api", args.port):
-            box = sandbox(root, args.claude)
+            box = sandbox(root, args.claude, Path(fff).resolve() if fff else None)
             run(box, "git", "init", "-q").check_returncode()
             session, _, calls = ask(box, TASK)
             assert {"Read", "Edit", "Bash"} <= set(calls), calls
@@ -249,6 +261,17 @@ def main():
                     and "red rectangle" in answer.lower()
                     and "blue circle" in answer.lower()
                 ), answer
+            if fff:
+                (work / "config.rs").write_text("pub const CACHE_ROWS: usize = 72223;\n")
+                run(box, "git", "add", "config.rs").check_returncode()
+                _, answer, calls = ask(
+                    box,
+                    "Find the value of CACHE_ROWS in this project. Load mcp__fff__grep with ToolSearch "
+                    "using select:mcp__fff__grep, then call it with output_mode set to content. "
+                    "No other tools. Reply with the number only.",
+                    fff=True,
+                )
+                assert calls == ["ToolSearch", "mcp__fff__grep"] and "72223" in answer, (calls, answer)
             if args.long or args.native:
                 long_context(box, work, native=args.native)
 
