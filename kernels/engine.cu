@@ -1049,6 +1049,25 @@ extern "C" int gl_mlp_gate_up_packed(const PackedMlp *p, const void *x,
   CU(cudaGetLastError());
   return 0;
 }
+// cuBLASLt first ranks 128 x 128 tiles for gate and up over 400 rows, although
+// its 256 x 128 ones take 3 to 14 % less time from 512 to 1,024 rows.
+static const cublasLtMatmulHeuristicResult_t &
+tall_algorithm(const cublasLtMatmulHeuristicResult_t (&results)[4], int found) {
+  for (int i = 0; i < found; i++) {
+    uint32_t tile = 0;
+    int splits = 0;
+    size_t size;
+    cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo,
+                                         CUBLASLT_ALGO_CONFIG_TILE_ID, &tile,
+                                         sizeof(tile), &size);
+    cublasLtMatmulAlgoConfigGetAttribute(&results[i].algo,
+                                         CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                         &splits, sizeof(splits), &size);
+    if (tile == CUBLASLT_MATMUL_TILE_256x128 && splits == 1)
+      return results[i];
+  }
+  return results[0];
+}
 extern "C" int gl_matmul4(Context *c, const void *w, const void *ws,
                           const void *x, const void *xs, void *out, int m,
                           int n, int k, float alpha) {
@@ -1097,15 +1116,17 @@ extern "C" int gl_matmul4(Context *c, const void *w, const void *ws,
   BL(cublasLtMatmulPreferenceSetAttribute(
       pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &c->workspace_bytes,
       sizeof(size_t)));
-  cublasLtMatmulHeuristicResult_t result{};
+  cublasLtMatmulHeuristicResult_t results[4]{};
+  const int wanted = m > k && n > 400 ? 4 : 1;
   int found = 0;
-  auto status = cublasLtMatmulAlgoGetHeuristic(c->lt, op, a, b, d, d, pref, 1,
-                                               &result, &found);
+  auto status = cublasLtMatmulAlgoGetHeuristic(c->lt, op, a, b, d, d, pref, wanted,
+                                               results, &found);
   float beta = 0;
   if (status == CUBLAS_STATUS_SUCCESS && found)
     status =
         cublasLtMatmul(c->lt, op, &alpha, w, a, x, b, &beta, out, d, out, d,
-                       &result.algo, c->workspace, c->workspace_bytes, 0);
+                       &tall_algorithm(results, found).algo, c->workspace,
+                       c->workspace_bytes, 0);
   cublasLtMatmulPreferenceDestroy(pref);
   cublasLtMatrixLayoutDestroy(a);
   cublasLtMatrixLayoutDestroy(b);
