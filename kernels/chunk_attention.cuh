@@ -106,7 +106,7 @@ __device__ __forceinline__ float ca_largest(const float (&x)[4]) {
 
 // Grid: [tiles, keys and values of each KV head]. A warp encodes the four keys of
 // one MMA column group, a lane four dimensions of each.
-__global__ void __launch_bounds__(CA_THREADS) chunk_codes(ChunkAttention a) {
+__global__ void __launch_bounds__(CA_THREADS) chunk_codes(const __grid_constant__ ChunkAttention a) {
   __shared__ __align__(16) uint8_t tile[CA_KEYS * CA_DIM];
   const int kh = blockIdx.y / 2, lane = threadIdx.x % 32;
   const bool values = blockIdx.y % 2;
@@ -156,15 +156,16 @@ struct ChunkShared {
   BulkRing<CA_STAGES> ring;
 };
 
-// Grid: [token blocks, KV heads, splits].
+// Grid: [token blocks, KV heads, splits]. Prompts do without the tree's masks.
+template <bool Tree>
 __global__ void __launch_bounds__(CA_THREADS)
-    chunk_attention(ChunkAttention a) {
+    chunk_attention(const __grid_constant__ ChunkAttention a) {
   extern __shared__ __align__(16) uint8_t chunk_smem[];
   auto &shared = *reinterpret_cast<ChunkShared *>(chunk_smem);
   const int kh = blockIdx.y, first = a.first_row + blockIdx.x * CA_WARPS;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int group = lane / 4, part = lane % 4;
-  const bool live = first + warp < a.rows, tree = a.tree.on && live;
+  const bool live = first + warp < a.rows, tree = Tree && live;
   const int query = a.pos + first + warp;
   // Oldest position the row reads. A tree row can sit nearer the context
   // than its slot.
@@ -172,7 +173,7 @@ __global__ void __launch_bounds__(CA_THREADS)
       (tree ? a.pos + a.tree.depth[first + warp] : query) - a.window + 1;
   const uint32_t reads = tree ? a.tree.reads[first + warp] : 0;
   const int last = a.pos + min(first + CA_WARPS, a.rows) - 1;
-  const int low = max(0, a.pos + (a.tree.on ? 0 : first) - a.window + 1);
+  const int low = max(0, a.pos + (Tree ? 0 : first) - a.window + 1);
   const int tile0 = max(low / CA_KEYS, a.first_tile);
   const int count =
       max(0, min(last / CA_KEYS + 1, a.first_tile + a.tile_count) - tile0);
@@ -387,10 +388,10 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
     if (auto e = cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL))
       return e;
   constexpr int smem = sizeof(ChunkShared);
-  static const cudaError_t sized = cudaFuncSetAttribute(
-      chunk_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-  if (sized != cudaSuccess)
-    return sized;
+  const auto attend = a.tree.on ? chunk_attention<true> : chunk_attention<false>;
+  if (auto e = cudaFuncSetAttribute(
+          attend, cudaFuncAttributeMaxDynamicSharedMemorySize, smem))
+    return e;
 
   constexpr int longest = CA_CODES / (2 * CA_KV_HEADS * sizeof(ChunkTile));
   const int first = std::max(0, a.pos - a.window + 1) / CA_KEYS;
@@ -417,8 +418,7 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
       a.first_tile = first + i * longest;
       a.tile_count = std::min(longest, tiles - i * longest);
       chunk_codes<<<dim3(a.tile_count, 2 * CA_KV_HEADS), CA_THREADS>>>(a);
-      chunk_attention<<<dim3(blocks, CA_KV_HEADS, a.splits), CA_THREADS,
-                        smem>>>(a);
+      attend<<<dim3(blocks, CA_KV_HEADS, a.splits), CA_THREADS, smem>>>(a);
     }
     const size_t done = size_t(a.first_row) * row_heads * CA_DIM;
     launch_combine<16>(heads, a.records, a.ml, a.partial, out + done,

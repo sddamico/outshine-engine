@@ -1266,7 +1266,8 @@ static ChunkTree chunk_tree(const void *rows) {
 // because the other four warps in the 256-thread version contribute zero.
 __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
                            int qh, int kvh, int pos, int capacity, float eps,
-                           float theta, float multiplier, ChunkTree tree) {
+                           float theta, float multiplier,
+                           const __grid_constant__ ChunkTree tree) {
   int row = blockIdx.y, head = blockIdx.x, j = threadIdx.x;
   bool query = head < qh;
   int offset = query ? (row * qh + head) * 128 : (row * kvh + head - qh) * 128;
@@ -2301,7 +2302,8 @@ __global__ void __launch_bounds__(Rows * 4)
     prefill_attention(const bf16 *q, const bf16 *k, const bf16 *v,
                       const bf16 *kc, const bf16 *vc, bf16 *out, int pos,
                       int rows, int capacity, int window, int qheads,
-                      int kvheads, float *ml, float *partial, ChunkTree tree) {
+                      int kvheads, float *ml, float *partial,
+                      const __grid_constant__ ChunkTree tree) {
   using namespace nvcuda;
   constexpr int threads = Rows * 4, divisions = PA_ROWS / Rows;
   constexpr int loads = PA_KEYS * PA_DIM / 8 / threads;
