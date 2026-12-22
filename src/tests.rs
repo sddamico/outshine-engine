@@ -1,12 +1,16 @@
 use crate::{
     messages::{GeneratedCalls, Output, Reasoning, Request, Tool, tool_block},
-    prompt::{Effort, Prompt, Transcript},
+    prompt::{Effort, Escapes, Prompt, Transcript},
     vision::smart_resize,
 };
 use serde_json::json;
 
 fn prompt() -> Prompt {
-    Prompt::load(std::path::Path::new("../Muse-Glimmer-1.5-30B-NVFP4")).unwrap()
+    prompt_with(Escapes::ControlTokens)
+}
+fn prompt_with(escapes: Escapes) -> Prompt {
+    let root = std::path::Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+    Prompt::with_escapes(root, escapes).unwrap()
 }
 #[test]
 fn template_escapes_user_control_tokens() {
@@ -22,13 +26,56 @@ fn template_escapes_user_control_tokens() {
     assert!(text.ends_with("<|start|>assistant"));
 }
 
+#[test]
+fn code_that_resembles_control_tokens_stays_exact() {
+    let p = prompt();
+    let render = |content: &str| {
+        let messages = json!([{"role":"user","content":content}]);
+        p.render(&messages, &serde_json::Value::Null, Effort::Low)
+            .unwrap()
+    };
+    let code = "r\"<<|>>\"; f <| x; a <|> b; %{m <| k: 1}; <|start|; <video><image>";
+    assert!(render(code).contains(code));
+    // Fragments that meet must not form a control token either.
+    const PIECES: &[&str] = &[
+        "<|",
+        "|>",
+        "<",
+        "|",
+        ">",
+        "start",
+        "eot",
+        "<|eot|>",
+        "<|patch|>",
+        "< |",
+        " ",
+        "é",
+        "<|reserved_special_token_7|>",
+    ];
+    let control = |text: &str| {
+        p.encode(text)
+            .unwrap()
+            .iter()
+            .filter(|&&id| id >= 200000)
+            .count()
+    };
+    let mut random = Random(7);
+    let expected = control(&render("x"));
+    for _ in 0..2000 {
+        let text: String = (0..12)
+            .map(|_| PIECES[random.below(PIECES.len())])
+            .collect();
+        assert_eq!(control(&render(&text)), expected, "{text:?}");
+    }
+}
+
 /// `tool_conversation.txt` is `apply_chat_template` of Transformers 5.9.0
 /// without the current date, which clients put in their own instructions.
 #[test]
 fn tool_conversations_render_like_transformers() {
     let input: serde_json::Value =
         serde_json::from_str(include_str!("../tests/fixtures/tool_conversation.json")).unwrap();
-    let text = prompt()
+    let text = prompt_with(Escapes::Template)
         .render(&input["messages"], &input["tools"], Effort::High)
         .unwrap();
     assert_eq!(

@@ -92,6 +92,13 @@ a tool. A second attempt to reason goes directly to the answer. Control
 tokens count against the output budget. Set `GLIMMER_REASONING_GUARD=0`
 on the server to disable this heuristic. The standalone server leaves it off.
 
+Text from users, tools and earlier replies cannot introduce control tokens. The
+server puts a space into strings that spell one, such as `<|eot|>`, and leaves
+code such as `f <| x`, `a <|> b` and `<video>` as it is. The checkpoint's
+template breaks up every `<|`, `<image>` and `<video>`, so the model sees files
+that differ from the ones it edits. Set `GLIMMER_ESCAPES=template` on the server
+for that behavior.
+
 ### Client smoke test
 
 For repeatable results, start the server with
@@ -154,8 +161,8 @@ replies the model generated.
   new sessions and subagents. `GLIMMER_HOST_CACHE_MIB` sets the limit (default
   8192, 0 turns it off); 100K tokens take about 1.5 GiB
 - An interrupted reply stays cached up to its last token
-- The template can spell a returned reply differently: it breaks `<|` in content,
-  reformats JSON arguments and drops blank messages. The server recognises each
+- The template can spell a returned reply differently: it breaks control tokens in
+  content, reformats JSON arguments and drops blank messages. The server recognises each
   finished message by its text in the next prompt and keeps the tokens the model
   sampled. A message with control tokens in its content is encoded again
 - Claude Code adds default arguments to tool calls and a different billing

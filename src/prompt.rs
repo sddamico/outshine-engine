@@ -1,7 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -75,6 +75,40 @@ fn python_json(value: &minijinja::Value) -> std::result::Result<String, minijinj
             minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string())
         })?;
     Ok(String::from_utf8(out).expect("JSON is UTF-8"))
+}
+
+/// How the prompt shows text from users, tools and earlier replies that could
+/// read as a control token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Escapes {
+    /// Breaks up strings that spell a control token. Code such as `f <| x`,
+    /// `a <|> b` or `<video>` stays as it is.
+    #[default]
+    ControlTokens,
+    /// Breaks up every `<|`, `<image>` and `<video>`, as the checkpoint's
+    /// template does.
+    Template,
+}
+/// The part of the template that `Escapes::ControlTokens` replaces.
+const TEMPLATE_ESCAPES: &str = "| replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>')";
+
+fn break_control_tokens(text: &str, control: &HashSet<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("<|") {
+        let token = &rest[at..];
+        let name = token[2..].bytes().take_while(|&b| is_name(b)).count();
+        let spelled = token.get(..name + 4).is_some_and(|t| control.contains(t));
+        out.push_str(&rest[..at]);
+        out.push_str(if spelled { "< |" } else { "<|" });
+        rest = &token[2..];
+    }
+    out + rest
+}
+fn is_name(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 pub struct Prompt {
@@ -155,9 +189,11 @@ impl Transcript {
             .zip(text.bytes())
             .take_while(|(a, b)| a == b)
             .count();
-        // Content never spells a control token, because the template breaks "<|".
+        // Content never spells a control token, because the template breaks it.
         let control = |byte: usize| {
-            text[byte..].starts_with("<|") || CUTS.iter().any(|cut| text[..byte].ends_with(cut))
+            let (before, after) = text.split_at(byte);
+            CUTS.iter()
+                .any(|cut| after.starts_with(cut) || before.ends_with(cut))
         };
         let within = &self.cuts[..self.cuts.partition_point(|c| c.byte <= shared)];
         within
@@ -169,9 +205,12 @@ impl Transcript {
 
 impl Prompt {
     pub fn load(root: &Path) -> Result<Self> {
+        Self::with_escapes(root, Escapes::default())
+    }
+    pub fn with_escapes(root: &Path, escapes: Escapes) -> Result<Self> {
         let tokenizer = tokenizers::Tokenizer::from_file(root.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let template = std::fs::read_to_string(root.join("chat_template.jinja"))?
+        let mut template = std::fs::read_to_string(root.join("chat_template.jinja"))?
             .replace("{%- generation %}", "")
             .replace("{%- endgeneration %}", "");
         let mut templates = minijinja::Environment::new();
@@ -187,6 +226,25 @@ impl Prompt {
         );
         templates.add_filter("tojson", python_json);
         templates.add_filter("string", python_string);
+        if escapes == Escapes::ControlTokens {
+            let control: HashSet<String> = tokenizer
+                .get_added_tokens_decoder()
+                .into_values()
+                .map(|token| token.content)
+                .collect();
+            ensure!(
+                template.contains(TEMPLATE_ESCAPES)
+                    && control.iter().all(|token| {
+                        let name = token.strip_prefix("<|").and_then(|t| t.strip_suffix("|>"));
+                        name.is_some_and(|name| name.bytes().all(is_name))
+                    }),
+                "unknown control tokens; use the template's own escapes"
+            );
+            template = template.replace(TEMPLATE_ESCAPES, "| break_control_tokens");
+            templates.add_filter("break_control_tokens", move |text: String| {
+                break_control_tokens(&text, &control)
+            });
+        }
         templates.add_template_owned("chat", template)?;
         let mut cuts = [0; CUTS.len()];
         for (id, text) in cuts.iter_mut().zip(CUTS) {

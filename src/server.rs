@@ -3,7 +3,7 @@ use crate::{
     draft::Draft,
     messages::{self, GeneratedCalls, Output, Request},
     model::{MemoryMode, Model},
-    prompt::{Prompt, Transcript},
+    prompt::{Escapes, Prompt, Transcript},
     reasoning::ReasoningGuard,
     sampling::Sampler,
     speculative,
@@ -170,6 +170,7 @@ pub struct Settings {
     pub reasoning_guard: bool,
     /// Bytes of host memory for conversations displaced from the GPU.
     pub host_cache: usize,
+    pub escapes: Escapes,
 }
 
 struct Engine {
@@ -582,6 +583,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
         temperature: default_temperature,
         reasoning_guard,
         host_cache,
+        escapes,
     } = settings;
     let (jobs, rx) = mpsc::sync_channel::<Job>(QUEUE);
     let (startup_tx, startup_rx) = oneshot::channel();
@@ -607,7 +609,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
             Ok(Engine {
                 reasoning_guard,
                 model,
-                prompt: Prompt::load(&root)?,
+                prompt: Prompt::with_escapes(&root, escapes)?,
                 vision: None,
                 root,
                 features: Vec::new(),
@@ -653,6 +655,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
         prefill_chunk,
         ?memory_mode,
         host_cache,
+        ?escapes,
         default_temperature,
         reasoning_guard,
         "Messages API ready"

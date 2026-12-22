@@ -67,6 +67,14 @@ fn host_cache() -> anyhow::Result<usize> {
     Ok(mebibytes << 20)
 }
 
+fn escapes() -> anyhow::Result<prompt::Escapes> {
+    match std::env::var("GLIMMER_ESCAPES").as_deref() {
+        Ok("control") | Err(std::env::VarError::NotPresent) => Ok(prompt::Escapes::ControlTokens),
+        Ok("template") => Ok(prompt::Escapes::Template),
+        _ => anyhow::bail!("GLIMMER_ESCAPES must be control or template"),
+    }
+}
+
 use anyhow::Context;
 
 fn main() -> anyhow::Result<()> {
@@ -123,6 +131,7 @@ fn main() -> anyhow::Result<()> {
                 temperature: default_temperature()?,
                 reasoning_guard: reasoning_guard()?,
                 host_cache: host_cache()?,
+                escapes: escapes()?,
             }))
         }
         Some("generate") => {
