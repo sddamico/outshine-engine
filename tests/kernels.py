@@ -681,6 +681,7 @@ def check_mlp(m, k):
             PackedMlp(ptr(weights2), ptr(packed_scales2), ptr(scale_bases2),
                       ptr(swizzled2), ptr(out16_1), C.c_float(.019)),
         )
+        call("gl_quant4_tiled", ptr(activations), ptr(packed), ptr(xs), k, C.c_float(.125))
         call("gl_mlp_gate_up_packed", pair16, ptr(packed), ptr(xs), m, 16, k)
         assert torch.equal(out16_0, batch), "packed5 fused 16-row gate/up[0] differs"
         assert torch.equal(out16_1, batch2), "packed5 fused 16-row gate/up[1] differs"

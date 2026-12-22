@@ -811,10 +811,18 @@ __global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
   }
   ((uint2 *)packed)[b] = result;
 }
+// Where the 16-row gate/up kernel reads byte `byte` of row `row`. Each 64 values
+// of the 16 rows are one MMA operand of 512 contiguous bytes, four registers a
+// lane.
+__device__ __forceinline__ size_t tiled_activation(int row, int byte) {
+  int word = byte % 32 / 4;
+  int lane = row % 8 * 4 + word % 4, reg = row / 8 + word / 4 * 2;
+  return size_t(byte / 32) * 512 + lane * 16 + reg * 4 + byte % 4;
+}
 // Bitwise equal to quant4, with Lanes threads sharing each 16-value scale so
 // a single row spreads over enough threads to hide load latency. Every thread
 // stays alive through the shuffles; the zero seed matches quant4's amax.
-template <int Lanes>
+template <int Lanes, bool Tiled = false>
 __global__ void quant4_lanes(const bf16 *__restrict__ x,
                              uint8_t *__restrict__ packed,
                              uint8_t *__restrict__ scales, int threads,
@@ -853,7 +861,10 @@ __global__ void quant4_lanes(const bf16 *__restrict__ x,
                   make_float2(values[i].x / s, values[i].y / s), __NV_E2M1,
                   cudaRoundNearest))
               << (8 * i);
-  if constexpr (pairs == 1)
+  if constexpr (Tiled) {
+    static_assert(pairs == 1);
+    packed[tiled_activation(t / (blocks * 8), t % (blocks * 8))] = uint8_t(result);
+  } else if constexpr (pairs == 1)
     packed[t] = uint8_t(result);
   else if constexpr (pairs == 2)
     reinterpret_cast<uint16_t *>(packed)[t] = uint16_t(result);
@@ -977,6 +988,15 @@ extern "C" int gl_quant4(const void *x, void *packed, void *scales, int rows,
       (const bf16 *)x, (uint8_t *)packed, (uint8_t *)scales, rows, width,
       global);
   CU(cudaGetLastError());
+  return 0;
+}
+// Quantizes the 16 rows that gl_mlp_gate_up_packed multiplies.
+extern "C" int gl_quant4_tiled(const void *x, void *packed, void *scales,
+                               int width, float global) {
+  int threads = 16 * width / 2;
+  CU(launch_after(quant4_lanes<8, true>, dim3((threads + 127) / 128), dim3(128),
+                  (const bf16 *)x, (uint8_t *)packed, (uint8_t *)scales, threads,
+                  width / 16, global));
   return 0;
 }
 #include "terms.cuh"

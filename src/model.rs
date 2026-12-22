@@ -357,15 +357,25 @@ impl Layer {
         scratch: &Scratch,
     ) -> Result<()> {
         let input = self.up.input_scale.unwrap();
-        gpu.quant4(
-            x,
-            None,
-            &scratch.packed,
-            &scratch.scales,
-            rows,
-            self.up.cols,
-            input,
-        )?;
+        let packed_scales = self
+            .up
+            .packed_scales
+            .as_ref()
+            .zip(self.mlp_gate.packed_scales.as_ref())
+            .filter(|_| matches!(rows, 1 | 16));
+        if rows == 16 && packed_scales.is_some() {
+            gpu.quant4_tiled(x, &scratch.packed, &scratch.scales, self.up.cols, input)?;
+        } else {
+            gpu.quant4(
+                x,
+                None,
+                &scratch.packed,
+                &scratch.scales,
+                rows,
+                self.up.cols,
+                input,
+            )?;
+        }
         if rows == 1
             && let Some([up_nibble, gate_nibble]) = &self.gate_up_nibble
         {
@@ -391,10 +401,7 @@ impl Layer {
                 &scratch.scales,
             );
         }
-        if matches!(rows, 1 | 16)
-            && let (Some(up_packed), Some(gate_packed)) =
-                (&self.up.packed_scales, &self.mlp_gate.packed_scales)
-        {
+        if let Some((up_packed, gate_packed)) = packed_scales {
             return gpu.mlp_gate_up_packed(
                 [
                     (

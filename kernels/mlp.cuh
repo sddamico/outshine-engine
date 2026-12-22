@@ -515,7 +515,8 @@ mlp_mma_n16_reduce8(float (&partial)[8][128], int blk, int t, int warp, int row,
   }
 }
 
-// Keep the eight interleaved K partitions of mlp_mma<6656, 8, true>.
+// Keep the eight interleaved K partitions of mlp_mma<6656, 8, true>. `x` comes
+// from gl_quant4_tiled.
 __global__ void __launch_bounds__(8 * 32, 5)
     mlp_mma_p5_gate_up16_6656(PackedMlp m0, PackedMlp m1, const unsigned *__restrict__ x,
             const unsigned *__restrict__ xs) {
@@ -536,16 +537,18 @@ __global__ void __launch_bounds__(8 * 32, 5)
   const unsigned *ws_swiz_row =
       m.ws_swizzled + (scale_idx(abs_row, 0, BLOCKS) / 4);
 
-  const unsigned *wp = m.w + size_t(abs_row) * (K / 8) + warp * 8 + col;
+  // Read whole sectors, as in mlp_mma_p5_accum_d2.
+  const unsigned *wp = m.w + size_t(abs_row & ~2) * (K / 8) + warp * 8 + col +
+                       ((row & 2) ? 4 : 0);
   const unsigned *sp =
       m.ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
-  const unsigned *vp = x + row * (K / 8) + warp * 8 + col;
+  const uint4 *vp = reinterpret_cast<const uint4 *>(x) + warp * 32 + lane;
   const unsigned *xsp = xs + warp * 128 + (row + 8 * (col & 1)) * 4;
 
   float a = 0, b = 0, c = 0, d = 0;
 
   unsigned p0 = __ldcs(wp);
-  unsigned p4 = __ldcs(wp + 4);
+  unsigned p4 = __ldcs(wp + 2 * (K / 8));
   unsigned raw = (lane < 5) ? __ldcs(sp) : 0u;
 
   await_prerequisites();
@@ -554,32 +557,30 @@ __global__ void __launch_bounds__(8 * 32, 5)
     wp += Warps * 8;
     sp += Warps * 5;
     unsigned np0 = __ldcs(wp);
-    unsigned np4 = __ldcs(wp + 4);
+    unsigned np4 = __ldcs(wp + 2 * (K / 8));
     unsigned nraw = (lane < 5) ? __ldcs(sp) : 0u;
 
-    unsigned v0 = __ldg(vp);
-    unsigned v1 = __ldg(vp + K);
-    unsigned v2 = __ldg(vp + 4);
-    unsigned v3 = __ldg(vp + K + 4);
+    uint4 v = __ldg(vp);
     unsigned sx = __ldg(xsp);
-    vp += Warps * 8;
+    vp += Warps * 32;
     xsp += Warps * 128;
 
     unsigned sw = decode_scales5_row(raw, bit_pos, base4, ws_swiz_row, i);
-    mma_n16_step(a, b, c, d, v0, v1, v2, v3, p0, p4, sx, sw);
+    unsigned exchanged = __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
+    mma_n16_step(a, b, c, d, v.x, v.y, v.z, v.w, (lane & 8) ? exchanged : p0,
+                 (lane & 8) ? p4 : exchanged, sx, sw);
 
     p0 = np0;
     p4 = np4;
     raw = nraw;
   }
   {
-    unsigned v0 = __ldg(vp);
-    unsigned v1 = __ldg(vp + K);
-    unsigned v2 = __ldg(vp + 4);
-    unsigned v3 = __ldg(vp + K + 4);
+    uint4 v = __ldg(vp);
     unsigned sx = __ldg(xsp);
     unsigned sw = decode_scales5_row(raw, bit_pos, base4, ws_swiz_row, i);
-    mma_n16_step(a, b, c, d, v0, v1, v2, v3, p0, p4, sx, sw);
+    unsigned exchanged = __shfl_xor_sync(0xffffffff, (lane & 8) ? p0 : p4, 8);
+    mma_n16_step(a, b, c, d, v.x, v.y, v.z, v.w, (lane & 8) ? exchanged : p0,
+                 (lane & 8) ? p4 : exchanged, sx, sw);
   }
 
   __shared__ float partial[8][128];

@@ -118,6 +118,13 @@ unsafe extern "C" {
         rows: i32,
         width: i32,
     ) -> i32;
+    fn gl_quant4_tiled(
+        x: *const c_void,
+        packed: *mut c_void,
+        scales: *mut c_void,
+        width: i32,
+        global: f32,
+    ) -> i32;
     fn gl_quant4_terms(
         x: *const c_void,
         packed: *mut c_void,
@@ -1194,6 +1201,26 @@ impl Gpu {
                 ptr(tiled_down),
             )
         })
+    }
+    /// Encodes 16 rows in the order in which `mlp_gate_up_packed` reads them.
+    pub fn quant4_tiled(
+        &self,
+        x: &Buffer,
+        packed: &Buffer,
+        s: &Buffer,
+        k: usize,
+        g: f32,
+    ) -> Result<()> {
+        x.fits(16 * k)?;
+        ensure!(
+            g > 0.0 && g.is_finite() && k.is_multiple_of(64),
+            "invalid activation quantization"
+        );
+        ensure!(
+            packed.bytes >= 16 * k / 2 && s.bytes >= 128 * (k / 16).div_ceil(4) * 4,
+            "activation buffers too small"
+        );
+        check(unsafe { gl_quant4_tiled(x.p(), packed.p(), s.p(), k as _, g) })
     }
     /// Encodes each of `n` rows as two NVFP4 rows that add up to it, times a
     /// power of two whose inverse goes to `inverse`.
