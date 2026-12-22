@@ -42,6 +42,53 @@ Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `h
 
 For this machine, the existing endpoint is managed by `local-llm.service`. Switching for a test is `systemctl stop local-llm.service`; after exiting Glimmer Engine, restore it with `systemctl start local-llm.service`. This project does not change that service or its selected model.
 
+## Claude Code
+
+Follow [Build and run](#build-and-run) through the release build and download
+the [DFlash2 assistant](#dflash2). With the GPU available, start the coding
+server from the engine checkout.
+
+```sh
+./tools/glimmer-code serve
+```
+
+In the project you want to edit, run the client with the path to this
+checkout. Additional arguments go to [Claude Code](https://code.claude.com/docs/en/cli-reference).
+
+```sh
+/path/to/glimmer-engine/tools/glimmer-code claude
+```
+
+The launcher sets the [Messages endpoint](https://code.claude.com/docs/en/llm-gateway)
+to `http://127.0.0.1:8001` and routes the main, small and subagent model
+names to `muse-glimmer-1.5`. It supplies a dummy API key for the local
+server. The client runs in the current directory with its usual tool
+permissions. The launcher leaves the active system service alone.
+
+The coding server reserves 196,608 tokens by default. This accommodates
+the 32,000-token output budget that Claude Code 2.1.354 requested in our
+tests. Both commands read `PORT` and `GLIMMER_CONTEXT`. If you change
+either, set it for both commands. For native context, also see the memory
+settings below. Override `GLIMMER_MODEL_DIR` or `GLIMMER_DFLASH_DIR` on
+the server to use other checkpoint locations.
+
+The coding launcher loads DFlash2 and sets `GLIMMER_DEFAULT_TEMPERATURE=0`
+because Claude Code can omit temperature. Explicit temperatures win.
+Set `GLIMMER_EFFORT` on the client to adjust reasoning effort.
+
+### Client smoke test
+
+With the coding server running, use the installed native Claude Code CLI
+on Linux. The test requires `bwrap`, `socat`, Git and Python 3. It uses an
+isolated home and project, and a socket to the local model. It verifies
+streamed tool calls, a real edit, independent unit tests, session resume
+and ToolSearch. Add `--image` after preparing the media fixtures to test
+reading a PNG. Pass `--claude PATH` if the native executable is elsewhere.
+
+```sh
+python3 tests/claude_code.py
+```
+
 ## DFlash2
 
 Download the [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) into a separate directory and point the server at it. Both checkpoints are already present on this machine.
@@ -53,7 +100,7 @@ GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glim
 
 Set `"temperature": 0` in Messages requests to use the assistant. The five-layer drafter proposes up to 15 tokens per block. The target verifies them together, keeps only the matching prefix, and restores any displaced sliding-window cache entries. Logs report acceptance and tokens per verification. For text conversations, a multi-message follow-up can reuse the last prompt through its final complete chunk before the logits chunk. The server checks that every token in that prefix matches, then restores both models’ sliding KV caches. The snapshot uses up to 118 MiB of extra VRAM. A changed prefix or a single-message request starts from scratch. Media and ordinary requests invalidate the snapshot. The prefill chunk must be at least 16. Omit the environment variable to run the target alone.
 
-Nonzero or omitted temperatures still use standard sampling. Batched verification changes floating-point reduction order, so the two modes can produce different greedy text. Compare on your workload with [the benchmark](docs/benchmarking.md).
+The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Nonzero temperatures use standard sampling. Batched verification changes floating-point reduction order, so the two modes can produce different greedy text. Compare on your workload with [the benchmark](docs/benchmarking.md).
 
 ## Native context on a 32 GiB RTX 5090
 
@@ -92,7 +139,11 @@ Video is an explicit Glimmer extension, because the Anthropic Messages schema ha
 
 Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. Image preprocessing allows up to 4,096 merged tokens; video uses at most 256 per frame group. Inputs are bounded by the 64 MiB HTTP body limit and the context budget.
 
-Tool choice currently supports `auto` and `none`; forced tool choice returns an error. Tool calls produce `tool_use` content and `stop_reason: tool_use`. Tool argument deltas are emitted after the complete tool message has been parsed. The server does not execute tools. URL media, hosted tools, Files API references, documents, signed thinking, cache-control billing semantics, and JSON-schema-constrained decoding are not implemented. This is a compatible subset of Messages, not the complete hosted Anthropic API.
+Tool choice supports `auto` and `none`. Forced tool choice returns an error. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools.
+
+The adapter preserves in-conversation `system` and `developer` turns. It accepts tool additions in those turns or the top-level system prompt. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks and base64 images.
+
+The server does not implement URL media, hosted tools, Files API references, documents, signed thinking, cache-control billing semantics, or JSON-schema-constrained decoding.
 
 ## Validation
 

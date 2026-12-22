@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Use the same context limit on both sides of the local Messages connection.
+set -euo pipefail
+port=${PORT:-8001}
+context=${GLIMMER_CONTEXT:-196608}
+
+case ${1:-} in
+  serve)
+    root=$(dirname "$(dirname "$(realpath "$0")")")
+    model=${GLIMMER_MODEL_DIR:-$root/../Muse-Glimmer-1.5-30B-NVFP4}
+    export GLIMMER_DFLASH_DIR=${GLIMMER_DFLASH_DIR:-$model-assistant}
+    export GLIMMER_DEFAULT_TEMPERATURE=${GLIMMER_DEFAULT_TEMPERATURE:-0}
+    exec "$root/target/release/glimmer-engine" serve "$model" "$port" "$context"
+    ;;
+  claude)
+    shift
+    unset ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK \
+      CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+    export ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_API_KEY=local-glimmer
+    export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+    export ANTHROPIC_MODEL=muse-glimmer-1.5
+    export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL
+    export ANTHROPIC_DEFAULT_SONNET_MODEL=$ANTHROPIC_MODEL
+    export ANTHROPIC_DEFAULT_HAIKU_MODEL=$ANTHROPIC_MODEL
+    export ANTHROPIC_SMALL_FAST_MODEL=$ANTHROPIC_MODEL
+    export CLAUDE_CODE_SUBAGENT_MODEL=$ANTHROPIC_MODEL
+    export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$context
+    export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    exec claude --effort "${GLIMMER_EFFORT:-high}" "$@"
+    ;;
+  *)
+    echo "usage: $0 serve | claude [Claude Code arguments...]" >&2
+    exit 2
+    ;;
+esac

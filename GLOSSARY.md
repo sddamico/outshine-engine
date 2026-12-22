@@ -39,3 +39,5 @@
 - **Compressed head scales (F4E)** store the 13 NVFP4 scales read by a vocabulary projection lane as four-bit deltas and one optional escape in eight bytes. A separate table stores the original codes for lanes outside this range
 - **Verification head cache** stores original FP4 weights and scales in the order CUDA lanes read them when scoring a DFlash2 block. This changes the load layout while preserving the order of each logit’s arithmetic
 - **Mapped storage** means pinned system memory visible to CUDA. Low VRAM mode uses it for sparse lookups and the prefix snapshot while attention reads active K/V from GPU memory
+- **Deferred tool** means a client tool whose schema becomes available to the model when a tool result or system instruction references it
+- **ATEM** is Glimmer's tool call format. A recipient selects a tool, and an invocation carries named parameters
