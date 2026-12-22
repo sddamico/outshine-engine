@@ -390,7 +390,6 @@ impl Engine {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(embeddings.next().is_none(), "unused media embeddings");
-        let mut draft = self.draft.as_mut().filter(|_| speculative);
         let run = |model: &mut Model, draft: Option<&mut Draft>, end: usize| {
             let rows = model.position..end;
             let (ids, media) = (&prompt.ids[rows.clone()], &media[rows]);
@@ -403,12 +402,14 @@ impl Engine {
         };
         let opening = self.prompt.first_message(&prompt.ids);
         if opening >= WORTH_SAVING && self.model.position < opening && opening < prompt.ids.len() {
-            run(&mut self.model, draft.as_deref_mut(), opening)?;
+            let draft = self.draft.as_mut().filter(|_| speculative);
+            run(&mut self.model, draft, opening)?;
             let mut transcript = prompt.clone();
             transcript.truncate(opening);
             self.host_cache
-                .save(&self.model, draft.as_deref(), transcript, true)?;
+                .save(&self.model, self.draft.as_ref(), transcript, true)?;
         }
+        let draft = self.draft.as_mut().filter(|_| speculative);
         run(&mut self.model, draft, prompt.ids.len())
     }
     /// Makes `prompt` the live conversation. Returns how many of its tokens were
@@ -681,4 +682,87 @@ pub async fn serve(settings: Settings) -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// GPU tests: `cargo test --release server -- --ignored --test-threads=1`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHUNK: usize = 256;
+
+    fn engine(host_cache: usize) -> Engine {
+        Engine::load(&Settings {
+            root: "../Muse-Glimmer-1.5-30B-NVFP4".into(),
+            context: 32768,
+            port: 0,
+            prefill_chunk: CHUNK,
+            draft_root: Some("../Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
+            memory_mode: MemoryMode::Device,
+            temperature: 0.,
+            reasoning_guard: false,
+            host_cache,
+            escapes: Escapes::default(),
+        })
+        .unwrap()
+    }
+    /// Lines of this repository's own source.
+    fn source(skip: usize, lines: usize) -> String {
+        let source = include_str!("../kernels/engine.cu").lines();
+        source.skip(skip).take(lines).collect::<Vec<_>>().join("\n")
+    }
+    fn request(system: String, content: Value) -> Value {
+        json!({
+            "model":messages::MODEL,"system":system,"max_tokens":400,"output_config":{"effort":"low"},
+            "messages":[{"role":"user","content":content}]
+        })
+    }
+    fn prepare(request: &Value) -> messages::Prepared {
+        let request: Request = serde_json::from_value(request.clone()).unwrap();
+        request.prepare(0.).unwrap()
+    }
+    fn other() -> Value {
+        request(source(700, 200), source(900, 200).into())
+    }
+    impl Engine {
+        fn prompt(&mut self, request: &Value) -> Transcript {
+            self.transcribe(&prepare(request)).unwrap()
+        }
+        /// Logits after `prompt` and the drafts for a token there.
+        fn results(&mut self, prompt: &Transcript) -> (usize, Vec<f32>, Vec<u32>) {
+            let (reused, logits) = self.read(prompt, true, || false).unwrap();
+            let drafts = self.draft.as_mut().unwrap().propose(&self.model, 42);
+            (reused, logits, drafts.unwrap())
+        }
+        /// The next request finds nothing on the GPU.
+        fn forget(&mut self) {
+            self.live = Transcript::default();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn openings_the_drafter_never_saw_restore_with_it() {
+        let mut engine = engine(4 << 30);
+        let question = |text: &str| request(source(0, 200), text.into());
+        let plain = engine.prompt(&question("Name one function."));
+        engine.read(&plain, false, || false).unwrap();
+        engine.forget();
+        let displacing = engine.prompt(&other());
+        engine.results(&displacing);
+
+        let prompt = engine.prompt(&question("Which language is this?"));
+        let opening = engine.prompt.first_message(&prompt.ids);
+        assert!(opening >= WORTH_SAVING);
+        let (reused, logits, _) = engine.results(&prompt);
+        assert_eq!(reused, opening);
+        let draft = engine.draft.as_ref().unwrap();
+        assert_eq!(draft.oldest_context(prompt.ids.len()), opening);
+
+        engine.forget();
+        engine.host_cache = HostCache::new(0);
+        let (reused, cold, _) = engine.results(&prompt);
+        assert_eq!(reused, 0);
+        assert!(logits == cold, "logits differ after restoring the opening");
+    }
 }
