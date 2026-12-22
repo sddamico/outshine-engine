@@ -758,7 +758,8 @@ impl Model {
         let slack = match mode {
             MemoryMode::Device => 14 << 10,
             MemoryMode::MappedEmbeddings | MemoryMode::LowVram => 2 << 10,
-        };
+        }
+        .max(prefill_chunk);
         let ring_slots = max_context.min(c.sliding_window + slack);
         let mut ck = Checkpoint::open(root)?;
         let embed = Matrix::load_in(&mut ck, &gpu, "model.language_model.embed_tokens", storage)?;

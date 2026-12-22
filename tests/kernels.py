@@ -348,9 +348,11 @@ def eight_bits(x):
 
 
 def attend(q, k, v, hidden):
-    ks, vs = (t.repeat_interleave(qh // kvh, dim=1) for t in (k, v))
-    scores = torch.einsum("qhd,khd->hqk", q, ks) / dim**0.5
-    return torch.einsum("hqk,khd->qhd", scores.masked_fill(hidden, -torch.inf).softmax(-1), vs)
+    out = torch.empty_like(q)
+    for h in range(qh):
+        scores = q[:, h] @ k[:, h * kvh // qh].T / dim**0.5
+        out[:, h] = scores.masked_fill(hidden, -torch.inf).softmax(-1) @ v[:, h * kvh // qh]
+    return out
 
 
 # Eight-bit products add only the rounding of the attention weights.
@@ -395,16 +397,22 @@ for window, capacity, chunks in [(40, 128, [7, 50, 3, 33, 1, 40, 17]), (200, 320
     assert torch.equal(kc[slots], k_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
     assert torch.equal(vc[slots], v_all[max(0, total - capacity):]), "cache_rows wrote wrong slots"
 
-# The codes of a history this long do not fit the scratch memory at once.
-pos, n, capacity = 260_000, 33, 262_144
+# With a million keys neither all codes nor the sums of all rows fit the scratch
+# memory at once.
+n, capacity = 1024, 1 << 20
+pos = capacity - n
 kv = [torch.randn(capacity, kvh, dim, device=device, dtype=dtype) for _ in range(2)]
 q = (torch.randn(n, qh, dim, device=device) * sharpness).to(dtype)
-out = torch.empty_like(q)
-call("gl_prefill_attention", ptr(q), *(ptr(t[pos:].contiguous()) for t in kv), *map(ptr, kv), ptr(out),
-     pos, n, capacity, capacity, qh, kvh, dim, ctx, None)
-hidden = torch.arange(pos, pos + n, device=device)[:, None] < torch.arange(pos + n, device=device)
-expected = attend(*(eight_bits(t.float()) for t in (q, *(t[:pos + n] for t in kv))), hidden)
-check_eight_bits(out, expected)
+gate = torch.randn_like(q)
+out, gated = torch.empty_like(q), torch.empty_like(q)
+for result, factor in ((out, None), (gated, gate)):
+    call("gl_prefill_attention", ptr(q), *(ptr(t[pos:].contiguous()) for t in kv), *map(ptr, kv),
+         ptr(result), pos, n, capacity, capacity, qh, kvh, dim, ctx, ptr(factor))
+some = torch.cat([torch.arange(0, n, 97), torch.arange(1000, n)]).to(device)
+hidden = pos + some[:, None] < torch.arange(capacity, device=device)
+expected = attend(*(eight_bits(t.float()) for t in (q[some], *kv)), hidden)
+check_eight_bits(out[some], expected)
+check_eight_bits(gated[some], expected * gate[some].float().sigmoid())
 del kv, expected
 
 for window in [0, 1]:

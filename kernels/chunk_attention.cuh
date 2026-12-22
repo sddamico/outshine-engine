@@ -14,9 +14,9 @@
 // the global maximum keep their precision.
 //
 // Key tiles are divided over `splits` blocks to fill the GPU's SMs, and a history
-// too long for the scratch memory over several launches. Each block publishes a
+// whose codes do not fit CA_CODES over several launches. Each block publishes a
 // maximum, a weight sum and a value sum per row, and attention_combine folds
-// them.
+// them. Rows whose sums do not fit CA_PARTIAL take turns.
 constexpr int CA_DIM = 128, CA_HEADS = 16, CA_KV_HEADS = 2, CA_KEYS = 128;
 constexpr int CA_WARPS = 8, CA_THREADS = CA_WARPS * 32;
 constexpr size_t CA_CODES = size_t(64) << 20, CA_PARTIAL = size_t(128) << 20;
@@ -33,6 +33,7 @@ struct ChunkAttention {
   ChunkTile *tiles; // [KV head][keys, values][tile]
   float *ml, *partial;
   int pos, rows;
+  int first_row; // of this launch
   int capacity; // slots of the KV ring
   int window;   // newest keys a query may read, itself included
   int first_tile, tile_count; // those of this launch
@@ -164,7 +165,7 @@ __global__ void __launch_bounds__(CA_THREADS)
   // Tiles of keys and values, two of each.
   extern __shared__ __align__(16) uint8_t chunk_smem[];
   auto shared = reinterpret_cast<ChunkTile (*)[2]>(chunk_smem);
-  const int kh = blockIdx.y, first = blockIdx.x * CA_WARPS;
+  const int kh = blockIdx.y, first = a.first_row + blockIdx.x * CA_WARPS;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int group = lane / 4, part = lane % 4;
   const bool live = first + warp < a.rows;
@@ -335,8 +336,9 @@ __global__ void __launch_bounds__(CA_THREADS)
   for (int h = 0; h < 2; h++) {
     sum[h] += __shfl_xor_sync(0xffffffff, sum[h], 1);
     sum[h] += __shfl_xor_sync(0xffffffff, sum[h], 2);
-    const size_t head = size_t(first + warp) * CA_KV_HEADS * CA_HEADS +
-                        kh * CA_HEADS + group + h * 8;
+    const size_t head =
+        size_t(first - a.first_row + warp) * CA_KV_HEADS * CA_HEADS +
+        kh * CA_HEADS + group + h * 8;
     const size_t record = head * a.records + a.first_split + blockIdx.z;
     if (part == 0)
       *reinterpret_cast<float2 *>(a.ml + record * 2) =
@@ -378,25 +380,33 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
   const int first = std::max(0, a.pos - a.window + 1) / CA_KEYS;
   const int tiles = (a.pos + a.rows - 1) / CA_KEYS - first + 1;
   const int launches = (tiles + longest - 1) / longest;
-  const int blocks = (a.rows + CA_WARPS - 1) / CA_WARPS;
-  const int heads = a.rows * CA_KV_HEADS * CA_HEADS;
   // A block reads fewer tiles than the chunk once the window is full.
   const int read = std::min(a.pos + CA_WARPS, a.window) / CA_KEYS;
-  a.splits = chunk_attention_splits(
-      blocks * CA_KV_HEADS, read / launches,
-      int(CA_PARTIAL / (heads * CA_RECORD)) / launches, c->sms);
-  a.records = a.splits * launches;
+  constexpr int row_heads = CA_KV_HEADS * CA_HEADS;
+  const int most_rows =
+      int(CA_PARTIAL / (row_heads * CA_RECORD * launches)) & -CA_WARPS;
   a.tiles = (ChunkTile *)c->chunk_workspace;
   a.ml = (float *)((char *)c->chunk_workspace + CA_CODES);
-  a.partial = a.ml + size_t(heads) * a.records * 2;
-  for (int i = 0; i < launches; i++) {
-    a.first_split = i * a.splits;
-    a.first_tile = first + i * longest;
-    a.tile_count = std::min(longest, tiles - i * longest);
-    chunk_codes<<<dim3(a.tile_count, 2 * CA_KV_HEADS), CA_THREADS>>>(a);
-    chunk_attention<<<dim3(blocks, CA_KV_HEADS, a.splits), CA_THREADS, smem>>>(
-        a);
+  for (; a.first_row < a.rows; a.first_row += most_rows) {
+    const int rows = std::min(most_rows, a.rows - a.first_row);
+    const int blocks = (rows + CA_WARPS - 1) / CA_WARPS;
+    const int heads = rows * row_heads;
+    a.splits = chunk_attention_splits(
+        blocks * CA_KV_HEADS, read / launches,
+        int(CA_PARTIAL / (heads * CA_RECORD * launches)), c->sms);
+    a.records = a.splits * launches;
+    a.partial = a.ml + size_t(heads) * a.records * 2;
+    for (int i = 0; i < launches; i++) {
+      a.first_split = i * a.splits;
+      a.first_tile = first + i * longest;
+      a.tile_count = std::min(longest, tiles - i * longest);
+      chunk_codes<<<dim3(a.tile_count, 2 * CA_KV_HEADS), CA_THREADS>>>(a);
+      chunk_attention<<<dim3(blocks, CA_KV_HEADS, a.splits), CA_THREADS,
+                        smem>>>(a);
+    }
+    const size_t done = size_t(a.first_row) * row_heads * CA_DIM;
+    launch_combine<16>(heads, a.records, a.ml, a.partial, out + done,
+                       gate ? gate + done : nullptr);
   }
-  launch_combine<16>(heads, a.records, a.ml, a.partial, out, gate);
   return cudaGetLastError();
 }
