@@ -182,6 +182,19 @@ acceptance changed, while still gaining 41% over step 8. These measurements
 use the server's full output count. The comparison script excludes the
 prefill token to match llama.cpp.
 
+Rows 146 and 147 found that a pass's layout changes its logits. The engine
+repeats itself from run to run, but the same context scored in a different pass
+does not give the same logits. At 196,608 context a sequence's rows are 0.046
+total variation per token apart between chain passes of 5 and of 16 rows, and
+0.043 between tree and chain passes of 16. Passes of 12 to 16 rows agree bit
+for bit; passes of 7 differ from them by 0.3 to 0.7 nats on the runner-up
+logit. A request resumed from a checkpoint differs from a fresh one by a median
+of 0.29 in the gap between its two best logits. Requests with the same seed
+therefore part within about 15 tokens, so a fixed seed does not pair two
+builds, and greedy text shifts with the cache's state. The kernels and tiles
+chosen by row count and history cause it, not randomness. It costs no speed and
+is not fixed.
+
 ## Recording an entry
 
 - **Hypothesis**: what should get faster and why, in one line

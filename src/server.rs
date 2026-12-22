@@ -176,6 +176,8 @@ pub struct Settings {
 
 struct Engine {
     reasoning_guard: bool,
+    /// The configured seed, advanced by every request: a retried turn draws
+    /// new noise, and a restarted server repeats its requests.
     seed: Option<u64>,
     model: Model,
     prompt: Prompt,
@@ -484,8 +486,8 @@ impl Engine {
         let mut output = Output::new(request.stream, request.reasoning);
         let mut malformed = false;
         let run = (|| -> Result<_> {
-            let seed = match self.seed {
-                Some(seed) => seed,
+            let seed = match &mut self.seed {
+                Some(seed) => std::mem::replace(seed, seed.wrapping_add(1)),
                 None => u64::from_le_bytes({
                     use std::io::Read;
                     let mut bytes = [0; 8];

@@ -25,15 +25,19 @@ pub struct Sampler {
     drawn: u64,
 }
 
-/// Standard Gumbel noise from a SplitMix64 hash of its three keys.
-fn gumbel(seed: u64, draw: u64, token: u32) -> f32 {
+/// SplitMix64 hash of the three keys of a token's noise.
+fn noise_bits(seed: u64, draw: u64, token: u32) -> u64 {
     let mix = |z: u64| {
         let z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
         z ^ (z >> 31)
     };
-    let bits = mix(mix(seed.wrapping_add(draw.wrapping_mul(0x9e3779b97f4a7c15))) ^ token as u64);
-    let uniform = ((bits >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+    mix(mix(seed.wrapping_add(draw.wrapping_mul(0x9e3779b97f4a7c15))) ^ token as u64)
+}
+
+/// Standard Gumbel noise.
+fn gumbel(seed: u64, draw: u64, token: u32) -> f32 {
+    let uniform = ((noise_bits(seed, draw, token) >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
     -(-uniform.ln()).ln() as f32
 }
 
@@ -186,28 +190,69 @@ mod tests {
     }
 
     #[test]
-    fn draws_follow_the_probabilities_of_the_nucleus() -> Result<()> {
-        // At temperature 0.8 the first two tokens hold 0.80 of the mass and
-        // the first three 0.94, so top-p 0.9 keeps three.
-        let logits = [2., 1.5, 1., 0., -1., -3.];
-        let weights = logits.map(|l: f32| (l / 0.8).exp());
-        let mass: f32 = weights[..3].iter().sum();
-        let mut sampler = Sampler::new(0.8, 0.9, 64, 0x4db120cc6171abf9);
-        const DRAWS: usize = 400_000;
-        let mut counts = [0; 6];
-        for _ in 0..DRAWS {
-            counts[sampler.sample(&logits)? as usize] += 1;
-        }
-        for (token, &count) in counts.iter().enumerate() {
-            let expected = if token < 3 { weights[token] / mass } else { 0. };
-            let deviation = (expected * (1. - expected) / DRAWS as f32).sqrt();
-            let share = count as f32 / DRAWS as f32;
+    fn draws_follow_the_probabilities_of_the_nucleus_into_its_tail() -> Result<()> {
+        // At temperature 0.8 each token has e^-0.25 of the weight of the one
+        // before it, down to 2e-6 of the mass for the last.
+        let logits: Vec<f32> = (0..48).map(|i| -0.2 * i as f32).collect();
+        let weights: Vec<f64> = (0..48).map(|i| (-0.25 * i as f64).exp()).collect();
+        let total: f64 = weights.iter().sum();
+        const DRAWS: usize = 1_000_000;
+        let near = |count: usize, p: f64, what: &str| {
+            let (expected, count) = (DRAWS as f64 * p, count as f64);
+            let deviation = (expected * (1. - p)).sqrt();
             assert!(
-                (share - expected).abs() <= 4. * deviation,
-                "token {token}: {share} for {expected}"
+                (count - expected).abs() <= 4.5 * deviation,
+                "{what}: {count} draws for {expected}"
             );
+        };
+        for top_p in [1., 0.9] {
+            // The nucleus ends with the first token that reaches top-p.
+            let mut mass = 0.;
+            let nucleus = weights
+                .iter()
+                .take_while(|&&w| {
+                    let inside = mass / total < top_p as f64;
+                    mass += w;
+                    inside
+                })
+                .count();
+            let mass: f64 = weights[..nucleus].iter().sum();
+            let mut sampler = Sampler::new(0.8, top_p, 64, 0x4db120cc6171abf9);
+            let mut counts = [0; 48];
+            for _ in 0..DRAWS {
+                counts[sampler.sample(&logits)? as usize] += 1;
+            }
+            assert_eq!(counts[nucleus..].iter().sum::<usize>(), 0, "top-p {top_p}");
+            // Tokens too rare to count one by one are counted together.
+            let rare = (0..nucleus)
+                .find(|&i| DRAWS as f64 * weights[i] / mass < 30.)
+                .unwrap_or(nucleus);
+            for token in 0..rare {
+                near(
+                    counts[token],
+                    weights[token] / mass,
+                    &format!("token {token}"),
+                );
+            }
+            if rare < nucleus {
+                let p = weights[rare..nucleus].iter().sum::<f64>() / mass;
+                near(counts[rare..nucleus].iter().sum(), p, "rare tokens");
+            }
         }
         Ok(())
+    }
+
+    #[test]
+    fn no_two_draws_share_noise_within_or_across_requests() {
+        // A configured seed gives consecutive requests consecutive seeds.
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0x8ebbc34a88231d65..0x8ebbc34a88231d65 + 3u64 {
+            for draw in 0..2000 {
+                for token in 0..64 {
+                    assert!(seen.insert(noise_bits(seed, draw, token)));
+                }
+            }
+        }
     }
 
     #[test]

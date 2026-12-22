@@ -31,8 +31,8 @@ fn dflash_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("GLIMMER_DFLASH_DIR").map(Into::into)
 }
 
-/// `GLIMMER_SEED` gives every request's sampler the same seed, for repeatable
-/// comparisons.
+/// `GLIMMER_SEED` seeds the sampler of the first request and one more for
+/// each request after it, for repeatable comparisons.
 fn seed() -> anyhow::Result<Option<u64>> {
     Ok(std::env::var("GLIMMER_SEED")
         .ok()
