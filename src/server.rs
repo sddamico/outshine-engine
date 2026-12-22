@@ -685,6 +685,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     const CHUNK: usize = 256;
 
@@ -735,6 +736,22 @@ mod tests {
         fn forget(&mut self) {
             self.live = Transcript::default();
         }
+        /// Pads the first text of a question until its last token starts a
+        /// chunk. A server that resumes there repeats the arithmetic of a cold
+        /// run, so the results must be equal to the bit.
+        fn align(&mut self, request: &mut Value) -> Transcript {
+            let prompt = self.prompt(request);
+            let after_opening = prompt.ids.len() - 1 - self.prompt.first_message(&prompt.ids);
+            let padding = after_opening.next_multiple_of(CHUNK) - after_opening;
+            let content = request["messages"][0]["content"].as_array_mut().unwrap();
+            let Value::String(text) = &mut content[0]["text"] else {
+                panic!("the question starts with text")
+            };
+            text.push_str(&" a".repeat(padding));
+            let aligned = self.prompt(request);
+            assert_eq!(aligned.ids.len(), prompt.ids.len() + padding);
+            aligned
+        }
     }
 
     #[test]
@@ -783,5 +800,94 @@ mod tests {
         };
         let alone = drafts();
         assert_eq!(drafts(), alone);
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn cancelled_prompts_continue_where_they_stopped() {
+        let mut engine = engine(0);
+        let prompt = engine.prompt(&request(source(0, 150), source(150, 150).into()));
+        let (_, logits, drafts) = engine.results(&prompt);
+        engine.forget();
+        let chunks = Cell::new(0);
+        let cancelled = || chunks.replace(chunks.get() + 1) == 10;
+        assert!(engine.read(&prompt, true, cancelled).is_err());
+        engine.settle();
+        let (reused, continued, continued_drafts) = engine.results(&prompt);
+        let opening = engine.prompt.first_message(&prompt.ids);
+        let after_opening = 10 - opening.div_ceil(CHUNK);
+        assert_eq!(reused, opening + after_opening * CHUNK);
+        assert!(
+            continued == logits,
+            "logits differ after a cancelled prompt"
+        );
+        assert_eq!(continued_drafts, drafts);
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn images_return_from_host_memory() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(224, 224, |x, y| image::Rgb([x as u8, y as u8, 90]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let mut engine = engine(4 << 30);
+        let mut question = request(
+            source(0, 200),
+            json!([
+                {"type":"text","text":"Describe the picture."},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}},
+                {"type":"text","text":"Name its colors."}
+            ]),
+        );
+        let prompt = engine.align(&mut question);
+        assert!(prompt.ids.contains(&IMAGE));
+        let (_, logits, drafts) = engine.results(&prompt);
+        let displacing = engine.prompt(&other());
+        engine.results(&displacing);
+
+        let prompt = engine.prompt(&question);
+        let (reused, restored, restored_drafts) = engine.results(&prompt);
+        assert_eq!(reused, prompt.ids.len() - 1);
+        assert!(restored == logits, "logits differ after restoring an image");
+        assert_eq!(restored_drafts, drafts);
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn a_malformed_call_keeps_the_conversation() {
+        let mut engine = engine(0);
+        let mut question = request(
+            source(0, 200),
+            json!([{"type":"text","text":"Call Read for the first twelve lines of a.rs."}]),
+        );
+        question["tools"] = json!([{"name":"Read","input_schema":{
+        "type":"object","required":["path","limit"],"properties":{
+            "path":{"type":"string"},
+            "limit":{"type":"integer","description":"Lines to read, spelled out as an English word such as seven, never in digits"}
+        }}}]);
+        let prompt = engine.align(&mut question);
+        let (_, logits, _) = engine.results(&prompt);
+        engine.forget();
+        let (ready, _accepted) = oneshot::channel();
+        let (events, mut received) = async_mpsc::channel(4096);
+        engine
+            .execute(Job {
+                prepared: prepare(&question),
+                count_only: false,
+                ready,
+                events,
+            })
+            .unwrap();
+        let last = std::iter::from_fn(|| received.try_recv().ok()).last();
+        let last = last.unwrap();
+        assert_eq!(
+            last["error"]["message"], "invalid parameter limit",
+            "{last}"
+        );
+        let (reused, retried, _) = engine.results(&prompt);
+        assert_eq!(reused, prompt.ids.len() - 1);
+        assert!(retried == logits, "logits differ after a malformed call");
     }
 }
