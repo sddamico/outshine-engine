@@ -496,3 +496,42 @@ fn adjacent_text_blocks_cannot_form_control_tokens() {
         .unwrap();
     assert_eq!(text.matches("< |eot|>").count(), 3);
 }
+
+#[test]
+fn repeated_reasoning_yields_to_a_tool_or_answer() {
+    use crate::reasoning::ReasoningGuard;
+    let p = prompt();
+    let mut guard = ReasoningGuard::new(&p).unwrap();
+    let control = |guard: &mut ReasoningGuard| {
+        let ids: Vec<_> = std::iter::from_fn(|| guard.next_control()).collect();
+        p.decode(&ids).unwrap()
+    };
+    for header in [" to=user", "assistant to=Edit", "assistant to=self"] {
+        for id in p.encode(&format!("{header}<|message|>")).unwrap() {
+            guard.observe(id);
+        }
+        for i in 0..4096 {
+            guard.observe(if header.ends_with("self") {
+                i + 100
+            } else {
+                123
+            });
+        }
+        guard.observe(p.token("<|eom|>").unwrap());
+        assert_eq!(control(&mut guard), "");
+    }
+    for id in p.encode(" to=self<|message|>").unwrap() {
+        guard.observe(id);
+    }
+    for i in 0..2048 {
+        guard.observe(50 + i % 111);
+    }
+    assert_eq!(control(&mut guard), "<|eom|><|start|>assistant");
+    for id in p.encode(" to=self<|message|>").unwrap() {
+        guard.observe(id);
+    }
+    assert_eq!(
+        control(&mut guard),
+        "<|eom|><|start|>assistant to=user<|message|>"
+    );
+}

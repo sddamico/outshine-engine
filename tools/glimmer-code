@@ -10,7 +10,7 @@ case ${1:-} in
     root=$(dirname "$(dirname "$(realpath "$0")")")
     model=${GLIMMER_MODEL_DIR:-$root/../Muse-Glimmer-1.5-30B-NVFP4}
     export GLIMMER_DFLASH_DIR=${GLIMMER_DFLASH_DIR:-$model-assistant}
-    export GLIMMER_DEFAULT_TEMPERATURE=${GLIMMER_DEFAULT_TEMPERATURE:-0}
+    export GLIMMER_REASONING_GUARD=${GLIMMER_REASONING_GUARD:-1}
     if [[ $context == "$native_context" ]]; then
       export GLIMMER_LOW_VRAM=${GLIMMER_LOW_VRAM:-1}
     fi

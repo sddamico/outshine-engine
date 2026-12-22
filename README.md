@@ -79,13 +79,24 @@ an hour for a cold prefill. You can override either setting. The client
 [uses the declared context](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id)
 and can still compact or decline a prompt based on its own token estimate.
 
-The coding launcher loads DFlash2 and sets `GLIMMER_DEFAULT_TEMPERATURE=0`
-because Claude Code can omit temperature. Explicit temperatures win.
-Set `GLIMMER_EFFORT` on the client to adjust reasoning effort.
+The coding launcher loads DFlash2. When Claude Code omits sampling options,
+the engine uses the checkpoint's temperature 1.0, top-p 0.95 and top-k 64.
+Explicit options win. Set `GLIMMER_DEFAULT_TEMPERATURE=0` on the server for
+greedy decoding. Set `GLIMMER_EFFORT` on the client to adjust reasoning effort.
+
+For sampled turns the launcher enables a guard against repeated private
+reasoning. Every 512 tokens it checks the last 2,048 private tokens. If
+at least a quarter belong to 16-token sequences seen at least three times
+in the last 8,192, it closes the private message. The model can still choose
+a tool. A second attempt to reason goes directly to the answer. Control
+tokens count against the output budget. Set `GLIMMER_REASONING_GUARD=0`
+on the server to disable this heuristic. The standalone server leaves it off.
 
 ### Client smoke test
 
-With the coding server running, use the installed native Claude Code CLI
+For repeatable results, start the server with
+`GLIMMER_DEFAULT_TEMPERATURE=0 ./tools/glimmer-code serve` and use `GLIMMER_EFFORT=medium`
+for the test. With the server running, use the installed native Claude Code CLI
 on Linux. The test requires `bwrap`, `socat`, Git and Python 3. It uses an
 isolated home and project, and a socket to the local model. It verifies
 streamed tool calls, a real edit, independent unit tests, session resume
@@ -116,7 +127,14 @@ python3 tools/download.py --assistant ../Muse-Glimmer-1.5-30B-NVFP4-assistant
 GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8001 8192
 ```
 
-Set `"temperature": 0` in Messages requests to use the assistant. The five-layer drafter proposes up to 15 tokens per block. The target verifies them together, keeps only the matching prefix, and restores any displaced sliding-window cache entries. Logs report acceptance and tokens per verification. For text conversations, a multi-message follow-up can reuse the last prompt through its final complete chunk before the logits chunk. The server checks that every token in that prefix matches, then restores both models’ sliding KV caches. The snapshot uses up to 118 MiB of extra VRAM. A changed prefix or a single-message request starts from scratch. Media and ordinary requests invalidate the snapshot. The prefill chunk must be at least 16. Omit the environment variable to run the target alone.
+The assistant supports greedy decoding and sampling with `top_k` up to 64.
+For higher values, sampling runs on the target alone. The five-layer drafter
+proposes up to 15 tokens per block. The target verifies them together, keeps
+only the matching prefix, and restores any displaced sliding-window cache
+entries. For sampling, a CUDA reduction retains each row's best 64 logits,
+breaking ties by ascending token ID. The host applies the model's soft cap,
+temperature and top-p to the requested top-k, drawing until the first mismatch
+or the bonus token. Rejected rows consume no random draws. Logs report acceptance and tokens per verification. For text conversations, a multi-message follow-up can reuse the last prompt through its final complete chunk before the logits chunk. The server checks that every token in that prefix matches, then restores both models’ sliding KV caches. The snapshot uses up to 118 MiB of extra VRAM. A changed prefix or a single-message request starts from scratch. Media and ordinary requests invalidate the snapshot. The prefill chunk must be at least 16. Omit the environment variable to run the target alone.
 
 For a text follow-up, the server also keeps the last rendered prompt through
 its final message marker and the corresponding token IDs in host RAM.
@@ -124,7 +142,7 @@ It tokenizes only the suffix when every byte before that boundary matches.
 This optimization is independent of GPU cache reuse. A media generation
 clears both caches. Token counting leaves the previous text prefix intact.
 
-The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Nonzero temperatures use standard sampling. Batched verification changes floating-point reduction order, so the two modes can produce different greedy text. Compare on your workload with [the benchmark](docs/benchmarking.md).
+The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](docs/benchmarking.md).
 
 ## Native context on a 32 GiB RTX 5090
 

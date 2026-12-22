@@ -3,6 +3,7 @@ use crate::{
     messages::{self, Output, Request},
     model::Model,
     prompt::{Prompt, PromptPrefix},
+    reasoning::ReasoningGuard,
     sampling::Sampler,
     speculative,
     vision::{MediaFeatures, Vision},
@@ -153,7 +154,13 @@ async fn count(
     }
 }
 
+pub struct GenerationDefaults {
+    pub temperature: f32,
+    pub guard: bool,
+}
+
 struct Engine {
+    reasoning_guard: bool,
     model: Model,
     prompt: Prompt,
     prompt_prefix: PromptPrefix,
@@ -285,6 +292,9 @@ impl Engine {
                 bytes
             }) | 1;
             let mut sampler = Sampler::new(temperature, request.top_p, request.top_k, state);
+            if self.reasoning_guard && !sampler.greedy() {
+                sampler.guard = Some(ReasoningGuard::new(&self.prompt)?);
+            }
             let speculative = self.draft.is_some() && sampler.can_verify();
             let cacheable = !speculative && features.is_empty();
             let checkpoint = speculative && features.is_empty();
@@ -486,8 +496,12 @@ pub async fn serve(
     prefill_chunk: usize,
     draft_root: Option<PathBuf>,
     memory_mode: crate::model::MemoryMode,
-    default_temperature: f32,
+    defaults: GenerationDefaults,
 ) -> Result<()> {
+    let GenerationDefaults {
+        temperature: default_temperature,
+        guard: reasoning_guard,
+    } = defaults;
     let (jobs, rx) = mpsc::sync_channel::<Job>(1);
     let (startup_tx, startup_rx) = oneshot::channel();
     std::thread::spawn(move || {
@@ -510,6 +524,7 @@ pub async fn serve(
                 }
             }
             Ok(Engine {
+                reasoning_guard,
                 model,
                 prompt: Prompt::load(&root)?,
                 prompt_prefix: PromptPrefix::default(),
@@ -548,6 +563,7 @@ pub async fn serve(
         prefill_chunk,
         ?memory_mode,
         default_temperature,
+        reasoning_guard,
         "Messages API ready"
     );
     axum::serve(listener, router)

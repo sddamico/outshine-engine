@@ -203,9 +203,15 @@ The default dataset path is `~/.local/state/ctxctl/harbor-datasets/hard12`.
 Pass `--dataset PATH`, `--claude PATH` or `--port PORT` to change the paths or port.
 
 ```sh
-python3 tests/claude_harbor.py --effort medium --output artifacts/hard12-medium
-python3 tests/claude_harbor.py --effort high --output artifacts/hard12-high
+python3 tests/claude_harbor.py --effort high --turns 45 --output artifacts/hard12-high
+python3 tests/claude_harbor.py --effort medium --turns 45 --output artifacts/hard12-medium
 ```
+
+These commands use the running server's sampling defaults. Record the
+temperature, reasoning guard and draft settings with each result. Use
+`GLIMMER_DEFAULT_TEMPERATURE=0` when launching the coding server to
+compare against greedy decoding. The client sends the same task at each
+effort, and sampled runs can follow different paths.
 
 Choose a fresh output directory for each run. Use `--task` to run just one
 task and `--turns` to change the 100-turn limit. The client gets the original

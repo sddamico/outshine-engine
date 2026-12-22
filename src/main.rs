@@ -4,6 +4,7 @@ mod gpu;
 mod messages;
 mod model;
 mod prompt;
+mod reasoning;
 mod sampling;
 mod server;
 mod speculative;
@@ -37,13 +38,21 @@ fn memory_mode() -> anyhow::Result<model::MemoryMode> {
     }
 }
 
-fn default_temperature() -> anyhow::Result<f32> {
+fn generation_defaults() -> anyhow::Result<server::GenerationDefaults> {
     let value = match std::env::var("GLIMMER_DEFAULT_TEMPERATURE") {
         Ok(s) => s.parse()?,
         Err(std::env::VarError::NotPresent) => 1.,
         Err(e) => return Err(e.into()),
     };
-    messages::validate_temperature(value)
+    let guard = match std::env::var("GLIMMER_REASONING_GUARD").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("GLIMMER_REASONING_GUARD must be 0 or 1"),
+    };
+    Ok(server::GenerationDefaults {
+        temperature: messages::validate_temperature(value)?,
+        guard,
+    })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -93,7 +102,7 @@ fn main() -> anyhow::Result<()> {
                 prefill_chunk()?,
                 dflash_dir(),
                 memory_mode()?,
-                default_temperature()?,
+                generation_defaults()?,
             ))
         }
         Some("generate") => {

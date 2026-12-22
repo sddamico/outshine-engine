@@ -1,4 +1,5 @@
 //! Target sampling shared by ordinary decode and DFlash2 verification.
+use crate::reasoning::ReasoningGuard;
 use anyhow::{Context, Result, ensure};
 
 pub const VERIFY_TOP_K: usize = 64;
@@ -11,6 +12,7 @@ pub struct Candidate {
 }
 
 pub struct Sampler {
+    pub guard: Option<ReasoningGuard>,
     temperature: f32,
     top_p: f32,
     top_k: usize,
@@ -20,6 +22,7 @@ pub struct Sampler {
 impl Sampler {
     pub fn new(temperature: f32, top_p: f32, top_k: usize, state: u64) -> Self {
         Self {
+            guard: None,
             temperature,
             top_p,
             top_k,
@@ -71,6 +74,9 @@ impl Sampler {
     }
 
     fn draw(&mut self, ranked: &mut [Candidate]) -> Result<u32> {
+        if let Some(token) = self.guard.as_mut().and_then(ReasoningGuard::next_control) {
+            return Ok(token);
+        }
         let max = ranked[0].logit;
         let mut sum = 0.;
         for c in ranked.iter_mut() {
@@ -90,16 +96,19 @@ impl Sampler {
         self.state ^= self.state >> 7;
         self.state ^= self.state << 17;
         let mut draw = (self.state as f64 / u64::MAX as f64) as f32 * cutoff;
-        for c in &ranked[..len] {
-            draw -= c.logit;
-            if draw <= 0. {
-                return Ok(c.id);
-            }
+        let token = ranked[..len]
+            .iter()
+            .find(|c| {
+                draw -= c.logit;
+                draw <= 0.
+            })
+            .or_else(|| ranked.get(len - 1))
+            .context("empty sampling distribution")?
+            .id;
+        if let Some(guard) = &mut self.guard {
+            guard.observe(token);
         }
-        ranked
-            .get(len - 1)
-            .map(|c| c.id)
-            .context("empty sampling distribution")
+        Ok(token)
     }
 
     /// Sample each target conditional once, through the first mismatch or
