@@ -83,6 +83,9 @@ impl KvCache {
         });
         Ok(())
     }
+    pub fn keeps_codes(&self) -> bool {
+        self.codes.is_some()
+    }
     /// For the attention kernels, which move the ends. Null without kept codes.
     pub(super) fn codes(&self) -> *mut HistoryCodes {
         self.codes

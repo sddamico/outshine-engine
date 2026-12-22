@@ -607,6 +607,9 @@ const DECODE_CACHE_HEADROOM: usize = 1 << 30;
 /// Free VRAM that the history codes leave. The vision encoder takes 1.7 GiB, its
 /// workspace for the largest image 2.2 GiB and that of long prompts 192 MiB.
 const HISTORY_CODES_HEADROOM: usize = 6 << 30;
+/// Tokens from which a decode step reads the kept codes of a longer window
+/// instead of its BF16 keys and values.
+const CODED_DECODE: usize = 8192;
 /// Negative log-likelihood of `next[i]` and the likeliest token for each row
 /// `i` of `width` raw logits.
 fn score_rows(
@@ -692,10 +695,15 @@ impl Model {
         position <= self.position
             && (position + 1).saturating_sub(self.config.sliding_window) >= self.evicted
     }
+    /// Loads what speeds up decoding without a drafter. The gate and up weights are
+    /// the largest and save the least, so they go last. A long context, whose codes
+    /// save the most, leaves no room for them.
     pub fn cache_decode_weights(&mut self) -> Result<()> {
+        let released = self.gpu.free_bytes()?;
         self.cache_down_weights()?;
         self.cache_gate_up_scales()?;
         self.cache_head_scales()?;
+        self.keep_codes_within(released)?;
         self.cache_gate_up_weights()
     }
 
@@ -807,13 +815,19 @@ impl Model {
     /// encodes only the positions since the last one. Everything else that stays
     /// on the GPU must be loaded by now.
     pub fn keep_history_codes(&mut self) -> Result<()> {
+        self.keep_codes_within(self.gpu.free_bytes()?)
+    }
+    /// `released` bytes are free once media has displaced the decode caches.
+    fn keep_codes_within(&mut self, released: usize) -> Result<()> {
         let rows = self.pass_rows();
         let bytes = self
             .layers
             .iter()
             .map(|l| l.kv.code_bytes(rows))
             .sum::<usize>();
-        if self.gpu.free_bytes()? < bytes + HISTORY_CODES_HEADROOM {
+        if released < bytes + HISTORY_CODES_HEADROOM
+            || self.gpu.free_bytes()? < bytes + DECODE_CACHE_HEADROOM
+        {
             tracing::info!(bytes, "no room for history codes");
             return Ok(());
         }
@@ -1073,22 +1087,33 @@ impl Model {
                 [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)]
                     .map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), out, m.global)),
             )?;
-            g.decode_attention(
-                &a.q,
-                &a.k,
-                &a.v,
-                &l.kv,
-                &a.attn,
-                &a.attn_partials,
-                &a.gate,
-                pos,
-                c.num_attention_heads,
-                c.num_key_value_heads,
-                c.head_dim,
-                c.rms_norm_eps,
-                c.layer_rope_theta[i],
-                c.qk_scale_factor,
-            )?;
+            let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+            let (eps, theta, scale) = (c.rms_norm_eps, c.layer_rope_theta[i], c.qk_scale_factor);
+            if l.kv.keeps_codes() && pos.min(l.kv.ring().window) >= CODED_DECODE {
+                g.prepare_qk(
+                    &a.q, &a.k, &a.v, &l.kv, 1, qh, kvh, dim, pos, eps, theta, scale, None,
+                )?;
+                g.prefill_attention(
+                    &a.q, &a.k, &a.v, &l.kv, &a.attn, pos, 1, qh, kvh, dim, &a.gate, None,
+                )?;
+            } else {
+                g.decode_attention(
+                    &a.q,
+                    &a.k,
+                    &a.v,
+                    &l.kv,
+                    &a.attn,
+                    &a.attn_partials,
+                    &a.gate,
+                    pos,
+                    qh,
+                    kvh,
+                    dim,
+                    eps,
+                    theta,
+                    scale,
+                )?;
+            }
             let gate_up = l
                 .gate_up_radix
                 .as_ref()

@@ -228,11 +228,12 @@ impl Engine {
             }
             None => None,
         };
-        if draft.is_none() && matches!(memory_mode, MemoryMode::Device) {
-            model.cache_decode_weights()?;
-        }
         if matches!(memory_mode, MemoryMode::Device) {
-            model.keep_history_codes()?;
+            if draft.is_none() {
+                model.cache_decode_weights()?;
+            } else {
+                model.keep_history_codes()?;
+            }
         }
         Ok(Self {
             reasoning_guard: settings.reasoning_guard,
