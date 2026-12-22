@@ -454,15 +454,17 @@ mod tests {
     }
 
     /// A tree row must score as the last row of the chain of its path: it
-    /// reads its ancestors and nothing else of the pass. Two passes round
-    /// differently, so the bounds are what a chain differs by between a short
-    /// pass and a full one, and what it changes by without one of its tokens.
+    /// reads its ancestors and nothing else of the pass. With the same tokens
+    /// in the same slots it scores to the bit alike, in a short pass too. Other
+    /// slots change the order in which attention adds up the keys, which must
+    /// matter far less than leaving out a token.
     #[test]
     #[ignore = "needs exclusive GPU access and the target checkpoint"]
     fn tree_rows_score_as_the_chains_of_their_paths() -> Result<()> {
         let mut m = model_of(8192);
         let ids = source();
         let width = TAPS.len() * m.config.hidden_size;
+        let mut sound = true;
         // Before 4,096 tokens every layer multiplies in BF16; after, global
         // attention reads its history as bytes.
         for end in [2100, 4600] {
@@ -472,7 +474,8 @@ mod tests {
             let scored = m.candidates(&tree)?;
             let taps = features(&m);
             m.keep(&[])?;
-            let (mut branch, mut batch, mut changed, mut hidden) = (vec![], vec![], vec![], vec![]);
+            let (mut branch, mut changed, mut hidden) = (vec![], vec![], vec![]);
+            let (mut in_place, mut moved, mut short) = (0, 0, 0);
             for row in 1..tree.rows() {
                 let path = path(&tree, row);
                 let last = path.len() - 1;
@@ -485,8 +488,12 @@ mod tests {
                 ));
                 m.keep(&[])?;
                 let alone = m.candidates(&chain(&tokens[..=last]))?;
-                batch.push(apart(&alone[last], &full[last]));
+                short += usize::from(alone[last] != full[last]);
                 m.keep(&[])?;
+                if path.iter().copied().eq(0..=last) {
+                    in_place += 1;
+                    moved += usize::from(scored[row] != full[last]);
+                }
                 if last > 1 {
                     let fewer = [&tokens[..1], &tokens[2..]].concat();
                     let other = m.candidates(&chain(&fewer))?;
@@ -496,15 +503,16 @@ mod tests {
             }
             println!(
                 "{end} tokens: tree row against chain row {} (most {}), taps {}, \
-                 short pass against full {}, one token fewer {}",
+                 one token fewer {}; {moved} of {in_place} rows in the slots of their chain \
+                 and {short} rows of short passes differ",
                 mean(&branch),
                 branch.iter().copied().fold(0., f32::max),
                 mean(&hidden),
-                mean(&batch),
                 mean(&changed),
             );
-            assert!(mean(&branch) < 2. * mean(&batch) && mean(&branch) * 4. < mean(&changed));
+            sound &= in_place > 0 && moved + short == 0 && mean(&branch) * 4. < mean(&changed);
         }
+        assert!(sound);
         Ok(())
     }
 
