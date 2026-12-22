@@ -522,7 +522,12 @@ impl Request {
                 let video = matches!(&block, Block::Video { .. });
                 match block {
                     Block::Text { text }
-                        if message.role == Role::System && text.starts_with(BILLING_HEADER) => {}
+                        if message.role == Role::System && text.starts_with(BILLING_HEADER) =>
+                    {
+                        if let Some((_, instructions)) = text.split_once('\n') {
+                            append_text(&mut content, instructions.into());
+                        }
+                    }
                     Block::Text { text } => append_text(&mut content, text),
                     Block::Image { source } | Block::Video { source } => {
                         ensure!(message.role == Role::User, "media requires a user message");

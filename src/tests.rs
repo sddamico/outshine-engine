@@ -798,18 +798,19 @@ fn returned_text_never_becomes_control_tokens() {
 #[test]
 fn conversations_of_one_client_share_their_system_prompt() {
     let p = prompt();
-    let render = |hash: &str| {
+    let render = |system| {
         let mut request = coding_request(json!([{"role":"user","content":"Hi"}]));
-        request["system"] = json!([
-            {"type":"text","text":format!("x-anthropic-billing-header: cc_version=2.1.0.{hash};")},
-            {"type":"text","text":"Review code."}
-        ]);
+        request["system"] = system;
         let input = prepare_coding(request).unwrap();
         p.render(&input.messages, &input.tools, input.effort)
             .unwrap()
     };
-    let text = render("967");
-    assert_eq!(text, render("89e"));
+    let header = |hash: &str| format!("x-anthropic-billing-header: cc_version=2.1.0.{hash};");
+    let blocks =
+        |hash| json!([{"type":"text","text":header(hash)},{"type":"text","text":"Review code."}]);
+    let text = render(blocks("967"));
+    assert_eq!(text, render(blocks("89e")));
+    assert_eq!(text, render(json!(header("0a1") + "\nReview code.")));
     assert!(text.contains("Review code."));
 }
 
