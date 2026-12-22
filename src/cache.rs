@@ -274,6 +274,10 @@ impl HostCache {
     ) -> Result<()> {
         self.touch(index);
         let c = &self.conversations[index];
+        ensure!(
+            c.can_resume(tokens, model.config.sliding_window),
+            "the cached rings start after the window of token {tokens}"
+        );
         let present = c.transcript.common(live).min(tokens);
         // A failed copy must not leave a sequence that mixes both.
         model.position = 0;
@@ -306,9 +310,9 @@ mod tests {
         prompt: Prompt,
     }
     impl Rig {
-        fn load() -> Result<Self> {
+        fn load(batch: usize) -> Result<Self> {
             let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
-            let mut model = Model::load(root, 32768, 1024)?;
+            let mut model = Model::load(root, 32768, batch)?;
             model.enable_dflash()?;
             let draft = Draft::load(Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant"), &model)?;
             Ok(Self {
@@ -340,46 +344,33 @@ mod tests {
             Ok((logits, self.draft.propose(&self.model, 42)?))
         }
     }
-    /// Batches of other sizes round differently, so compare distributions.
-    fn assert_same(actual: &(Vec<f32>, Vec<u32>), expected: &(Vec<f32>, Vec<u32>)) {
-        let softmax = |logits: &[f32]| {
-            let top = logits.iter().copied().fold(f32::MIN, f32::max);
-            let p: Vec<f32> = logits.iter().map(|x| (x - top).exp()).collect();
-            let sum: f32 = p.iter().sum();
-            p.into_iter().map(move |x| x / sum).collect::<Vec<_>>()
-        };
-        let distance: f32 = softmax(&actual.0)
-            .iter()
-            .zip(softmax(&expected.0))
-            .map(|(a, b)| (a - b).abs())
-            .sum();
-        assert!(distance < 0.1, "distributions differ by {distance}");
-        assert_eq!(actual.1[..2], expected.1[..2]);
-    }
-
     #[test]
     #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
     fn conversations_continue_after_rewinds_and_displacement() -> Result<()> {
-        let mut rig = Rig::load()?;
+        // Resuming where a cold run starts a batch repeats its arithmetic, so
+        // the results must be equal to the bit.
+        const BATCH: usize = 512;
+        let mut rig = Rig::load(BATCH)?;
         let mut cache = HostCache::new(4 << 30);
-        let long = rig.text(0, 20000)?;
+        let long = rig.text(0, 38 * BATCH + 1)?;
         let expected = rig.run(&long)?;
 
         // The rings wrapped, but still hold the window of much earlier tokens.
-        assert!(!rig.model.can_resume(5000));
-        for position in [6000, 18500] {
+        assert!(!rig.model.can_resume(8 * BATCH));
+        for position in [12 * BATCH, 36 * BATCH] {
             assert!(rig.model.can_resume(position));
             let mut early = long.clone();
-            early.ids.truncate(position + 500);
+            early.ids.truncate(position + 300);
             rig.model.position = position;
-            let mut continued = rig.run(&early)?;
+            // The drafter skipped the start of its window here, so its drafts
+            // are not those of a cold run.
+            let (continued, _) = rig.run(&early)?;
             rig.model.position = 0;
-            let cold = rig.run(&early)?;
-            if position == 6000 {
-                // The drafter skipped this part of the long prompt.
-                continued.1.clone_from(&cold.1);
-            }
-            assert_same(&continued, &cold);
+            let (cold, _) = rig.run(&early)?;
+            assert!(
+                continued == cold,
+                "logits differ after a rewind to {position}"
+            );
             rig.model.position = 0;
             rig.run(&long)?;
         }
@@ -391,9 +382,14 @@ mod tests {
 
         let (index, n) = cache.find(&rig.model, &long).unwrap();
         assert_eq!(n, long.ids.len() - 1);
-        for tokens in [n, n - 900] {
+        for tokens in [n, n - BATCH] {
             cache.restore(&mut rig.model, Some(&mut rig.draft), index, tokens, &other)?;
-            assert_same(&rig.run(&long)?, &expected);
+            let (logits, drafts) = rig.run(&long)?;
+            assert!(
+                logits == expected.0,
+                "logits differ after restoring {tokens}"
+            );
+            assert_eq!(drafts, expected.1, "after restoring {tokens}");
             // Ruin the GPU's copy again.
             rig.model.position = 0;
             rig.run(&other)?;
@@ -407,7 +403,7 @@ mod tests {
     #[test]
     #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
     fn the_host_cache_shares_beginnings_and_drops_the_oldest() -> Result<()> {
-        let mut rig = Rig::load()?;
+        let mut rig = Rig::load(1024)?;
         let opening = rig.text(0, 6000)?;
         rig.run(&opening)?;
         let mut cache = HostCache::new(1 << 30);
