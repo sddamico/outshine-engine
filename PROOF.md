@@ -2,6 +2,48 @@
 
 Validated on December 19–22, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Against Infernix at `4bbdd06`
+
+Infernix `7cfd7cfae` ran with DFlash2, copy drafting and int8 KV, except for
+the rates without a drafter. Each server had the GPU to itself, on the same
+day. Coding turns are 160 turns recorded from Claude Code sessions, each
+answered once greedily and three times sampled, up to 300 tokens. Their ratio
+weighs every turn the same.
+
+| Measurement | Infernix | This engine | Ratio |
+| --- | ---: | ---: | ---: |
+| Coding turns, greedy | 409.4 tok/s | 532.1 tok/s | 1.36 (95% 1.30–1.43) |
+| Coding turns, sampled | 379.2 tok/s | 498.7 tok/s | 1.34 (95% 1.25–1.43) |
+| Without a drafter after 4K tokens | 91.5 tok/s | 104.2 tok/s | 1.14 |
+| Without a drafter after 32K | 86.6 tok/s | 103.2 tok/s | 1.19 |
+| Without a drafter after 131K | 77.2 tok/s | 97.9 tok/s | 1.27 |
+| New prompt of 4K tokens | 254 ms | 241 ms | 1.05 |
+| New prompt of 32K | 2.30 s | 2.04 s | 1.13 |
+| New prompt of 131K | 13.36 s | 10.64 s | 1.26 |
+| Turn of 390 tokens after 4K | 50.9 ms | 31.5 ms | 1.62 |
+| Turn of 390 tokens after 32K | 64.5 ms | 36.2 ms | 1.78 |
+| Turn of 390 tokens after 131K | 114.2 ms | 52.6 ms | 2.17 |
+
+The rates without a drafter are from `5c88e42`; later commits do not touch
+that path. All 27 GPU tests, 50 unit tests, the kernel tests, Clippy and
+formatting passed on `4bbdd06`, and Claude Code read, edited and resumed a
+145K-token session on it. The scores of 4,096 tokens of code equal those
+of the build before copy drafting.
+
+After a restart with `GLIMMER_CACHE_FILE`, the next turn of a 131K-token
+conversation took 141 ms, where reading it again takes 10.5 s.
+
+On `5c88e42`, at the default 262,144 tokens:
+
+- A conversation of 254,158 tokens was read in 26.8 s and came back from the
+  host in 0.19 s. The largest image was answered correctly next to it, with
+  2,252 MiB of VRAM free at the lowest point
+- Of the two hard coding tasks, `sqlfmt` was solved in 143 s (231–259 s in four
+  earlier runs, three of them solved) and `termenv` passed 30 of its 35 new
+  tests in 93 s (23–30 in 134–222 s, never solved). One run each
+- A context of 1,048,576 read 1,048,065 tokens in 340 s and answered a
+  follow-up in 0.56 s, both correctly, with 1,148 MiB free
+
 ## Claude Code via Messages at `483dfe5`
 
 Claude Code 2.1.354 ran with an isolated home and project. On the 196,608
