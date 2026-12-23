@@ -327,11 +327,17 @@ To use it from Antigravity's CLI, export `GEMINI_API_KEY` with any value and `GO
   "modelProvider": "gemini",
   "customModelsConfig": {
     "customModels": {
-      "outshine": { "modelName": "gemini-api://models/muse-glimmer-1.5-30b", "label": "Outshine" }
+      "outshine": {
+        "modelName": "gemini-api://models/muse-glimmer-1.5-30b",
+        "label": "Outshine",
+        "maxTokens": 262144
+      }
     }
   }
 }
 ```
+
+Set `maxTokens` to the context of the server. Without it the client assumes 512,000 tokens and lets a conversation outgrow the server.
 
 ## Validation
 
