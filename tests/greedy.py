@@ -5,7 +5,7 @@ import urllib.request
 
 
 def generate(prompt, **options):
-    body = dict(model="muse-glimmer-1.5", messages=[dict(role="user", content=prompt)],
+    body = dict(model="muse-glimmer-1.5-30b", messages=[dict(role="user", content=prompt)],
                 temperature=0, output_config={"effort": "low"}, max_tokens=256)
     body.update(options)
     request = urllib.request.Request("http://127.0.0.1:8001/v1/messages",

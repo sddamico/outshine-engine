@@ -10,7 +10,7 @@ BASE = "http://127.0.0.1:8001"
 evidence = []
 
 def request(payload, path="/v1/messages", stream=False):
-    payload = dict(model="muse-glimmer-1.5", max_tokens=256, temperature=0,
+    payload = dict(model="muse-glimmer-1.5-30b", max_tokens=256, temperature=0,
                    output_config={"effort": "low"}, **payload)
     payload["stream"] = stream
     if path.endswith("count_tokens"):

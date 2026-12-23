@@ -16,6 +16,8 @@
 - **Decode**: generating one new token from the populated KV cache
 - **Greedy pipeline** feeds each selected token ID directly to the next embedding kernel. Two event-backed host slots let the server read one result while the next step runs. At most one forward pass is in flight after a stop sequence
 - **Messages**: the Anthropic-compatible HTTP request and streaming response contract
+- **Responses**: the OpenAI-compatible contract that Codex uses, translated to and from Messages
+- **Namespace**: a named group of tools in a Responses request, which Glimmer calls as `namespace.function`
 - **Media features**: normalized vision encoder output replacing image/video placeholder embeddings
 
 - **Prefix reuse**: skipping prefill for leading prompt tokens that match the previous text request still held in the KV cache

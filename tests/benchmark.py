@@ -26,7 +26,7 @@ import time
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODEL = "muse-glimmer-1.5"
+MODEL = "muse-glimmer-1.5-30b"
 SCHEMA = 1
 WORDS = ("amber basalt cedar delta ember fjord granite harbor iris juniper kelp lantern meadow "
          "nickel orchard pewter quarry ridge saffron timber umber valley willow xenon yarrow "

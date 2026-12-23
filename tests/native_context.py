@@ -21,7 +21,7 @@ def request(messages, *, count=False, budget=256):
     route = "/v1/messages"
     if count:
         route += "/count_tokens"
-    body = dict(model="muse-glimmer-1.5", messages=messages, temperature=0,
+    body = dict(model="muse-glimmer-1.5-30b", messages=messages, temperature=0,
                 max_tokens=budget, output_config={"effort": "low"})
     return post(route, body)
 

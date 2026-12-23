@@ -1,6 +1,6 @@
 # Outshine
 
-Outshine is a Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5090. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
+Outshine is a Rust inference engine for Muse Glimmer 1.5 on the RTX 5090. It serves the Messages API for Claude Code and the Responses API for Codex. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
 
 On 160 turns recorded from Claude Code sessions it generates 580 tokens a second, against 409 for Infernix, 352 for Loopy and 260 for mengine on the same card. [Results](docs/results.md) has the other measurements, including the ones it loses.
 
@@ -35,10 +35,10 @@ cargo build --release --locked
 ./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 8192
 ```
 
-The positional arguments to `serve` are checkpoint directory, port, and context limit. It binds to `127.0.0.1`. The model ID is `muse-glimmer-1.5`.
+The positional arguments to `serve` are checkpoint directory, port, and context limit. It listens on `127.0.0.1`; `OUTSHINE_HOST=0.0.0.0` opens it to the network, without authentication. The model ID is `muse-glimmer-1.5-30b`.
 
 ```sh
-curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{"model":"muse-glimmer-1.5","max_tokens":256,"temperature":0,"output_config":{"effort":"low"},"messages":[{"role":"user","content":"What is 19 + 23? Reply with only the number."}]}'
+curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{"model":"muse-glimmer-1.5-30b","max_tokens":256,"temperature":0,"output_config":{"effort":"low"},"messages":[{"role":"user","content":"What is 19 + 23? Reply with only the number."}]}'
 ```
 
 Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code’s `max` to `xhigh`, the highest strength in Glimmer’s template and its default. Reasoning counts toward `max_tokens`. Requests that enable `thinking` get it back as a `thinking` block whose `signature` carries the text. Send the block back unchanged, as Claude Code does: the chat template keeps earlier reasoning in the prompt, and the prompt cache needs it to match. `"display": "omitted"` leaves the visible text empty. Use a sufficient token budget for reasoning-heavy requests.
@@ -62,7 +62,7 @@ checkout. Additional arguments go to [Claude Code](https://code.claude.com/docs/
 
 The launcher sets the [Messages endpoint](https://code.claude.com/docs/en/llm-gateway)
 to `http://127.0.0.1:8001` and routes the main, small and subagent model
-names to `muse-glimmer-1.5`. It supplies a dummy API key for the local
+names to `muse-glimmer-1.5-30b`. It supplies a dummy API key for the local
 server. The client runs in the current directory with its usual tool
 permissions. The launcher leaves the active system service alone.
 
@@ -275,6 +275,16 @@ Tool choice supports `auto` and `none`. Forced tool choice returns an error. Too
 The adapter preserves in-conversation `system` and `developer` turns. It accepts tool additions in those turns or the top-level system prompt. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks and base64 images.
 
 The server does not implement URL media, hosted tools, Files API references, documents, cache-control billing semantics, or JSON-schema-constrained decoding.
+
+## Responses contract
+
+`POST /v1/responses` translates to the Messages contract and back, so both share the prompt cache and its limits. It takes text and base64 images, function tools, function calls with their outputs, `instructions`, `reasoning`, `max_output_tokens` and streaming. A request without `max_output_tokens` can fill the context.
+
+- The server stores no responses. Each request carries the whole conversation in `input`, and `previous_response_id` returns an error
+- Reasoning comes back in `encrypted_content`, which is encoded but not encrypted. Send the item back unchanged. `reasoning.summary` adds the full reasoning as its summary
+- Functions in a `namespace` reach the model in Glimmer's own format for them. Other tools, such as `web_search`, are left out of the prompt
+
+To use it from Codex, set `wire_api` to `responses` and `base_url` to `http://127.0.0.1:8001/v1` for a model provider.
 
 ## Validation
 

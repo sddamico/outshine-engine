@@ -1,16 +1,18 @@
 use crate::prompt::{Effort, Generated, Prompt};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-pub const MODEL: &str = "muse-glimmer-1.5";
+pub const MODEL: &str = "muse-glimmer-1.5-30b";
 #[derive(Deserialize)]
 pub struct Request {
     pub model: String,
     pub messages: Vec<Message>,
-    pub max_tokens: usize,
+    /// Required in a Messages request. Without one the reply can fill the context.
+    #[serde(deserialize_with = "required")]
+    pub max_tokens: Option<usize>,
     #[serde(default)]
     pub system: Option<Content>,
     #[serde(default)]
@@ -28,30 +30,33 @@ pub struct Request {
     #[serde(default)]
     pub tool_choice: Value,
     #[serde(default)]
-    thinking: Option<Thinking>,
+    pub thinking: Option<Thinking>,
     #[serde(default)]
-    output_config: Option<OutputConfig>,
+    pub output_config: Option<OutputConfig>,
+}
+fn required<'de, D: Deserializer<'de>>(field: D) -> std::result::Result<Option<usize>, D::Error> {
+    usize::deserialize(field).map(Some)
 }
 #[derive(Deserialize)]
-struct OutputConfig {
-    effort: Option<Effort>,
+pub struct OutputConfig {
+    pub effort: Option<Effort>,
 }
 #[derive(Deserialize)]
-struct Thinking {
-    r#type: ThinkingType,
+pub struct Thinking {
+    pub r#type: ThinkingType,
     #[serde(default)]
-    display: Option<ThinkingDisplay>,
+    pub display: Option<ThinkingDisplay>,
 }
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum ThinkingType {
+pub enum ThinkingType {
     Disabled,
     Enabled,
     Adaptive,
 }
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum ThinkingDisplay {
+pub enum ThinkingDisplay {
     Summarized,
     Omitted,
     Updates,
@@ -168,6 +173,14 @@ pub struct Tool {
     pub input_schema: Value,
     #[serde(default)]
     pub defer_loading: bool,
+    /// The Messages API has none. The name of a tool in one starts with it.
+    #[serde(skip)]
+    pub namespace: Option<Namespace>,
+}
+#[derive(Clone)]
+pub struct Namespace {
+    pub name: String,
+    pub description: String,
 }
 pub struct Prepared {
     pub messages: Value,
@@ -178,7 +191,7 @@ pub struct Prepared {
 }
 pub struct Generation {
     pub stream: bool,
-    pub max_tokens: usize,
+    pub max_tokens: Option<usize>,
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
@@ -215,8 +228,15 @@ impl Tool {
             self.function()
         )
     }
+    /// The name within the namespace.
+    pub fn short_name(&self) -> &str {
+        self.namespace
+            .as_ref()
+            .and_then(|n| self.name.strip_prefix(&n.name)?.strip_prefix('.'))
+            .unwrap_or(&self.name)
+    }
     fn function(&self) -> Value {
-        json!({"name":self.name, "description":self.description, "parameters":self.input_schema})
+        json!({"name":self.short_name(), "description":self.description, "parameters":self.input_schema})
     }
 }
 
@@ -248,12 +268,22 @@ impl Tools {
     }
 
     fn definitions(&self) -> Value {
-        let definitions: Vec<_> = self
-            .available
-            .iter()
-            .filter(|tool| !tool.defer_loading)
-            .map(|tool| json!({"type":"function","function":tool.function()}))
-            .collect();
+        let mut definitions: Vec<Value> = Vec::new();
+        for tool in self.available.iter().filter(|tool| !tool.defer_loading) {
+            let function = json!({"type":"function","function":tool.function()});
+            let Some(Namespace { name, description }) = &tool.namespace else {
+                definitions.push(function);
+                continue;
+            };
+            let open = definitions
+                .last_mut()
+                .filter(|d| d["type"] == "namespace" && d["name"] == name.as_str())
+                .and_then(|d| d["tools"].as_array_mut());
+            match open {
+                Some(members) => members.push(function),
+                None => definitions.push(json!({"type":"namespace","name":name,"description":description,"tools":[function]})),
+            }
+        }
         if definitions.is_empty() {
             Value::Null
         } else {
@@ -469,7 +499,7 @@ impl Request {
     pub fn prepare(self, default_temperature: f32) -> Result<Prepared> {
         ensure!(self.model == MODEL, "unknown model; use {MODEL}");
         ensure!(!self.messages.is_empty(), "messages cannot be empty");
-        ensure!(self.max_tokens > 0, "max_tokens must be positive");
+        ensure!(self.max_tokens != Some(0), "max_tokens must be positive");
         let temperature = validate_temperature(self.temperature.unwrap_or(default_temperature))?;
         ensure!(
             self.top_p

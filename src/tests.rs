@@ -177,6 +177,7 @@ fn tool_parameters_keep_schema_types_and_whitespace() {
         defer_loading: false,
         description: String::new(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"},"count":{"type":"integer"},"options":{"type":"object"}},"required":["code","count"]}),
+        namespace: None,
     };
     let block=tool_block("<atem:function_calls>\n<atem:invoke name=\"lookup\">\n<atem:parameter name=\"code\"> 123 </atem:parameter>\n<atem:parameter name=\"count\">2</atem:parameter><atem:parameter name=\"options\">{\"a\":true}</atem:parameter></atem:invoke></atem:function_calls>","lookup",&[tool],"toolu_test".into()).unwrap();
     assert_eq!(
@@ -240,7 +241,7 @@ fn mcp_nullable_strings_accept_unquoted_atem_values() {
 
 #[test]
 fn orphan_tool_result_is_rejected() {
-    let request:Request=serde_json::from_value(json!({"model":"muse-glimmer-1.5","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"oops"}]}]})).unwrap();
+    let request:Request=serde_json::from_value(json!({"model":"muse-glimmer-1.5-30b","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"oops"}]}]})).unwrap();
     assert!(request.prepare(1.).is_err());
 }
 fn coding_request(messages: serde_json::Value) -> serde_json::Value {

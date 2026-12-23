@@ -6,6 +6,7 @@ use crate::{
     model::{MemoryMode, Model},
     prompt::{Escapes, Prompt, Transcript},
     reasoning::ReasoningGuard,
+    responses,
     sampling::Sampler,
     speculative,
     vision::{MediaFeatures, Vision},
@@ -22,10 +23,12 @@ use axum::{
     routing::{get, post},
 };
 use base64::Engine as _;
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     hash::{DefaultHasher, Hash, Hasher},
+    net::SocketAddr,
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -39,7 +42,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{mpsc as async_mpsc, oneshot},
 };
-use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use tokio_stream::wrappers::ReceiverStream;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub fn next_id() -> String {
@@ -64,6 +67,43 @@ fn error(status: StatusCode, message: impl ToString) -> Response {
     (status,Json(json!({"type":"error","error":{"type":if status==StatusCode::BAD_REQUEST{"invalid_request_error"}else{"api_error"},"message":message.to_string()}}))).into_response()
 }
 
+/// Returns the events of the request once the engine has accepted it.
+async fn enqueue(
+    app: &App,
+    prepared: messages::Prepared,
+    count_only: bool,
+) -> std::result::Result<async_mpsc::Receiver<Value>, Box<Response>> {
+    let (tx, rx) = async_mpsc::channel(64);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    if app
+        .jobs
+        .try_send(Job {
+            prepared,
+            count_only,
+            ready: ready_tx,
+            events: tx,
+        })
+        .is_err()
+    {
+        return Err(Box::new(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference queue is full",
+        )));
+    }
+    match ready_rx.await {
+        Ok(Ok(())) => Ok(rx),
+        Ok(Err(e)) => Err(Box::new(error(StatusCode::BAD_REQUEST, e))),
+        Err(_) => Err(Box::new(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inference worker unavailable",
+        ))),
+    }
+}
+fn sse(event: Value) -> std::result::Result<Event, Infallible> {
+    Ok(Event::default()
+        .event(event["type"].as_str().unwrap_or("error"))
+        .data(event.to_string()))
+}
 async fn submit(
     app: App,
     payload: std::result::Result<Json<Request>, JsonRejection>,
@@ -78,39 +118,12 @@ async fn submit(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let stream = prepared.generation.stream && !count_only;
-    let (tx, mut rx) = async_mpsc::channel(64);
-    let (ready_tx, ready_rx) = oneshot::channel();
-    if app
-        .jobs
-        .try_send(Job {
-            prepared,
-            count_only,
-            ready: ready_tx,
-            events: tx,
-        })
-        .is_err()
-    {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "inference queue is full");
-    }
-    match ready_rx.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e),
-        Err(_) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "inference worker unavailable",
-            );
-        }
-    }
+    let mut rx = match enqueue(&app, prepared, count_only).await {
+        Ok(rx) => rx,
+        Err(refused) => return *refused,
+    };
     if stream {
-        let events = ReceiverStream::new(rx).map(|value| {
-            Ok::<_, Infallible>(
-                Event::default()
-                    .event(value["type"].as_str().unwrap_or("error"))
-                    .data(value.to_string()),
-            )
-        });
-        return Sse::new(events)
+        return Sse::new(ReceiverStream::new(rx).map(sse))
             .keep_alive(KeepAlive::default())
             .into_response();
     }
@@ -144,6 +157,46 @@ async fn messages(
 ) -> Response {
     submit(app, payload, false).await
 }
+async fn responses(
+    State(app): State<App>,
+    payload: std::result::Result<Json<responses::Request>, JsonRejection>,
+) -> Response {
+    let request = match payload {
+        Ok(Json(r)) => r,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
+    };
+    let stream = request.stream;
+    let translated = request.translate().and_then(|(request, translator)| {
+        Ok((request.prepare(app.default_temperature)?, translator))
+    });
+    let (prepared, mut translator) = match translated {
+        Ok(t) => t,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    let mut rx = match enqueue(&app, prepared, false).await {
+        Ok(rx) => rx,
+        Err(refused) => return *refused,
+    };
+    if stream {
+        let events = ReceiverStream::new(rx)
+            .flat_map(move |event| stream::iter(translator.events(&event)).map(sse));
+        return Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+    while let Some(event) = rx.recv().await {
+        translator.events(&event);
+    }
+    let response = translator.into_response();
+    if response["status"] == "failed" {
+        let message = response["error"]["message"].as_str();
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            message.unwrap_or("inference failed"),
+        );
+    }
+    Json(response).into_response()
+}
 async fn count(
     State(app): State<App>,
     payload: std::result::Result<Json<Value>, JsonRejection>,
@@ -165,7 +218,7 @@ async fn count(
 pub struct Settings {
     pub root: PathBuf,
     pub context: usize,
-    pub port: u16,
+    pub address: SocketAddr,
     pub prefill_chunk: usize,
     /// DFlash2 checkpoint; without one every token takes a full pass.
     pub draft_root: Option<PathBuf>,
@@ -533,7 +586,7 @@ impl Engine {
             let reply = if count_only {
                 0
             } else {
-                prepared.generation.max_tokens
+                prepared.generation.max_tokens.unwrap_or(1)
             };
             ensure!(
                 prompt
@@ -569,6 +622,9 @@ impl Engine {
             json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","content":[],"model":messages::MODEL,"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":input_tokens,"output_tokens":0}}}),
         )?;
         let request = prepared.generation;
+        let max_tokens = request
+            .max_tokens
+            .unwrap_or(self.model.max_context - input_tokens);
         let temperature = request.temperature;
         let mut output = Output::new(request.stream, request.reasoning);
         let mut malformed = false;
@@ -610,7 +666,7 @@ impl Engine {
                         draft,
                         &mut self.text,
                         token,
-                        request.max_tokens,
+                        max_tokens,
                         &mut sampler,
                         || events.is_closed(),
                         feed,
@@ -621,7 +677,7 @@ impl Engine {
                 None if temperature == 0. => {
                     let mut count = 0;
                     let mut done = false;
-                    for next in self.model.greedy_tokens(token, request.max_tokens) {
+                    for next in self.model.greedy_tokens(token, max_tokens) {
                         ensure!(!events.is_closed(), "client disconnected");
                         let token = next?;
                         count += 1;
@@ -640,7 +696,7 @@ impl Engine {
                         if feed(token)? {
                             break (count, true);
                         }
-                        if count == request.max_tokens {
+                        if count == max_tokens {
                             break (count, false);
                         }
                         let logits = self.model.step(token, None, true)?.unwrap();
@@ -740,7 +796,7 @@ async fn stopped() -> Result<()> {
 async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     let Settings {
         context,
-        port,
+        address,
         prefill_chunk,
         memory_mode,
         temperature: default_temperature,
@@ -769,12 +825,13 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     });
     startup_rx.await?.map_err(anyhow::Error::msg)?;
     let router=Router::new().route("/v1/messages",post(messages)).route("/v1/messages/count_tokens",post(count))
+        .route("/v1/responses",post(responses))
         .route("/health",get(||async{Json(json!({"status":"ok","model":messages::MODEL}))}))
         .route("/v1/models",get(||async{Json(json!({"data":[{"id":messages::MODEL,"type":"model","display_name":"Muse Glimmer 1.5"}],"has_more":false}))}))
         .layer(DefaultBodyLimit::max(64*1024*1024)).with_state(App{jobs, default_temperature});
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(
-        port,
+        %address,
         context,
         prefill_chunk,
         ?memory_mode,
@@ -782,7 +839,7 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
         ?escapes,
         default_temperature,
         reasoning_guard,
-        "Messages API ready"
+        "ready"
     );
     tokio::select! {
         served = axum::serve(listener, router) => served?,
@@ -804,7 +861,7 @@ mod tests {
         Engine::load(&Settings {
             root: "models/Muse-Glimmer-1.5-30B-NVFP4".into(),
             context: 32768,
-            port: 0,
+            address: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
             prefill_chunk: CHUNK,
             draft_root: Some("models/Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
             seed: None,

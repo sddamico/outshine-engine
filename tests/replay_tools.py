@@ -29,7 +29,7 @@ def replay(instruction, recording, port):
     messages = [{"role": "user", "content": instruction.read_text()}]
     rows = recording.read_text().splitlines()
     for turn in range(len(rows) + 1):
-        body = dict(model="muse-glimmer-1.5", system=SYSTEM, max_tokens=64, temperature=0,
+        body = dict(model="muse-glimmer-1.5-30b", system=SYSTEM, max_tokens=64, temperature=0,
                     output_config={"effort": "low"}, messages=messages, tools=[SHELL])
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/messages", json.dumps(body).encode(),

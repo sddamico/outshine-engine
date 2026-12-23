@@ -22,6 +22,7 @@ minijinja = { version = "2", features = ["builtins", "json", "preserve_order"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 image = "0.25"
 base64 = "0.22"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
 [profile.release]
 debug = 1

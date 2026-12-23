@@ -8,7 +8,7 @@ The GPU runs one server at a time, so baseline and candidate are measured one af
 
 1. Build the commit: `cargo build --release --locked`
 2. Start the server with its log in a file: `./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 8192 > artifacts/server-<label>.log 2>&1 &`
-3. Wait for `Messages API ready`, then run the functional checks: `python3 tests/prepare_media.py && python3 tests/http_smoke.py`. A candidate that fails them is rejected without benchmarking
+3. Wait for `ready` in the log, then run the functional checks: `python3 tests/prepare_media.py && python3 tests/http_smoke.py`. A candidate that fails them is rejected without benchmarking
 4. Benchmark: `python3 tests/benchmark.py run --label <label> --commit <sha> --server-log artifacts/server-<label>.log`
 5. Stop the server and repeat steps 1–4 for the other commit
 6. Compare: `python3 tests/benchmark.py compare artifacts/bench/<baseline>.json artifacts/bench/<candidate>.json --out artifacts/bench/<candidate>-vs-<baseline>.md`

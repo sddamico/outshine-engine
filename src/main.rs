@@ -9,6 +9,7 @@ mod messages;
 mod model;
 mod prompt;
 mod reasoning;
+mod responses;
 mod sampling;
 mod server;
 mod speculative;
@@ -91,6 +92,13 @@ fn escapes() -> anyhow::Result<prompt::Escapes> {
     }
 }
 
+/// The address to listen on. The server does not authenticate its clients.
+fn host() -> anyhow::Result<std::net::IpAddr> {
+    std::env::var("OUTSHINE_HOST").map_or(Ok(std::net::Ipv4Addr::LOCALHOST.into()), |host| {
+        host.parse().context("OUTSHINE_HOST must be an IP address")
+    })
+}
+
 use anyhow::Context;
 
 fn main() -> anyhow::Result<()> {
@@ -140,7 +148,7 @@ fn main() -> anyhow::Result<()> {
             server::serve(server::Settings {
                 root: root.into(),
                 context,
-                port,
+                address: (host()?, port).into(),
                 prefill_chunk: prefill_chunk()?,
                 draft_root: dflash_dir(),
                 seed: seed()?,

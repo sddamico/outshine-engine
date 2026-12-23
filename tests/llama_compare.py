@@ -84,7 +84,7 @@ with log.open("w") as out:
             endpoint = "/completion"
             if options.engine:
                 endpoint = "/v1/messages"
-                body = dict(model="muse-glimmer-1.5", temperature=0, max_tokens=budget,
+                body = dict(model="muse-glimmer-1.5-30b", temperature=0, max_tokens=budget,
                             output_config=dict(effort="low"), messages=[dict(role="user", content=text)])
             request = urllib.request.Request(url + endpoint, json.dumps(body).encode(),
                                              {"Content-Type": "application/json"})
