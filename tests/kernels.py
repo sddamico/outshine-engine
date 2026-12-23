@@ -1065,8 +1065,9 @@ def fit_lowbit(bits, dense, packed, scales, scale):
 
 def rounded_columns(x):
     # Torch divides a number by a tensor as a product with the reciprocal.
-    top = x.float().abs().amax(1, keepdim=True)
-    return torch.round(x.float() * (torch.full_like(top, 127) / top)) * (top / 127)
+    groups = x.float().view(len(x), -1, 64)
+    top = groups.abs().amax(2, keepdim=True)
+    return (torch.round(groups * (torch.full_like(top, 127) / top)) * (top / 127)).flatten(1)
 
 
 def nvfp4(rows, k):

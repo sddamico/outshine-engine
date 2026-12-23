@@ -36,18 +36,6 @@ fn main() {
         println!("cargo:rustc-link-lib={lib}");
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
-    println!("cargo:rerun-if-changed=kernels/engine.cu");
-    println!("cargo:rerun-if-changed=kernels/chunk_attention.cuh");
-    println!("cargo:rerun-if-changed=kernels/terms.cuh");
-    println!("cargo:rerun-if-changed=kernels/bulk.cuh");
-    println!("cargo:rerun-if-changed=kernels/term_gemm.cuh");
-    println!("cargo:rerun-if-changed=kernels/mlp.cuh");
-    println!("cargo:rerun-if-changed=kernels/mlp_nibble.cuh");
-    println!("cargo:rerun-if-changed=kernels/mlp_radix.cuh");
-    println!("cargo:rerun-if-changed=kernels/head_f4e.cuh");
-    println!("cargo:rerun-if-changed=kernels/verify.cuh");
-    println!("cargo:rerun-if-changed=kernels/w4a16_gemm.cuh");
-    println!("cargo:rerun-if-changed=kernels/draft.cuh");
-    println!("cargo:rerun-if-changed=kernels/sampling.cuh");
+    println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
 }

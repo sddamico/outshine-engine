@@ -165,7 +165,7 @@ extern "C" int dr_screen_topk(const void *screen, const void *w,
   auto exact = (float *)(listed + size_t(columns) * SC_LISTED);
   auto input = (const bf16 *)x;
   if (screen) {
-    lowbit_encode<<<LB_COLUMNS, 256>>>(input, operands, columns, SC_K);
+    launch_lowbit_encode(input, operands, columns, SC_K);
     CU(cudaGetLastError());
     const LowbitTerm head{(const uint8_t *)screen, scores, rows};
     launch_lowbit_rows<SC_BITS, float>(&head, 1, operands, columns, SC_K);
