@@ -2,6 +2,37 @@
 
 Validated on December 19–22, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
+## Against Infernix and mengine at `1f82e8e`
+
+Infernix `7cfd7cfae` ran with DFlash2, copy drafting and int8 KV, mengine
+`6cc0510` with Meta's weights, DFlash2, its lookup drafts and NVFP4 KV. Each
+server had the GPU to itself, on the same day. Coding turns are those of the
+next section. The 120 prompts are Loopy's, answered greedily with up to 1,024
+tokens; the edits and summaries among them ran again with up to 4,096.
+
+| Measurement | mengine | Infernix | This engine |
+| --- | ---: | ---: | ---: |
+| Coding turns, greedy | 259.7 tok/s | 409.4 tok/s | 540.9 tok/s |
+| Coding turns, sampled | 217.5 tok/s | 379.2 tok/s | 500.5 tok/s |
+| 120 prompts | 239.1 tok/s | 405.2 tok/s | 423.9 tok/s |
+| 20 code edits, 4,096 tokens | | 449.0 tok/s | 465.4 tok/s |
+| 20 summaries, 4,096 tokens | | 711.3 tok/s | 760.8 tok/s |
+| New prompt of 4K tokens | 424 ms | 254 ms | 243 ms |
+| New prompt of 32K | 2.75 s | 2.30 s | 2.05 s |
+| New prompt of 131K | 17.31 s | 13.36 s | 10.68 s |
+| Turn of 390 tokens after 4K | 174 ms | 50.9 ms | 33.0 ms |
+| Turn of 390 tokens after 32K | 98.6 ms | 64.5 ms | 36.6 ms |
+| Turn of 390 tokens after 131K | 189 ms | 114.2 ms | 52.1 ms |
+
+Turn by turn this engine is 1.40 times as fast as Infernix on greedy replies
+(95% 1.34–1.46) and 1.36 on sampled ones (1.27–1.46). Loopy publishes
+433.8 tok/s for the 120 prompts, measured on its own RTX 5090.
+
+All 27 GPU tests, 51 unit tests, the kernel tests, Clippy and formatting
+passed, and Claude Code read, edited and resumed a 145K-token session. The
+scores of 4,096 tokens of code equal those of `4bbdd06`. No coding benchmark
+has compared the quality of the engines' answers.
+
 ## Against Infernix at `4bbdd06`
 
 Infernix `7cfd7cfae` ran with DFlash2, copy drafting and int8 KV, except for
