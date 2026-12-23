@@ -1,32 +1,45 @@
-# Local validation
+# Results
 
 Validated on December 19–22, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
-## Against Infernix and mengine at `1f82e8e`
+## Against Loopy, Infernix and mengine at `1f82e8e`
 
-Infernix `7cfd7cfae` ran with DFlash2, copy drafting and int8 KV, mengine
-`6cc0510` with Meta's weights, DFlash2, its lookup drafts and NVFP4 KV. Each
-server had the GPU to itself, on the same day. Coding turns are those of the
-next section. The 120 prompts are Loopy's, answered greedily with up to 1,024
-tokens; the edits and summaries among them ran again with up to 4,096.
+Every server had the RTX 5090 to itself, on the same day. Coding turns are those
+of the next section. The 120 prompts are Loopy's, answered greedily with up to
+1,024 tokens; the edits and summaries among them ran again with up to 4,096.
+[comparison](comparison/README.md) has the settings, scripts and raw data.
 
-| Measurement | mengine | Infernix | This engine |
-| --- | ---: | ---: | ---: |
-| Coding turns, greedy | 259.7 tok/s | 409.4 tok/s | 540.9 tok/s |
-| Coding turns, sampled | 217.5 tok/s | 379.2 tok/s | 500.5 tok/s |
-| 120 prompts | 239.1 tok/s | 405.2 tok/s | 423.9 tok/s |
-| 20 code edits, 4,096 tokens | | 449.0 tok/s | 465.4 tok/s |
-| 20 summaries, 4,096 tokens | | 711.3 tok/s | 760.8 tok/s |
-| New prompt of 4K tokens | 424 ms | 254 ms | 243 ms |
-| New prompt of 32K | 2.75 s | 2.30 s | 2.05 s |
-| New prompt of 131K | 17.31 s | 13.36 s | 10.68 s |
-| Turn of 390 tokens after 4K | 174 ms | 50.9 ms | 33.0 ms |
-| Turn of 390 tokens after 32K | 98.6 ms | 64.5 ms | 36.6 ms |
-| Turn of 390 tokens after 131K | 189 ms | 114.2 ms | 52.1 ms |
+| Measurement | Loopy | Infernix | mengine | Outshine |
+| --- | ---: | ---: | ---: | ---: |
+| Coding turns, greedy | 340.5 tok/s | 409.4 tok/s | 259.7 tok/s | **540.9 tok/s** |
+| Coding turns, sampled | | 379.2 tok/s | 217.5 tok/s | **500.5 tok/s** |
+| 120 prompts | **429.0 tok/s** | 405.2 tok/s | 239.1 tok/s | 423.9 tok/s |
+| of them, 80 chats | **375.7 tok/s** | 332.3 tok/s | 203.7 tok/s | 355.6 tok/s |
+| 20 code edits | 521.1 tok/s | **598.8 tok/s** | 285.5 tok/s | 532.7 tok/s |
+| 20 summaries | 671.5 tok/s | 861.4 tok/s | 469.4 tok/s | **864.9 tok/s** |
+| 20 code edits, 4,096 tokens | | 449.0 tok/s | | **465.4 tok/s** |
+| 20 summaries, 4,096 tokens | | 711.3 tok/s | | **760.8 tok/s** |
+| New prompt of 4K tokens | 728 ms | 254 ms | 424 ms | **243 ms** |
+| New prompt of 32K | 6.74 s | 2.30 s | 2.75 s | **2.05 s** |
+| New prompt of 131K | | 13.36 s | 17.31 s | **10.68 s** |
+| Turn of 390 tokens after 4K | 81.6 ms | 50.9 ms | 174 ms | **33.0 ms** |
+| Turn of 390 tokens after 32K | 127 ms | 64.5 ms | 98.6 ms | **36.6 ms** |
+| Turn of 390 tokens after 131K | | 114.2 ms | 189 ms | **52.1 ms** |
 
-Turn by turn this engine is 1.40 times as fast as Infernix on greedy replies
-(95% 1.34–1.46) and 1.36 on sampled ones (1.27–1.46). Loopy publishes
-433.8 tok/s for the 120 prompts, measured on its own RTX 5090.
+Turn by turn, greedy replies are 2.04 times as fast as Loopy's (95% 1.90–2.18),
+1.40 times Infernix's (1.34–1.46) and 2.39 times mengine's (2.26–2.52). Loopy
+leads on chats because it accepts more drafts a round. It falls behind on replies
+that copy from the conversation, such as tool calls and edits, and after long
+prompts. Its preset is tuned for a context of 8,192 tokens; the coding turns need
+77,824.
+
+- Loopy's coding turns and prompt times are provisional: other programs were
+  loading the CPU during them, which costs this engine about 15% on coding turns
+- Loopy ran Meta's INT4 GGUF, the others Meta's NVFP4 checkpoint. It decodes
+  Glimmer only greedily, and the largest context tried was 77,824
+- Without a thinking budget, Infernix ends the reasoning of a reply of 1,024
+  tokens after 768, so it writes more of the easily copied answers. The runs of
+  4,096 tokens mostly avoid that
 
 All 27 GPU tests, 51 unit tests, the kernel tests, Clippy and formatting
 passed, and Claude Code read, edited and resumed a 145K-token session. The

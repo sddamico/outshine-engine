@@ -579,7 +579,10 @@ mod tests {
             let root = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4");
             let mut model = Model::load(root, 32768, batch)?;
             model.enable_dflash()?;
-            let draft = Draft::load(Path::new("models/Muse-Glimmer-1.5-30B-NVFP4-assistant"), &model)?;
+            let draft = Draft::load(
+                Path::new("models/Muse-Glimmer-1.5-30B-NVFP4-assistant"),
+                &model,
+            )?;
             model.keep_history_codes()?;
             Ok(Self {
                 model,

@@ -1,0 +1,50 @@
+# Comparison with other engines
+
+Scripts and raw data behind the first table of [results.md](../results.md), measured on
+December 22, 2026.
+
+| Engine | Commit | Weights | Speculation |
+| --- | --- | --- | --- |
+| Outshine | `1f82e8e` | Meta's NVFP4 | DFlash2, copies |
+| [Loopy](https://github.com/itsthecsguy/loopy) | `a0be70d` | Meta's INT4 GGUF | DFlash2, lookup; its RTX 5090 preset |
+| Infernix | `7cfd7cfae` | Meta's NVFP4, converted | DFlash2, n-grams |
+| [mengine](https://github.com/satellitedown/mengine) | `6cc0510` | Meta's NVFP4 | DFlash2, lookup |
+
+## Running it
+
+Each launcher starts one server, waits until it answers, runs the command and stops the
+server. Nothing else may use the GPU.
+
+```sh
+cd docs/comparison
+serve/outshine.sh python3 turns.py mine
+INFERNIX=~/infernix serve/infernix.sh python3 turns.py infernix
+MENGINE=~/mengine serve/mengine.sh python3 turns.py mengine
+LOOPY=~/loopy GGUF=~/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf serve/loopy.sh 77824 python3 loopy.py loopy turns 77824
+python3 compare.py infernix mine
+```
+
+| Script | Measures |
+| --- | --- |
+| `turns.py` | Generation on 160 turns of eight recorded Claude Code sessions, prompts of 3K to 76K tokens |
+| `suite.py` | Generation on Loopy's 120 prompts from MT-Bench, CanItEdit and CNN/DailyMail |
+| `prompts.py` | Time to the first token, for new prompts and for turns that add 390 tokens |
+| `loopy.py` | The first two for Loopy, whose Messages route has no tools for Glimmer |
+| `compare.py` | The speed ratio of two engines over the same turns |
+
+`turns.jsonl.xz` holds the requests of the recorded turns, `turns-rendered.jsonl.xz` the same as
+the text the model reads. Two agent tasks, `termenv` and `sqlfmt`, were each solved four times.
+
+Infernix ran with a chat template that differs from Meta's only in leaving code such as
+`f <| x` as it is.
+
+## Data
+
+`data/<measurement>/<engine>-<commit>.json` holds one row per reply: `tokens` generated,
+`seconds` until the client had the reply, and `first`, the seconds of the request for one token
+before it. `edits` are the suite's edits and summaries with up to 4,096 tokens. `prompts` and
+`no-drafter` hold lists for each prompt length: seconds, prompt tokens and cached tokens, or
+tokens a second and tokens.
+
+`data/earlier-runs.tar.xz` has the results, server logs and validation logs of the builds in
+between. The [optimization ledger](../optimization-ledger.md) says what came of them.

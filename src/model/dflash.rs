@@ -452,7 +452,8 @@ mod tests {
         norm(&mut a.iter().zip(b).map(|(x, y)| x - y)) / norm(&mut b.iter().copied())
     }
     fn root() -> String {
-        std::env::var("OUTSHINE_MODEL").unwrap_or_else(|_| "models/Muse-Glimmer-1.5-30B-NVFP4".into())
+        std::env::var("OUTSHINE_MODEL")
+            .unwrap_or_else(|_| "models/Muse-Glimmer-1.5-30B-NVFP4".into())
     }
     /// This repository's own source as tokens.
     fn source() -> Vec<u32> {
