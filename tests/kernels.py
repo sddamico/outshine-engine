@@ -285,15 +285,19 @@ def tree_rows(parents):
         tree.depth[row] = tree.depth[parents[row]] + 1
     return tree
 
+class TilePages(C.Structure):
+    _fields_ = [("tiles", C.c_void_p), ("slots", C.c_int), ("page_slots", C.c_int), ("stride", C.c_int)]
+
+
 class HistoryCodes(C.Structure):
-    _fields_ = [("tiles", C.c_void_p), ("slots", C.c_int), ("first", C.c_int), ("end", C.c_int)]
+    _fields_ = [("layout", TilePages), ("first", C.c_int), ("end", C.c_int), ("pages", C.c_void_p)]
 
 # The tensor owns the tiles.
 def history_codes(positions):
     codes = HistoryCodes()
     size = lib.gl_history_codes(C.byref(codes), positions)
     tiles = torch.randint(256, (size,), device=device, dtype=torch.uint8)
-    codes.tiles = tiles.data_ptr()
+    codes.layout.tiles = tiles.data_ptr()
     return codes, tiles
 
 def check_gated_attention(name, out, *args):
@@ -616,9 +620,10 @@ for window in [0, 1]:
     n = height * width
     q = torch.randn(n, heads, dim, device=device, dtype=dtype)
     k = torch.randn_like(q); v = torch.randn_like(q); out = torch.empty_like(q)
-    scores = torch.empty(n, n, device=device, dtype=torch.float32)
-    probs = torch.empty(n, n, device=device, dtype=dtype)
-    call("gl_vision_attention", ctx, ptr(q), ptr(k), ptr(v), ptr(out), ptr(scores), ptr(probs), n, heads, dim, width, window)
+    rows = 500  # queries at a time, the last of them fewer
+    scores = torch.empty(rows, n, device=device, dtype=torch.float32)
+    probs = torch.empty(rows, n, device=device, dtype=dtype)
+    call("gl_vision_attention", ctx, ptr(q), ptr(k), ptr(v), ptr(out), ptr(scores), ptr(probs), rows, n, heads, dim, width, window)
     reference_scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) / dim**0.5
     if window:
         coords = torch.arange(n, device=device)
@@ -1025,7 +1030,7 @@ for pos, first in [(0, 0), (2045, 0), (4123, 0), (4123, 4000), (4123, 4123)]:
     expected = torch.einsum("rht,thd->rhd", scores.softmax(-1), vals).to(dtype)
     torch.testing.assert_close(out, expected, atol=0.001, rtol=0.015625)
 
-for rows in [1, 7, 16]:
+for rows in [1, 7, 16, 32]:
     width, groups = 6656, 416
     x = torch.randn(rows, width, device=device, dtype=dtype)
     base = torch.randn(2, 2, width, device=device, dtype=dtype)
@@ -1034,7 +1039,10 @@ for rows in [1, 7, 16]:
         out = torch.randn_like(x)
         weights = base[side].float() + delta[:, side].float().repeat_interleave(16, dim=-1)
         acc = weights[:, 0] * x.float()
-        acc[1:].addcmul_(weights[1:, 1], x[:-1].float())
+        # The first row of a block of 16 has none before it.
+        inner = torch.arange(1, rows, device=device)
+        inner = inner[inner % 16 != 0]
+        acc[inner] += weights[inner, 1] * x[inner - 1].float()
         expected = acc.to(dtype)
         if side:
             expected = out + expected
@@ -1108,7 +1116,8 @@ for name in ["dr_lowbit_bytes", "dr_lowbit_operand_bytes", "dr_screen_workspace"
 # One product takes copies of any heights; blocks of two runs of 16 rows and
 # blocks of one share the last run differently.
 for bits, k, heights, n in [(2, 6656, [1664], 16), (3, 6656, [4080, 48], 16), (3, 19968, [6656], 9),
-                            (4, 6656, [4096, 1024, 1024], 16), (4, 1024, [16], 1), (4, 4096, [6656], 16)]:
+                            (4, 6656, [4096, 1024, 1024], 16), (4, 1024, [16], 1), (4, 4096, [6656], 16),
+                            (3, 19968, [6656], 32), (4, 6656, [4096, 1024, 1024], 25)]:
     x = torch.randn(n, k, device=device, dtype=dtype)
     copies = []
     for rows in heights:
@@ -1121,7 +1130,7 @@ for bits, k, heights, n in [(2, 6656, [1664], 16), (3, 6656, [4080, 48], 16), (3
     outs = [torch.empty(n, rows, device=device, dtype=dtype) for rows in heights]
     terms = (LowbitTerm * len(heights))(*[LowbitTerm(ptr(records), ptr(out), out.shape[1])
                                           for (records, _), out in zip(copies, outs)])
-    operands = torch.empty(lib.dr_lowbit_operand_bytes(k), device=device, dtype=torch.uint8)
+    operands = torch.empty(lib.dr_lowbit_operand_bytes(n, k), device=device, dtype=torch.uint8)
     call("dr_lowbit_multiply", bits, terms, len(heights), ptr(x), ptr(operands), n, k)
     for (_, fitted), out in zip(copies, outs):
         torch.testing.assert_close(out.float(), rounded_columns(x) @ fitted.T, atol=0.02, rtol=0.005)

@@ -20,7 +20,7 @@ use std::{
 };
 
 /// Raise it when keys and values of the same layout get another meaning.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// Length and checksum of the index.
 const END: usize = 12;
 
@@ -48,11 +48,11 @@ pub(super) struct Stored {
 
 impl CacheFile {
     /// `checkpoints` are the directories that the model and its drafter come from,
-    /// and `layouts` the slots and widths of the buffers in a page.
+    /// and `layout` the slots and widths of the rings.
     pub(super) fn new(
         path: &Path,
         checkpoints: &[&Path],
-        layouts: [Vec<(usize, usize)>; 2],
+        layout: Vec<(usize, usize)>,
     ) -> Result<Self> {
         let mut files = Vec::new();
         for entry in checkpoints.iter().map(fs::read_dir) {
@@ -69,7 +69,7 @@ impl CacheFile {
         files.sort();
         Ok(Self {
             path: path.to_owned(),
-            key: json!([FORMAT, PAGE, layouts, files]).to_string(),
+            key: json!([FORMAT, PAGE, layout, files]).to_string(),
         })
     }
     pub(super) fn write<'a>(
@@ -181,12 +181,12 @@ mod tests {
         fs::create_dir_all(&checkpoint)?;
         fs::write(checkpoint.join("model.safetensors"), "weights")?;
         let path = root.join("cache");
-        let setup = |slots| CacheFile::new(&path, &[&checkpoint], [vec![(slots, 2)], vec![]]);
+        let setup = |slots| CacheFile::new(&path, &[&checkpoint], vec![(slots, 2)]);
 
         let pages = [vec![1; PAGE], vec![2; PAGE]];
         let conversation: Conversation<usize> = serde_json::from_value(json!({
             "transcript":{"text":"abc","ids":[7, 8, 9],"cuts":[{"byte":3,"token":3}],"media":[[1, u64::MAX]]},
-            "global":[1],"rings":[0],"first":1,"draft_first":2,"shared":true,"used":5
+            "global":[1],"coded":3,"rings":[0],"first":1,"draft_first":2,"shared":true,"used":5
         }))?;
         let expected = serde_json::to_value(&conversation)?;
         let mut calls = GeneratedCalls::default();

@@ -17,7 +17,7 @@ import torch
 from safetensors import safe_open
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CHECKPOINT = ROOT.parent / "Muse-Glimmer-1.5-30B-NVFP4"
+CHECKPOINT = ROOT / "models/Muse-Glimmer-1.5-30B-NVFP4"
 lib = C.CDLL(str(ROOT / "artifacts/liboutshine_cuda.so"))
 lib.gl_error.restype = C.c_char_p
 device = "cuda"

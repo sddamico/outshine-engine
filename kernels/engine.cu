@@ -18,10 +18,12 @@
 
 using bf16 = __nv_bfloat16;
 static thread_local char error_text[512];
+// CUDA would report a failed allocation again to the next caller that looks.
 #define CU(call)                                                               \
   do {                                                                         \
     auto e = (call);                                                           \
     if (e != cudaSuccess) {                                                    \
+      cudaGetLastError();                                                      \
       snprintf(error_text, sizeof(error_text), "%s: %s", #call,                \
                cudaGetErrorString(e));                                         \
       return -1;                                                               \
@@ -383,6 +385,8 @@ __global__ void __launch_bounds__(128)
         f2_to_bf162((of.x * inv) * (1.f + gf.x), (of.y * inv) * (1.f + gf.y));
   }
 }
+// Most rows of a verify pass.
+constexpr int verify_rows = 128;
 extern "C" int gl_residual_norm(const void *x, const void *w, void *residual,
                                 int rows, float eps, const void *next_w,
                                 void *next, float next_eps,
@@ -396,7 +400,7 @@ extern "C" int gl_residual_norm(const void *x, const void *w, void *residual,
     residual_norm_v2<true, 48, 64><<<33, 128>>>(
         (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
         (const bf16 *)next_w, (bf16 *)next, next_eps, up);
-  else if (rows <= 64)
+  else if (rows <= verify_rows)
     residual_norm_v2<true><<<rows, 128>>>(
         (const bf16 *)x, (const bf16 *)w, (bf16 *)residual, eps,
         (const bf16 *)next_w, (bf16 *)next, next_eps);
@@ -1270,11 +1274,11 @@ static ChunkTree chunk_tree(const void *rows) {
 }
 // One block per head. Four warps reproduce the generic RMS reduction
 // because the other four warps in the 256-thread version contribute zero.
-__global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
-                           int qh, int kvh, int pos, int capacity, float eps,
-                           float theta, float multiplier,
-                           const __grid_constant__ ChunkTree tree) {
-  int row = blockIdx.y, head = blockIdx.x, j = threadIdx.x;
+__device__ __forceinline__ void
+prepare_head(int row, int head, bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
+             int qh, int kvh, int pos, int capacity, float eps, float theta,
+             float multiplier, const ChunkTree &tree) {
+  int j = threadIdx.x;
   bool query = head < qh;
   int offset = query ? (row * qh + head) * 128 : (row * kvh + head - qh) * 128;
   bf16 *x = (query ? q : k) + offset;
@@ -1297,6 +1301,13 @@ __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
       x[j + 64] = dst[j + 64];
     }
   }
+}
+__global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
+                           int qh, int kvh, int pos, int capacity, float eps,
+                           float theta, float multiplier,
+                           const __grid_constant__ ChunkTree tree) {
+  prepare_head(blockIdx.y, blockIdx.x, q, k, v, kc, vc, qh, kvh, pos, capacity, eps,
+               theta, multiplier, tree);
 }
 extern "C" int gl_prepare_tree_qk(void *q, void *k, const void *v, void *kc,
                                   void *vc, int rows, int qh, int kvh, int pos,
@@ -2146,15 +2157,16 @@ __device__ float max_block(float x) {
   __syncthreads();
   return scratch[0];
 }
-__global__ void vision_softmax(const float *scores, bf16 *prob, int tokens,
-                               int grid_w, bool window) {
-  int q = blockIdx.x;
+// A block takes a row of scores, those of patch `first` on.
+__global__ void vision_softmax(const float *scores, bf16 *prob, int first,
+                               int tokens, int grid_w, bool window) {
+  const int row = blockIdx.x, q = first + row;
   float maximum = -INFINITY;
   for (int k = threadIdx.x; k < tokens; k += blockDim.x) {
     bool valid = !window || (q / grid_w / 32 == k / grid_w / 32 &&
                              q % grid_w / 32 == k % grid_w / 32);
     if (valid)
-      maximum = fmaxf(maximum, scores[size_t(q) * tokens + k]);
+      maximum = fmaxf(maximum, scores[size_t(row) * tokens + k]);
   }
   maximum = max_block(maximum);
   float denominator = 0;
@@ -2162,37 +2174,40 @@ __global__ void vision_softmax(const float *scores, bf16 *prob, int tokens,
     bool valid = !window || (q / grid_w / 32 == k / grid_w / 32 &&
                              q % grid_w / 32 == k % grid_w / 32);
     if (valid)
-      denominator += expf(scores[size_t(q) * tokens + k] - maximum);
+      denominator += expf(scores[size_t(row) * tokens + k] - maximum);
   }
   denominator = sum_block(denominator);
   for (int k = threadIdx.x; k < tokens; k += blockDim.x) {
     bool valid = !window || (q / grid_w / 32 == k / grid_w / 32 &&
                              q % grid_w / 32 == k % grid_w / 32);
-    prob[size_t(q) * tokens + k] = bf16(
-        valid ? expf(scores[size_t(q) * tokens + k] - maximum) / denominator
+    prob[size_t(row) * tokens + k] = bf16(
+        valid ? expf(scores[size_t(row) * tokens + k] - maximum) / denominator
               : 0.f);
   }
 }
+// `scores` and `prob` hold `rows` rows of `tokens`, the queries of one step.
 extern "C" int gl_vision_attention(Context *c, const void *q, const void *k,
                                    const void *v, void *out, void *scores,
-                                   void *prob, int tokens, int heads, int dim,
-                                   int grid_w, int window) {
+                                   void *prob, int rows, int tokens, int heads,
+                                   int dim, int grid_w, int window) {
   int width = heads * dim;
   float alpha = 1 / sqrtf(float(dim)), one = 1, zero = 0;
-  for (int h = 0; h < heads; h++) {
-    BL(cublasGemmEx(c->blas, CUBLAS_OP_T, CUBLAS_OP_N, tokens, tokens, dim,
-                    &alpha, (const bf16 *)k + h * dim, CUDA_R_16BF, width,
-                    (const bf16 *)q + h * dim, CUDA_R_16BF, width, &zero,
-                    scores, CUDA_R_32F, tokens, CUBLAS_COMPUTE_32F,
-                    CUBLAS_GEMM_DEFAULT));
-    vision_softmax<<<tokens, 256>>>((const float *)scores, (bf16 *)prob, tokens,
-                                    grid_w, window != 0);
-    BL(cublasGemmEx(c->blas, CUBLAS_OP_N, CUBLAS_OP_N, dim, tokens, tokens,
-                    &one, (const bf16 *)v + h * dim, CUDA_R_16BF, width, prob,
-                    CUDA_R_16BF, tokens, &zero, (bf16 *)out + h * dim,
-                    CUDA_R_16BF, width, CUBLAS_COMPUTE_32F,
-                    CUBLAS_GEMM_DEFAULT));
-  }
+  for (int h = 0; h < heads; h++)
+    for (int first = 0; first < tokens; first += rows) {
+      const int n = std::min(rows, tokens - first);
+      const size_t at = size_t(first) * width + h * dim;
+      BL(cublasGemmEx(c->blas, CUBLAS_OP_T, CUBLAS_OP_N, tokens, n, dim, &alpha,
+                      (const bf16 *)k + h * dim, CUDA_R_16BF, width,
+                      (const bf16 *)q + at, CUDA_R_16BF, width, &zero, scores,
+                      CUDA_R_32F, tokens, CUBLAS_COMPUTE_32F,
+                      CUBLAS_GEMM_DEFAULT));
+      vision_softmax<<<n, 256>>>((const float *)scores, (bf16 *)prob, first,
+                                 tokens, grid_w, window != 0);
+      BL(cublasGemmEx(c->blas, CUBLAS_OP_N, CUBLAS_OP_N, dim, n, tokens, &one,
+                      (const bf16 *)v + h * dim, CUDA_R_16BF, width, prob,
+                      CUDA_R_16BF, tokens, &zero, (bf16 *)out + at, CUDA_R_16BF,
+                      width, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    }
   CU(cudaGetLastError());
   return 0;
 }
@@ -2558,8 +2573,9 @@ launch_prefill_attention(dim3 grid, int divisions, const bf16 *q, const bf16 *k,
 // Sizes the codes of any `positions` consecutive positions. Returns the bytes that
 // `tiles` needs.
 extern "C" size_t gl_history_codes(HistoryCodes *codes, int positions) {
-  *codes = {nullptr, (positions + CA_KEYS - 1) / CA_KEYS + 1, 0, 0};
-  return size_t(codes->slots) * 2 * CA_KV_HEADS * sizeof(ChunkTile);
+  const int slots = (positions + CA_KEYS - 1) / CA_KEYS + 1;
+  *codes = {{nullptr, slots, slots, 0}, 0, 0, nullptr};
+  return size_t(slots) * 2 * CA_KV_HEADS * sizeof(ChunkTile);
 }
 extern "C" int gl_tree_attention(const void *q, const void *k, const void *v,
                                  const void *kc, const void *vc, void *out,
@@ -2582,7 +2598,8 @@ extern "C" int gl_tree_attention(const void *q, const void *k, const void *v,
     return -1;
   }
   // Quantizing the history first does not pay for a few rows over a short one.
-  if ((rows > 16 || std::min(pos, window) >= 4096) &&
+  // Pages hold the only copy of theirs.
+  if ((rows > 16 || std::min(pos, window) >= 4096 || (codes && codes->pages)) &&
       qheads == CA_KV_HEADS * CA_HEADS && kvheads == CA_KV_HEADS) {
     ChunkAttention a{};
     a.q = (const bf16 *)q, a.k = (const bf16 *)k, a.v = (const bf16 *)v;

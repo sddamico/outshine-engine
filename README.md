@@ -4,25 +4,24 @@ Outshine is a Rust inference engine for Muse Glimmer 1.5 on the RTX 5090. It ser
 
 On 160 turns recorded from Claude Code sessions it generates 580 tokens a second, against 409 for Infernix, 352 for Loopy and 260 for mengine on the same card. [Results](docs/results.md) has the other measurements, including the ones it loses.
 
-By default the official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use custom SM120a NVFP4 Tensor Core kernels for single-token decode and for up to 16 rows. Gate and up share one activation quantization pass. Single-token decode and 16-row gate/up share an extra 812 MB of five-bit scale deltas. Outliers use the original E4M3 scale, preserving all scale values exactly. Other batched MLP products use cuBLASLt. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
+By default the official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use custom SM120a NVFP4 Tensor Core kernels for single-token decode and for up to 16 rows. Gate and up share one activation quantization pass. Single-token decode and 16-row gate/up share an extra 812 MB of five-bit scale deltas. Outliers use the original E4M3 scale, preserving all scale values exactly. Other batched MLP products use cuBLASLt. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache holds signed bytes of every key and value. The sliding layers and the latest tokens of the global ones also have them in BF16.
 
-Generation is single-request with an 8,192-token default context. Decode uses split-KV attention and a single warp-level CUDA launch for query, gate, key and value projections. A second kernel normalizes and rotates the heads and writes the new cache entries while computing attention. Greedy decoding selects the next token on the GPU. Ordinary text retries can reuse the last prompt's first-token logits while its KV entries remain resident. DFlash2 is optional.
+The default is one conversation with a context of 8,192 tokens; [several](#several-conversations-at-once) can run at once. Single-token decode uses split-KV attention and a single warp-level CUDA launch for query, gate, key and value projections. A second kernel normalizes and rotates the heads and writes the new cache entries while computing attention. Greedy decoding selects the next token on the GPU. Ordinary text retries can reuse the last prompt's first-token logits while its KV entries remain resident. DFlash2 is optional.
 
-The ordinary text server builds optional GPU caches for single-token decode in this order, leaving 1 GiB free for CUDA allocations. DFlash2 needs only the history codes, and mapped-memory modes skip them all. The first media request releases all but the history codes before loading the vision encoder. With a context of 196,608 tokens or more the codes leave no room for the last cache.
+The ordinary text server builds optional GPU caches for single-token decode in this order, leaving 1 GiB free for CUDA allocations. DFlash2 needs none of them, and mapped-memory modes skip them all. The first media request releases them before loading the vision encoder. A context of 196,608 tokens or more leaves no room for the last one.
 
 | Cache | Extra VRAM on this checkpoint |
 | --- | ---: |
 | Radix-15 tiled down weights | 3.17 GiB |
 | Four-bit gate and up scales | 428 MiB |
 | Compressed vocabulary head scales | 49.5 MiB |
-| History codes | 1.8 GiB for 262,144 tokens |
 | Radix-15 gate and up weights | 6.34 GiB |
 
 The model keeps its original weights for prefill. During loading, the radix-15 packer decodes every word and compares it with the checkpoint. If the checkpoint uses both zero codes, down falls back to the 3.22 GiB tiled layout and gate and up can use the original weights. Each cache is validated independently.
 
 DFlash2 verification ranks the next tokens of up to 32 rows by a 3-bit copy of the vocabulary head and computes exact logits for the best 512 of each, as [below](#dflash2). The logits are BF16 products of the checkpoint's weights. They can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
 
-Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass (1.8 GiB for 262,144 tokens) if 6 GiB stay free without the caches that media displaces, and otherwise computes them again in every pass, with the same results. The memory-saving modes never keep them. From 8,192 tokens on, single-token decode also reads the kept bytes in global attention, which rounds differently from its BF16 products. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer passes split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `OUTSHINE_PREFILL_CHUNK` sets the chunk size; `OUTSHINE_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
+Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass. The global layers keep nothing else of older tokens, 1.7 GiB for 262,144 of them, so single-token decode reads the bytes there too. In the sliding layers it reads BF16, as do passes of up to 16 rows after fewer than 4,096 tokens. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer passes split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `OUTSHINE_PREFILL_CHUNK` sets the chunk size; `OUTSHINE_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
 
 ## Build and run
 
@@ -126,6 +125,33 @@ turn in the second session. Allow ten minutes for the first prefill.
 python3 tests/claude_code.py
 ```
 
+## Several conversations at once
+
+```sh
+OUTSHINE_CONVERSATIONS=4 OUTSHINE_SHARED_CONTEXT=786432 ./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 262144
+```
+
+`OUTSHINE_CONVERSATIONS`, 1 by default, is how many requests the server answers at
+a time. At least 32 more wait for their turn. `OUTSHINE_SHARED_CONTEXT` is how many tokens
+all of them can hold together, by default the context limit. Each one can fill the limit
+while the others leave room.
+
+- With DFlash2, replies share their passes: the drafter fills in two blocks at a time and the
+  target verifies the drafts of up to four in one pass of 128 rows. Without it, or with `top_k` over
+  64, replies take turns of 16 tokens
+- While a prompt is read, one chunk of it and one round of the replies alternate. Of several
+  prompts, one that ends with its next chunk goes first, then the oldest
+- A conversation that starts like another one on the GPU copies that beginning. Parallel
+  requests with the same system prompt, such as subagents, read it once
+- When a prompt needs room, conversations without a request leave the GPU first, the one not
+  used for longest before the others. The host cache keeps them, except for a last question
+  and reply that the new prompt replaces. If the running ones fill the
+  shared context, the request waits. A reply that finds no room ends with `max_tokens`
+- Two to four slots share the memory of two, so sliding layers keep 8,192 tokens each with
+  four instead of 16,384, and a client can edit less far back without the host cache
+- Passes of other sizes round differently. The same request and seed can give another text
+  beside others than alone
+
 ## DFlash2
 
 Download the [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) into a separate directory and point the server at it. Both checkpoints are already present on this machine.
@@ -155,7 +181,7 @@ for 0.08. Where a token beyond the 512 could change the draw, the whole head
 scores the row and decides. That is 0.3% of the rows in chats and 1.9% in code
 when sampling, and none when greedy.
 
-The 1-bit copy takes 200 MiB and the 3-bit one 521 MiB. Each is fitted if 6 GiB
+The 1-bit copy takes 200 MiB and the 3-bit one 521 MiB. Each is fitted if 4.5 GiB
 stay free after everything else is loaded, as at the default context; otherwise
 the head scores every token. The memory-saving modes never fit them. The host
 applies the model's soft cap, temperature and top-p to the requested top-k,
@@ -188,7 +214,7 @@ and the chunk has 64 rows, which take 2 ms longer than 32 after 8K tokens and
 
 `OUTSHINE_SEED` seeds the first request's sampler, and each later request's one
 higher. Logs report acceptance, tokens per verification and the copies drafted
-and accepted. The prefill chunk must be at least 64. Omit `OUTSHINE_DFLASH_DIR`
+and accepted. The prefill chunk must be at least 128. Omit `OUTSHINE_DFLASH_DIR`
 to run the target alone.
 
 The standalone server defaults to temperature 1. Set `OUTSHINE_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](docs/benchmarking.md).
@@ -199,7 +225,7 @@ A request computes only what follows the longest beginning it shares with a
 conversation the server still holds, down to the token and including the
 replies the model generated.
 
-- The GPU holds the last conversation. Sliding layers keep 16,384 tokens
+- The GPU holds the last conversation of each slot. Sliding layers keep up to 16,384 tokens
   instead of their 2,048-token window, so a client can edit or retry recent
   turns
 - After 200 ms without a request the server copies its keys and values to pinned
@@ -209,7 +235,7 @@ replies the model generated.
   beginning. The system prompt and tools are also kept on their own for
   new sessions and subagents. `OUTSHINE_HOST_CACHE_MIB` sets the limit (default
   8192, 0 turns it off), and it drops to what the host can pin if that is less.
-  100K tokens take about 1.5 GiB
+  100K tokens take about 0.8 GiB
 - An interrupted reply, or one with a malformed tool call, stays cached up to its
   last token
 - `OUTSHINE_CACHE_FILE` names a file that keeps all of this over a restart. The
@@ -217,7 +243,7 @@ replies the model generated.
   A crash loses what was cached since the last clean stop. The file is as large
   as the host cache in use and holds the text of the conversations, so only its
   owner can read it. A damaged file, or one from other checkpoints, another
-  context length or memory mode, or a larger `OUTSHINE_HOST_CACHE_MIB`, is ignored
+  context length, memory mode or number of conversations, or a larger `OUTSHINE_HOST_CACHE_MIB`, is ignored
   with a warning
 
 SIGTERM and SIGINT cut off running replies.

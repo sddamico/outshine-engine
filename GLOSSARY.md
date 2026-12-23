@@ -20,11 +20,20 @@
 - **Namespace**: a named group of tools in a Responses request, which Glimmer calls as `namespace.function`
 - **Media features**: normalized vision encoder output replacing image/video placeholder embeddings
 
-- **Prefix reuse**: skipping prefill for leading prompt tokens that match the previous text request still held in the KV cache
+- **Prefix reuse**: skipping prefill for leading prompt tokens that match a conversation still held on the GPU or in the host cache
 - **Cold request**: a benchmark request whose prompt shares only the chat template header with the previous request
 - **Warm request**: a benchmark request that repeats a primed document, so most of its prompt is reused
 - **Public TTFT**: time from sending a request to its first streamed public text; it includes prefill and any private reasoning
 - **Baseline and candidate**: the reference commit and the commit being judged against it by `tests/benchmark.py compare`
+- **Sequence**: what the target holds of one conversation on the GPU: its sliding rings, the pages of its global layers and its position
+- **Context** of the drafter: what the drafter holds of one conversation, its rings of keys and values and how far it has observed the target
+- **Page**: the history codes of 2,048 positions in all 13 global layers, 13.4 MiB. A **page pool** holds the pages that all conversations take from, and its size is the **shared context**
+- **Slot**: room on the GPU for one conversation: a sequence, a drafter's context and the tokens they hold. A conversation stays in its slot after its reply until another one needs it
+- **Seat**: a slot and the request that it serves, if any
+- **Turn**: one request from its acceptance to the end of its reply, with what the client has been sent
+- **Opening**: the system prompt and tools at the beginning of a conversation, which other conversations share
+- **Lane**: a conversation's part in a round
+- **Round**: drafting for every conversation that is replying, one verify pass over all their drafts, and a walk for each. While a prompt is read, its chunks and rounds take turns
 - **Optimization ledger**: `docs/optimization-ledger.md`, the record of every attempted optimization and its verdict
 - **DFlash2 draft**: the Muse Glimmer assistant checkpoint that scores 16 candidates for each of the 15 tokens after an anchor token from target hidden taps
 - **Head screen**: a copy of the vocabulary head in low-bit weights that ranks every token, so that only the highest need exact logits: 256 of a 1-bit copy for the 16 candidates of a draft step, 512 of a 3-bit copy for the target's 64
@@ -33,11 +42,11 @@
 - **Draw noise**: the Gumbel noise that a sampled draw adds to each token's logit before it takes the largest of the nucleus. It is fixed by the seed, the number of the draw and the token, so the draft reads the noise of draws the target has yet to make. Zero when greedy
 - **Draft tree**: the 31 likeliest paths of a draft lattice, as drafts that each follow the anchor or an earlier draft
 - **Taps**: post-residual outputs of target decoder layers 1, 13, 25, 37 and 49 for each row of the last batched forward pass, laid out `[rows, 5, hidden]`
-- **Verify**: one batched target pass over the 32 rows of a draft tree, each reading the context, its ancestors and itself at the position of its depth, that gives the target's next-token logits after each row. A chain with its copy is a chunk of up to 64 rows
-- **Copy**: the 16 tokens that followed an earlier occurrence of the request's last 8 tokens, the drafted chain included, drafted after that chain. Only a draft tree that is one chain is continued
+- **Verify**: one batched target pass over the 32 rows of a draft tree of each lane, each row reading its conversation's context, its ancestors and itself at the position of its depth, that gives the target's next-token logits after each row. A chain with its copy is a chunk of up to 64 rows, less with more than two lanes
+- **Copy**: the tokens that followed an earlier occurrence of the request's last 8 tokens, the drafted chain included, drafted after that chain: 16, or 48 where 64 agree, as far as the lane's rows allow. Only a draft tree that is one chain is continued
 - **Walk**: following the target's own draws through a verified draft tree from the anchor: a draw that is a drafted child of the current row moves to it, and the first draw that is not ends the walk and becomes the next anchor. Only walked rows consume draws
 - **Keep**: moving the walked rows' keys, values and taps to the front of the pass, so the KV cache holds the emitted sequence
-- **History codes**: the keys and values of the KV cache as signed bytes, each vector with its own scale, in tiles of 128 positions, as batched attention and, after 8,192 tokens, single-token global attention multiply them. A layer keeps them between passes. Every write to its cache states the first position it changes, and the codes from there on are computed again
+- **History codes**: the keys and values of the KV cache as signed bytes, each vector with its own scale, in tiles of 128 positions, as batched attention and single-token global attention multiply them. Global layers keep only their latest tokens in BF16 as well. Every write to a cache states the first position it changes, and the codes from there on are computed again
 - **Speculative decode**: decoding where the target verifies a draft tree in one pass and emits one token per walked row
 - **Draft prefix checkpoint** records the tokens and both models’ sliding KV rings at a prefill chunk boundary. A matching text follow-up can resume there because full-attention keys and values remain in place
 - **Anchor**: the last emitted token, not yet in the KV cache, that a draft tree continues from

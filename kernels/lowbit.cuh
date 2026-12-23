@@ -341,15 +341,16 @@ static size_t lowbit_operand_bytes(int columns, int k) {
 static void launch_lowbit_encode(const void *x, void *operands, int columns, int k) {
   lowbit_encode<<<dim3((k + 255) / 256, (columns + LB_COLUMNS - 1) / LB_COLUMNS), 256>>>((const bf16 *)x, (uint4 *)operands, columns, k);
 }
-extern "C" size_t dr_lowbit_operand_bytes(int k) {
-  return lowbit_operand_bytes(LB_COLUMNS, k);
+extern "C" size_t dr_lowbit_operand_bytes(int columns, int k) {
+  return lowbit_operand_bytes(columns, k);
 }
-// BF16 products of up to 16 columns, `columns` x `k` at `x`, with up to three
+// BF16 products of up to 32 columns, `columns` x `k` at `x`, with up to three
 // copies of the same width.
 extern "C" int dr_lowbit_multiply(int bits, const LowbitTerm *terms, int count,
                                   const void *x, void *operands, int columns,
                                   int k) {
-  if (count < 1 || count > LB_TERMS || columns < 1 || columns > LB_COLUMNS) {
+  if (count < 1 || count > LB_TERMS || columns < 1 ||
+      columns > 2 * LB_COLUMNS) {
     snprintf(error_text, sizeof(error_text),
              "unsupported low-bit product of %d columns with %d copies", columns,
              count);

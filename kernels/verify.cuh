@@ -1,5 +1,4 @@
 // DFlash target verification.
-constexpr int verify_rows = 64;
 
 // The W4A16 vocabulary head over up to `Rows` rows. Its logits are not the bits
 // of gemv4, which scores single tokens, but at least as close to the exact ones.

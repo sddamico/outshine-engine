@@ -12,7 +12,7 @@ use std::{
 
 mod kv_cache;
 use kv_cache::HistoryCodes;
-pub use kv_cache::{Access, KvCache};
+pub use kv_cache::{Access, KvCache, PAGE_BYTES, PAGE_LAYERS, PAGE_TOKENS, PagePool, Pages};
 
 #[repr(C)]
 pub(crate) struct Projection {
@@ -91,6 +91,7 @@ unsafe extern "C" {
         out: *mut c_void,
         scores: *mut c_void,
         prob: *mut c_void,
+        rows: i32,
         tokens: i32,
         heads: i32,
         dim: i32,
@@ -318,6 +319,19 @@ unsafe extern "C" {
         gate: *const c_void,
         tree: *const TreeRows,
         codes: *mut HistoryCodes,
+    ) -> i32;
+    fn gl_lane_attention(
+        ctx: *mut c_void,
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *const c_void,
+        gate: *const c_void,
+        out: *mut c_void,
+        lanes: *const RawLane,
+        count: i32,
+        eps: f32,
+        theta: f32,
+        multiplier: f32,
     ) -> i32;
     fn gl_history_codes(codes: *mut HistoryCodes, positions: i32) -> usize;
     fn gl_keep_rows(
@@ -845,6 +859,26 @@ impl Gpu {
     }
 }
 
+/// The rows of a conversation in a pass that several share.
+pub struct AttentionLane<'a> {
+    pub cache: &'a KvCache,
+    pub pos: usize,
+    pub rows: usize,
+    pub tree: Option<&'a TreeRows>,
+}
+/// As the kernels declare it.
+#[repr(C)]
+struct RawLane {
+    kc: *mut c_void,
+    vc: *mut c_void,
+    codes: *mut HistoryCodes,
+    tree: *const TreeRows,
+    pos: i32,
+    rows: i32,
+    capacity: i32,
+    window: i32,
+}
+
 /// The rows of a verify pass that form a draft tree: the chunk rows each row
 /// reads (its ancestors and itself, as bits) and how many positions it sits
 /// after the first.
@@ -876,7 +910,8 @@ impl TreeRows {
 
 /// Slots of a layer's KV cache, reused in turn, and the newest keys a query
 /// reads from it, itself included. The slots beyond the window keep recent
-/// history, so a sequence can step back without recomputing it.
+/// history, so a sequence can step back without recomputing it. A global layer
+/// reads codes in pages for what its ring no longer holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ring {
     pub slots: usize,
@@ -886,9 +921,16 @@ impl Ring {
     fn valid(self) -> bool {
         self.window > 0 && self.window <= self.slots
     }
-    fn holds(self, pos: usize, rows: usize) -> bool {
-        self.valid() && (pos + rows <= self.slots || self.window + rows <= self.slots)
-    }
+}
+
+/// Copies on the second stream.
+#[derive(Clone, Copy, PartialEq)]
+enum Aside {
+    Done,
+    /// They may run next to one pass.
+    Queued,
+    /// That pass is queued as well.
+    BesidePass,
 }
 
 struct Profile {
@@ -899,8 +941,7 @@ struct Profile {
 pub struct Gpu {
     pub lookup_storage: Storage,
     ctx: NonNull<c_void>,
-    /// Copies may still run on the second stream.
-    aside: Cell<bool>,
+    aside: Cell<Aside>,
     profile: RefCell<Option<Profile>>,
     _thread: PhantomData<Rc<()>>,
 }
@@ -953,6 +994,7 @@ impl Gpu {
             )
         })
     }
+    /// `scores` and `prob` hold the scores of `rows` queries, as many as one step takes.
     pub fn vision_attention(
         &self,
         q: &Buffer,
@@ -961,6 +1003,7 @@ impl Gpu {
         out: &Buffer,
         scores: &Buffer,
         prob: &Buffer,
+        rows: usize,
         tokens: usize,
         heads: usize,
         dim: usize,
@@ -970,11 +1013,8 @@ impl Gpu {
         for b in [q, k, v, out] {
             b.fits(tokens * heads * dim)?;
         }
-        ensure!(
-            scores.bytes >= tokens * tokens * 4,
-            "score buffer too small"
-        );
-        prob.fits(tokens * tokens)?;
+        ensure!(scores.bytes >= rows * tokens * 4, "score buffer too small");
+        prob.fits(rows * tokens)?;
         check(unsafe {
             gl_vision_attention(
                 self.ctx.as_ptr(),
@@ -984,6 +1024,7 @@ impl Gpu {
                 out.p(),
                 scores.p(),
                 prob.p(),
+                rows as _,
                 tokens as _,
                 heads as _,
                 dim as _,
@@ -998,7 +1039,7 @@ impl Gpu {
         Ok(Self {
             lookup_storage: Storage::Device,
             ctx: NonNull::new(p).unwrap(),
-            aside: Cell::new(false),
+            aside: Cell::new(Aside::Done),
             profile: RefCell::new(None),
             _thread: PhantomData,
         })
@@ -1226,23 +1267,23 @@ impl Gpu {
         );
         check(unsafe { gl_quant4_tiled(x.p(), ptr(up), packed.p(), s.p(), n as _, k as _, g) })
     }
-    /// Encodes each of `n` rows as two NVFP4 rows that add up to it, times a
-    /// power of two whose inverse goes to `inverse`.
+    /// Encodes each of `n` rows from row `first` on as two NVFP4 rows that add up to
+    /// it, times a power of two whose inverse goes to `inverse`.
     pub fn quant4_terms(
         &self,
         x: &Buffer,
+        first: usize,
         packed: &Buffer,
         scales: &Buffer,
         inverse: &Buffer,
         n: usize,
         k: usize,
     ) -> Result<()> {
-        x.fits(n * k)?;
+        x.fits((first + n) * k)?;
         ensure!(inverse.bytes >= n * 4, "missing term scales");
         fits_terms(packed, scales, n, k)?;
-        check(unsafe {
-            gl_quant4_terms(x.p(), packed.p(), scales.p(), inverse.p(), n as _, k as _)
-        })
+        let x = unsafe { x.p().byte_add(first * k * 2) };
+        check(unsafe { gl_quant4_terms(x, packed.p(), scales.p(), inverse.p(), n as _, k as _) })
     }
     /// Multiplies the `n` rows that `quant4_terms` encoded with NVFP4 matrices
     /// of `k` columns, given as weights, swizzled scales, global scale, rows and
@@ -1555,8 +1596,8 @@ impl Gpu {
         }
         check(unsafe { gl_element(a.p(), ptr(b), out.p(), n as _, mode, scale) })
     }
-    /// Normalizes and rotates prefill rows in place and appends their keys
-    /// and values to the cache.
+    /// Normalizes and rotates `rows` rows of a pass in place and
+    /// appends their keys and values to the cache.
     pub fn prepare_qk(
         &self,
         q: &Buffer,
@@ -1578,7 +1619,7 @@ impl Gpu {
         k.fits(rows * kvh * dim)?;
         let ring = cache.ring();
         // Longer chunks would evict keys that their first rows still read.
-        ensure!(ring.holds(pos, rows), "chunk exceeds KV ring");
+        ensure!(cache.holds(pos, rows), "chunk exceeds KV ring");
         let [kc, vc] = cache.buffers(Access::WriteFrom(pos));
         v.fits(rows * kvh * dim)?;
         kc.fits(ring.slots * kvh * dim)?;
@@ -1599,6 +1640,63 @@ impl Gpu {
                 theta,
                 multiplier,
                 tree.map_or(std::ptr::null(), std::ptr::from_ref),
+            )
+        })
+    }
+    /// `prepare_qk` and `prefill_attention` for the rows of several conversations, which
+    /// follow each other in the pass, in the launches of one.
+    pub fn attend_lanes(
+        &self,
+        [q, k, v]: [&Buffer; 3],
+        gate: &Buffer,
+        out: &Buffer,
+        lanes: &[AttentionLane],
+        (qh, kvh, dim): (usize, usize, usize),
+        (eps, theta, multiplier): (f32, f32, f32),
+    ) -> Result<()> {
+        ensure!(
+            (qh, kvh, dim) == (32, 2, 128),
+            "unsupported attention dimensions"
+        );
+        let rows = lanes.iter().map(|l| l.rows).sum::<usize>();
+        for x in [q, gate, out] {
+            x.fits(rows * qh * dim)?;
+        }
+        for x in [k, v] {
+            x.fits(rows * kvh * dim)?;
+        }
+        let raw = lanes.iter().map(|l| {
+            ensure!(l.cache.holds(l.pos, l.rows), "chunk exceeds KV ring");
+            let ring = l.cache.ring();
+            let [kc, vc] = l.cache.buffers(Access::WriteFrom(l.pos));
+            for x in [kc, vc] {
+                x.fits(ring.slots * kvh * dim)?;
+            }
+            Ok(RawLane {
+                kc: kc.p(),
+                vc: vc.p(),
+                codes: l.cache.codes(),
+                tree: l.tree.map_or(std::ptr::null(), std::ptr::from_ref),
+                pos: l.pos as _,
+                rows: l.rows as _,
+                capacity: ring.slots as _,
+                window: ring.window as _,
+            })
+        });
+        let raw = raw.collect::<Result<Vec<_>>>()?;
+        check(unsafe {
+            gl_lane_attention(
+                self.ctx.as_ptr(),
+                q.p(),
+                k.p(),
+                v.p(),
+                gate.p(),
+                out.p(),
+                raw.as_ptr(),
+                raw.len() as _,
+                eps,
+                theta,
+                multiplier,
             )
         })
     }
@@ -1703,8 +1801,8 @@ impl Gpu {
     pub fn open_aside(&self) -> Result<()> {
         check(unsafe { gl_open_aside() })
     }
-    /// Copies on a second stream, next to the pass that runs. The pass must not
-    /// write to `src`; passes after `wait_aside` can.
+    /// Copies on a second stream, next to the pass that is queued next. That one
+    /// must not write to `src`; the passes after it wait, as `begin_pass` sees to.
     pub fn copy_aside(
         &self,
         src: &Buffer,
@@ -1715,7 +1813,7 @@ impl Gpu {
     ) -> Result<()> {
         src.fits(src_offset + n)?;
         dst.fits(dst_offset + n)?;
-        self.aside.set(true);
+        self.aside.set(Aside::Queued);
         check(unsafe {
             gl_copy_aside(
                 dst.p().byte_add(dst_offset * 2),
@@ -1724,9 +1822,18 @@ impl Gpu {
             )
         })
     }
+    /// Holds back all that is queued from here on until those copies are done.
     pub fn wait_aside(&self) -> Result<()> {
-        if self.aside.replace(false) {
+        if self.aside.replace(Aside::Done) != Aside::Done {
             check(unsafe { gl_wait_aside() })?;
+        }
+        Ok(())
+    }
+    pub fn begin_pass(&self) -> Result<()> {
+        match self.aside.get() {
+            Aside::Done => {}
+            Aside::Queued => self.aside.set(Aside::BesidePass),
+            Aside::BesidePass => self.wait_aside()?,
         }
         Ok(())
     }
@@ -1744,9 +1851,11 @@ impl Gpu {
         ensure!(tokens.bytes >= rows * 4, "token buffer too small");
         check(unsafe { gl_embed_rows(w.p(), s.p(), g, out.p(), tokens.p(), rows as _, k as _) })
     }
+    /// Rotates `rows` rows from row `first` on, the first of them at `pos`.
     pub fn rope_rows(
         &self,
         x: &Buffer,
+        first: usize,
         rows: usize,
         heads: usize,
         dim: usize,
@@ -1754,10 +1863,10 @@ impl Gpu {
         theta: f32,
         mult: f32,
     ) -> Result<()> {
-        x.fits(rows * heads * dim)?;
+        x.fits((first + rows) * heads * dim)?;
         check(unsafe {
             gl_rope_rows(
-                x.p(),
+                x.p().byte_add(first * heads * dim * 2),
                 rows as _,
                 heads as _,
                 dim as _,
@@ -1796,6 +1905,7 @@ impl Gpu {
             )
         })
     }
+    /// Attention of `rows` rows of a pass over their cache.
     pub fn prefill_attention(
         &self,
         q: &Buffer,
@@ -1812,10 +1922,10 @@ impl Gpu {
         tree: Option<&TreeRows>,
     ) -> Result<()> {
         let ring = cache.ring();
-        ensure!(ring.valid(), "invalid KV ring");
-        q.fits(rows * qh * dim)?;
-        gate.fits(rows * qh * dim)?;
-        out.fits(rows * qh * dim)?;
+        ensure!(cache.is_paged() || ring.valid(), "invalid KV ring");
+        for x in [q, gate, out] {
+            x.fits(rows * qh * dim)?;
+        }
         k.fits(rows * kvh * dim)?;
         v.fits(rows * kvh * dim)?;
         let [kc, vc] = cache.buffers(Access::Read);

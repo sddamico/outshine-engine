@@ -8,7 +8,7 @@ from PIL import Image
 from safetensors import safe_open
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CHECKPOINT = ROOT.parent / "Muse-Glimmer-1.5-30B-NVFP4"
+CHECKPOINT = ROOT / "models/Muse-Glimmer-1.5-30B-NVFP4"
 index = json.loads((CHECKPOINT / "model.safetensors.index.json").read_text())["weight_map"]
 config = json.loads((CHECKPOINT / "config.json").read_text())
 device, dtype = "cuda", torch.bfloat16

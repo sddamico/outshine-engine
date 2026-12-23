@@ -1,0 +1,644 @@
+//! GPU tests: `cargo test --release engine -- --ignored --test-threads=1`.
+
+use super::*;
+use crate::{
+    draft::Anchor,
+    gpu::{Access, PAGE_BYTES},
+    messages::Request,
+};
+use std::ops::Range;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+const CHUNK: usize = 256;
+const CONTEXT: usize = 32768;
+
+/// An engine for one conversation at a time.
+fn engine(host_cache: usize) -> Engine {
+    engine_for(1, CONTEXT, host_cache)
+}
+fn engine_for(conversations: usize, shared_context: usize, host_cache: usize) -> Engine {
+    Engine::load(&Settings {
+        root: "models/Muse-Glimmer-1.5-30B-NVFP4".into(),
+        context: CONTEXT,
+        conversations,
+        shared_context,
+        prefill_chunk: CHUNK,
+        draft_root: Some("models/Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
+        seed: None,
+        memory_mode: MemoryMode::Device,
+        reasoning_guard: false,
+        host_cache,
+        cache_file: None,
+        escapes: Escapes::default(),
+    })
+    .unwrap()
+}
+/// Lines of this repository's own source.
+fn source(skip: usize, lines: usize) -> String {
+    let source = include_str!("../../kernels/engine.cu").lines();
+    source.skip(skip).take(lines).collect::<Vec<_>>().join("\n")
+}
+fn request(system: String, content: Value) -> Value {
+    json!({
+        "model":messages::MODEL,"system":system,"max_tokens":400,"output_config":{"effort":"low"},
+        "messages":[{"role":"user","content":content}]
+    })
+}
+fn prepare(request: &Value) -> messages::Prepared {
+    let request: Request = serde_json::from_value(request.clone()).unwrap();
+    request.prepare(0.).unwrap()
+}
+fn other() -> Value {
+    request(source(700, 200), source(900, 200).into())
+}
+impl Engine {
+    fn prompt(&mut self, request: &Value) -> Transcript {
+        self.transcribe(&prepare(request)).unwrap().0
+    }
+    /// Accepts the request and returns the events that will answer it.
+    fn submit(&mut self, request: &Value) -> UnboundedReceiver<Value> {
+        let (ready, _accepted) = oneshot::channel();
+        let (events, received) = unbounded_channel();
+        self.accept(Job {
+            prepared: prepare(request),
+            count_only: false,
+            ready,
+            events,
+        });
+        received
+    }
+    fn finish(&mut self) {
+        while !self.is_idle() {
+            self.step();
+        }
+    }
+    /// Puts a request for `prompt` on a seat, which has yet to read it.
+    fn seat(&mut self, prompt: &Transcript, speculative: bool) -> usize {
+        let known = self.seats.iter().flat_map(|seat| &seat.features);
+        let features = if prompt.ids.iter().any(|&id| is_placeholder(id)) {
+            known.take(1).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let (events, _received) = unbounded_channel();
+        let turn = Turn::open(
+            events,
+            prepare(&other()).generation,
+            (prompt.clone(), features),
+            Sampler::new(0., 1., 1, 0),
+            speculative,
+            1,
+            Instant::now(),
+        );
+        let turn = turn.unwrap();
+        let Place::Seat(seat) = self.place(prompt, 1) else {
+            panic!("no seat is free")
+        };
+        self.start(seat, turn).unwrap();
+        seat
+    }
+    /// Reads `prompt`. Returns its seat, how many of its tokens were already computed,
+    /// and the logits after it.
+    fn read(&mut self, prompt: &Transcript, speculative: bool) -> (usize, usize, Vec<f32>) {
+        let seat = self.seat(prompt, speculative);
+        let mut start = self.seats[seat].slot.sequence.position;
+        while self.read_chunk(seat).unwrap().is_none() {
+            start = self.seats[seat].slot.sequence.position;
+        }
+        let logits = self.model.last_logits(prompt.ids.len() - start).unwrap();
+        let turn = self.seats[seat].turn.take().unwrap();
+        (seat, turn.reused, logits)
+    }
+    /// How many tokens of `prompt` were already computed, the logits after it and the
+    /// drafts for a token there.
+    fn results(&mut self, prompt: &Transcript) -> (usize, Vec<f32>, speculative::Tree) {
+        let (seat, reused, logits) = self.read(prompt, true);
+        let greedy = Sampler::new(0., 1., 1, 0);
+        let slot = &self.seats[seat].slot;
+        let (context, position) = (slot.context.as_ref().unwrap(), slot.sequence.position);
+        let draft = self.draft.as_ref().unwrap();
+        let anchor = Anchor {
+            context,
+            position,
+            token: 42,
+            sampler: &greedy,
+        };
+        let drafts = draft.propose(&self.model, &[anchor]);
+        (reused, logits, drafts.unwrap().remove(0))
+    }
+    /// Keeps only what the cache file holds, and fills the GPU with another
+    /// conversation.
+    fn restart(&mut self) {
+        let path = std::env::temp_dir().join(format!("glimmer-restart-{}", std::process::id()));
+        let root = self.root.clone();
+        let file = HostCache::file(&path, &[&root], &self.seats[0].slot);
+        self.cache_file = Some(file.unwrap());
+        self.store_cache();
+        self.forget();
+        let text = source(1000, 400);
+        let displacing = self.prompt(&request(source(700, 300), text.into()));
+        self.results(&displacing);
+        self.host_cache = HostCache::new(4 << 30);
+        self.open_cache();
+        std::fs::remove_file(path).unwrap();
+    }
+    /// The next request finds nothing on the GPU.
+    fn forget(&mut self) {
+        for seat in &mut self.seats {
+            seat.slot.clear(&self.model.gpu).unwrap();
+        }
+    }
+    /// Pads the first text of a question until its last token starts a
+    /// chunk. A server that resumes there repeats the arithmetic of a cold
+    /// run, so the results must be equal to the bit.
+    fn align(&mut self, request: &mut Value) -> Transcript {
+        let prompt = self.prompt(request);
+        // Only an opening that is worth saving is read on its own.
+        let opening = self.prompt.first_message(&prompt.ids);
+        let start = if opening >= WORTH_SAVING { opening } else { 0 };
+        let rows = prompt.ids.len() - 1 - start;
+        let padding = rows.next_multiple_of(CHUNK) - rows;
+        let content = request["messages"][0]["content"].as_array_mut().unwrap();
+        let Value::String(text) = &mut content[0]["text"] else {
+            panic!("the question starts with text")
+        };
+        text.push_str(&" a".repeat(padding));
+        let aligned = self.prompt(request);
+        assert_eq!(aligned.ids.len(), prompt.ids.len() + padding);
+        aligned
+    }
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn openings_the_drafter_never_saw_restore_with_it() {
+    let mut engine = engine(4 << 30);
+    let question = |text: &str| request(source(0, 200), text.into());
+    let plain = engine.prompt(&question("Name one function."));
+    engine.read(&plain, false);
+    engine.forget();
+    let displacing = engine.prompt(&other());
+    engine.results(&displacing);
+
+    let prompt = engine.prompt(&question("Which language is this?"));
+    let opening = engine.prompt.first_message(&prompt.ids);
+    assert!(opening >= WORTH_SAVING);
+    let (reused, logits, _) = engine.results(&prompt);
+    assert_eq!(reused, opening);
+    let context = engine.seats[0].slot.context.as_ref().unwrap();
+    assert_eq!(context.oldest(prompt.ids.len()), opening);
+
+    engine.forget();
+    engine.host_cache = HostCache::new(0);
+    let (reused, cold, _) = engine.results(&prompt);
+    assert_eq!(reused, 0);
+    assert!(logits == cold, "logits differ after restoring the opening");
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn the_drafter_never_reads_rows_of_another_conversation() {
+    let mut engine = engine(0);
+    let long = engine.prompt(&request(source(0, 150), source(150, 100).into()));
+    let mut start = long.clone();
+    start.truncate(engine.prompt.first_message(&long.ids) + 2 * CHUNK);
+    let mut drafts = || {
+        engine.forget();
+        engine.read(&start, false);
+        let (reused, _, drafts) = engine.results(&long);
+        assert_eq!(reused, start.ids.len());
+        let displacing = engine.prompt(&other());
+        assert!(displacing.ids.len() > start.ids.len());
+        engine.forget();
+        engine.results(&displacing);
+        drafts
+    };
+    let alone = drafts();
+    assert_eq!(drafts(), alone);
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn cancelled_prompts_continue_where_they_stopped() {
+    let mut engine = engine(0);
+    let prompt = engine.prompt(&request(source(0, 150), source(150, 150).into()));
+    let (_, logits, drafts) = engine.results(&prompt);
+    engine.forget();
+    let seat = engine.seat(&prompt, true);
+    for _ in 0..10 {
+        assert!(engine.read_chunk(seat).unwrap().is_none());
+    }
+    engine.end(seat, Err(anyhow::anyhow!("client disconnected")));
+    let (reused, continued, continued_drafts) = engine.results(&prompt);
+    let opening = engine.prompt.first_message(&prompt.ids);
+    let after_opening = 10 - opening.div_ceil(CHUNK);
+    assert_eq!(reused, opening + after_opening * CHUNK);
+    assert!(
+        continued == logits,
+        "logits differ after a cancelled prompt"
+    );
+    assert_eq!(continued_drafts, drafts);
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn images_return_from_host_memory() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(224, 224, |x, y| image::Rgb([x as u8, y as u8, 90]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let mut engine = engine(4 << 30);
+    let mut question = request(
+        source(0, 200),
+        json!([
+            {"type":"text","text":"Describe the picture."},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}},
+            {"type":"text","text":"Name its colors."}
+        ]),
+    );
+    let prompt = engine.align(&mut question);
+    assert!(prompt.ids.contains(&IMAGE));
+    let (_, logits, drafts) = engine.results(&prompt);
+    let displacing = engine.prompt(&other());
+    engine.results(&displacing);
+
+    let prompt = engine.prompt(&question);
+    let (reused, restored, restored_drafts) = engine.results(&prompt);
+    assert_eq!(reused, prompt.ids.len() - 1);
+    assert!(restored == logits, "logits differ after restoring an image");
+    assert_eq!(restored_drafts, drafts);
+}
+
+/// A conversation whose latest tokens lie where the rings begin.
+fn wrapped(engine: &mut Engine) -> Transcript {
+    let full = engine.model.ring_slots + 1024;
+    let mut question = (1000..)
+        .step_by(50)
+        .map(|lines| {
+            let text = json!([{"type":"text","text":source(0, lines)}]);
+            request("Review code.".into(), text)
+        })
+        .find(|question| engine.prompt(question).ids.len() > full)
+        .unwrap();
+    let prompt = engine.align(&mut question);
+    assert!(prompt.ids.len() < full + 1024);
+    prompt
+}
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_conversation_moves_to_the_host_while_the_next_prompt_runs() {
+    // The next request saves it, or it is still being saved after a pause.
+    for paused in [false, true] {
+        let mut engine = engine(4 << 30);
+        let prompt = wrapped(&mut engine);
+        let (_, logits, drafts) = engine.results(&prompt);
+        let displacing = engine.prompt(&other());
+        if paused {
+            engine.back_up();
+        }
+        engine.results(&displacing);
+        let (reused, restored, restored_drafts) = engine.results(&prompt);
+        assert_eq!(reused, prompt.ids.len() - 1);
+        assert!(restored == logits, "logits differ after the move, {paused}");
+        assert_eq!(restored_drafts, drafts);
+    }
+}
+
+/// Rows of the model's rings, then of the drafter's, for tokens before they wrap.
+fn kv(engine: &Engine, tokens: Range<usize>) -> Vec<Vec<u8>> {
+    let slot = &engine.seats[0].slot;
+    let rings = slot.sequence.ring_kv(Access::Read);
+    rings
+        .chain(slot.context.as_ref().unwrap().ring_kv())
+        .map(|r| {
+            let bytes = r.buffer.read(tokens.end * r.width * 2).unwrap();
+            bytes[tokens.start * r.width * 2..].to_vec()
+        })
+        .collect()
+}
+/// The full pages of codes for the first `tokens` tokens.
+fn codes(engine: &Engine, tokens: usize) -> Vec<Vec<u8>> {
+    let page = |i| {
+        let (pages, start) = engine.seats[0].slot.sequence.page(i);
+        let bytes = pages.read(start * 2 + PAGE_BYTES).unwrap();
+        bytes[start * 2..].to_vec()
+    };
+    (0..tokens / PAGE_TOKENS).map(page).collect()
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_conversation_continues_after_a_restart() {
+    let mut engine = engine(4 << 30);
+    let mut question = request(
+        source(0, 200),
+        json!([{"type":"text","text":source(200, 300)}]),
+    );
+    let prompt = engine.align(&mut question);
+    let tokens = prompt.ids.len();
+    assert!(tokens < engine.model.ring_slots);
+    let (_, logits, drafts) = engine.results(&prompt);
+    // What the next token reads.
+    let window = tokens + 1 - engine.model.config.sliding_window..tokens;
+    let expected = kv(&engine, window.clone());
+    let expected_codes = codes(&engine, tokens);
+    assert!(!expected_codes.is_empty());
+
+    engine.restart();
+    let (reused, restored, restored_drafts) = engine.results(&prompt);
+    assert_eq!(reused, tokens - 1);
+    assert!(restored == logits, "logits differ after the restart");
+    assert_eq!(restored_drafts, drafts);
+    assert!(codes(&engine, tokens) == expected_codes);
+    let read = kv(&engine, window);
+    for (i, (kept, read)) in expected.iter().zip(read).enumerate() {
+        assert!(*kept == read, "buffer {i} differs after the restart");
+    }
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_reply_cut_off_by_a_stop_is_kept_as_far_as_it_was_computed() {
+    let mut engine = engine(4 << 30);
+    let question = "List fifty function names from this code.";
+    let mut question = request(source(0, 200), question.into());
+    question["stream"] = json!(true);
+    // Room for the reasoning, which sends no events, and then the list.
+    question["max_tokens"] = json!(4000);
+    let prompt = engine.prompt(&question);
+    let mut received = engine.submit(&question);
+    let mut events = 0;
+    while events < 40 {
+        assert!(!engine.is_idle(), "the reply ended before the stop");
+        engine.step();
+        events += std::iter::from_fn(|| received.try_recv().ok()).count();
+    }
+    drop(received);
+    engine.finish();
+    let live = engine.seats[0].slot.live.clone();
+    let tokens = live.ids.len();
+    assert!(tokens > prompt.ids.len());
+    let last = tokens - 1..tokens;
+    let cut = kv(&engine, last.clone());
+    engine.restart();
+    let stored = engine.host_cache.transcripts().any(|t| t.ids == live.ids);
+    assert!(stored, "the reply was not stored");
+
+    engine.host_cache = HostCache::new(0);
+    engine.forget();
+    engine.read(&live, true);
+    let target = cut.len()
+        - engine.seats[0]
+            .slot
+            .context
+            .as_ref()
+            .unwrap()
+            .ring_kv()
+            .count();
+    let floats = |bytes: &[u8]| -> Vec<f32> {
+        let pairs = bytes.as_chunks::<2>().0.iter();
+        pairs
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+            .collect()
+    };
+    let cold = kv(&engine, last);
+    let errors = cut.iter().zip(&cold).take(target).map(|(cut, cold)| {
+        let (a, b) = (floats(cut), floats(cold));
+        let error: f32 = a.iter().zip(&b).map(|(a, b)| (a - b).powi(2)).sum();
+        (error / b.iter().map(|b| b * b).sum::<f32>()).sqrt()
+    });
+    // Rounding adds up over the layers when passes are split in another way.
+    // The first ones agree within 0.005, and differ by 0.28 at another token.
+    let error = errors.fold(f32::INFINITY, f32::min);
+    assert!(
+        error < 0.05,
+        "the last row is not of the last token: {error}"
+    );
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_malformed_call_keeps_the_conversation() {
+    let mut engine = engine(0);
+    let mut question = request(
+        source(0, 200),
+        json!([{"type":"text","text":"Call Read for the first twelve lines of a.rs."}]),
+    );
+    question["tools"] = json!([{"name":"Read","input_schema":{
+    "type":"object","required":["path","limit"],"properties":{
+        "path":{"type":"string"},
+        "limit":{"type":"integer","description":"Lines to read, spelled out as an English word such as seven, never in digits"}
+    }}}]);
+    let prompt = engine.align(&mut question);
+    let (_, logits, _) = engine.results(&prompt);
+    engine.forget();
+    let mut received = engine.submit(&question);
+    engine.finish();
+    let last = std::iter::from_fn(|| received.try_recv().ok()).last();
+    let last = last.unwrap();
+    assert_eq!(
+        last["error"]["message"], "invalid parameter limit",
+        "{last}"
+    );
+    let (reused, retried, _) = engine.results(&prompt);
+    assert_eq!(reused, prompt.ids.len() - 1);
+    assert!(retried == logits, "logits differ after a malformed call");
+}
+
+/// The reply's text and the reason for its end.
+fn reply(received: &mut UnboundedReceiver<Value>) -> (Value, Value) {
+    let events: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+    let result = events.iter().find(|event| event["type"] == "result");
+    let message = &result.unwrap_or_else(|| panic!("{events:?}"))["message"];
+    (message["content"].clone(), message["stop_reason"].clone())
+}
+/// Questions about different parts of this repository's source, of different length.
+fn questions(system: &str) -> Vec<Value> {
+    let question = |(skip, lines): (usize, usize)| {
+        let text = format!("{}\n\nWhat is this code for?", source(skip, lines));
+        request(system.into(), text.into())
+    };
+    [(100, 60), (400, 300), (900, 20), (1200, 150)]
+        .map(question)
+        .into()
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn conversations_side_by_side_keep_to_their_own_text() {
+    let mut engine = engine_for(4, 2 * CONTEXT, 0);
+    // The sooner a reply starts, the longer it is, so that all of them run together.
+    let texts = [(100, 200), (330, 130), (905, 90), (1210, 60)].map(|(skip, n)| source(skip, n));
+    let mut i = 0;
+    let messages = texts.map(|text| {
+        let context = source(400 * i, 10 + 20 * i);
+        let task = "Repeat this code exactly, with nothing before or after it:";
+        i += 1;
+        format!("{context}\n\n{task}\n{text}")
+    });
+    let ask = |message: &String| {
+        let mut question = request("Copy code.".into(), message.clone().into());
+        question["max_tokens"] = json!(6000);
+        engine.submit(&question)
+    };
+    let mut received: Vec<_> = messages.iter().map(ask).collect();
+    let mut most = 0;
+    while !engine.is_idle() {
+        engine.step();
+        most = most.max(engine.seats.iter().filter(|seat| seat.replies()).count());
+    }
+    assert_eq!(most, 4, "the replies did not run together");
+    for (message, received) in messages.iter().zip(&mut received) {
+        let (content, _) = reply(received);
+        let content = content.as_array().unwrap();
+        let copy = content.iter().find_map(|block| block["text"].as_str());
+        // How much of its message it repeats is up to the model.
+        let copy = copy.unwrap_or_default().trim();
+        assert!(
+            message.contains(copy) && copy.lines().count() > 10,
+            "{copy}\n\nis not in\n\n{message}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn parallel_requests_read_a_shared_system_prompt_once() {
+    // Without a host cache only the GPU can pass it on.
+    let mut engine = engine_for(4, 4 * CONTEXT, 0);
+    let questions = questions(&source(0, 200));
+    let prompts: Vec<_> = questions.iter().map(|q| engine.prompt(q)).collect();
+    let opening = engine.prompt.first_message(&prompts[0].ids);
+    let cold: Vec<_> = prompts
+        .iter()
+        .map(|prompt| {
+            engine.forget();
+            engine.results(prompt)
+        })
+        .collect();
+    engine.forget();
+    let _received: Vec<_> = questions.iter().map(|q| engine.submit(q)).collect();
+    let mut reused = vec![0; engine.seats.len()];
+    while !engine.is_idle() {
+        engine.step();
+        for (reused, seat) in reused.iter_mut().zip(&engine.seats) {
+            *reused = seat.turn.as_ref().map_or(*reused, |turn| turn.reused);
+        }
+    }
+    reused.sort_unstable();
+    assert_eq!(reused[0], 0);
+    assert!(reused[1] >= opening, "{reused:?} of {opening}");
+
+    // What a slot takes over from another one must be what it would compute.
+    let slot = &engine.seats[0].slot;
+    let first = prompts
+        .iter()
+        .position(|p| slot.live.common(p) == p.ids.len());
+    let next = (first.unwrap() + 1) % prompts.len();
+    for seat in &mut engine.seats[1..] {
+        seat.slot.clear(&engine.model.gpu).unwrap();
+    }
+    engine.seats[0].slot.rewind(opening);
+    engine.seats[0].slot.settle();
+    engine.seats[0].reply = CONTEXT;
+    let (seat, reused, logits) = engine.read(&prompts[next], true);
+    assert_ne!(seat, 0);
+    assert_eq!(reused, opening);
+    assert!(logits == cold[next].1, "logits differ after a copy");
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_reply_goes_on_while_another_prompt_is_read() {
+    let mut engine = engine_for(2, 2 * CONTEXT, 0);
+    let mut question = questions("Review code.").remove(0);
+    question["max_tokens"] = json!(4000);
+    let _first = engine.submit(&question);
+    while !engine.seats.iter().any(Seat::replies) {
+        engine.step();
+    }
+    let _second = engine.submit(&request("Review code.".into(), source(300, 400).into()));
+    let tokens = |engine: &Engine| {
+        let replies = engine.seats.iter().filter_map(|seat| seat.turn.as_ref());
+        replies
+            .filter_map(|turn| turn.reply.as_ref())
+            .map(|r| r.tokens)
+            .sum::<usize>()
+    };
+    let mut chunks = 0;
+    loop {
+        let before = tokens(&engine);
+        engine.step();
+        if !engine.seats.iter().any(|seat| seat.unread().is_some()) {
+            break;
+        }
+        assert!(tokens(&engine) > before, "the reply stood still");
+        chunks += 1;
+    }
+    assert!(chunks > 10);
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn conversations_that_need_the_same_pages_take_turns() {
+    // The pages of one full context for two seats.
+    let mut engine = engine_for(2, CONTEXT, 4 << 30);
+    let mut long = [(0, 1300), (900, 1300)].map(|(skip, lines)| {
+        let mut question = request(
+            "Review code.".into(),
+            json!([{"type":"text","text":source(skip, lines)}]),
+        );
+        question["max_tokens"] = json!(20);
+        question
+    });
+    let prompts = long.each_mut().map(|question| engine.align(question));
+    let tokens = prompts.each_ref().map(|prompt| prompt.ids.len());
+    assert!(tokens.iter().all(|&n| n < CONTEXT) && tokens.iter().sum::<usize>() > CONTEXT);
+    let mut received = long.each_ref().map(|question| engine.submit(question));
+    let mut most = 0;
+    while !engine.is_idle() {
+        engine.step();
+        most = most.max(
+            engine
+                .seats
+                .iter()
+                .filter(|seat| seat.turn.is_some())
+                .count(),
+        );
+    }
+    assert_eq!(most, 1, "both ran on the pages of one");
+    for received in &mut received {
+        assert_eq!(reply(received).1, "max_tokens");
+    }
+    // The first one had to leave and comes back as it was.
+    let (reused, restored, drafts) = engine.results(&prompts[0]);
+    assert_eq!(reused, tokens[0] - 1);
+    engine.forget();
+    engine.host_cache = HostCache::new(0);
+    let (_, cold, cold_drafts) = engine.results(&prompts[0]);
+    assert!(restored == cold, "logits differ after the move");
+    assert_eq!(drafts, cold_drafts);
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_claimed_page_stays_with_its_reply() {
+    let mut engine = engine_for(2, CONTEXT, 0);
+    // The rows of the first round already reach into the next page.
+    let seats = [0, 600].map(|skip| {
+        let mut prompt = engine.prompt(&request(source(skip, 400), "Go on.".into()));
+        prompt.truncate(PAGE_TOKENS - 10);
+        engine.seat(&prompt, true)
+    });
+    let mut rest = engine.model.sequence(&engine.pool).unwrap();
+    rest.reserve(engine.pool.free() * PAGE_TOKENS).unwrap();
+    for seat in seats {
+        assert!(engine.claim(seat, PAGE_TOKENS - 10 + VERIFY_ROWS).unwrap());
+    }
+    rest.release((rest.held_pages() - 1) * PAGE_TOKENS);
+    let [first, second] = seats;
+    assert!(engine.claim(first, 2 * PAGE_TOKENS + 1).unwrap());
+    assert!(!engine.claim(second, 2 * PAGE_TOKENS + 1).unwrap());
+    assert_eq!(engine.seats[first].slot.sequence.held_pages(), 3);
+}

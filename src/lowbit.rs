@@ -19,7 +19,7 @@ unsafe extern "C" {
         rows: i32,
         k: i32,
     ) -> i32;
-    fn dr_lowbit_operand_bytes(k: i32) -> usize;
+    fn dr_lowbit_operand_bytes(columns: i32, k: i32) -> usize;
     fn dr_lowbit_multiply(
         bits: i32,
         terms: *const LowbitTerm,
@@ -72,9 +72,9 @@ impl Lowbit {
             cols: m.cols,
         })
     }
-    /// What `multiply` needs for rows of `cols` values.
-    pub fn operand_bytes(cols: usize) -> usize {
-        unsafe { dr_lowbit_operand_bytes(cols as _) }
+    /// What `multiply` needs for `n` rows of `cols` values.
+    pub fn operand_bytes(n: usize, cols: usize) -> usize {
+        unsafe { dr_lowbit_operand_bytes(n as _, cols as _) }
     }
     /// Products of `n` BF16 rows at `x` with copies of one width and code size.
     pub fn multiply<const N: usize>(

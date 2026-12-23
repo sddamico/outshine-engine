@@ -1,10 +1,11 @@
 // Causal attention for prompt chunks, with both products on INT8 Tensor Cores,
 // which multiply four times as fast as BF16's.
 //
-// The cache stays BF16. chunk_codes first turns the keys and values a chunk
-// reads into signed bytes, each against its own largest magnitude, laid out as
-// the MMAs load them. A layer with HistoryCodes keeps them for later passes, which
-// encode only what is new.
+// chunk_codes first turns the keys and values a chunk reads into signed bytes, each
+// against its own largest magnitude, laid out as the MMAs load them. A layer with
+// HistoryCodes keeps them for later passes, which encode only what is new. The
+// BF16 ring of a layer may then be shorter than its window: a pass reads it from
+// the tile on that holds the first new position.
 //
 // A chunk_attention block serves one KV head and CA_WARPS consecutive tokens.
 // Warp w holds the 16 grouped heads of token w as the 16 rows of its MMAs, so
@@ -30,17 +31,31 @@ struct ChunkTile {
   uint8_t codes[CA_KEYS * CA_DIM];
   float scales[CA_KEYS];
 };
+// Tile t takes slot t % slots, and slots are in pages that may lie anywhere.
+constexpr int CA_PAGES = 512; // 1M positions in pages of 16 tiles
+struct TilePages {
+  ChunkTile *tiles; // [page][KV head][keys, values][slot in the page]
+  int slots, page_slots;
+  int stride; // tiles from one page to the next
+  __host__ __device__ __forceinline__ size_t offset(int kind, int t,
+                                                    const uint16_t *pages) const {
+    const int slot = t % slots;
+    return size_t(pages[slot / page_slots]) * stride + kind * page_slots +
+           slot % page_slots;
+  }
+};
 // The kept codes of a layer cover positions `first` to `end`. Whoever overwrites
 // one of these in the cache moves `end` back to it.
 struct HistoryCodes {
-  ChunkTile *tiles; // [KV head][keys, values][slot]
-  int slots;        // tile t takes slot t % slots
+  TilePages layout;
   int first, end;
+  // The page of each run of slots, or null for one page.
+  const uint16_t *pages;
 };
 struct ChunkAttention {
   const bf16 *q, *k, *v, *kc, *vc;
-  ChunkTile *tiles; // as in HistoryCodes
-  int slots;
+  TilePages tiles;
+  uint16_t pages[CA_PAGES];
   float *ml, *partial;
   int pos, rows;
   int first_row; // of this launch
@@ -49,6 +64,15 @@ struct ChunkAttention {
   int first_tile, tile_count; // those of this launch
   int splits, first_split, records; // records of a row over all launches
   ChunkTree tree;
+};
+// Conversations that share a launch. Their rows follow each other in the pass.
+constexpr int CA_LANES = 4;
+struct ChunkLanes {
+  ChunkAttention lane[CA_LANES];
+  int first[CA_LANES]; // row, tile or block of each lane, as the kernel counts them
+  __device__ __forceinline__ int of(int i) const {
+    return (i >= first[1]) + (i >= first[2]) + (i >= first[3]);
+  }
 };
 
 // Offset of 16 codes. The eight lanes that load one 8x8 matrix read eight
@@ -113,18 +137,18 @@ __device__ __forceinline__ float ca_largest(const float (&x)[4]) {
                fmaxf(fabsf(x[2]), fabsf(x[3])));
 }
 
-// Grid: [tiles, keys and values of each KV head]. A warp encodes the four keys of
-// one MMA column group, a lane four dimensions of each.
+// Encodes the keys or values of one KV head, as `kind` counts them. A warp encodes the
+// four keys of one MMA column group, a lane four dimensions of each.
 template <int Warps>
-__global__ void __launch_bounds__(Warps * 32) chunk_codes(const __grid_constant__ ChunkAttention a) {
+__device__ __forceinline__ void encode_tile(const ChunkAttention &a, int index,
+                                            int kind) {
   __shared__ __align__(16) uint8_t tile[CA_KEYS * CA_DIM];
-  const int kh = blockIdx.y / 2, lane = threadIdx.x % 32;
-  const bool values = blockIdx.y % 2;
-  const int base = (a.first_tile + blockIdx.x) * CA_KEYS;
+  const int kh = kind / 2, lane = threadIdx.x % 32;
+  const bool values = kind % 2;
+  const int base = index * CA_KEYS;
   const int end = a.pos + a.rows;
   const bf16 *cache = values ? a.vc : a.kc, *chunk = values ? a.v : a.k;
-  ChunkTile &out = a.tiles[size_t(blockIdx.y) * a.slots +
-                           (a.first_tile + blockIdx.x) % a.slots];
+  ChunkTile &out = a.tiles.tiles[a.tiles.offset(kind, index, a.pages)];
   for (int group = threadIdx.x / 32; group < CA_KEYS / 4; group += Warps) {
     uint32_t code[4][4];
 #pragma unroll
@@ -160,6 +184,19 @@ __global__ void __launch_bounds__(Warps * 32) chunk_codes(const __grid_constant_
     reinterpret_cast<uint4 *>(out.codes)[i] =
         reinterpret_cast<const uint4 *>(tile)[i];
 }
+// Grid: [tiles, keys and values of each KV head].
+template <int Warps>
+__global__ void __launch_bounds__(Warps * 32)
+    chunk_codes(const __grid_constant__ ChunkAttention a) {
+  encode_tile<Warps>(a, a.first_tile + blockIdx.x, blockIdx.y);
+}
+template <int Warps>
+__global__ void __launch_bounds__(Warps * 32)
+    lane_codes(const __grid_constant__ ChunkLanes l) {
+  const int i = l.of(blockIdx.x);
+  const ChunkAttention &a = l.lane[i];
+  encode_tile<Warps>(a, a.first_tile + blockIdx.x - l.first[i], blockIdx.y);
+}
 
 // Tile t of a block has its keys in step 2t of the ring and its values in 2t + 1.
 struct ChunkShared {
@@ -167,16 +204,15 @@ struct ChunkShared {
   BulkRing<CA_STAGES> ring;
 };
 
-// Grid: [token blocks, KV heads, splits]. Prompts do without the tree's masks.
 template <bool Tree>
-__global__ void __launch_bounds__(CA_THREADS)
-    chunk_attention(const __grid_constant__ ChunkAttention a) {
+__device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
+                                             int kh, int split) {
   extern __shared__ __align__(16) uint8_t chunk_smem[];
   auto &shared = *reinterpret_cast<ChunkShared *>(chunk_smem);
-  const int kh = blockIdx.y, first = a.first_row + blockIdx.x * CA_WARPS;
+  const int first = a.first_row + block * CA_WARPS;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int group = lane / 4, part = lane % 4;
-  const bool live = first + warp < a.rows, tree = Tree && live;
+  const bool live = first + warp < a.rows, tree = Tree && live && a.tree.on;
   const int query = a.pos + first + warp;
   // Oldest position the row reads. A tree row can sit nearer the context
   // than its slot.
@@ -188,15 +224,15 @@ __global__ void __launch_bounds__(CA_THREADS)
   const int tile0 = max(low / CA_KEYS, a.first_tile);
   const int count =
       max(0, min(last / CA_KEYS + 1, a.first_tile + a.tile_count) - tile0);
-  const int begin = tile0 + int(blockIdx.z) * count / a.splits;
-  const int end = tile0 + int(blockIdx.z + 1) * count / a.splits;
+  const int begin = tile0 + split * count / a.splits;
+  const int end = tile0 + (split + 1) * count / a.splits;
 
   const int warps = min(CA_WARPS, a.rows - first), steps = 2 * (end - begin);
   const auto fill = [&](int step) {
-    const int slot = (begin + step / 2) % a.slots, kind = step % 2;
+    const int kind = 2 * kh + step % 2;
     shared.ring.expect(step, sizeof(ChunkTile));
     bulk_copy(&shared.tiles[step % CA_STAGES],
-              &a.tiles[size_t(2 * kh + kind) * a.slots + slot],
+              &a.tiles.tiles[a.tiles.offset(kind, begin + step / 2, a.pages)],
               sizeof(ChunkTile), shared.ring.barrier(step));
   };
   const auto leave = [&](int step) {
@@ -367,7 +403,7 @@ __global__ void __launch_bounds__(CA_THREADS)
     const size_t head =
         size_t(first - a.first_row + warp) * CA_KV_HEADS * CA_HEADS +
         kh * CA_HEADS + group + h * 8;
-    const size_t record = head * a.records + a.first_split + blockIdx.z;
+    const size_t record = head * a.records + a.first_split + split;
     if (part == 0)
       *reinterpret_cast<float2 *>(a.ml + record * 2) =
           make_float2(maximum[h] * qs[h], sum[h]);
@@ -377,6 +413,17 @@ __global__ void __launch_bounds__(CA_THREADS)
                                   2 * part) =
           make_float2(acc[n][2 * h], acc[n][2 * h + 1]);
   }
+}
+// Grid: [token blocks, KV heads, splits]. Prompts do without the tree's masks.
+template <bool Tree>
+__global__ void __launch_bounds__(CA_THREADS)
+    chunk_attention(const __grid_constant__ ChunkAttention a) {
+  attend_chunk<Tree>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+__global__ void __launch_bounds__(CA_THREADS)
+    lane_attention(const __grid_constant__ ChunkLanes l) {
+  const int i = l.of(blockIdx.x);
+  attend_chunk<true>(l.lane[i], blockIdx.x - l.first[i], blockIdx.y, blockIdx.z);
 }
 
 // The fewest splits that leave few SMs idle in the last round of blocks.
@@ -401,8 +448,20 @@ static int extend_codes(HistoryCodes &codes, int end, int first, int tiles) {
     codes.first = codes.end = begin;
   const int missing = codes.end / CA_KEYS;
   codes.end = end;
-  codes.first = std::max(codes.first, (first + tiles - codes.slots) * CA_KEYS);
+  codes.first = std::max(codes.first, (first + tiles - codes.layout.slots) * CA_KEYS);
   return missing;
+}
+
+static cudaError_t chunk_workspace(Context *c) {
+  return c->chunk_workspace ? cudaSuccess
+                            : cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL);
+}
+// Has `a` read the kept codes, up to tile `last`.
+static void read_codes(ChunkAttention &a, const HistoryCodes &codes, int last) {
+  a.tiles = codes.layout;
+  if (codes.pages)
+    memcpy(a.pages, codes.pages,
+           (last / a.tiles.page_slots + 1) * sizeof(uint16_t));
 }
 
 // Blocks that have an SM each finish sooner with all of its threads.
@@ -417,9 +476,8 @@ static void launch_chunk_codes(const ChunkAttention &a, int sms) {
 static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
                                           bf16 *out, const bf16 *gate,
                                           HistoryCodes *codes) {
-  if (!c->chunk_workspace)
-    if (auto e = cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL))
-      return e;
+  if (auto e = chunk_workspace(c))
+    return e;
   constexpr int smem = sizeof(ChunkShared);
   const auto attend = a.tree.on ? chunk_attention<true> : chunk_attention<false>;
   if (auto e = cudaFuncSetAttribute(
@@ -436,14 +494,15 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
   const int most_rows =
       int(CA_PARTIAL / (row_heads * CA_RECORD * launches)) & -CA_WARPS;
   // Without kept codes every launch encodes its own tiles.
-  HistoryCodes scratch{(ChunkTile *)c->chunk_workspace, longest, 0, 0};
+  HistoryCodes scratch{
+      {(ChunkTile *)c->chunk_workspace, longest, longest, 0}, 0, 0, nullptr};
   int missing = first;
-  if (codes && tiles <= codes->slots) {
+  if (codes && tiles <= codes->layout.slots) {
     missing = extend_codes(*codes, a.pos + a.rows, first, tiles);
   } else {
     codes = &scratch;
   }
-  a.tiles = codes->tiles, a.slots = codes->slots;
+  read_codes(a, *codes, first + tiles - 1);
   a.ml = (float *)((char *)c->chunk_workspace + CA_CODES);
   for (; a.first_row < a.rows; a.first_row += most_rows) {
     const int rows = std::min(most_rows, a.rows - a.first_row);
@@ -470,4 +529,113 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
                        gate ? gate + done : nullptr);
   }
   return cudaGetLastError();
+}
+
+// Attention of several conversations in the launches of one. `lanes` hold the queries,
+// keys, values and cache of each and count their rows from 0.
+static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
+                                         HistoryCodes *const *codes, bf16 *out,
+                                         const bf16 *gate) {
+  if (auto e = chunk_workspace(c))
+    return e;
+  constexpr int smem = sizeof(ChunkShared), row_heads = CA_KV_HEADS * CA_HEADS;
+  if (auto e = cudaFuncSetAttribute(
+          lane_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem))
+    return e;
+  ChunkLanes coded = l;
+  int rows = 0, blocks = 0, missing = 0, read = 0;
+  for (int i = 0; i < CA_LANES; i++) {
+    l.first[i] = blocks, coded.first[i] = missing;
+    if (i >= count)
+      continue;
+    ChunkAttention &a = l.lane[i];
+    a.first_tile = std::max(0, a.pos - a.window + 1) / CA_KEYS;
+    a.tile_count = (a.pos + a.rows - 1) / CA_KEYS - a.first_tile + 1;
+    const int from = extend_codes(*codes[i], a.pos + a.rows, a.first_tile, a.tile_count);
+    read_codes(a, *codes[i], a.first_tile + a.tile_count - 1);
+    ChunkAttention &fresh = coded.lane[i] = a;
+    fresh.first_tile = std::max(a.first_tile, from);
+    fresh.tile_count -= fresh.first_tile - a.first_tile;
+    missing += fresh.tile_count;
+    rows += a.rows;
+    blocks += (a.rows + CA_WARPS - 1) / CA_WARPS;
+    read = std::max(read, std::min(a.pos + CA_WARPS, a.window) / CA_KEYS);
+  }
+  const dim3 tiles(missing, 2 * CA_KV_HEADS);
+  if (int(tiles.x * tiles.y) <= c->sms)
+    lane_codes<32><<<tiles, 1024>>>(coded);
+  else
+    lane_codes<CA_WARPS><<<tiles, CA_THREADS>>>(coded);
+
+  const int heads = rows * row_heads;
+  const int splits = chunk_attention_splits(
+      blocks * CA_KV_HEADS, read, int(CA_PARTIAL / (heads * CA_RECORD)), c->sms);
+  auto ml = (float *)((char *)c->chunk_workspace + CA_CODES);
+  float *partial = ml + size_t(heads) * splits * 2;
+  for (int i = 0, record = 0; i < count; i++) {
+    ChunkAttention &a = l.lane[i];
+    a.splits = a.records = splits;
+    a.ml = ml + size_t(record) * 2, a.partial = partial + size_t(record) * CA_DIM;
+    record += a.rows * row_heads * splits;
+  }
+  lane_attention<<<dim3(blocks, CA_KV_HEADS, splits), CA_THREADS, smem>>>(l);
+  launch_combine<16>(heads, splits, ml, partial, out, gate);
+  return cudaGetLastError();
+}
+
+// `prepare_qk` for the rows of every lane.
+__global__ void lane_qk(const __grid_constant__ ChunkLanes l, float eps, float theta,
+                        float multiplier) {
+  const int i = l.of(blockIdx.y);
+  const ChunkAttention &a = l.lane[i];
+  prepare_head(blockIdx.y - l.first[i], blockIdx.x, const_cast<bf16 *>(a.q),
+               const_cast<bf16 *>(a.k), a.v, const_cast<bf16 *>(a.kc),
+               const_cast<bf16 *>(a.vc), CA_KV_HEADS * CA_HEADS, CA_KV_HEADS, a.pos,
+               a.capacity, eps, theta, multiplier, a.tree);
+}
+// A conversation's part of a verify pass, as the engine declares it.
+struct AttentionLane {
+  void *kc, *vc;
+  HistoryCodes *codes;
+  const void *tree; // null for a chain
+  int pos, rows, capacity, window;
+};
+// Prepares the queries and keys of several conversations, appends to their caches and
+// attends, in as many launches as one takes. The rows of the lanes follow each other.
+extern "C" int gl_lane_attention(Context *c, void *q, void *k, const void *v,
+                                 const void *gate, void *out,
+                                 const AttentionLane *lanes, int count, float eps,
+                                 float theta, float multiplier) {
+  ChunkLanes l{};
+  HistoryCodes *codes[CA_LANES];
+  bool fits = count > 0 && count <= CA_LANES;
+  int rows = 0;
+  for (int i = 0; i < CA_LANES; i++) {
+    l.first[i] = rows;
+    if (!fits || i >= count)
+      continue;
+    const AttentionLane &from = lanes[i];
+    ChunkAttention &a = l.lane[i];
+    const size_t keys = size_t(rows) * CA_KV_HEADS * CA_DIM;
+    a.q = (const bf16 *)q + keys * CA_HEADS;
+    a.k = (const bf16 *)k + keys, a.v = (const bf16 *)v + keys;
+    a.kc = (const bf16 *)from.kc, a.vc = (const bf16 *)from.vc;
+    a.pos = from.pos, a.rows = from.rows;
+    a.capacity = from.capacity, a.window = from.window;
+    a.tree = chunk_tree(from.tree);
+    codes[i] = from.codes;
+    rows += from.rows;
+    const int oldest = std::max(0, from.pos - from.window + 1) / CA_KEYS;
+    fits = from.rows > 0 && (!from.tree || from.rows <= TREE_ROWS) &&
+           (from.pos + from.rows - 1) / CA_KEYS - oldest < from.codes->layout.slots;
+  }
+  if (!fits) {
+    snprintf(error_text, sizeof(error_text), "unsupported lanes of a verify pass");
+    return -1;
+  }
+  lane_qk<<<dim3(CA_KV_HEADS * CA_HEADS + CA_KV_HEADS, rows), 128>>>(l, eps, theta,
+                                                                    multiplier);
+  CU(cudaGetLastError());
+  CU(launch_lane_attention(c, l, count, codes, (bf16 *)out, (const bf16 *)gate));
+  return 0;
 }

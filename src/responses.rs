@@ -4,10 +4,9 @@
 use crate::{
     messages::{
         self, Block, Content, Message, Namespace, OutputConfig, ResultPart, Role, Source, Thinking,
-        ThinkingDisplay, ThinkingType, Tool,
+        ThinkingDisplay, ThinkingType, Tool, next_id,
     },
     prompt::Effort,
-    server::next_id,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;

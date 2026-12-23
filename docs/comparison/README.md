@@ -36,6 +36,7 @@ python3 compare.py infernix mine
 | `turns.py` | Generation on 160 turns of eight recorded Claude Code sessions, prompts of 3K to 76K tokens |
 | `suite.py` | Generation on Loopy's 120 prompts from MT-Bench, CanItEdit and CNN/DailyMail |
 | `prompts.py` | Time to the first token, for new prompts and for turns that add 390 tokens |
+| `parallel.py` | Generation for one to four conversations at a time, and a new prompt beside three replies |
 | `loopy.py` | The first two for Loopy, whose Messages route has no tools for Glimmer |
 | `compare.py` | The speed ratio of two engines over the same turns |
 
@@ -50,7 +51,8 @@ Infernix ran with a chat template that differs from Meta's only in leaving code 
 `data/<measurement>/<engine>-<commit>.json` holds one row per reply: `tokens` generated,
 `seconds` until the client had the reply, and `first`, the seconds of the request for one token
 before it. A `-2` or `-3` marks another run. `loopy-a0be70d-2` and `-3` of the suite alternated
-with the two of `outshine-1185016`. `edits` are the suite's edits and summaries with up to 4,096 tokens. `prompts` and
+with the two of `outshine-1185016`. `edits` are the suite's edits and summaries with up to 4,096 tokens. `parallel` holds the tokens a second of each
+conversation. `prompts` and
 `no-drafter` hold lists for each prompt length: seconds, prompt tokens and cached tokens, or
 tokens a second and tokens.
 

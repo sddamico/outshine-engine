@@ -3,9 +3,21 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 pub const MODEL: &str = "muse-glimmer-1.5-30b";
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// An id that no other process on this machine uses at the same time.
+pub fn next_id() -> String {
+    format!(
+        "{:x}_{:x}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
 #[derive(Deserialize)]
 pub struct Request {
     pub model: String,
@@ -779,7 +791,7 @@ impl Output {
                 &p.decode(&self.body)?,
                 recipient,
                 tools,
-                format!("toolu_{}", crate::server::next_id()),
+                format!("toolu_{}", next_id()),
             )?;
             emit(
                 json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}}),

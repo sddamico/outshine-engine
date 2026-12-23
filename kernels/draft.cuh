@@ -196,7 +196,7 @@ extern "C" int dr_kv(const Projection *p, int count, const void *x, int n) {
 }
 
 // Grouped dynamic convolution along the block. Tap t mixes in the row t
-// positions earlier in the same block, weighted by the shared base kernel plus
+// positions earlier in the same block of 16, weighted by the shared base kernel plus
 // the row's projected per-group delta; taps before the block start add nothing.
 template <bool Residual>
 __global__ void draft_conv(const bf16 *x, const bf16 *coeff, const bf16 *base,
@@ -207,7 +207,7 @@ __global__ void draft_conv(const bf16 *x, const bf16 *coeff, const bf16 *base,
   const bf16 *delta = coeff + (row * 4 + side) * groups + c / 16;
   const bf16 *kernel = base + side * width + c;
   float acc = (float(kernel[0]) + float(delta[0])) * float(x[i]);
-  if (row)
+  if (row % 16)
     acc += (float(kernel[width]) + float(delta[groups])) * float(x[i - width]);
   // Match the BF16 intermediate consumed by the residual addition.
   bf16 mixed = bf16(acc);

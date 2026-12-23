@@ -1,27 +1,28 @@
 //! Conversations displaced from the GPU, kept in pinned host memory.
 //!
-//! The GPU holds one conversation. When another one takes its place, its
-//! global KV moves here in pages that conversations with a common prefix share,
-//! together with the newest rows of every sliding ring, which is all that the
-//! next token can read from them. Bringing 50K tokens back takes tens of
-//! milliseconds; recomputing them takes seconds.
+//! The GPU has slots for a few conversations. When another one takes a slot, the
+//! history codes of its global layers move here in pages that conversations with a
+//! common prefix share, together with the newest rows of every ring, which is all
+//! that the next token can read from them. Bringing 50K tokens back takes tens
+//! of milliseconds; recomputing them takes seconds.
 
 mod file;
 
 use crate::{
-    draft::Draft,
-    gpu::{Access, Buffer, Gpu, Storage},
+    gpu::{Access, Buffer, Gpu, PAGE_BYTES, PAGE_TOKENS, Storage},
     messages::GeneratedCalls,
     model::Model,
     prompt::Transcript,
+    slot::Slot,
 };
 use anyhow::{Context, Result, ensure};
 pub(crate) use file::CacheFile;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ops::Range, path::Path, rc::Rc};
 
-/// Bytes of a host page. Global KV pages hold whole multiples of tokens.
-const PAGE: usize = 16 << 20;
+/// Bytes of a host page, which holds a page of history codes or some rows of the
+/// rings.
+const PAGE: usize = PAGE_BYTES;
 /// Tokens a restored conversation can step back, for a turn that the client
 /// sends back in other words.
 const MARGIN: usize = 1024;
@@ -33,11 +34,6 @@ pub(crate) struct Rows<'a> {
     pub width: usize,
 }
 
-/// Lays the same token rows of several buffers out over host pages.
-struct Layout<'a> {
-    rows: Vec<Rows<'a>>,
-    tokens_per_page: usize,
-}
 #[derive(Clone, Copy)]
 enum Direction {
     ToHost(When),
@@ -49,64 +45,67 @@ enum When {
     Before,
     Beside,
 }
-impl<'a> Layout<'a> {
-    fn new(rows: Vec<Rows<'a>>) -> Self {
-        let width: usize = rows.iter().map(|r| r.width).sum();
-        Self {
-            rows,
-            tokens_per_page: PAGE / 2 / width.max(1),
-        }
+/// Copies `len` elements between the GPU and a page.
+fn transfer(
+    gpu: &Gpu,
+    (buffer, at): (&Buffer, usize),
+    (page, offset): (&Buffer, usize),
+    len: usize,
+    direction: Direction,
+) -> Result<()> {
+    match direction {
+        Direction::ToHost(When::Before) => gpu.copy(buffer, at, page, offset, len),
+        Direction::ToHost(When::Beside) => gpu.copy_aside(buffer, at, page, offset, len),
+        Direction::ToGpu => gpu.copy(page, offset, buffer, at, len),
     }
-    fn pages(&self, tokens: usize) -> usize {
-        tokens.div_ceil(self.tokens_per_page)
+}
+
+/// The rows of the tokens `tokens` in all rings of a slot. Host pages hold them ring
+/// after ring, so that few copies move them.
+struct RingRows<'a> {
+    rings: Vec<Rows<'a>>,
+    tokens: Range<usize>,
+}
+impl<'a> RingRows<'a> {
+    fn new(slot: &'a Slot, access: Access, tokens: Range<usize>) -> Self {
+        let context = slot.context.iter().flat_map(|c| c.ring_kv());
+        let rings = slot.sequence.ring_kv(access).chain(context).collect();
+        Self { rings, tokens }
     }
-    /// `split` for all buffers of the layout.
-    fn split(&self, tokens: Range<usize>, next: &Range<usize>) -> [Vec<Range<usize>>; 2] {
-        let slots = self.rows.first().map_or(1, |r| r.slots);
-        if self.rows.iter().all(|r| r.slots == slots) {
-            split(tokens, slots, next)
-        } else {
-            [vec![tokens], Vec::new()]
-        }
+    fn pages(&self) -> usize {
+        let width: usize = self.rings.iter().map(|r| r.width).sum();
+        (self.tokens.len() * width).div_ceil(PAGE / 2)
     }
-    /// Copies tokens `range` between the GPU and `pages`, whose first row is
-    /// token `origin`.
+    /// Copies the rows that `select` picks of the tokens in a ring of so many slots.
     fn copy(
         &self,
         gpu: &Gpu,
-        range: Range<usize>,
-        origin: usize,
         pages: &[Rc<Buffer>],
         direction: Direction,
+        select: impl Fn(Range<usize>, usize) -> Vec<Range<usize>>,
     ) -> Result<()> {
-        let per_page = self.tokens_per_page;
-        let mut token = range.start;
-        while token < range.end {
-            let row = token - origin;
-            let page = &pages[row / per_page];
-            let end = range.end.min(origin + (row / per_page + 1) * per_page);
-            let mut base = 0;
-            for r in &self.rows {
-                let mut at = token;
-                while at < end {
-                    let slot = at % r.slots;
-                    let n = (end - at).min(r.slots - slot);
-                    let host = base + ((at - origin) % per_page) * r.width;
-                    let len = n * r.width;
-                    match direction {
-                        Direction::ToHost(When::Before) => {
-                            gpu.copy(r.buffer, slot * r.width, page, host, len)?;
-                        }
-                        Direction::ToHost(When::Beside) => {
-                            gpu.copy_aside(r.buffer, slot * r.width, page, host, len)?;
-                        }
-                        Direction::ToGpu => gpu.copy(page, host, r.buffer, slot * r.width, len)?,
+        const LENGTH: usize = PAGE / 2;
+        let mut ring_start = 0;
+        for r in &self.rings {
+            for tokens in select(self.tokens.clone(), r.slots) {
+                let mut row = tokens.start;
+                while row < tokens.end {
+                    let slot = row % r.slots;
+                    let rows = (tokens.end - row).min(r.slots - slot);
+                    let first = ring_start + (row - self.tokens.start) * r.width;
+                    let end = first + rows * r.width;
+                    let mut at = first;
+                    while at < end {
+                        let len = (end - at).min(LENGTH - at % LENGTH);
+                        let ring = (r.buffer, slot * r.width + at - first);
+                        let page = (&*pages[at / LENGTH], at % LENGTH);
+                        transfer(gpu, ring, page, len, direction)?;
+                        at += len;
                     }
-                    at += n;
+                    row += rows;
                 }
-                base += per_page * r.width;
             }
-            token = end;
+            ring_start += self.tokens.len() * r.width;
         }
         Ok(())
     }
@@ -135,7 +134,9 @@ fn split(tokens: Range<usize>, slots: usize, next: &Range<usize>) -> [Vec<Range<
 #[derive(Serialize, Deserialize)]
 struct Conversation<Page = Rc<Buffer>> {
     transcript: Transcript,
+    /// Codes of the first `coded` tokens.
     global: Vec<Page>,
+    coded: usize,
     rings: Vec<Page>,
     /// Oldest token in `rings`.
     first: usize,
@@ -156,6 +157,7 @@ impl<Page> Conversation<Page> {
         Conversation {
             transcript: self.transcript.clone(),
             global: self.global.iter().map(&mut page).collect(),
+            coded: self.coded,
             rings: self.rings.iter().map(&mut page).collect(),
             first: self.first,
             draft_first: self.draft_first,
@@ -164,34 +166,37 @@ impl<Page> Conversation<Page> {
         }
     }
 }
-/// A conversation on its way to the host, and its tokens that are still on the
-/// GPU only.
+/// A conversation whose pages are partly still on the GPU only.
 struct Move {
     conversation: Conversation,
-    global: Vec<Range<usize>>,
-    rings: Vec<Range<usize>>,
+    /// Pages of codes to copy.
+    codes: Vec<usize>,
+    /// The rows of the rings that the next pass writes are on the host.
+    next: Range<usize>,
 }
 
 pub(crate) struct HostCache {
     pin: fn() -> Result<Buffer>,
     conversations: Vec<Conversation>,
-    moving: Option<Move>,
     spare: Vec<Rc<Buffer>>,
     allocated: usize,
     limit: usize,
     clock: u64,
 }
 
-fn global<'a>(model: &'a Model, access: Access) -> Layout<'a> {
-    Layout::new(model.global_kv(access).collect())
-}
-fn rings<'a>(model: &'a Model, draft: Option<&'a Draft>, access: Access) -> Layout<'a> {
-    Layout::new(
-        model
-            .sliding_kv(access)
-            .chain(draft.into_iter().flat_map(Draft::context_kv))
-            .collect(),
-    )
+/// Copies the pages of codes `pages` between the GPU and `host`, which holds all of
+/// a conversation.
+fn copy_codes(
+    gpu: &Gpu,
+    slot: &Slot,
+    pages: impl IntoIterator<Item = usize>,
+    host: &[Rc<Buffer>],
+    direction: Direction,
+) -> Result<()> {
+    pages.into_iter().try_for_each(|i| {
+        let page = (&*host[i], 0);
+        transfer(gpu, slot.sequence.page(i), page, PAGE / 2, direction)
+    })
 }
 
 impl HostCache {
@@ -199,7 +204,6 @@ impl HostCache {
         Self {
             pin: || Buffer::allocate(PAGE, Storage::Pinned),
             conversations: Vec::new(),
-            moving: None,
             spare: Vec::new(),
             allocated: 0,
             limit: bytes / PAGE,
@@ -225,19 +229,11 @@ impl HostCache {
     }
 
     /// The file at `path` for conversations of this model, from the directories
-    /// `checkpoints`.
-    pub fn file(
-        path: &Path,
-        checkpoints: &[&Path],
-        model: &Model,
-        draft: Option<&Draft>,
-    ) -> Result<CacheFile> {
-        let layouts = [
-            global(model, Access::Read),
-            rings(model, draft, Access::Read),
-        ];
-        let layouts = layouts.map(|l| l.rows.iter().map(|r| (r.slots, r.width)).collect());
-        CacheFile::new(path, checkpoints, layouts)
+    /// `checkpoints`. They come from slots like `slot`.
+    pub fn file(path: &Path, checkpoints: &[&Path], slot: &Slot) -> Result<CacheFile> {
+        let rings = RingRows::new(slot, Access::Read, 0..0).rings;
+        let layout = rings.iter().map(|r| (r.slots, r.width)).collect();
+        CacheFile::new(path, checkpoints, layout)
     }
     /// Writes all conversations to `file`, with the tool calls they contain.
     pub fn store(&mut self, gpu: &Gpu, file: &CacheFile, calls: &GeneratedCalls) -> Result<()> {
@@ -292,12 +288,13 @@ impl HostCache {
         self.recycle(c.global);
         self.recycle(c.rings);
     }
-    /// Whole pages of the saved conversation that shares the longest beginning
-    /// with `transcript`.
-    fn shared_pages(&self, transcript: &Transcript, tokens_per_page: usize) -> &[Rc<Buffer>] {
+    /// Whole pages of codes of the saved conversation that shares the longest
+    /// beginning with the first `coded` tokens of `transcript`.
+    fn shared_pages(&self, transcript: &Transcript, coded: usize) -> &[Rc<Buffer>] {
+        let common = |c: &Conversation| c.transcript.common(transcript).min(c.coded).min(coded);
         self.conversations
             .iter()
-            .map(|c| (c, c.transcript.common(transcript) / tokens_per_page))
+            .map(|c| (c, common(c) / PAGE_TOKENS))
             .max_by_key(|&(_, pages)| pages)
             .map_or(&[], |(c, pages)| &c.global[..pages])
     }
@@ -325,21 +322,16 @@ impl HostCache {
     /// memory takes longer than the copy itself, so the server does it while the
     /// GPU reads a prompt and between requests. False when nothing is left to
     /// allocate.
-    pub fn prepare(
-        &mut self,
-        model: &Model,
-        draft: Option<&Draft>,
-        transcript: &Transcript,
-    ) -> bool {
+    pub fn prepare(&mut self, model: &Model, slot: &Slot, transcript: &Transcript) -> bool {
         let tokens = transcript.ids.len();
-        let global = global(model, Access::Read);
-        let shared = self.shared_pages(transcript, global.tokens_per_page).len();
-        let ring_tokens = tokens.min(model.config.sliding_window + MARGIN);
-        let ring_pages = rings(model, draft, Access::Read).pages(ring_tokens);
-        if global.pages(tokens) + ring_pages > self.limit {
+        let pages = tokens.div_ceil(PAGE_TOKENS);
+        let shared = self.shared_pages(transcript, tokens).len();
+        let recent = tokens.min(model.config.sliding_window + MARGIN);
+        let ring_pages = RingRows::new(slot, Access::Read, 0..recent).pages();
+        if pages + ring_pages > self.limit {
             return false;
         }
-        self.allocate(global.pages(tokens) - shared + ring_pages)
+        self.allocate(pages - shared + ring_pages)
     }
     /// Free pages, displacing the least recently used conversations.
     fn take(&mut self, count: usize) -> Result<Vec<Rc<Buffer>>> {
@@ -355,188 +347,176 @@ impl HostCache {
         Ok(self.spare.split_off(self.spare.len() - count))
     }
 
-    /// Keeps the conversation on the GPU, whose KV holds `transcript`, in place
-    /// of its own earlier states. `draft` is the loaded drafter, whether or not
-    /// it saw the conversation.
+    /// Keeps `transcript`, all that the sequence of `slot` holds, in place of its own
+    /// earlier states.
     ///
-    /// Only copies what a prompt pass at `next` overwrites. `finish` must follow
-    /// before any other pass, and can run next to that one.
+    /// Only what a prompt pass at `next` overwrites in the slot is copied before that
+    /// pass. The rest is copied next to it.
     pub fn save(
         &mut self,
         model: &Model,
-        draft: Option<&Draft>,
+        slot: &Slot,
         transcript: Transcript,
         shared: bool,
         next: usize,
     ) {
-        self.finish(model, draft);
-        if let Err(error) = self.try_save(model, draft, transcript, shared, next) {
+        let started = self.start_save(model, slot, transcript, shared, next);
+        let saved = started.and_then(|started| match started {
+            Some(started) => self.finish_save(&model.gpu, slot, started),
+            None => Ok(()),
+        });
+        if let Err(error) = saved {
             tracing::warn!(%error, "conversation not saved to host memory");
         }
     }
-    /// Copies the rest of the conversation that `save` began with.
-    pub fn finish(&mut self, model: &Model, draft: Option<&Draft>) {
-        let Some(Move {
-            conversation: c,
-            global: tokens,
-            rings: recent,
-        }) = self.moving.take()
-        else {
-            return;
-        };
-        let gpu = &model.gpu;
-        let beside = Direction::ToHost(When::Beside);
-        let (global, rings) = (
-            global(model, Access::Read),
-            rings(model, draft, Access::Read),
-        );
-        let copied = tokens
-            .into_iter()
-            .try_for_each(|t| global.copy(gpu, t, 0, &c.global, beside))
-            .and_then(|()| {
-                let mut recent = recent.into_iter();
-                recent.try_for_each(|t| rings.copy(gpu, t, c.first, &c.rings, beside))
-            });
-        match copied {
-            Ok(()) => self.conversations.push(c),
-            Err(error) => {
-                tracing::warn!(%error, "conversation not saved to host memory");
-                self.recycle(c.global.into_iter().chain(c.rings));
-            }
-        }
-    }
-    fn try_save(
+    /// Copies what the next pass overwrites. Nothing is left to do for a conversation
+    /// that is on the host or that has no room there.
+    fn start_save(
         &mut self,
         model: &Model,
-        draft: Option<&Draft>,
+        slot: &Slot,
         transcript: Transcript,
         shared: bool,
         next: usize,
-    ) -> Result<()> {
+    ) -> Result<Option<Move>> {
         let tokens = transcript.ids.len();
         ensure!(
-            tokens == model.position,
+            tokens == slot.sequence.position,
             "transcript differs from the KV cache"
         );
         let window = model.config.sliding_window;
-        let global = global(model, Access::Read);
-        let rings = rings(model, draft, Access::Read);
-        let first = model
-            .oldest_ring_token()
-            .max((tokens + 1).saturating_sub(window + MARGIN));
-        let ring_pages = rings.pages(tokens - first);
+        let coded = slot.sequence.coded();
+        let count = coded.div_ceil(PAGE_TOKENS);
+        let oldest = slot.sequence.oldest_ring_token();
+        let first = oldest.max((tokens + 1).saturating_sub(window + MARGIN));
+        let rings = RingRows::new(slot, Access::Read, first..tokens);
         let common: Vec<usize> = self.transcripts().map(|t| t.common(&transcript)).collect();
         if let Some(i) = (0..common.len())
             .find(|&i| common[i] == tokens && self.conversations[i].can_resume(tokens, window))
         {
             self.touch(i);
             self.conversations[i].shared |= shared;
-            return Ok(());
+            return Ok(None);
         }
-        while self.prepare(model, draft, &transcript) {}
-        if global.pages(tokens) + ring_pages > self.limit {
+        while self.prepare(model, slot, &transcript) {}
+        if count + rings.pages() > self.limit {
             tracing::debug!(tokens, "conversation exceeds the host cache");
-            return Ok(());
+            return Ok(None);
         }
-        let mut pages = self
-            .shared_pages(&transcript, global.tokens_per_page)
-            .to_vec();
+        let mut pages = self.shared_pages(&transcript, coded).to_vec();
         for i in (0..common.len()).rev() {
             let c = &self.conversations[i];
             if common[i] == c.position() && !c.shared {
                 self.release(i);
             }
         }
-        let copied = pages.len() * global.tokens_per_page;
-        let mut ring_pages = self.take(global.pages(tokens) - pages.len() + ring_pages)?;
-        pages.extend(ring_pages.drain(..global.pages(tokens) - pages.len()));
+        let shared_pages = pages.len();
+        let mut ring_pages = self.take(count - shared_pages + rings.pages())?;
+        pages.extend(ring_pages.drain(..count - shared_pages));
         let gpu = &model.gpu;
         let next = next..next + model.pass_rows();
-        let [taken, kept] = global.split(copied..tokens, &next);
-        let [recent_taken, recent_kept] = rings.split(first..tokens, &next);
+        let written = next.start / PAGE_TOKENS..next.end.div_ceil(PAGE_TOKENS);
+        let (taken, codes): (Vec<_>, Vec<_>) =
+            (shared_pages..count).partition(|page| written.contains(page));
         let before = Direction::ToHost(When::Before);
         // The free pages may still receive an earlier conversation.
         let copy = gpu
             .wait_aside()
+            .and_then(|()| copy_codes(gpu, slot, taken, &pages, before))
             .and_then(|()| {
-                let mut taken = taken.into_iter();
-                taken.try_for_each(|t| global.copy(gpu, t, 0, &pages, before))
-            })
-            .and_then(|()| {
-                let mut recent = recent_taken.into_iter();
-                recent.try_for_each(|t| rings.copy(gpu, t, first, &ring_pages, before))
+                rings.copy(gpu, &ring_pages, before, |tokens, slots| {
+                    let [taken, _] = split(tokens, slots, &next);
+                    taken
+                })
             })
             .and_then(|()| gpu.open_aside());
-        if copy.is_err() {
+        if let Err(error) = copy {
             self.recycle(pages.into_iter().chain(ring_pages));
-            return copy;
+            return Err(error);
         }
-        self.clock += 1;
-        self.moving = Some(Move {
-            conversation: Conversation {
-                transcript,
-                global: pages,
-                rings: ring_pages,
-                first,
-                draft_first: draft.map_or(tokens, |d| d.oldest_context(tokens).max(first)),
-                shared,
-                used: self.clock,
-            },
-            global: kept,
-            rings: recent_kept,
-        });
         tracing::info!(
             tokens,
-            copied_tokens = tokens - copied,
+            copied_tokens = tokens - shared_pages * PAGE_TOKENS,
             conversations = self.conversations.len() + 1,
             mebibytes = (self.allocated - self.spare.len()) * (PAGE >> 20),
             "conversation saved to host memory"
         );
-        Ok(())
+        self.clock += 1;
+        let context = slot.context.as_ref();
+        Ok(Some(Move {
+            conversation: Conversation {
+                transcript,
+                global: pages,
+                coded,
+                rings: ring_pages,
+                first,
+                draft_first: context.map_or(tokens, |c| c.oldest(tokens).max(first)),
+                shared,
+                used: self.clock,
+            },
+            codes,
+            next,
+        }))
+    }
+    /// Copies the rest next to the pass that follows.
+    fn finish_save(&mut self, gpu: &Gpu, slot: &Slot, started: Move) -> Result<()> {
+        let Move {
+            conversation: c,
+            codes,
+            next,
+        } = started;
+        let beside = Direction::ToHost(When::Beside);
+        let rings = RingRows::new(slot, Access::Read, c.first..c.position());
+        let copied = copy_codes(gpu, slot, codes, &c.global, beside).and_then(|()| {
+            rings.copy(gpu, &c.rings, beside, |tokens, slots| {
+                let [_, kept] = split(tokens, slots, &next);
+                kept
+            })
+        });
+        match copied {
+            Ok(()) => self.conversations.push(c),
+            Err(_) => self.recycle(c.global.into_iter().chain(c.rings)),
+        }
+        copied
     }
     fn touch(&mut self, index: usize) {
         self.clock += 1;
         self.conversations[index].used = self.clock;
     }
 
-    /// Puts the first `tokens` tokens of a conversation from `find` back on the
-    /// GPU, whose KV holds `live`.
+    /// Puts the first `tokens` tokens of a conversation from `find` into `slot`.
     pub fn restore(
         &mut self,
-        model: &mut Model,
-        draft: Option<&mut Draft>,
+        model: &Model,
+        slot: &mut Slot,
         index: usize,
         tokens: usize,
-        live: &Transcript,
     ) -> Result<()> {
-        self.finish(model, draft.as_deref());
-        model.gpu.wait_aside()?;
+        let gpu = &model.gpu;
+        gpu.wait_aside()?;
         self.touch(index);
         let c = &self.conversations[index];
         ensure!(
             c.can_resume(tokens, model.config.sliding_window),
             "the cached rings start after the window of token {tokens}"
         );
-        let present = c.transcript.common(live).min(tokens);
+        let coded = c.coded.min(tokens);
+        let present = c.transcript.common(&slot.live).min(slot.sequence.coded());
         // A failed copy must not leave a sequence that mixes both.
-        model.position = 0;
-        global(model, Access::WriteFrom(present)).copy(
-            &model.gpu,
-            present..tokens,
-            0,
-            &c.global,
-            Direction::ToGpu,
-        )?;
-        rings(model, draft.as_deref(), Access::WriteFrom(c.first)).copy(
-            &model.gpu,
-            c.first..c.position(),
-            c.first,
+        slot.sequence.position = 0;
+        slot.sequence.reserve(tokens)?;
+        let missing = present.min(coded) / PAGE_TOKENS..coded.div_ceil(PAGE_TOKENS);
+        copy_codes(gpu, slot, missing, &c.global, Direction::ToGpu)?;
+        let rows = c.first..c.position();
+        RingRows::new(slot, Access::WriteFrom(c.first), rows).copy(
+            gpu,
             &c.rings,
             Direction::ToGpu,
+            |tokens, _| vec![tokens],
         )?;
-        model.resume_from(tokens, c.first);
-        if let Some(draft) = draft {
-            draft.resume_from(tokens, c.draft_first);
+        slot.sequence.resume_from(tokens, c.first, coded);
+        if let Some(context) = &mut slot.context {
+            context.resume_from(tokens, c.draft_first);
         }
         Ok(())
     }
@@ -546,7 +526,13 @@ impl HostCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::TAPS, prompt::Prompt, speculative::Tree};
+    use crate::{
+        draft::{Anchor, Draft},
+        gpu::PagePool,
+        model::TAPS,
+        prompt::Prompt,
+        speculative::Tree,
+    };
     use std::path::Path;
 
     #[test]
@@ -572,6 +558,7 @@ mod tests {
     struct Rig {
         model: Model,
         draft: Draft,
+        slot: Slot,
         prompt: Prompt,
     }
     impl Rig {
@@ -583,10 +570,11 @@ mod tests {
                 Path::new("models/Muse-Glimmer-1.5-30B-NVFP4-assistant"),
                 &model,
             )?;
-            model.keep_history_codes()?;
+            let slot = Slot::new(&model, Some(&draft), &PagePool::new(32768)?)?;
             Ok(Self {
                 model,
                 draft,
+                slot,
                 prompt: Prompt::load(root)?,
             })
         }
@@ -602,47 +590,67 @@ mod tests {
         /// Runs the model up to the end of `t` and returns the logits and
         /// drafts there.
         fn run(&mut self, t: &Transcript) -> Result<(Vec<f32>, crate::speculative::Tree)> {
-            let ids = &t.ids[self.model.position..];
-            let draft = &mut self.draft;
+            let Slot {
+                sequence,
+                context,
+                live,
+            } = &mut self.slot;
+            *live = t.clone();
+            let context = context.as_mut().unwrap();
+            let ids = &t.ids[sequence.position..];
             let logits = self.model.prefill_observed(
+                sequence,
                 ids,
                 &vec![None; ids.len()],
                 || false,
-                |model, rows| draft.observe_prompt(model, rows, t.ids.len()),
+                |model, s, rows| {
+                    let end = t.ids.len();
+                    self.draft
+                        .observe_prompt(context, model, s.position, rows, end)
+                },
             )?;
             let greedy = crate::sampling::Sampler::new(0., 1., 1, 0);
-            Ok((logits, self.draft.propose(&self.model, 42, &greedy)?))
+            let at = sequence.position;
+            let anchor = Anchor {
+                context,
+                position: at,
+                token: 42,
+                sampler: &greedy,
+            };
+            let mut drafts = self.draft.propose(&self.model, &[anchor])?;
+            Ok((logits, drafts.remove(0)))
         }
         fn keep(&self, cache: &mut HostCache, t: &Transcript, shared: bool) {
-            let (model, draft) = (&self.model, Some(&self.draft));
-            cache.save(model, draft, t.clone(), shared, 0);
-            cache.finish(model, draft);
+            cache.save(&self.model, &self.slot, t.clone(), shared, 0);
         }
-    }
-
-    /// Taps of a pass that reads codes in every layer. It leaves rows behind that
-    /// the next pass has to overwrite.
-    fn probe(model: &mut Model) -> Result<Vec<u8>> {
-        let drafts: Vec<u32> = (1000..1031).collect();
-        let tree = Tree::chain(999, &drafts);
-        model.verify(&tree)?;
-        let (taps, rows) = model.draft_features();
-        let bytes = rows * TAPS.len() * model.config.hidden_size * 2;
-        let taps = taps.read(bytes)?;
-        model.keep(&[])?;
-        Ok(taps)
+        /// Taps of a pass that reads codes in every layer. It leaves rows behind that
+        /// the next pass has to overwrite.
+        fn probe(&mut self) -> Result<Vec<u8>> {
+            let drafts: Vec<u32> = (1000..1031).collect();
+            let (model, sequence) = (&mut self.model, &mut self.slot.sequence);
+            model.verify(sequence, &Tree::chain(999, &drafts))?;
+            let (taps, rows) = model.draft_features();
+            let bytes = rows * TAPS.len() * model.config.hidden_size * 2;
+            let taps = taps.read(bytes)?;
+            model.keep(sequence, 0, &[])?;
+            Ok(taps)
+        }
     }
 
     /// Kept codes must be those that the KV cache would give now, whatever wrote
     /// to it since. A pass encodes the tile of 128 positions that it starts in
-    /// afresh, so what is written before it has to reach into an earlier one.
+    /// afresh, so what is written before it has to reach into an earlier one. The
+    /// rings hold less than a restored conversation, whose codes must therefore be
+    /// those it was saved with.
     #[test]
     #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
     fn history_codes_follow_every_write_to_the_kv_cache() -> Result<()> {
         let mut rig = Rig::load(512)?;
         let mut stale = Vec::new();
-        let mut check = |model: &mut Model, write: &'static str| -> Result<()> {
-            if probe(model)? != model.without_history_codes(probe)? {
+        let mut check = |rig: &mut Rig, write: &'static str| -> Result<()> {
+            let kept = rig.probe()?;
+            rig.slot.sequence.forget_codes();
+            if kept != rig.probe()? {
                 stale.push(write);
             }
             Ok(())
@@ -650,44 +658,55 @@ mod tests {
         const TILE: usize = 128;
         let long = rig.text(0, 71 * TILE - 3)?;
         rig.run(&long)?;
-        check(&mut rig.model, "prompt")?;
+        check(&mut rig, "prompt")?;
         let mut cache = HostCache::new(4 << 30);
         rig.keep(&mut cache, &long, false);
+        rig.slot.sequence.position = long.ids.len() - 1;
+        let expected = rig.probe()?;
+        rig.slot.sequence.position = long.ids.len();
 
         let mut tree = Tree::new(6000);
         for row in 1..16 {
             tree.push(row / 2, 6000 + row as u32);
         }
-        rig.model.verify(&tree)?;
-        rig.model.keep(&[0, 1, 3, 7, 15])?;
-        check(&mut rig.model, "tree walk")?;
-        rig.model.position = long.ids.len();
-        while !rig.model.position.is_multiple_of(TILE) {
-            rig.model.step(5000, None, false)?;
+        rig.model.verify(&mut rig.slot.sequence, &tree)?;
+        rig.model
+            .keep(&mut rig.slot.sequence, 0, &[0, 1, 3, 7, 15])?;
+        check(&mut rig, "tree walk")?;
+        rig.slot.sequence.position = long.ids.len();
+        while !rig.slot.sequence.position.is_multiple_of(TILE) {
+            rig.model.step(&mut rig.slot.sequence, 5000, None, false)?;
         }
-        check(&mut rig.model, "single tokens")?;
+        check(&mut rig, "single tokens")?;
 
         // Longer than the first text, so that its codes cover every position that
         // the restored one reads.
         let mut other = rig.text(700, 9500)?;
-        rig.model.position = 6001;
+        rig.slot.sequence.position = 6001;
         let rows = &other.ids[..700];
-        rig.model.prefill(rows, &vec![None; rows.len()], || false)?;
-        check(&mut rig.model, "rewind")?;
-        rig.model.position = 0;
+        rig.model.prefill(
+            &mut rig.slot.sequence,
+            rows,
+            &vec![None; rows.len()],
+            || false,
+        )?;
+        check(&mut rig, "rewind")?;
+        rig.slot.sequence.position = 0;
         rig.run(&other)?;
-        check(&mut rig.model, "other prompt")?;
+        check(&mut rig, "other prompt")?;
 
         let (index, tokens) = cache.find(&rig.model, &long).unwrap();
-        cache.restore(&mut rig.model, Some(&mut rig.draft), index, tokens, &other)?;
-        check(&mut rig.model, "restore")?;
+        assert_eq!(tokens, long.ids.len() - 1);
+        cache.restore(&rig.model, &mut rig.slot, index, tokens)?;
+        let restored = rig.probe()? == expected;
         // Only the rings come back whole when the texts share their beginning.
         other.ids = [&long.ids[..9000], &other.ids[9000..]].concat();
-        rig.model.position = 0;
+        rig.slot.sequence.position = 0;
         rig.run(&other)?;
-        check(&mut rig.model, "common beginning")?;
-        cache.restore(&mut rig.model, Some(&mut rig.draft), index, tokens, &other)?;
-        check(&mut rig.model, "partial restore")?;
+        check(&mut rig, "common beginning")?;
+        cache.restore(&rig.model, &mut rig.slot, index, tokens)?;
+        let partly_restored = rig.probe()? == expected;
+        assert_eq!((restored, partly_restored), (true, true));
         assert!(stale.is_empty(), "stale codes after {stale:?}");
         Ok(())
     }
@@ -699,7 +718,7 @@ mod tests {
         let mut cache = HostCache::new(4 << 30);
         let kept = rig.text(0, 2 * BATCH + 1)?;
         let (logits, _) = rig.run(&kept)?;
-        cache.save(&rig.model, Some(&rig.draft), kept.clone(), false, 0);
+        let started = cache.start_save(&rig.model, &rig.slot, kept.clone(), false, 0)?;
         // 8 GiB take the time of several passes, and the save queues up behind.
         // Few copies, as a full queue would make the CPU wait for them.
         const STALL: usize = 1 << 30;
@@ -708,14 +727,13 @@ mod tests {
         for _ in 0..8 {
             rig.model.gpu.copy_aside(&source, 0, &host, 0, STALL / 2)?;
         }
-        cache.finish(&rig.model, Some(&rig.draft));
+        cache.finish_save(&rig.model.gpu, &rig.slot, started.unwrap())?;
 
         let other = rig.text(700, 4 * BATCH)?;
-        rig.model.position = 0;
-        rig.draft.rewind(0);
+        rig.slot.rewind(0);
         rig.run(&other)?;
         let (index, tokens) = cache.find(&rig.model, &kept).unwrap();
-        cache.restore(&mut rig.model, Some(&mut rig.draft), index, tokens, &other)?;
+        cache.restore(&rig.model, &mut rig.slot, index, tokens)?;
         assert!(rig.run(&kept)?.0 == logits, "a pass overwrote unsaved rows");
         Ok(())
     }
@@ -732,37 +750,37 @@ mod tests {
         let expected = rig.run(&long)?;
 
         // The rings wrapped, but still hold the window of much earlier tokens.
-        assert!(!rig.model.can_resume(8 * BATCH));
+        assert!(!rig.slot.sequence.can_resume(8 * BATCH));
         for position in [12 * BATCH, 36 * BATCH] {
-            assert!(rig.model.can_resume(position));
+            assert!(rig.slot.sequence.can_resume(position));
             let mut early = long.clone();
             early.ids.truncate(position + 300);
-            rig.model.position = position;
+            rig.slot.sequence.position = position;
             // The drafter skipped the start of its window here, so its drafts
             // are not those of a cold run.
             let (continued, _) = rig.run(&early)?;
-            rig.model.position = 0;
+            rig.slot.sequence.position = 0;
             let (cold, _) = rig.run(&early)?;
             assert!(
                 continued == cold,
                 "logits differ after a rewind to {position}"
             );
-            rig.model.position = 0;
+            rig.slot.sequence.position = 0;
             rig.run(&long)?;
         }
 
-        while cache.prepare(&rig.model, Some(&rig.draft), &long) {}
+        while cache.prepare(&rig.model, &rig.slot, &long) {}
         let prepared = cache.allocated;
         rig.keep(&mut cache, &long, false);
         assert_eq!(cache.allocated, prepared);
         let other = rig.text(700, 9000)?;
-        rig.model.position = 0;
+        rig.slot.sequence.position = 0;
         rig.run(&other)?;
 
         let (index, n) = cache.find(&rig.model, &long).unwrap();
         assert_eq!(n, long.ids.len() - 1);
         for tokens in [n, n - BATCH] {
-            cache.restore(&mut rig.model, Some(&mut rig.draft), index, tokens, &other)?;
+            cache.restore(&rig.model, &mut rig.slot, index, tokens)?;
             let (logits, drafts) = rig.run(&long)?;
             assert!(
                 logits == expected.0,
@@ -770,7 +788,7 @@ mod tests {
             );
             assert_eq!(drafts, expected.1, "after restoring {tokens}");
             // Ruin the GPU's copy again.
-            rig.model.position = 0;
+            rig.slot.sequence.position = 0;
             rig.run(&other)?;
         }
         let mut distant = long.clone();
@@ -806,7 +824,7 @@ mod tests {
         rig.keep(&mut cache, &grown, false);
         assert_eq!(cache.conversations.len(), 2, "the opening and one branch");
         for start in [3000, 7000, 11000, 15000] {
-            rig.model.position = opening.ids.len();
+            rig.slot.sequence.position = opening.ids.len();
             let next = branch(start..start + 1000);
             rig.run(&next)?;
             rig.keep(&mut cache, &next, false);
@@ -829,7 +847,7 @@ mod tests {
         let [first, second, long] = texts.map(|(skip, tokens)| rig.text(skip, tokens).unwrap());
         let mut cache = HostCache::new(4 << 30);
         let mut save = |cache: &mut HostCache, t: &Transcript| {
-            rig.model.position = 0;
+            rig.slot.sequence.position = 0;
             rig.run(t)?;
             rig.keep(cache, t, false);
             let found = cache.find(&rig.model, t);

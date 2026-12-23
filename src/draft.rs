@@ -22,10 +22,10 @@ use crate::{
     checkpoint::Checkpoint,
     gpu::{Buffer, Gpu, Projection, TreeRows, check},
     lowbit::{HeadCopy, Lowbit, ScreenedHead},
-    model::{Format, Matrix, Model},
+    model::{Format, Matrix, Model, VERIFY_ROWS},
     speculative::{BLOCK, Tree},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use lattice::Lattice;
 use serde::Deserialize;
 use std::{ffi::c_void, fs::File, path::Path};
@@ -154,10 +154,14 @@ struct Layer {
     gate: Lowbit,
     up: Lowbit,
     down: Lowbit,
-    kc: Buffer,
-    vc: Buffer,
 }
-/// Activations of one draft block.
+/// Draft blocks that one pass fills in. The low-bit products of two take little
+/// longer than those of one.
+const PASS_BLOCKS: usize = 2;
+/// Blocks that wait for the host at most.
+const LANES: usize = VERIFY_ROWS / TreeRows::ROWS;
+
+/// Activations of a pass over up to `PASS_BLOCKS` draft blocks.
 struct Block {
     tokens: Buffer,
     x: Buffer,
@@ -176,12 +180,23 @@ struct Block {
     operands: Buffer,
     screen_scores: Buffer,
     screen_workspace: Buffer,
+    /// The best tokens after each row but the first, and their scores.
+    top_ids: Buffer,
+    top_scores: Buffer,
     /// The selector's hidden state `[rows, rank]`.
     selector_hidden: Buffer,
-    /// What the host reads of a block: the candidates `[steps, top_k]`, their
-    /// scores and what each adds after every candidate of the step before,
-    /// `[steps, top_k, top_k]`.
-    lattice: Buffer,
+    /// What the host reads of each of `LANES` blocks: the candidates
+    /// `[BLOCK, top_k]`, their scores and what each adds after every candidate of the
+    /// step before, `[BLOCK, top_k, top_k]`.
+    lattices: Buffer,
+}
+/// The last emitted token of a conversation, whose drafts it needs.
+pub struct Anchor<'a> {
+    pub context: &'a Context,
+    /// Right after the observed context.
+    pub position: usize,
+    pub token: u32,
+    pub sampler: &'a Sampler,
 }
 /// Activations of the context rows that a verify pass kept.
 struct ContextRows {
@@ -205,9 +220,57 @@ pub struct Draft {
     context: ContextRows,
     capacity: usize,
     vocab: usize,
-    /// Positions `first..observed` hold target context in the K/V ring.
+}
+
+/// What the drafter knows of one conversation: the K/V of the target's features,
+/// in a ring for each layer.
+pub struct Context {
+    kv: Vec<[Buffer; 2]>,
+    capacity: usize,
+    width: usize,
+    /// Positions `first..observed` hold target context.
     first: usize,
     observed: usize,
+}
+impl Context {
+    /// Oldest position in the context of a sequence that continues at
+    /// `position`.
+    pub fn oldest(&self, position: usize) -> usize {
+        if position > self.observed {
+            return position;
+        }
+        self.first
+            .max(self.observed.saturating_sub(self.capacity))
+            .min(position)
+    }
+    pub(crate) fn ring_kv(&self) -> impl Iterator<Item = Rows<'_>> {
+        self.kv.iter().flatten().map(|buffer| Rows {
+            buffer,
+            slots: self.capacity,
+            width: self.width,
+        })
+    }
+    /// The model continues at `position`. What it reads from there may never
+    /// reach the drafter, whose later rows belong to another continuation.
+    pub(crate) fn rewind(&mut self, position: usize) {
+        if position < self.observed {
+            self.first = self.oldest(position);
+            self.observed = position;
+        }
+    }
+    /// Takes over what `other` knows of the first `tokens` tokens.
+    pub(crate) fn copy_from(&mut self, gpu: &Gpu, other: &Self, tokens: usize) -> Result<()> {
+        for (to, from) in self.ring_kv().zip(other.ring_kv()) {
+            gpu.copy(from.buffer, 0, to.buffer, 0, from.slots * from.width)?;
+        }
+        (self.first, self.observed) = (other.first, other.observed);
+        self.rewind(tokens);
+        Ok(())
+    }
+    pub(crate) fn resume_from(&mut self, position: usize, first: usize) {
+        self.observed = position;
+        self.first = first.min(position);
+    }
 }
 
 fn vector(ck: &mut Checkpoint, name: &str, shape: &[usize]) -> Result<Buffer> {
@@ -416,11 +479,9 @@ impl Draft {
                 gate,
                 up,
                 down,
-                kc: Buffer::zeros(capacity * kvh * dim)?,
-                vc: Buffer::zeros(capacity * kvh * dim)?,
             });
         }
-        let rows = d.block_size;
+        let rows = PASS_BLOCKS * BLOCK;
         let top_k = d.selector_top_k;
         let block = Block {
             tokens: Buffer::new(rows * 4)?,
@@ -433,18 +494,21 @@ impl Draft {
             v: Buffer::zeros(rows * kvh * dim)?,
             attn: Buffer::zeros(rows * qh * dim)?,
             attn_workspace: Buffer::new(unsafe {
-                dr_attention_workspace(kvh as _, c.sliding_window as _, rows as _)
+                dr_attention_workspace(kvh as _, c.sliding_window as _, BLOCK as _)
             })?,
             projected: Buffer::zeros(rows * hidden)?,
             gate: Buffer::zeros(rows * inter)?,
             up: Buffer::zeros(rows * inter)?,
             product: Buffer::zeros(rows * inter)?,
-            operands: Buffer::new(Lowbit::operand_bytes(inter))?,
+            operands: Buffer::new(Lowbit::operand_bytes(rows, inter))?,
             screen_scores: Buffer::new(rows * head.rows * 4)?,
             screen_workspace: Buffer::new(unsafe { dr_screen_workspace(rows as _) })?,
+            top_ids: Buffer::new(rows * top_k * 4)?,
+            top_scores: Buffer::new(rows * top_k * 4)?,
             selector_hidden: Buffer::zeros(rows * d.selector_rank)?,
-            lattice: Buffer::new(rows * top_k * (2 + top_k) * 4)?,
+            lattices: Buffer::new(LANES * BLOCK * top_k * (2 + top_k) * 4)?,
         };
+        let rows = BLOCK;
         let context = ContextRows {
             hidden: Buffer::zeros(rows * hidden)?,
             kv: (0..layers.len())
@@ -457,7 +521,7 @@ impl Draft {
         g.sync()?;
         tracing::info!(
             layers = layers.len(),
-            block = rows,
+            block = BLOCK,
             top_k,
             "DFlash2 drafter loaded"
         );
@@ -475,8 +539,6 @@ impl Draft {
             context,
             capacity,
             vocab,
-            first: 0,
-            observed: 0,
         })
     }
 
@@ -488,16 +550,37 @@ impl Draft {
         Ok(())
     }
 
-    /// Projects the first `rows` rows of the model's last chunk of target
-    /// features, at positions `model.position - rows..model.position`, into
-    /// every layer's context K/V. Earlier positions the drafter never saw stay
-    /// out of its context.
-    pub fn observe(&mut self, model: &Model, rows: usize) -> Result<()> {
+    /// Empty GPU memory for a conversation.
+    pub fn context(&self) -> Result<Context> {
+        let c = &self.config;
+        let width = c.num_key_value_heads * c.head_dim;
+        let ring = || Buffer::zeros(self.capacity * width);
+        let kv = self.layers.iter().map(|_| Ok([ring()?, ring()?]));
+        Ok(Context {
+            kv: kv.collect::<Result<_>>()?,
+            capacity: self.capacity,
+            width,
+            first: 0,
+            observed: 0,
+        })
+    }
+
+    /// Projects `rows` rows of the target features of the model's last pass, from
+    /// row `first_row` on, into every layer's context K/V. They are the last tokens
+    /// of a sequence of `position`. Earlier positions the drafter never saw stay out
+    /// of its context.
+    pub fn observe(
+        &self,
+        context: &mut Context,
+        model: &Model,
+        position: usize,
+        first_row: usize,
+        rows: usize,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        let start = model
-            .position
+        let start = position
             .checked_sub(rows)
             .context("observed rows precede the sequence")?;
         let c = &self.config;
@@ -508,7 +591,7 @@ impl Draft {
         let width = self.fc.cols;
         let (features, available) = model.draft_features();
         ensure!(
-            rows <= available && features.byte_len() >= available * width * 2,
+            first_row + rows <= available && features.byte_len() >= available * width * 2,
             "observed rows exceed the target features"
         );
         let normalize = |x: &Buffer| {
@@ -523,7 +606,7 @@ impl Draft {
                 0,
             )
         };
-        let store = |l: &Layer, k: &Buffer, v: &Buffer| {
+        let store = |(l, [kc, vc]): (&Layer, &[Buffer; 2]), k: &Buffer, v: &Buffer| {
             let theta = c.rope_parameters.rope_theta;
             g.norm(
                 k,
@@ -535,23 +618,24 @@ impl Draft {
                 c.rms_norm_eps,
                 0,
             )?;
-            g.rope_rows(k, rows, kvh, dim, start, theta, 1.)?;
-            g.cache_rows(k, v, &l.kc, &l.vc, start, rows, self.capacity, kvh * dim)
+            g.rope_rows(k, 0, rows, kvh, dim, start, theta, 1.)?;
+            g.cache_rows(k, v, kc, vc, start, rows, self.capacity, kvh * dim)
         };
         if rows > d.block_size {
             let t = model.idle();
-            t.terms.encode(g, features, rows, width)?;
+            t.terms.encode(g, features, first_row, rows, width)?;
             t.terms.multiply(g, [(&self.fc, t.hidden)], rows)?;
             normalize(t.hidden)?;
-            t.terms.encode(g, t.hidden, rows, hidden)?;
-            for l in &self.layers {
+            t.terms.encode(g, t.hidden, 0, rows, hidden)?;
+            for (l, ring) in self.layers.iter().zip(&context.kv) {
                 t.terms
                     .multiply(g, [(&l.context_k, t.k), (&l.context_v, t.v)], rows)?;
-                store(l, t.k, t.v)?;
+                store((l, ring), t.k, t.v)?;
             }
         } else {
             let t = &self.context;
-            self.nvfp4(&self.fc, Buffer::p(features), &t.hidden, rows)?;
+            let features = unsafe { Buffer::p(features).byte_add(first_row * width * 2) };
+            self.nvfp4(&self.fc, features, &t.hidden, rows)?;
             normalize(&t.hidden)?;
             let matrices: [Projection; 10] = std::array::from_fn(|i| {
                 let l = &self.layers[i / 2];
@@ -563,84 +647,93 @@ impl Draft {
                 }
             });
             check(unsafe { dr_kv(matrices.as_ptr(), 10, Buffer::p(&t.hidden), rows as _) })?;
-            for (l, (k, v)) in self.layers.iter().zip(&t.kv) {
-                store(l, k, v)?;
+            let layers = self.layers.iter().zip(&context.kv);
+            for (layer, (k, v)) in layers.zip(&t.kv) {
+                store(layer, k, v)?;
             }
         }
-        self.first = self.oldest_context(start);
-        self.observed = start + rows;
+        context.first = context.oldest(start);
+        context.observed = start + rows;
         Ok(())
     }
     /// Observes a chunk of a prompt of `end` tokens unless its rows leave the
     /// drafter's window before the prompt ends.
-    pub fn observe_prompt(&mut self, model: &Model, rows: usize, end: usize) -> Result<()> {
-        if model.position + 2 * self.config.sliding_window <= end {
+    pub fn observe_prompt(
+        &self,
+        context: &mut Context,
+        model: &Model,
+        position: usize,
+        rows: usize,
+        end: usize,
+    ) -> Result<()> {
+        if position + 2 * self.config.sliding_window <= end {
             return Ok(());
         }
-        self.observe(model, rows)
+        self.observe(context, model, position, 0, rows)
     }
-    /// Oldest position in the context of a sequence that continues at
-    /// `position`.
-    pub fn oldest_context(&self, position: usize) -> usize {
-        if position > self.observed {
-            return position;
+    /// Drafts a tree of continuations of each anchor. The trees fit the context limit
+    /// and lean to the tokens that the noise of the samplers' next draws favors.
+    pub fn propose(&self, model: &Model, anchors: &[Anchor]) -> Result<Vec<Tree>> {
+        ensure!(anchors.len() <= LANES, "too many draft trees");
+        let top_k = self.config.dflash_config.selector_top_k;
+        for (i, anchors) in anchors.chunks(PASS_BLOCKS).enumerate() {
+            self.fill_blocks(model, anchors, i * PASS_BLOCKS)?;
         }
-        self.first
-            .max(self.observed.saturating_sub(self.capacity))
-            .min(position)
-    }
-    pub(crate) fn context_kv(&self) -> impl Iterator<Item = Rows<'_>> {
-        let c = &self.config;
-        let width = c.num_key_value_heads * c.head_dim;
-        self.layers
-            .iter()
-            .flat_map(|l| [&l.kc, &l.vc])
-            .map(move |buffer| Rows {
-                buffer,
-                slots: self.capacity,
-                width,
+        let (listed, size) = (BLOCK * top_k, BLOCK * top_k * (2 + top_k));
+        let read = self.block.lattices.read(anchors.len() * size * 4)?;
+        fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
+            bytes.as_chunks().0.iter().copied().map(word).collect()
+        }
+        let lattices = anchors.iter().zip(read.chunks_exact(size * 4));
+        let trees = lattices.map(|(anchor, lattice)| {
+            // The tree fills its part of a verify pass, which must fit the context.
+            let pass = TreeRows::ROWS.min(model.max_context.saturating_sub(anchor.position));
+            let steps = (BLOCK - 1).min(pass.saturating_sub(1));
+            if steps == 0 {
+                return Tree::new(anchor.token);
+            }
+            let (ids, scores) = lattice.split_at(listed * 4);
+            let scores = words(scores, f32::from_le_bytes);
+            let (unary, transitions) = scores.split_at(listed);
+            Lattice {
+                candidates: &words(&ids[..steps * top_k * 4], u32::from_le_bytes),
+                unary: &unary[..steps * top_k],
+                transitions: &transitions[..steps * top_k * top_k],
+                top_k,
+            }
+            .grow(anchor.token, pass, |step, token| {
+                anchor.sampler.noise(step, token)
             })
+        });
+        Ok(trees.collect())
     }
-    /// The model continues at `position`. What it reads from there may never
-    /// reach the drafter, whose later rows belong to another continuation.
-    pub(crate) fn rewind(&mut self, position: usize) {
-        if position < self.observed {
-            self.first = self.oldest_context(position);
-            self.observed = position;
+    /// One pass over the blocks of up to `PASS_BLOCKS` anchors, whose lattices go to
+    /// `lattices` from number `first` on.
+    fn fill_blocks(&self, model: &Model, anchors: &[Anchor], first: usize) -> Result<()> {
+        for Anchor {
+            context, position, ..
+        } in anchors
+        {
+            ensure!(
+                *position == context.observed,
+                "draft context ends at {} but the model is at {position}",
+                context.observed
+            );
         }
-    }
-    pub(crate) fn resume_from(&mut self, position: usize, first: usize) {
-        self.observed = position;
-        self.first = first.min(position);
-    }
-
-    /// Drafts continuations of `token`, which sits at `model.position` right
-    /// after the observed context. The tree fits the context limit and leans
-    /// to the tokens that the noise of the sampler's next draws favors.
-    pub fn propose(&mut self, model: &Model, token: u32, sampler: &Sampler) -> Result<Tree> {
-        let pos = model.position;
-        ensure!(
-            pos == self.observed,
-            "draft context ends at {} but the model is at {pos}",
-            self.observed
-        );
         let c = &self.config;
         let d = &c.dflash_config;
-        let rows = d.block_size;
-        // The tree fills a verify pass, which must fit the context.
-        let pass = TreeRows::ROWS.min(model.max_context.saturating_sub(pos));
-        let steps = (rows - 1).min(pass.saturating_sub(1));
-        if steps == 0 {
-            return Ok(Tree::new(token));
-        }
+        let rows = anchors.len() * BLOCK;
         let g = &model.gpu;
         let b = &self.block;
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
         let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let eps = c.rms_norm_eps;
         let theta = c.rope_parameters.rope_theta;
-        let ids: Vec<u8> = std::iter::once(token)
-            .chain(std::iter::repeat_n(d.mask_token_id, rows - 1))
+        let ids: Vec<u8> = anchors
+            .iter()
+            .flat_map(|a| {
+                std::iter::once(a.token).chain(std::iter::repeat_n(d.mask_token_id, BLOCK - 1))
+            })
             .flat_map(u32::to_le_bytes)
             .collect();
         b.tokens.write(&ids)?;
@@ -654,7 +747,8 @@ impl Draft {
             rows,
             hidden,
         )?;
-        for l in &self.layers {
+        let p = Buffer::p;
+        for (i, l) in self.layers.iter().enumerate() {
             g.norm(
                 &b.x,
                 Some(&l.input_norm),
@@ -673,28 +767,32 @@ impl Draft {
             )?;
             g.norm(&b.q, Some(&l.q_norm), None, &b.q, rows * qh, dim, eps, 0)?;
             g.norm(&b.k, Some(&l.k_norm), None, &b.k, rows * kvh, dim, eps, 0)?;
-            g.rope_rows(&b.q, rows, qh, dim, pos, theta, 1.)?;
-            g.rope_rows(&b.k, rows, kvh, dim, pos, theta, 1.)?;
-            let p = Buffer::p;
-            check(unsafe {
-                dr_attention(
-                    p(&b.q),
-                    p(&b.k),
-                    p(&b.v),
-                    p(&l.kc),
-                    p(&l.vc),
-                    p(&b.attn),
-                    p(&b.attn_workspace),
-                    pos as _,
-                    rows as _,
-                    self.capacity as _,
-                    c.sliding_window as _,
-                    self.first as _,
-                    qh as _,
-                    kvh as _,
-                    dim as _,
-                )
-            })?;
+            for (block, anchor) in anchors.iter().enumerate() {
+                let (row, pos) = (block * BLOCK, anchor.position);
+                let [kc, vc] = &anchor.context.kv[i];
+                g.rope_rows(&b.q, row, BLOCK, qh, dim, pos, theta, 1.)?;
+                g.rope_rows(&b.k, row, BLOCK, kvh, dim, pos, theta, 1.)?;
+                let at = |x: &Buffer, heads: usize| unsafe { p(x).byte_add(row * heads * dim * 2) };
+                check(unsafe {
+                    dr_attention(
+                        at(&b.q, qh),
+                        at(&b.k, kvh),
+                        at(&b.v, kvh),
+                        p(kc),
+                        p(vc),
+                        at(&b.attn, qh),
+                        p(&b.attn_workspace),
+                        pos as _,
+                        BLOCK as _,
+                        self.capacity as _,
+                        c.sliding_window as _,
+                        anchor.context.first as _,
+                        qh as _,
+                        kvh as _,
+                        dim as _,
+                    )
+                })?;
+            }
             self.multiply(&b.attn, [(&l.o, &b.projected)], rows)?;
             self.conv_out(&l.attn_conv, &b.projected, rows)?;
             g.norm(
@@ -723,28 +821,7 @@ impl Draft {
             eps,
             0,
         )?;
-        // Row 0 is the anchor; rows 1..=steps predict the drafted tokens.
-        let p = Buffer::p;
-        let drafted = unsafe { p(&b.normalized).byte_add(hidden * 2) };
-        let head = &model.head;
-        let top_k = d.selector_top_k;
-        let rank = d.selector_rank;
-        let listed = steps * top_k * 4;
-        let part = |offset| unsafe { p(&b.lattice).byte_add(offset) };
-        let (ids, scores, transitions) = (part(0), part(listed), part(2 * listed));
-        let screened = ScreenedHead::new(head, self.head_screen.as_ref(), self.vocab);
-        check(unsafe {
-            dr_screen_topk(
-                &screened,
-                drafted,
-                steps as _,
-                top_k as _,
-                p(&b.screen_scores),
-                p(&b.screen_workspace),
-                scores,
-                ids,
-            )
-        })?;
+        let (top_k, rank) = (d.selector_top_k, d.selector_rank);
         g.matmul16(
             &self.selector_projection.weight,
             &b.normalized,
@@ -753,34 +830,47 @@ impl Draft {
             rows,
             hidden,
         )?;
+        // A block's first row is the anchor; the others predict the drafted tokens.
+        // The rows from the first block's second on are listed in one go.
+        let drafted = unsafe { p(&b.normalized).byte_add(hidden * 2) };
+        let screened = ScreenedHead::new(&model.head, self.head_screen.as_ref(), self.vocab);
+        let (scores, ids) = (&b.top_scores, &b.top_ids);
         check(unsafe {
-            dr_transitions(
-                p(&self.predecessor),
-                p(&self.successor),
-                self.config.vocab_size as _,
-                rank as _,
-                p(&b.selector_hidden).byte_add(rank * 2),
-                ids,
+            dr_screen_topk(
+                &screened,
+                drafted,
+                (rows - 1) as _,
                 top_k as _,
-                steps as _,
-                token as _,
-                transitions,
+                p(&b.screen_scores),
+                p(&b.screen_workspace),
+                p(scores),
+                p(ids),
             )
         })?;
-        let read = b.lattice.read(listed * (2 + top_k))?;
-        let (ids, scores) = read.split_at(listed);
-        fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
-            bytes.as_chunks().0.iter().copied().map(word).collect()
+        let (listed, steps) = (BLOCK * top_k, BLOCK - 1);
+        for (block, anchor) in anchors.iter().enumerate() {
+            let row = block * BLOCK;
+            // Counted in values of two bytes, as buffers are.
+            let lattice = (first + block) * listed * (2 + top_k) * 2;
+            let (from, len) = (row * top_k * 2, steps * top_k * 2);
+            g.copy(ids, from, &b.lattices, lattice, len)?;
+            g.copy(scores, from, &b.lattices, lattice + listed * 2, len)?;
+            check(unsafe {
+                dr_transitions(
+                    p(&self.predecessor),
+                    p(&self.successor),
+                    c.vocab_size as _,
+                    rank as _,
+                    p(&b.selector_hidden).byte_add((row + 1) * rank * 2),
+                    p(ids).byte_add(from * 2),
+                    top_k as _,
+                    steps as _,
+                    anchor.token as _,
+                    p(&b.lattices).byte_add((lattice + listed * 4) * 2),
+                )
+            })?;
         }
-        let scores = words(scores, f32::from_le_bytes);
-        let (unary, transitions) = scores.split_at(steps * top_k);
-        Ok(Lattice {
-            candidates: &words(ids, u32::from_le_bytes),
-            unary,
-            transitions,
-            top_k,
-        }
-        .grow(token, pass, |step, token| sampler.noise(step, token)))
+        Ok(())
     }
 
     /// Products of `n` BF16 rows at `x` with copies of one width and code size.
@@ -855,16 +945,19 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{gpu::PagePool, model::Sequence};
 
     const CHUNK: usize = 400;
 
-    fn load() -> Result<(Model, Draft)> {
+    fn load() -> Result<(Model, Draft, Sequence, Context)> {
         let root = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4");
         let mut model = Model::load(root, 4096, CHUNK)?;
         model.enable_dflash()?;
         let assistant = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4-assistant");
         let draft = Draft::load(assistant, &model)?;
-        Ok((model, draft))
+        let sequence = model.sequence(&PagePool::new(4096)?)?;
+        let context = draft.context()?;
+        Ok((model, draft, sequence, context))
     }
 
     /// How far `actual` is from `expected`, as a share of its size.
@@ -877,19 +970,17 @@ mod tests {
     #[test]
     #[ignore = "requires both checkpoints and exclusive GPU access"]
     fn a_prompt_chunk_fills_the_context_as_single_blocks_do() -> Result<()> {
-        let (mut model, mut draft) = load()?;
+        let (mut model, draft, mut s, mut c) = load()?;
         let block = draft.config.dflash_config.block_size;
         let ids: Vec<u32> = (1000..1000 + CHUNK as u32).collect();
-        model.prefill(&ids, &vec![None; CHUNK], || false)?;
+        model.prefill(&mut s, &ids, &vec![None; CHUNK], || false)?;
 
         let mut first_rows = |rows: usize| -> Result<Vec<Vec<f32>>> {
-            for r in draft.context_kv() {
+            for r in c.ring_kv() {
                 r.buffer.write(&vec![0; block * r.width * 2])?;
             }
-            model.position = rows;
-            draft.observe(&model, rows)?;
-            draft
-                .context_kv()
+            draft.observe(&mut c, &model, rows, 0, rows)?;
+            c.ring_kv()
                 .map(|r| r.buffer.to_floats(block * r.width))
                 .collect()
         };
@@ -910,44 +1001,92 @@ mod tests {
         const PROMPT: usize = 100;
         /// Rows that each round verifies and keeps.
         const ROUNDS: [(usize, usize); 3] = [(32, 32), (32, 20), (16, 16)];
-        let (mut model, mut draft) = load()?;
+        let (mut model, draft, mut s, mut c) = load()?;
         let kept: usize = ROUNDS.iter().map(|round| round.1).sum();
         let ids: Vec<u32> = (1000..(1000 + PROMPT + kept) as u32).collect();
-        let read = |model: &mut Model, draft: &mut Draft, ids: &[u32]| {
-            let observe = |m: &Model, rows| draft.observe(m, rows);
-            model.prefill_observed(ids, &vec![None; ids.len()], || false, observe)
+        let read = |model: &mut Model, s: &mut Sequence, c: &mut Context, ids: &[u32]| {
+            let observe = |m: &Model, s: &Sequence, rows| draft.observe(c, m, s.position, 0, rows);
+            model.prefill_observed(s, ids, &vec![None; ids.len()], || false, observe)
         };
         // The context of the kept rows, which it then clears.
-        let context = |draft: &Draft| -> Result<Vec<Vec<f32>>> {
+        let context = |c: &Context| -> Result<Vec<Vec<f32>>> {
             let rows = |r: Rows| {
                 let (first, all) = (PROMPT * r.width, ids.len() * r.width);
                 let rows = r.buffer.to_floats(all)?.split_off(first);
                 r.buffer.write_at(first * 2, &vec![0; rows.len() * 2])?;
                 Ok(rows)
             };
-            draft.context_kv().map(rows).collect()
+            c.ring_kv().map(rows).collect()
         };
-        read(&mut model, &mut draft, &ids[..PROMPT])?;
+        read(&mut model, &mut s, &mut c, &ids[..PROMPT])?;
         let mut next = PROMPT;
         for (rows, kept) in ROUNDS {
             let rejected = std::iter::repeat_n(7, rows - kept);
             let drafts = ids[next + 1..next + kept].iter().copied().chain(rejected);
-            model.verify(&Tree::chain(ids[next], &drafts.collect::<Vec<_>>()))?;
-            model.keep(&(0..kept).collect::<Vec<_>>())?;
-            draft.observe(&model, kept)?;
+            model.verify(&mut s, &Tree::chain(ids[next], &drafts.collect::<Vec<_>>()))?;
+            model.keep(&mut s, 0, &(0..kept).collect::<Vec<_>>())?;
+            draft.observe(&mut c, &model, s.position, 0, kept)?;
             next += kept;
         }
-        let rounds = context(&draft)?;
-        model.resume_from(PROMPT, 0);
-        draft.rewind(PROMPT);
+        let rounds = context(&c)?;
+        s.resume_from(PROMPT, 0, 0);
+        c.rewind(PROMPT);
         let mut next = PROMPT;
         for (_, kept) in ROUNDS {
-            read(&mut model, &mut draft, &ids[next..next + kept])?;
+            read(&mut model, &mut s, &mut c, &ids[next..next + kept])?;
             next += kept;
         }
-        for (i, (expected, actual)) in context(&draft)?.iter().zip(&rounds).enumerate() {
+        for (i, (expected, actual)) in context(&c)?.iter().zip(&rounds).enumerate() {
             let error = error(expected, actual);
             assert!(error < 0.03, "matrix {i} differs by {error}");
+        }
+        Ok(())
+    }
+
+    /// A conversation's drafts must not depend on whose blocks share the pass, nor
+    /// on their place in it.
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn conversations_draft_together_as_alone() -> Result<()> {
+        // Unlike lengths, so that a block read at another's position would show.
+        const PROMPTS: [(usize, usize); 3] = [(0, 700), (900, 350), (1500, 90)];
+        let (mut model, mut draft, ..) = load()?;
+        draft.screen_head(&model)?;
+        let prompt = crate::prompt::Prompt::load(Path::new("models/Muse-Glimmer-1.5-30B-NVFP4"))?;
+        let ids = prompt.encode(include_str!("../kernels/engine.cu"))?;
+        let pool = PagePool::new(3 * 4096)?;
+        let mut contexts = Vec::new();
+        for (first, tokens) in PROMPTS {
+            let (mut s, mut c) = (model.sequence(&pool)?, draft.context()?);
+            let ids = &ids[first..first + tokens];
+            let observe =
+                |m: &Model, s: &Sequence, rows| draft.observe(&mut c, m, s.position, 0, rows);
+            model.prefill_observed(&mut s, ids, &vec![None; tokens], || false, observe)?;
+            contexts.push((c, tokens, ids[tokens - 1]));
+        }
+        let sampler = Sampler::new(0., 1., 1, 1);
+        let anchors = |order: &[usize]| -> Vec<Anchor> {
+            let anchor = |&i: &usize| {
+                let (context, position, token) = &contexts[i];
+                Anchor {
+                    context,
+                    position: *position,
+                    token: *token,
+                    sampler: &sampler,
+                }
+            };
+            order.iter().map(anchor).collect()
+        };
+        let mut alone = Vec::new();
+        for i in 0..PROMPTS.len() {
+            alone.extend(draft.propose(&model, &anchors(&[i]))?);
+        }
+        assert!(alone[0] != alone[1] && alone[1] != alone[2]);
+        for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+            let together = draft.propose(&model, &anchors(&order))?;
+            for (tree, i) in together.iter().zip(order) {
+                assert_eq!(*tree, alone[i], "conversation {i} of {order:?}");
+            }
         }
         Ok(())
     }
@@ -959,36 +1098,64 @@ mod tests {
     fn the_screened_head_drafts_as_far_as_the_head() -> Result<()> {
         const PROMPT: usize = 96;
         const ANCHORS: usize = 240;
-        let (mut model, mut draft) = load()?;
+        let (mut model, mut draft, mut s, mut c) = load()?;
         let block = draft.config.dflash_config.block_size;
         let prompt = crate::prompt::Prompt::load(Path::new("models/Muse-Glimmer-1.5-30B-NVFP4"))?;
-        let ids = prompt.encode(include_str!("../kernels/engine.cu"))?;
-        let observe = |m: &Model, rows| draft.observe(m, rows);
-        model.prefill_observed(&ids[..PROMPT], &vec![None; PROMPT], || false, observe)?;
         draft.screen_head(&model)?;
         let mut screen = draft.head_screen.take();
         ensure!(screen.is_some(), "no room for the head screen");
         let sampler = Sampler::new(0., 1., 1, 1);
         // Drafts that follow the text, by the head and by its copy.
         let mut followed = [0; 2];
-        for anchor in (PROMPT..).step_by(block).take(ANCHORS) {
-            for followed in &mut followed {
-                let tree = draft.propose(&model, ids[anchor], &sampler)?;
-                let mut next = anchor;
-                let walk = tree.walk(|_| {
-                    next += 1;
-                    Ok(ids[next])
-                })?;
-                *followed += walk.path.len() - 1;
-                std::mem::swap(&mut screen, &mut draft.head_screen);
+        let texts = [
+            include_str!("../kernels/engine.cu"),
+            include_str!("gpu.rs"),
+            include_str!("model.rs"),
+        ];
+        for text in texts {
+            let ids = prompt.encode(text)?;
+            s.position = 0;
+            c.rewind(0);
+            let observe =
+                |m: &Model, s: &Sequence, rows| draft.observe(&mut c, m, s.position, 0, rows);
+            model.prefill_observed(
+                &mut s,
+                &ids[..PROMPT],
+                &vec![None; PROMPT],
+                || false,
+                observe,
+            )?;
+            for anchor in (PROMPT..).step_by(block).take(ANCHORS) {
+                for followed in &mut followed {
+                    let mut trees = draft.propose(
+                        &model,
+                        &[Anchor {
+                            context: &c,
+                            position: s.position,
+                            token: ids[anchor],
+                            sampler: &sampler,
+                        }],
+                    )?;
+                    let tree = trees.remove(0);
+                    let mut next = anchor;
+                    let walk = tree.walk(|_| {
+                        next += 1;
+                        Ok(ids[next])
+                    })?;
+                    *followed += walk.path.len() - 1;
+                    std::mem::swap(&mut screen, &mut draft.head_screen);
+                }
+                model.verify(
+                    &mut s,
+                    &Tree::chain(ids[anchor], &ids[anchor + 1..anchor + block]),
+                )?;
+                model.keep(&mut s, 0, &(0..block).collect::<Vec<_>>())?;
+                draft.observe(&mut c, &model, s.position, 0, block)?;
             }
-            model.verify(&Tree::chain(ids[anchor], &ids[anchor + 1..anchor + block]))?;
-            model.keep(&(0..block).collect::<Vec<_>>())?;
-            draft.observe(&model, block)?;
         }
         let [head, copy] = followed;
         println!(
-            "{ANCHORS} anchors: {head} drafts follow the text by the head, {copy} by its copy"
+            "{ANCHORS} anchors in each text: {head} drafts follow the text by the head, {copy} by its copy"
         );
         assert!(copy * 100 >= head * 99);
         Ok(())

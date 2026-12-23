@@ -6,10 +6,11 @@
 use crate::{
     copy::Text,
     draft::Draft,
-    model::Model,
+    gpu::PagePool,
+    model::{Draws, Model, Sequence},
     prompt::Prompt,
     sampling::Sampler,
-    speculative::{self, Tree},
+    speculative::{self, Lane, Reply, Tree},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -18,9 +19,9 @@ use std::{path::Path, time::Instant};
 const SUFFIXES: [usize; 4] = [16, 64, 400, 1024];
 /// Score one row in this many. A row costs a full vocabulary download.
 const SCORE_STRIDE: usize = 8;
-const PASS_ROWS: [usize; 11] = [1, 4, 8, 12, 16, 20, 24, 28, 32, 48, 64];
+const PASS_ROWS: [usize; 13] = [1, 4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 96, 128];
 /// Rows of the passes that score the text.
-const SCORED_ROWS: [usize; 2] = [16, 32];
+const SCORED_ROWS: [usize; 3] = [16, 32, 128];
 /// Rows of the branching trees whose passes are timed.
 const TREE_ROWS: [usize; 4] = [16, 20, 24, 32];
 const PASS_SAMPLES: usize = 12;
@@ -50,19 +51,24 @@ pub fn run(root: &Path, text: &Path, chunk: usize, options: &Options) -> Result<
         ids.len()
     );
     let mut model = Model::load(root, deepest + 2 * margin, chunk)?;
-    model.keep_history_codes()?;
+    let mut s = model.sequence(&PagePool::new(model.max_context)?)?;
     // cuBLAS plans and first touches stay out of the measurement.
-    model.prefill(&ids[..2 * chunk], &vec![None; 2 * chunk], || false)?;
+    model.prefill(&mut s, &ids[..2 * chunk], &vec![None; 2 * chunk], || false)?;
     let mut depths = options.depths.clone();
     depths.sort_unstable();
     let mut cold = Vec::new();
     let mut warm = Vec::new();
-    model.position = 0;
+    s.position = 0;
     let mut elapsed = 0.;
     for &depth in &depths {
-        let start = model.position;
+        let start = s.position;
         let started = Instant::now();
-        model.prefill(&ids[start..depth], &vec![None; depth - start], || false)?;
+        model.prefill(
+            &mut s,
+            &ids[start..depth],
+            &vec![None; depth - start],
+            || false,
+        )?;
         elapsed += milliseconds(started);
         cold.push(json!({"tokens": depth, "ms": elapsed}));
         for n in SUFFIXES {
@@ -70,28 +76,28 @@ pub fn run(root: &Path, text: &Path, chunk: usize, options: &Options) -> Result<
             for _ in 0..5 {
                 // The rings lose rows the suffix displaced. Timing is
                 // unaffected, and each cold segment only needs plausible keys.
-                model.position = depth;
+                s.position = depth;
                 let started = Instant::now();
-                model.prefill(&ids[depth..depth + n], &vec![None; n], || false)?;
+                model.prefill(&mut s, &ids[depth..depth + n], &vec![None; n], || false)?;
                 samples.push(milliseconds(started));
             }
             samples.sort_by(f64::total_cmp);
             warm.push(json!({"depth": depth, "tokens": n, "ms": samples[2]}));
         }
-        model.position = depth;
+        s.position = depth;
     }
     let mut report = json!({"chunk": chunk, "cold": cold, "warm": warm});
     if options.score > 0 {
-        model.position = 0;
-        report["score"] = scored(&model.score(&ids[..options.score + 1], SCORE_STRIDE)?);
+        s.position = 0;
+        report["score"] = scored(&model.score(&mut s, &ids[..options.score + 1], SCORE_STRIDE)?);
     }
     if options.profile {
-        model.position = 0;
-        model.prefill(&ids[..deepest], &vec![None; deepest], || false)?;
+        s.position = 0;
+        model.prefill(&mut s, &ids[..deepest], &vec![None; deepest], || false)?;
         for n in [chunk, 400, 64] {
-            model.position = deepest;
+            s.position = deepest;
             model.gpu.start_profile()?;
-            model.prefill(&ids[deepest..deepest + n], &vec![None; n], || false)?;
+            model.prefill(&mut s, &ids[deepest..deepest + n], &vec![None; n], || false)?;
             report[format!("profile_{n}")] = json!(model.gpu.finish_profile());
         }
     }
@@ -132,20 +138,29 @@ pub fn rounds(
         ids.len()
     );
     let sampler = || Sampler::new(1., 0.95, 64, 0x8ebb_c34a_8823_1d65);
+    let verify = |model: &mut Model, sequence: &mut Sequence, tree: &Tree| {
+        model.verify_sampled(&mut [Draws {
+            sequence,
+            tree,
+            sampler: &mut sampler(),
+        }])
+    };
     let mut model = Model::load(root, deepest + VERIFIED_TOKENS + chunk, chunk)?;
     model.enable_dflash()?;
     let mut draft = Draft::load(draft_root, &model)?;
-    model.keep_history_codes()?;
+    let mut s = model.sequence(&PagePool::new(model.max_context)?)?;
+    let mut context = draft.context()?;
     draft.screen_head(&model)?;
     model.screen_head()?;
     let mut report = Vec::new();
     for &depth in [WARM_UP].iter().chain(depths) {
-        model.position = 0;
+        s.position = 0;
         let logits = model.prefill_observed(
+            &mut s,
             &ids[..depth],
             &vec![None; depth],
             || false,
-            |model, rows| draft.observe_prompt(model, rows, depth),
+            |model, s, rows| draft.observe_prompt(&mut context, model, s.position, rows, depth),
         )?;
         let mut passes = Vec::new();
         for rows in PASS_ROWS {
@@ -153,9 +168,9 @@ pub fn rounds(
             let mut samples = Vec::new();
             for _ in 0..PASS_SAMPLES {
                 let started = Instant::now();
-                model.verify_sampled(&chain, &mut sampler())?;
+                verify(&mut model, &mut s, &chain)?;
                 samples.push(milliseconds(started));
-                model.keep(&[])?;
+                model.keep(&mut s, 0, &[])?;
             }
             passes.push(json!({"rows": rows, "ms": median(samples)}));
         }
@@ -169,36 +184,40 @@ pub fn rounds(
             let mut samples = Vec::new();
             for _ in 0..PASS_SAMPLES {
                 let started = Instant::now();
-                model.verify_sampled(&tree, &mut sampler())?;
+                verify(&mut model, &mut s, &tree)?;
                 samples.push(milliseconds(started));
-                model.keep(&[])?;
+                model.keep(&mut s, 0, &[])?;
             }
             trees.push(json!({"rows": rows, "ms": median(samples)}));
         }
         let mut plain = Vec::new();
         for _ in 0..PASS_SAMPLES {
             let started = Instant::now();
-            model.step(ids[depth], None, false)?;
+            model.step(&mut s, ids[depth], None, false)?;
             model.gpu.sync()?;
             plain.push(milliseconds(started));
-            model.position = depth;
+            s.position = depth;
         }
         let mut sampler = sampler();
         let first = sampler.sample(&logits)?;
         let mut text = Text::default();
         text.resume(&ids[..depth]);
         let started = Instant::now();
-        let stats = speculative::decode(
-            &mut model,
-            &mut draft,
-            &mut text,
-            first,
-            ROUND_TOKENS,
-            &mut sampler,
-            || false,
-            |_| Ok(false),
-        )?
-        .stats;
+        let mut reply = Reply::new(text, ROUND_TOKENS);
+        let mut end = reply.emit(first, &mut |_| Ok(false))?;
+        while end.is_none() {
+            let lane = Lane {
+                sequence: &mut s,
+                context: &mut context,
+                reply: &mut reply,
+                sampler: &mut sampler,
+            };
+            let rounds = speculative::round(&mut model, &draft, &mut [lane])?;
+            for (round, walk) in &rounds {
+                end = reply.advance(round, walk, |_| Ok(false))?;
+            }
+        }
+        let stats = reply.stats;
         let elapsed = milliseconds(started);
         let rounds = stats.verifies as f64;
         report.push(json!({
@@ -218,9 +237,10 @@ pub fn rounds(
     report.remove(0);
     let mut scores = Vec::new();
     for rows in SCORED_ROWS {
-        model.position = 0;
-        model.prefill(&ids[..deepest], &vec![None; deepest], || false)?;
-        let score = model.score_verified(&ids[deepest..=deepest + VERIFIED_TOKENS], rows)?;
+        s.position = 0;
+        model.prefill(&mut s, &ids[..deepest], &vec![None; deepest], || false)?;
+        let score =
+            model.score_verified(&mut s, &ids[deepest..=deepest + VERIFIED_TOKENS], rows)?;
         scores.push(json!({"rows": rows, "score": scored(&score)}));
     }
     println!("{}", json!({"rounds": report, "scores": scores}));

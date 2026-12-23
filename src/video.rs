@@ -19,7 +19,7 @@ pub fn encode(
     bytes: &[u8],
     max_tokens: usize,
 ) -> Result<MediaFeatures> {
-    let dir = std::env::temp_dir().join(format!("glimmer-video-{}", crate::server::next_id()));
+    let dir = std::env::temp_dir().join(format!("glimmer-video-{}", crate::messages::next_id()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let clip = Clip { dir };
     let input = clip.dir.join("input.mp4");
@@ -78,12 +78,7 @@ pub fn encode(
         sampled.div_ceil(2) * (h / 28) * (w / 28) <= max_tokens,
         "video embeddings exceed context budget"
     );
-    let select = indices
-        .iter()
-        .map(|i| format!("eq(n\\,{i})"))
-        .collect::<Vec<_>>()
-        .join("+");
-    let filter = format!("select={select},scale={w}:{h}:flags=lanczos");
+    let filter = format!("select={},scale={w}:{h}:flags=lanczos", any_of(&indices));
     let decode = Command::new("ffmpeg")
         .args([
             "-v",
@@ -133,4 +128,17 @@ pub fn encode(
         embeddings,
         token: 200091,
     })
+}
+
+/// An ffmpeg expression that holds for these frames. It nests, as ffmpeg takes no sum of
+/// hundreds of terms.
+fn any_of(frames: &[usize]) -> String {
+    match frames {
+        [] => "0".into(),
+        [frame] => format!("eq(n\\,{frame})"),
+        _ => {
+            let (a, b) = frames.split_at(frames.len() / 2);
+            format!("({}+{})", any_of(a), any_of(b))
+        }
+    }
 }

@@ -1,0 +1,913 @@
+//! Runs requests on the GPU, several at a time.
+//!
+//! Every step reads one chunk of one prompt and then takes one round of all replies
+//! together, so a long prompt slows running replies down without stopping them.
+
+mod turn;
+
+use crate::{
+    cache::{CacheFile, HostCache},
+    copy::Text,
+    draft::Draft,
+    gpu::{PAGE_TOKENS, PagePool},
+    messages::{self, GeneratedCalls},
+    model::{MemoryMode, Model, VERIFY_ROWS},
+    prompt::{Escapes, Prompt, Transcript},
+    reasoning::ReasoningGuard,
+    sampling::Sampler,
+    slot::Slot,
+    speculative::{self, BLOCK, End, Lane},
+    vision::Vision,
+};
+use anyhow::{Context, Result, ensure};
+use base64::Engine as _;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc::{self, RecvTimeoutError, TryRecvError},
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use turn::{Features, Turn};
+
+pub struct Settings {
+    pub root: PathBuf,
+    /// Most tokens of one conversation.
+    pub context: usize,
+    /// Conversations that run at the same time.
+    pub conversations: usize,
+    /// Tokens that the conversations on the GPU can have together.
+    pub shared_context: usize,
+    pub prefill_chunk: usize,
+    /// DFlash2 checkpoint; without one every token takes a full pass.
+    pub draft_root: Option<PathBuf>,
+    pub seed: Option<u64>,
+    pub memory_mode: MemoryMode,
+    pub reasoning_guard: bool,
+    /// Bytes of host memory for conversations displaced from the GPU.
+    pub host_cache: usize,
+    /// Keeps the host cache from one run to the next.
+    pub cache_file: Option<PathBuf>,
+    pub escapes: Escapes,
+}
+
+pub struct Job {
+    pub prepared: messages::Prepared,
+    pub count_only: bool,
+    /// Learns whether the request is accepted.
+    pub ready: oneshot::Sender<Result<(), String>>,
+    pub events: UnboundedSender<Value>,
+}
+
+/// A slot and what the engine does with it.
+struct Seat {
+    slot: Slot,
+    /// The request that runs on it.
+    turn: Option<Turn>,
+    /// Tokens it holds pages for while the request runs.
+    reserved: usize,
+    /// Where the reply to the last request starts.
+    reply: usize,
+    /// Media of the last request, which the next one usually repeats.
+    features: Features,
+    /// The tokens of the last speculative request, which the next one usually extends.
+    text: Text,
+    /// When its last request started or ended, in requests.
+    used: u64,
+}
+impl Seat {
+    /// Tokens of the prompt still to be read.
+    fn unread(&self) -> Option<usize> {
+        let turn = self.turn.as_ref().filter(|turn| turn.reply.is_none())?;
+        Some(turn.prompt.ids.len() - self.slot.sequence.position)
+    }
+    fn replies(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.reply.is_some())
+    }
+    fn worth_saving(&self) -> bool {
+        self.slot.live.ids.len() >= WORTH_SAVING
+    }
+    /// Whether `prompt` goes on with this conversation. A client that rewords the last
+    /// question or drops its reply does not need either again.
+    fn goes_on_with(&self, prompt: &Transcript) -> bool {
+        let rewording = WORTH_SAVING.min(self.reply / 2);
+        !self.worth_saving() || self.slot.live.common(prompt) + rewording >= self.reply
+    }
+    /// Pages whose contents it needs, or that its request has a claim to.
+    fn needed_pages(&self) -> usize {
+        let tokens = match &self.turn {
+            Some(_) => self.reserved.max(self.slot.sequence.position),
+            None => self.slot.live.ids.len(),
+        };
+        tokens.div_ceil(PAGE_TOKENS)
+    }
+}
+
+pub struct Engine {
+    reasoning_guard: bool,
+    /// The configured seed, advanced by every request: a retried turn draws
+    /// new noise, and a restarted server repeats its requests.
+    seed: Option<u64>,
+    model: Model,
+    prompt: Prompt,
+    vision: Option<Vision>,
+    root: PathBuf,
+    pool: PagePool,
+    seats: Vec<Seat>,
+    /// Accepted requests without a slot, in the order they came.
+    waiting: VecDeque<Turn>,
+    clock: u64,
+    host_cache: HostCache,
+    cache_file: Option<CacheFile>,
+    tool_calls: GeneratedCalls,
+    draft: Option<Draft>,
+    totals: speculative::Stats,
+}
+/// Fewer tokens than this are cheaper to compute again than to keep.
+const WORTH_SAVING: usize = 1024;
+/// Host pages pinned during each pass of a prompt that another one follows, for
+/// its conversation. Pinning one takes 1 ms, and a full pass 60 ms or more.
+const PAGES_PER_PASS: usize = 8;
+/// How long the engine waits for the next turn before it copies conversations to
+/// host memory. The copy would hold that turn up, by 60 ms at 131K tokens.
+const QUIET: Duration = Duration::from_millis(200);
+/// Requests that wait for a slot, such as those of parallel subagents.
+pub const QUEUE: usize = 32;
+/// Reply tokens for which a request has pages before it starts. A longer reply takes
+/// what others leave.
+const REPLY_ROOM: usize = 32 << 10;
+/// Replies that one verify pass can carry with a full draft tree each.
+const LANES: usize = VERIFY_ROWS / (2 * BLOCK);
+/// Tokens a reply without drafts gets while others wait for the GPU.
+const BURST: usize = 16;
+const IMAGE: u32 = 200092;
+const VIDEO: u32 = 200091;
+fn is_placeholder(token: u32) -> bool {
+    matches!(token, IMAGE | VIDEO)
+}
+
+/// Whether a waiting request can start.
+enum Place {
+    /// On this seat.
+    Seat(usize),
+    /// Another request is reading a beginning that both share.
+    AfterSharedPrompt,
+    /// Not before another request ends.
+    Full,
+}
+
+impl Engine {
+    pub fn load(settings: &Settings) -> Result<Self> {
+        let Settings {
+            root,
+            memory_mode,
+            conversations,
+            ..
+        } = settings;
+        ensure!(*conversations > 0, "no conversation can run");
+        ensure!(
+            settings.shared_context >= settings.context,
+            "the shared context is smaller than the context of one conversation"
+        );
+        let mut model =
+            Model::load_with_storage(root, settings.context, settings.prefill_chunk, *memory_mode)?;
+        model.share_rings(*conversations);
+        let mut draft = match &settings.draft_root {
+            Some(draft_root) => {
+                model.enable_dflash()?;
+                let draft = Draft::load(draft_root, &model)?;
+                tracing::info!(path = %draft_root.display(), "DFlash2 draft loaded");
+                Some(draft)
+            }
+            None => None,
+        };
+        let pool = PagePool::new(settings.shared_context)?;
+        let seat = |_| -> Result<Seat> {
+            Ok(Seat {
+                slot: Slot::new(&model, draft.as_ref(), &pool)?,
+                turn: None,
+                reserved: 0,
+                reply: 0,
+                features: Vec::new(),
+                text: Text::default(),
+                used: 0,
+            })
+        };
+        let seats = (0..*conversations)
+            .map(seat)
+            .collect::<Result<Vec<_>>>()
+            .context("no GPU memory for the conversations")?;
+        if matches!(memory_mode, MemoryMode::Device) {
+            match &mut draft {
+                None => model.cache_decode_weights()?,
+                Some(draft) => {
+                    draft.screen_head(&model)?;
+                    model.screen_head()?;
+                }
+            }
+        }
+        let checkpoints: Vec<_> = std::iter::once(root).chain(&settings.draft_root).collect();
+        let checkpoints: Vec<_> = checkpoints.into_iter().map(PathBuf::as_path).collect();
+        let cache_file = settings.cache_file.as_ref();
+        let cache_file = cache_file
+            .map(|path| HostCache::file(path, &checkpoints, &seats[0].slot))
+            .transpose()?;
+        let mut engine = Self {
+            reasoning_guard: settings.reasoning_guard,
+            seed: settings.seed,
+            model,
+            prompt: Prompt::with_escapes(root, settings.escapes)?,
+            vision: None,
+            root: root.clone(),
+            pool,
+            seats,
+            waiting: VecDeque::new(),
+            clock: 0,
+            host_cache: HostCache::new(settings.host_cache),
+            cache_file,
+            tool_calls: GeneratedCalls::default(),
+            draft,
+            totals: speculative::Stats::default(),
+        };
+        engine.open_cache();
+        Ok(engine)
+    }
+    fn open_cache(&mut self) {
+        let Some(file) = &self.cache_file else {
+            return;
+        };
+        match self.host_cache.open(file) {
+            Ok(calls) => self.tool_calls = calls,
+            Err(error) => tracing::warn!(%error, "starting without the cache file"),
+        }
+    }
+    /// Writes the cache file for the next run, with the conversations on the GPU.
+    fn store_cache(&mut self) {
+        let Some(file) = &self.cache_file else {
+            return;
+        };
+        for Seat { slot, .. } in self.seats.iter().filter(|seat| seat.worth_saving()) {
+            let (live, end) = (slot.live.clone(), slot.live.ids.len());
+            self.host_cache.save(&self.model, slot, live, false, end);
+        }
+        let stored = self
+            .host_cache
+            .store(&self.model.gpu, file, &self.tool_calls);
+        if let Err(error) = stored {
+            tracing::warn!(%error, "cache file not written");
+        }
+    }
+
+    /// Runs requests until no more can come.
+    pub fn run(mut self, jobs: &mpsc::Receiver<Job>) {
+        while self.accept_jobs(jobs) {
+            self.step();
+        }
+        self.store_cache();
+        // The end of the process frees its memory sooner.
+        std::mem::forget(self);
+    }
+    fn is_idle(&self) -> bool {
+        self.waiting.is_empty() && self.seats.iter().all(|seat| seat.turn.is_none())
+    }
+    /// Accepts the requests that came, or waits for one when there is nothing to do.
+    /// False once nothing is left to do.
+    fn accept_jobs(&mut self, jobs: &mpsc::Receiver<Job>) -> bool {
+        while self.is_idle() {
+            match self.next_job(jobs) {
+                Some(job) => self.accept(job),
+                None => return false,
+            }
+        }
+        while self.waiting.len() < QUEUE
+            && let Ok(job) = jobs.try_recv()
+        {
+            self.accept(job);
+        }
+        true
+    }
+    /// Waits for a request. Meanwhile it copies the conversations to host memory, so
+    /// that others can displace them at once.
+    fn next_job(&mut self, jobs: &mpsc::Receiver<Job>) -> Option<Job> {
+        loop {
+            match jobs.try_recv() {
+                Ok(job) => return Some(job),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => {
+                    let (model, host_cache) = (&self.model, &mut self.host_cache);
+                    let mut slots = self.seats.iter().map(|seat| &seat.slot);
+                    if !slots.any(|slot| host_cache.prepare(model, slot, &slot.live)) {
+                        break;
+                    }
+                }
+            }
+        }
+        match jobs.recv_timeout(QUIET) {
+            Err(RecvTimeoutError::Timeout) => {
+                self.back_up();
+                jobs.recv().ok()
+            }
+            job => job.ok(),
+        }
+    }
+    fn back_up(&mut self) {
+        for seat in self.seats.iter().filter(|seat| seat.worth_saving()) {
+            let slot = &seat.slot;
+            // A long reply pushes the window of its question out of the rings. If
+            // the client then drops the reply, only an earlier copy leads back.
+            let question = seat.reply.saturating_sub(WORTH_SAVING);
+            if slot.sequence.can_resume(question) {
+                let (live, end) = (slot.live.clone(), slot.live.ids.len());
+                self.host_cache.save(&self.model, slot, live, false, end);
+            }
+        }
+    }
+
+    /// Answers a request for a count, and has any other wait for a slot.
+    fn accept(&mut self, job: Job) {
+        let Job {
+            mut prepared,
+            ready,
+            events,
+            count_only,
+        } = job;
+        let accepted = Instant::now();
+        self.tool_calls.restore(&mut prepared.messages);
+        let reply = match prepared.generation.max_tokens {
+            _ if count_only => 0,
+            tokens => tokens.unwrap_or(1),
+        };
+        let limit = self.model.max_context;
+        let read = self.transcribe(&prepared).and_then(|read| {
+            let tokens = read.0.ids.len().checked_add(reply);
+            ensure!(
+                tokens.is_some_and(|n| n <= limit),
+                "prompt plus max_tokens exceeds context limit {limit}"
+            );
+            Ok(read)
+        });
+        let read = match read {
+            Ok(read) => read,
+            Err(e) => {
+                let _ = ready.send(Err(e.to_string()));
+                return;
+            }
+        };
+        if ready.send(Ok(())).is_err() {
+            return;
+        }
+        let input_tokens = read.0.ids.len();
+        if count_only {
+            let count = json!({"type":"result","message":{"input_tokens":input_tokens}});
+            let _ = events.send(count);
+            return;
+        }
+        let request = prepared.generation;
+        let turn = self.sampler(&request).and_then(|sampler| {
+            let speculative = self.draft.is_some() && sampler.can_verify();
+            let budget = request.max_tokens.unwrap_or(limit - input_tokens);
+            Turn::open(
+                events,
+                request,
+                read,
+                sampler,
+                speculative,
+                budget,
+                accepted,
+            )
+        });
+        match turn {
+            Ok(turn) => self.waiting.push_back(turn),
+            Err(error) => tracing::warn!(%error, "request cancelled"),
+        }
+    }
+    fn sampler(&mut self, request: &messages::Generation) -> Result<Sampler> {
+        let seed = match &mut self.seed {
+            Some(seed) => std::mem::replace(seed, seed.wrapping_add(1)),
+            None => u64::from_le_bytes({
+                use std::io::Read;
+                let mut bytes = [0; 8];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                bytes
+            }),
+        };
+        let mut sampler = Sampler::new(request.temperature, request.top_p, request.top_k, seed);
+        if self.reasoning_guard && !sampler.greedy() {
+            sampler.guard = Some(ReasoningGuard::new(&self.prompt)?);
+        }
+        Ok(sampler)
+    }
+    fn media(&mut self, prepared: &messages::Prepared) -> Result<Features> {
+        let mut features = Features::new();
+        for (video, source) in &prepared.media {
+            let mut hasher = DefaultHasher::new();
+            (video, &source.data).hash(&mut hasher);
+            let hash = hasher.finish();
+            let waiting = self.waiting.iter().flat_map(|turn| &turn.features);
+            let mut known = self
+                .seats
+                .iter()
+                .flat_map(|seat| &seat.features)
+                .chain(waiting);
+            if let Some((_, known)) = known.find(|(h, _)| *h == hash) {
+                features.push((hash, known.clone()));
+                continue;
+            }
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(&source.data)
+                .context("invalid media base64")?;
+            if self.vision.is_none() {
+                self.model.release_decode_caches();
+                tracing::info!("loading vision encoder");
+                self.vision = Some(Vision::load(&self.root, &self.model.gpu)?);
+            }
+            let vision = self.vision.as_ref().unwrap();
+            let encoded = if *video {
+                crate::video::encode(vision, &self.model.gpu, &data, self.model.max_context)?
+            } else {
+                vision.image(&self.model.gpu, &data)?
+            };
+            features.push((hash, Rc::new(encoded)));
+        }
+        Ok(features)
+    }
+    fn transcribe(&mut self, prepared: &messages::Prepared) -> Result<(Transcript, Features)> {
+        let mut rendered =
+            self.prompt
+                .render(&prepared.messages, &prepared.tools, prepared.effort)?;
+        let features = self.media(prepared)?;
+        let mut offset = 0;
+        for (_, feature) in &features {
+            let marker = if feature.token == IMAGE {
+                "<|patch|>"
+            } else {
+                "<|video|>"
+            };
+            let index = rendered[offset..]
+                .find(marker)
+                .context("media placeholder missing")?
+                + offset;
+            rendered.replace_range(index..index + marker.len(), &feature.replacement);
+            offset = index + feature.replacement.len();
+        }
+        let live = self.seats.iter().map(|seat| &seat.slot.live);
+        let known = live.chain(self.host_cache.transcripts());
+        let mut transcript = self.prompt.transcribe(&rendered, known)?;
+        let mut placeholders = (0..transcript.ids.len())
+            .filter(|&i| is_placeholder(transcript.ids[i]))
+            .collect::<Vec<_>>()
+            .into_iter();
+        for (hash, feature) in &features {
+            let first = placeholders.next().context("missing media token")?;
+            transcript.add_media(first, *hash);
+            for _ in 1..feature.embeddings.len() {
+                placeholders.next().context("missing media embedding")?;
+            }
+        }
+        ensure!(placeholders.next().is_none(), "unused media embeddings");
+        Ok((transcript, features))
+    }
+
+    /// One chunk of a prompt, then one round of all replies.
+    fn step(&mut self) {
+        self.waiting.retain(|turn| !turn.abandoned());
+        for i in 0..self.seats.len() {
+            let turn = self.seats[i].turn.as_ref();
+            if turn.is_some_and(Turn::abandoned) {
+                self.end(i, Err(anyhow::anyhow!("client disconnected")));
+            }
+        }
+        self.start_waiting();
+        if let Some(i) = self.next_to_read() {
+            match self.read_chunk(i) {
+                Ok(None) => {}
+                Ok(Some(token)) => self.begin_reply(i, token),
+                Err(error) => self.fail(i, &error),
+            }
+        }
+        self.reply();
+    }
+
+    /// Starts the waiting requests that find room, in the order they came.
+    fn start_waiting(&mut self) {
+        let mut i = 0;
+        while let Some(turn) = self.waiting.get(i) {
+            match self.place(&turn.prompt, turn.budget) {
+                Place::Seat(seat) => {
+                    let turn = self.waiting.remove(i).unwrap();
+                    if let Err(error) = self.start(seat, turn) {
+                        self.fail(seat, &error);
+                    }
+                }
+                Place::AfterSharedPrompt => i += 1,
+                Place::Full => return,
+            }
+        }
+    }
+    fn place(&self, prompt: &Transcript, budget: usize) -> Place {
+        let idle = || (0..self.seats.len()).filter(|&i| self.seats[i].turn.is_none());
+        if idle().next().is_none() {
+            return Place::Full;
+        }
+        if self.is_reading_shared(prompt) {
+            return Place::AfterSharedPrompt;
+        }
+        // Its own conversation, or what was not used for longest.
+        let own = idle()
+            .filter(|&i| self.seats[i].goes_on_with(prompt))
+            .map(|i| (self.seats[i].slot.resident(prompt), i))
+            .filter(|&(tokens, _)| tokens > 0)
+            .max();
+        let oldest = idle().min_by_key(|&i| (self.seats[i].worth_saving(), self.seats[i].used));
+        let Some(seat) = own.map(|(_, i)| i).or(oldest) else {
+            return Place::Full;
+        };
+        let reserved = self.reservation(prompt.ids.len(), budget);
+        if self.missing_pages(seat, reserved) > self.spare(seat) {
+            return Place::Full;
+        }
+        Place::Seat(seat)
+    }
+    /// Whether a request is still reading a beginning of `prompt` that nothing else
+    /// holds.
+    fn is_reading_shared(&self, prompt: &Transcript) -> bool {
+        let seats = || self.seats.iter().enumerate();
+        let stored = self.host_cache.find(&self.model, prompt);
+        let stored = stored.map_or(0, |(_, tokens)| tokens);
+        seats()
+            .filter(|(_, seat)| seat.unread().is_some())
+            .any(|(i, reader)| {
+                let common = reader.slot.live.common(prompt).min(prompt.ids.len() - 1);
+                let others = seats().filter(|&(other, _)| other != i);
+                let resident = others.map(|(_, seat)| seat.slot.resident(prompt)).max();
+                common > reader.slot.sequence.position
+                    && common >= resident.unwrap_or(0).max(stored) + WORTH_SAVING
+            })
+    }
+    /// Tokens for which a request has pages from the start: its prompt, its reply and
+    /// the drafts after that.
+    fn reservation(&self, prompt: usize, budget: usize) -> usize {
+        (prompt + budget.min(REPLY_ROOM) + VERIFY_ROWS).min(self.model.max_context)
+    }
+    /// Pages that `seat` lacks for `tokens` tokens.
+    fn missing_pages(&self, seat: usize, tokens: usize) -> usize {
+        let held = self.seats[seat].slot.sequence.held_pages();
+        tokens.div_ceil(PAGE_TOKENS).saturating_sub(held)
+    }
+    /// Pages that `make_room` could free for `seat`.
+    fn spare(&self, seat: usize) -> usize {
+        let others = self.seats.iter().enumerate().filter(|&(i, _)| i != seat);
+        let spare = others.map(|(_, other)| match other.turn {
+            Some(_) => {
+                let held = other.slot.sequence.held_pages();
+                held.saturating_sub(other.needed_pages())
+            }
+            None => other.slot.sequence.held_pages(),
+        });
+        self.pool.free() + spare.sum::<usize>()
+    }
+    /// Frees `pages` pages for `seat`: those that no conversation needs, then those of
+    /// idle conversations, the least recently used first. False if there are not
+    /// enough.
+    fn make_room(&mut self, seat: usize, pages: usize) -> Result<bool> {
+        if self.pool.free() >= pages {
+            return Ok(true);
+        }
+        if self.spare(seat) < pages {
+            return Ok(false);
+        }
+        // Copies to the host may still read the pages.
+        self.model.gpu.wait_aside()?;
+        for (_, other) in self.seats.iter_mut().enumerate().filter(|s| s.0 != seat) {
+            let needed = other.needed_pages();
+            other.slot.sequence.release(needed * PAGE_TOKENS);
+        }
+        while self.pool.free() < pages {
+            let others = self.seats.iter().enumerate().filter(|&(i, other)| {
+                i != seat && other.turn.is_none() && other.slot.sequence.held_pages() > 0
+            });
+            let oldest = others.min_by_key(|(_, other)| other.used);
+            let (oldest, _) = oldest.context("the pool lost pages")?;
+            let Seat { slot, .. } = &mut self.seats[oldest];
+            let (live, end) = (slot.live.clone(), slot.live.ids.len());
+            if end >= WORTH_SAVING {
+                self.host_cache.save(&self.model, slot, live, false, end);
+            }
+            slot.clear(&self.model.gpu)?;
+        }
+        Ok(true)
+    }
+
+    /// Brings `seat` to the longest known beginning of the prompt. A conversation that
+    /// it displaces moves to host memory.
+    fn start(&mut self, seat: usize, mut turn: Turn) -> Result<()> {
+        turn.started = Instant::now();
+        self.clock += 1;
+        let tokens = turn.prompt.ids.len();
+        let reserved = self.reservation(tokens, turn.budget);
+        let prompt = turn.prompt.clone();
+        self.seats[seat].features = turn.features.clone();
+        self.seats[seat].turn = Some(turn);
+        let room = self.missing_pages(seat, reserved);
+        ensure!(self.make_room(seat, room)?, "no room for the conversation");
+
+        let (model, host_cache) = (&self.model, &mut self.host_cache);
+        let displaced = &self.seats[seat];
+        let slot = &displaced.slot;
+        let (common, live_tokens) = (slot.live.common(&prompt), slot.live.ids.len());
+        if common < live_tokens {
+            let text = |t: &Transcript| {
+                let end = t.ids.len().min(common + 32);
+                self.prompt.decode(&t.ids[common..end])
+            };
+            tracing::debug!(common, live = ?text(&slot.live), prompt = ?text(&prompt), "conversations part");
+        }
+        let in_place = slot.resident(&prompt);
+        if in_place < slot.sequence.position {
+            // A copy to the host may still read what the next pass overwrites.
+            model.gpu.wait_aside()?;
+        }
+        if !displaced.goes_on_with(&prompt) {
+            host_cache.save(model, slot, slot.live.clone(), false, in_place);
+        }
+        let others = self.seats.iter().enumerate().filter(|&(i, _)| i != seat);
+        let others = others.map(|(i, other)| (other.slot.resident(&prompt), i));
+        let (on_gpu, other) = others.max().unwrap_or((0, seat));
+        let stored = host_cache.find(model, &prompt);
+        let on_host = stored.map_or(0, |(_, tokens)| tokens);
+        let elsewhere = on_gpu.max(on_host);
+        let copied = elsewhere >= in_place + WORTH_SAVING;
+        let reused = if copied { elsewhere } else { in_place };
+        let source = if !copied {
+            self.seats[seat].slot.rewind(reused);
+            "slot"
+        } else if reused == on_gpu {
+            let [this, other] = self.seats.get_disjoint_mut([seat, other])?;
+            this.slot.copy_from(&model.gpu, &other.slot, reused)?;
+            "other slot"
+        } else {
+            let index = stored.context("the host cache lost a conversation")?.0;
+            host_cache.restore(model, &mut self.seats[seat].slot, index, reused)?;
+            "host"
+        };
+        tracing::info!(
+            seat,
+            prompt_tokens = tokens,
+            live_tokens,
+            common_tokens = common,
+            reused_tokens = reused,
+            source,
+            "prompt cache"
+        );
+        // The system prompt and tools open every new conversation of a client, so
+        // they are also kept on their own.
+        let opening = self.prompt.first_message(&prompt.ids);
+        let seat = &mut self.seats[seat];
+        let turn = seat.turn.as_mut().unwrap();
+        turn.reused = reused;
+        if opening >= WORTH_SAVING && reused < opening && opening < tokens {
+            turn.opening = opening;
+        }
+        seat.slot.live = prompt;
+        seat.slot.sequence.reserve(reserved)?;
+        (seat.reserved, seat.reply, seat.used) = (reserved, tokens, self.clock);
+        Ok(())
+    }
+
+    /// The prompt to read next: one that the next chunk ends, else the oldest.
+    fn next_to_read(&self) -> Option<usize> {
+        let rows = self.model.pass_rows();
+        let unread = self.seats.iter().enumerate();
+        unread
+            .filter_map(|(i, seat)| Some((seat.unread()? > rows, seat.used, i)))
+            .min()
+            .map(|(.., i)| i)
+    }
+    /// Reads one chunk of a prompt. Returns the token after the prompt at its end.
+    fn read_chunk(&mut self, seat: usize) -> Result<Option<u32>> {
+        let (model, host_cache) = (&mut self.model, &mut self.host_cache);
+        let Seat { slot, turn, .. } = &mut self.seats[seat];
+        let turn = turn.as_mut().context("no request to read")?;
+        let ids = &turn.prompt.ids;
+        let start = slot.sequence.position;
+        // The opening ends a chunk, as only the end of a sequence can be saved.
+        let part = if start < turn.opening {
+            turn.opening
+        } else {
+            ids.len()
+        };
+        let end = part.min(start + model.pass_rows());
+        let read = ids[..start].iter().filter(|&&id| is_placeholder(id));
+        let embeddings = turn.features.iter().flat_map(|(_, f)| &f.embeddings);
+        let mut embeddings = embeddings.skip(read.count());
+        let media: Vec<_> = ids[start..end]
+            .iter()
+            .map(|&id| {
+                let embedding = is_placeholder(id).then(|| embeddings.next());
+                embedding.flatten().map(Vec::as_slice)
+            })
+            .collect();
+        model.read(&mut slot.sequence, &ids[start..end], &media)?;
+        if turn.speculative
+            && let (Some(draft), Some(context)) = (&self.draft, &mut slot.context)
+        {
+            draft.observe_prompt(context, model, end, end - start, part)?;
+        }
+        if end == turn.opening {
+            let mut opening = turn.prompt.clone();
+            opening.truncate(end);
+            host_cache.save(model, slot, opening, true, end);
+        }
+        if end < ids.len() {
+            // Pinning would delay the answer after the last pass.
+            (0..PAGES_PER_PASS)
+                .take_while(|_| host_cache.prepare(model, slot, &turn.prompt))
+                .for_each(drop);
+            return Ok(None);
+        }
+        let logits = model.last_logits(end - start)?;
+        turn.sampler.sample(&logits).map(Some)
+    }
+    fn begin_reply(&mut self, seat: usize, token: u32) {
+        let Seat { turn, text, .. } = &mut self.seats[seat];
+        let turn = turn.as_mut().expect("a request was read");
+        let mut text = std::mem::take(text);
+        if turn.speculative {
+            text.resume(&turn.prompt.ids);
+        }
+        let went = turn.reply(&self.prompt, text, token);
+        self.go_on(seat, went);
+    }
+
+    /// One verify pass for every four speculative replies, and a few tokens for each
+    /// of the others.
+    fn reply(&mut self) {
+        let replying: Vec<_> = (0..self.seats.len())
+            .filter(|&i| self.seats[i].replies() && self.has_room(i))
+            .collect();
+        let (drafted, plain): (Vec<_>, Vec<_>) = replying.into_iter().partition(|&i| {
+            let turn = self.seats[i].turn.as_ref();
+            turn.is_some_and(|turn| turn.speculative)
+        });
+        for group in drafted.chunks(LANES) {
+            self.round(group);
+        }
+        for i in plain {
+            match self.burst(i) {
+                Ok(went) => self.go_on(i, went),
+                Err(error) => self.fail(i, &error),
+            }
+        }
+    }
+    /// Claims pages for the next tokens of the reply. It ends without them.
+    fn has_room(&mut self, seat: usize) -> bool {
+        let tokens = self.seats[seat].slot.sequence.position + VERIFY_ROWS;
+        let tokens = tokens.min(self.model.max_context);
+        match self.claim(seat, tokens) {
+            Ok(true) => return true,
+            Ok(false) => {
+                tracing::warn!(seat, "other conversations leave no room for the reply");
+                self.end(seat, Ok(End::Budget));
+            }
+            Err(error) => self.fail(seat, &error),
+        }
+        false
+    }
+    /// False if there are not enough pages. The other replies of the same step cannot
+    /// take claimed ones.
+    fn claim(&mut self, seat: usize, tokens: usize) -> Result<bool> {
+        let room = self.make_room(seat, self.missing_pages(seat, tokens))?;
+        if room {
+            let Seat { slot, reserved, .. } = &mut self.seats[seat];
+            slot.sequence.reserve(tokens)?;
+            *reserved = tokens.max(*reserved);
+        }
+        Ok(room)
+    }
+    fn round(&mut self, seats: &[usize]) {
+        let Some(draft) = &self.draft else { return };
+        let chosen = self.seats.iter_mut().enumerate();
+        let mut lanes: Vec<_> = chosen
+            .filter(|(i, _)| seats.contains(i))
+            .filter_map(|(_, seat)| {
+                let turn = seat.turn.as_mut()?;
+                Some(Lane {
+                    sequence: &mut seat.slot.sequence,
+                    context: seat.slot.context.as_mut()?,
+                    reply: turn.reply.as_mut()?,
+                    sampler: &mut turn.sampler,
+                })
+            })
+            .collect();
+        match speculative::round(&mut self.model, draft, &mut lanes) {
+            Ok(rounds) => {
+                for (&i, (round, walk)) in seats.iter().zip(&rounds) {
+                    let turn = self.seats[i].turn.as_mut().expect("a request replies");
+                    let went = turn.advance(&self.prompt, round, walk);
+                    self.go_on(i, went);
+                }
+            }
+            Err(error) => seats.iter().for_each(|&i| self.fail(i, &error)),
+        }
+    }
+    /// A few tokens of a reply without drafts. The outer error is the engine's.
+    fn burst(&mut self, seat: usize) -> Result<Result<Option<End>>> {
+        let Seat { slot, turn, .. } = &mut self.seats[seat];
+        let turn = turn.as_mut().context("no request to answer")?;
+        let reply = turn.reply.as_ref().context("the prompt is not read")?;
+        let (anchor, tokens) = (reply.anchor(), BURST.min(reply.remaining()));
+        if turn.sampler.greedy() {
+            // The first token is the anchor again.
+            let next = self
+                .model
+                .greedy_tokens(&mut slot.sequence, anchor, tokens + 1);
+            for token in next.skip(1) {
+                let went = turn.emit_token(&self.prompt, token?);
+                if !matches!(went, Ok(None)) {
+                    return Ok(went);
+                }
+            }
+            return Ok(Ok(None));
+        }
+        let mut token = anchor;
+        for _ in 0..tokens {
+            let logits = self.model.step(&mut slot.sequence, token, None, true)?;
+            token = turn.sampler.sample(&logits.context("missing logits")?)?;
+            let went = turn.emit_token(&self.prompt, token);
+            if !matches!(went, Ok(None)) {
+                return Ok(went);
+            }
+        }
+        Ok(Ok(None))
+    }
+
+    /// Ends the request if its reply came to an end.
+    fn go_on(&mut self, seat: usize, went: Result<Option<End>>) {
+        match went {
+            Ok(None) => {}
+            Ok(Some(end)) => self.end(seat, Ok(end)),
+            Err(error) => self.end(seat, Err(error)),
+        }
+    }
+    /// Ends the request on `seat` and keeps everything computed, also after a
+    /// malformed or an interrupted reply.
+    fn end(&mut self, seat: usize, ended: Result<End>) {
+        let Seat {
+            slot,
+            turn,
+            text,
+            used,
+            ..
+        } = &mut self.seats[seat];
+        let Some(mut turn) = turn.take() else { return };
+        self.clock += 1;
+        *used = self.clock;
+        let closed = ended.and_then(|end| turn.close(&self.prompt, end, &mut self.tool_calls));
+        let kept = turn.append_reply(&self.prompt, &mut slot.live);
+        slot.settle();
+        if let Err(error) = closed.and(kept) {
+            turn.fail(&error);
+        }
+        if turn.speculative {
+            log_drafts(&turn.stats(), &mut self.totals);
+        }
+        if let Some(reply) = turn.reply {
+            *text = reply.into_text();
+        }
+    }
+    /// Ends the request on `seat` after an error that leaves nothing to rely on there.
+    fn fail(&mut self, seat: usize, error: &anyhow::Error) {
+        let Seat { slot, turn, .. } = &mut self.seats[seat];
+        if let Err(error) = slot.clear(&self.model.gpu) {
+            tracing::error!(%error, seat, "slot not cleared");
+        }
+        if let Some(turn) = turn.take() {
+            turn.fail(error);
+        }
+    }
+}
+
+fn log_drafts(stats: &speculative::Stats, totals: &mut speculative::Stats) {
+    totals.add(stats);
+    tracing::info!(
+        verifies = stats.verifies,
+        drafted = stats.drafted,
+        accepted = stats.accepted,
+        acceptance_rate = stats.acceptance_rate(),
+        tokens_per_verify = stats.tokens_per_verify(),
+        draft_seconds = stats.draft_seconds,
+        verify_seconds = stats.verify_seconds,
+        copied = stats.copied,
+        copies_accepted = stats.copies_accepted,
+        total_verifies = totals.verifies,
+        total_acceptance_rate = totals.acceptance_rate(),
+        total_tokens_per_verify = totals.tokens_per_verify(),
+        "speculative decode"
+    );
+}
+
+#[cfg(test)]
+mod tests;

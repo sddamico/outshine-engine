@@ -10,6 +10,10 @@ use image::{
 };
 use std::path::Path;
 
+/// Patches whose attention is scored at a time. All 16,384 of the largest image at once
+/// would take 1.5 GiB.
+const ATTENTION_ROWS: usize = 4096;
+
 struct Linear {
     matrix: Matrix,
     bias: Option<Buffer>,
@@ -210,8 +214,9 @@ impl Vision {
         let attended = Buffer::zeros(tokens * dim)?;
         let projected = Buffer::zeros(tokens * dim)?;
         let intermediate = Buffer::zeros(tokens * self.inter)?;
-        let scores = Buffer::new(tokens * tokens * 4)?;
-        let probabilities = Buffer::zeros(tokens * tokens)?;
+        let rows = tokens.min(ATTENTION_ROWS);
+        let scores = Buffer::new(rows * tokens * 4)?;
+        let probabilities = Buffer::zeros(rows * tokens)?;
         self.patch.forward(g, &pixels, &x, tokens)?;
         let mut positional = vec![0f32; tokens * dim];
         for i in 0..tokens {
@@ -257,6 +262,7 @@ impl Vision {
                 &attended,
                 &scores,
                 &probabilities,
+                rows,
                 tokens,
                 self.heads,
                 dim / self.heads,

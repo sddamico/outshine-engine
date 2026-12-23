@@ -3,6 +3,7 @@ mod cache;
 mod checkpoint;
 mod copy;
 mod draft;
+mod engine;
 mod gpu;
 mod lowbit;
 mod messages;
@@ -12,6 +13,7 @@ mod reasoning;
 mod responses;
 mod sampling;
 mod server;
+mod slot;
 mod speculative;
 #[cfg(test)]
 mod tests;
@@ -77,6 +79,25 @@ fn host_cache() -> anyhow::Result<usize> {
         .transpose()?
         .unwrap_or(8192);
     Ok(mebibytes << 20)
+}
+
+/// Conversations that run at the same time.
+fn conversations() -> anyhow::Result<usize> {
+    Ok(std::env::var("OUTSHINE_CONVERSATIONS")
+        .ok()
+        .map(|v| v.parse())
+        .transpose()?
+        .unwrap_or(1))
+}
+
+/// Tokens that the conversations on the GPU can have together, by default one full
+/// context.
+fn shared_context(context: usize) -> anyhow::Result<usize> {
+    Ok(std::env::var("OUTSHINE_SHARED_CONTEXT")
+        .ok()
+        .map(|v| v.parse())
+        .transpose()?
+        .unwrap_or(context))
 }
 
 /// File that keeps the host cache from one run of the server to the next.
@@ -146,18 +167,22 @@ fn main() -> anyhow::Result<()> {
             let port = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(8001);
             let context = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(8192);
             server::serve(server::Settings {
-                root: root.into(),
-                context,
+                engine: engine::Settings {
+                    root: root.into(),
+                    context,
+                    conversations: conversations()?,
+                    shared_context: shared_context(context)?,
+                    prefill_chunk: prefill_chunk()?,
+                    draft_root: dflash_dir(),
+                    seed: seed()?,
+                    memory_mode: memory_mode()?,
+                    reasoning_guard: reasoning_guard()?,
+                    host_cache: host_cache()?,
+                    cache_file: cache_file(),
+                    escapes: escapes()?,
+                },
                 address: (host()?, port).into(),
-                prefill_chunk: prefill_chunk()?,
-                draft_root: dflash_dir(),
-                seed: seed()?,
-                memory_mode: memory_mode()?,
                 temperature: default_temperature()?,
-                reasoning_guard: reasoning_guard()?,
-                host_cache: host_cache()?,
-                cache_file: cache_file(),
-                escapes: escapes()?,
             })
         }
         Some("generate") => {
@@ -179,8 +204,10 @@ fn main() -> anyhow::Result<()> {
             let ids = prompt.encode(&rendered)?;
             tracing::info!(prompt_tokens = ids.len(), "loading model");
             let mut model = model::Model::load(root, 2048, prefill_chunk()?)?;
+            let mut sequence = model.sequence(&gpu::PagePool::new(model.max_context)?)?;
             let start = std::time::Instant::now();
-            let mut logits = model.prefill(&ids, &vec![None; ids.len()], || false)?;
+            let mut logits =
+                model.prefill(&mut sequence, &ids, &vec![None; ids.len()], || false)?;
             let mut output = Vec::new();
             for _ in 0..128 {
                 let id = logits
@@ -193,7 +220,7 @@ fn main() -> anyhow::Result<()> {
                 if id == prompt.token("<|eot|>")? || id == 200001 {
                     break;
                 }
-                logits = model.step(id, None, true)?.unwrap();
+                logits = model.step(&mut sequence, id, None, true)?.unwrap();
             }
             let decoded = prompt.decode(&output)?;
             std::fs::create_dir_all("artifacts")?;

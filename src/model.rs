@@ -1,9 +1,8 @@
 use crate::{
-    cache::Rows,
     checkpoint::Checkpoint,
     gpu::{
-        Access, Buffer, CompressedHeadScales, Gpu, KvCache, NibbleScales, PackedScales,
-        RadixWeights, Ring, Storage, TiledDown, UpPrefetch, is_tiled,
+        AttentionLane, Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, PagePool,
+        RadixWeights, Storage, TiledDown, TreeRows, UpPrefetch, is_tiled,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -25,7 +24,10 @@ impl TextConfig {
 }
 
 mod dflash;
+mod sequence;
 pub(crate) use dflash::TAPS;
+pub use dflash::{Draws, VERIFY_ROWS};
+pub use sequence::Sequence;
 
 #[derive(Clone, Deserialize, Debug)]
 pub struct TextConfig {
@@ -286,7 +288,6 @@ struct Layer {
     post_attn_norm: Buffer,
     pre_ffn_norm: Buffer,
     post_ffn_norm: Buffer,
-    kv: KvCache,
 }
 impl Layer {
     fn down(
@@ -549,7 +550,7 @@ impl Chunk {
             scales,
             inverse: &self.inverse,
         };
-        terms.encode(gpu, x, n, m[0].0.cols)?;
+        terms.encode(gpu, x, 0, n, m[0].0.cols)?;
         terms.multiply(gpu, m, n)
     }
 }
@@ -560,8 +561,9 @@ pub(crate) struct Terms<'a> {
     inverse: &'a Buffer,
 }
 impl Terms<'_> {
-    pub fn encode(&self, gpu: &Gpu, x: &Buffer, n: usize, cols: usize) -> Result<()> {
-        gpu.quant4_terms(x, self.packed, self.scales, self.inverse, n, cols)
+    /// Encodes `n` rows of `x` from row `first` on.
+    pub fn encode(&self, gpu: &Gpu, x: &Buffer, first: usize, n: usize, cols: usize) -> Result<()> {
+        gpu.quant4_terms(x, first, self.packed, self.scales, self.inverse, n, cols)
     }
     /// Multiplies the `n` encoded rows with W4A16 matrices of their width.
     pub fn multiply<const N: usize>(
@@ -594,24 +596,17 @@ pub struct Model {
     a: Activations,
     chunk: Option<Chunk>,
     dflash: Option<dflash::Target>,
-    /// Tokens in the KV cache.
-    pub position: usize,
-    /// KV slots of a sliding layer.
+    /// Positions that each ring of a conversation holds.
     pub(crate) ring_slots: usize,
-    /// Older positions have left the sliding layers' rings.
-    evicted: usize,
     pub max_context: usize,
 }
 /// Free VRAM that optional decode caches leave for lazy CUDA allocations
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
-/// Free VRAM that the history codes and the low-bit copies of the head leave. The
-/// vision encoder takes 1.7 GiB, its workspace for the largest image 2.2 GiB
-/// and that of long prompts 192 MiB.
-pub(crate) const MEDIA_HEADROOM: usize = 6 << 30;
-/// Tokens from which a decode step reads the kept codes of a longer window
-/// instead of its BF16 keys and values.
-const CODED_DECODE: usize = 8192;
+/// Free VRAM that conversations and the low-bit copies of the head leave. The
+/// vision encoder takes 1.7 GiB, its workspace for the largest image 1.1 GiB
+/// and that of long prompts 192 MiB. With what CUDA adds, 3.5 GiB were measured.
+pub(crate) const MEDIA_HEADROOM: usize = 9 << 29;
 /// Negative log-likelihood of `next[i]` and the likeliest token for each row
 /// `i` of `width` raw logits.
 fn score_rows(
@@ -653,59 +648,38 @@ fn score_rows(
     Ok(scores)
 }
 
+/// What a batched pass computes for one conversation.
+struct Part<'a> {
+    sequence: &'a mut Sequence,
+    /// Where its rows start in the pass.
+    first_row: usize,
+    ids: &'a [u32],
+    /// As many as `ids`, or none.
+    media: &'a [Option<&'a [f32]>],
+    /// Set where the rows are not consecutive tokens.
+    tree: Option<TreeRows>,
+}
+
 impl Model {
-    fn advance(&mut self, rows: usize) {
-        if self.position == 0 {
-            self.evicted = 0;
-        }
-        self.position += rows;
-        self.evicted = self
-            .evicted
-            .max(self.position.saturating_sub(self.ring_slots));
+    /// Shortens the rings so that those of `conversations` take no more room than two
+    /// of full length. Each can then step back less far.
+    pub fn share_rings(&mut self, conversations: usize) {
+        let least = self.config.sliding_window + self.pass_rows().max(2 << 10);
+        let slots = 2 * self.ring_slots / conversations;
+        self.ring_slots = self.ring_slots.min(slots.max(least));
     }
-    fn kv(&self, sliding: bool, access: Access) -> impl Iterator<Item = Rows<'_>> {
-        let c = &self.config;
-        let width = c.num_key_value_heads * c.head_dim;
-        self.layers
-            .iter()
-            .filter(move |l| (l.kv.ring().window < self.max_context) == sliding)
-            .flat_map(move |l| {
-                l.kv.buffers(access).map(|buffer| Rows {
-                    buffer,
-                    slots: l.kv.ring().slots,
-                    width,
-                })
-            })
-    }
-    pub(crate) fn global_kv(&self, access: Access) -> impl Iterator<Item = Rows<'_>> {
-        self.kv(false, access)
-    }
-    pub(crate) fn sliding_kv(&self, access: Access) -> impl Iterator<Item = Rows<'_>> {
-        self.kv(true, access)
-    }
-    pub(crate) fn oldest_ring_token(&self) -> usize {
-        self.evicted
-    }
-    /// The caches hold a sequence of `position` tokens whose sliding layers
-    /// start at `oldest`.
-    pub(crate) fn resume_from(&mut self, position: usize, oldest: usize) {
-        self.position = position;
-        self.evicted = oldest;
-    }
-    /// The next token at `position` can still read its whole sliding window.
-    pub fn can_resume(&self, position: usize) -> bool {
-        position <= self.position
-            && (position + 1).saturating_sub(self.config.sliding_window) >= self.evicted
+    /// Empty GPU memory for a conversation, with pages from `pool`.
+    pub fn sequence(&self, pool: &PagePool) -> Result<Sequence> {
+        let (slots, rows) = (self.ring_slots, self.pass_rows());
+        Sequence::new(&self.config, pool, self.max_context, slots, rows)
     }
     /// Loads what speeds up decoding without a drafter. The gate and up weights are
     /// the largest and save the least, so they go last. A long context, whose codes
     /// save the most, leaves no room for them.
     pub fn cache_decode_weights(&mut self) -> Result<()> {
-        let released = self.gpu.free_bytes()?;
         self.cache_down_weights()?;
         self.cache_gate_up_scales()?;
         self.cache_head_scales()?;
-        self.keep_codes_within(released)?;
         self.cache_gate_up_weights()
     }
 
@@ -813,43 +787,6 @@ impl Model {
         Ok(())
     }
 
-    /// Keeps the bytes in which batched attention reads the KV cache, so that a pass
-    /// encodes only the positions since the last one. Everything else that stays
-    /// on the GPU must be loaded by now.
-    pub fn keep_history_codes(&mut self) -> Result<()> {
-        self.keep_codes_within(self.gpu.free_bytes()?)
-    }
-    /// `released` bytes are free once media has displaced the decode caches.
-    fn keep_codes_within(&mut self, released: usize) -> Result<()> {
-        let rows = self.pass_rows();
-        let bytes = self
-            .layers
-            .iter()
-            .map(|l| l.kv.code_bytes(rows))
-            .sum::<usize>();
-        if released < bytes + MEDIA_HEADROOM
-            || self.gpu.free_bytes()? < bytes + DECODE_CACHE_HEADROOM
-        {
-            tracing::info!(bytes, "no room for history codes");
-            return Ok(());
-        }
-        for layer in &mut self.layers {
-            layer.kv.keep_codes(rows)?;
-        }
-        tracing::info!(bytes, "kept history codes");
-        Ok(())
-    }
-    /// Runs `pass` as a model that keeps no history codes.
-    #[cfg(test)]
-    pub(crate) fn without_history_codes<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
-        let kept: Vec<_> = self.layers.iter_mut().map(|l| l.kv.codes.take()).collect();
-        let result = pass(self);
-        for (layer, codes) in self.layers.iter_mut().zip(kept) {
-            layer.kv.codes = codes;
-        }
-        result
-    }
-
     /// Make room for the vision encoder before its first use.
     pub fn release_decode_caches(&mut self) {
         for layer in &mut self.layers {
@@ -880,7 +817,8 @@ impl Model {
         ensure!(
             c.head_dim == 128
                 && c.num_hidden_layers == c.layer_types.len()
-                && c.layer_types.len() == c.layer_rope_theta.len(),
+                && c.layer_types.len() == c.layer_rope_theta.len()
+                && (c.num_attention_heads, c.num_key_value_heads) == (32, 2),
             "unsupported architecture"
         );
         let mut gpu = Gpu::new()?;
@@ -903,6 +841,7 @@ impl Model {
         let embed = Matrix::load_in(&mut ck, &gpu, "model.language_model.embed_tokens", storage)?;
         let head = Matrix::load(&mut ck, &gpu, "lm_head")?;
         let final_norm = vector(&mut ck, "model.language_model.norm.weight")?;
+
         let mut layers = Vec::new();
         for i in 0..c.num_hidden_layers {
             let base = format!("model.language_model.layers.{i}");
@@ -930,18 +869,7 @@ impl Model {
                 &mut ck,
                 &format!("{base}.post_feedforward_layernorm.weight"),
             )?;
-            let ring = if c.layer_types[i] == "sliding_attention" {
-                Ring {
-                    slots: ring_slots,
-                    window: max_context.min(c.sliding_window),
-                }
-            } else {
-                Ring {
-                    slots: max_context,
-                    window: max_context,
-                }
-            };
-            let kv = KvCache::new(ring, c.num_key_value_heads * c.head_dim)?;
+
             layers.push(Layer {
                 q,
                 k,
@@ -958,7 +886,6 @@ impl Model {
                 post_attn_norm,
                 pre_ffn_norm,
                 post_ffn_norm,
-                kv,
             });
             if (i + 1) % 8 == 0 {
                 tracing::info!(
@@ -968,6 +895,7 @@ impl Model {
                 );
             }
         }
+
         let hidden = c.hidden_size;
         let inter = c.intermediate_size;
         let attn = c.num_attention_heads * c.head_dim;
@@ -1016,14 +944,13 @@ impl Model {
             a,
             chunk,
             dflash: None,
-            position: 0,
             ring_slots,
-            evicted: 0,
             max_context,
         })
     }
     pub fn step(
         &mut self,
+        s: &mut Sequence,
         token: u32,
         feature: Option<&[f32]>,
         logits: bool,
@@ -1032,16 +959,22 @@ impl Model {
             (token as usize) < self.config.vocab_size,
             "token out of range"
         );
-        self.forward_token(StepToken::Known(token), feature)?;
+        self.forward_token(s, StepToken::Known(token), feature)?;
         logits.then(|| self.logits()).transpose()
     }
-    fn forward_token(&mut self, token: StepToken, feature: Option<&[f32]>) -> Result<()> {
+    fn forward_token(
+        &mut self,
+        s: &mut Sequence,
+        token: StepToken,
+        feature: Option<&[f32]>,
+    ) -> Result<()> {
         let c = &self.config;
         let a = &self.a;
         let g = &self.gpu;
-        let pos = self.position;
+        let pos = s.position;
         ensure!(pos < self.max_context, "context limit reached");
-        g.wait_aside()?;
+        s.reserve(pos + 1)?;
+        g.begin_pass()?;
         if let Some(feature) = feature {
             ensure!(feature.len() == c.hidden_size, "invalid media embedding");
             a.x.write(
@@ -1083,7 +1016,7 @@ impl Model {
             c.rms_norm_eps,
             1,
         )?;
-        for (i, l) in self.layers.iter().enumerate() {
+        for (i, (l, kv)) in self.layers.iter().zip(&s.caches).enumerate() {
             g.project_attention(
                 &a.normalized,
                 [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)]
@@ -1091,19 +1024,19 @@ impl Model {
             )?;
             let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
             let (eps, theta, scale) = (c.rms_norm_eps, c.layer_rope_theta[i], c.qk_scale_factor);
-            if l.kv.keeps_codes() && pos.min(l.kv.ring().window) >= CODED_DECODE {
+            if kv.is_paged() {
                 g.prepare_qk(
-                    &a.q, &a.k, &a.v, &l.kv, 1, qh, kvh, dim, pos, eps, theta, scale, None,
+                    &a.q, &a.k, &a.v, kv, 1, qh, kvh, dim, pos, eps, theta, scale, None,
                 )?;
                 g.prefill_attention(
-                    &a.q, &a.k, &a.v, &l.kv, &a.attn, pos, 1, qh, kvh, dim, &a.gate, None,
+                    &a.q, &a.k, &a.v, kv, &a.attn, pos, 1, qh, kvh, dim, &a.gate, None,
                 )?;
             } else {
                 g.decode_attention(
                     &a.q,
                     &a.k,
                     &a.v,
-                    &l.kv,
+                    kv,
                     &a.attn,
                     &a.attn_partials,
                     &a.gate,
@@ -1173,7 +1106,7 @@ impl Model {
                     .map(|weights| UpPrefetch::BeforeAttention(weights.buffers()[0])),
             )?;
         }
-        self.advance(1);
+        s.advance(1);
         Ok(())
     }
     fn project_logits(&self) -> Result<()> {
@@ -1201,8 +1134,8 @@ impl Model {
             None => self.head.forward(g, &a.normalized, &a.logits, &a.scratch),
         }
     }
-    fn queue_greedy(&mut self, token: StepToken, step: usize) -> Result<()> {
-        self.forward_token(token, None)?;
+    fn queue_greedy(&mut self, s: &mut Sequence, token: StepToken, step: usize) -> Result<()> {
+        self.forward_token(s, token, None)?;
         self.project_logits()?;
         self.gpu.queue_argmax(
             &self.a.logits,
@@ -1214,7 +1147,12 @@ impl Model {
     /// The prompt supplies the first id. Queue the next embedding from the
     /// device id before the CPU waits on the current result. On early stop
     /// the last emitted token can already be in KV, reflected in position.
-    pub fn greedy_tokens(&mut self, first: u32, limit: usize) -> impl Iterator<Item = Result<u32>> {
+    pub fn greedy_tokens(
+        &mut self,
+        s: &mut Sequence,
+        first: u32,
+        limit: usize,
+    ) -> impl Iterator<Item = Result<u32>> {
         (0..limit).map(move |step| {
             if step == 0 {
                 ensure!(
@@ -1224,10 +1162,10 @@ impl Model {
                 return Ok(first);
             }
             if step == 1 {
-                self.queue_greedy(StepToken::Known(first), step)?;
+                self.queue_greedy(s, StepToken::Known(first), step)?;
             }
             if step + 1 < limit {
-                self.queue_greedy(StepToken::Selected, step + 1)?;
+                self.queue_greedy(s, StepToken::Selected, step + 1)?;
             }
             self.gpu.wait_argmax(step, self.config.vocab_size)
         })
@@ -1250,11 +1188,12 @@ impl Model {
     /// token and `None` elsewhere. `cancelled` is checked between chunks.
     pub fn prefill(
         &mut self,
+        s: &mut Sequence,
         ids: &[u32],
         media: &[Option<&[f32]>],
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<f32>> {
-        self.prefill_observed(ids, media, cancelled, |_, _| Ok(()))
+        self.prefill_observed(s, ids, media, cancelled, |_, _, _| Ok(()))
     }
     /// Most tokens of a prompt that one pass reads.
     pub(crate) fn pass_rows(&self) -> usize {
@@ -1264,51 +1203,61 @@ impl Model {
     /// queued. `draft_features` holds the taps of a batched pass until the next.
     pub fn prefill_observed(
         &mut self,
+        s: &mut Sequence,
         ids: &[u32],
         media: &[Option<&[f32]>],
         cancelled: impl Fn() -> bool,
-        mut observe: impl FnMut(&Model, usize) -> Result<()>,
+        mut observe: impl FnMut(&Model, &Sequence, usize) -> Result<()>,
     ) -> Result<Vec<f32>> {
         ensure!(!ids.is_empty(), "empty prompt");
         ensure!(media.len() == ids.len(), "media does not match prompt");
         ensure!(
-            self.position + ids.len() <= self.max_context,
+            s.position + ids.len() <= self.max_context,
             "prompt exceeds context"
         );
-        let Some(rows) = self.chunk.as_ref().map(|c| c.rows) else {
-            let mut result = None;
-            for (i, (&id, feature)) in ids.iter().zip(media).enumerate() {
-                ensure!(!cancelled(), "client disconnected");
-                result = self.step(id, *feature, i + 1 == ids.len())?;
-                observe(self, 1)?;
-            }
-            return result.context("missing prefill logits");
-        };
-        let started = std::time::Instant::now();
-        let mut done = 0;
+        let rows = self.pass_rows();
         for (tokens, features) in ids.chunks(rows).zip(media.chunks(rows)) {
             ensure!(!cancelled(), "client disconnected");
-            self.forward_chunk(tokens, features, None)?;
-            observe(self, tokens.len())?;
-            done += tokens.len();
-            tracing::debug!(tokens = done, total = ids.len(), "prefill");
+            self.read(s, tokens, features)?;
+            observe(self, s, tokens.len())?;
         }
-        let c = self.chunk.as_ref().unwrap();
-        let last = (ids.len() - 1) % rows;
-        let hidden = self.config.hidden_size;
-        self.gpu.copy(&c.x, last * hidden, &self.a.x, 0, hidden)?;
-        let logits = self.logits()?;
-        tracing::info!(
-            tokens = ids.len(),
-            chunk = rows,
-            seconds = started.elapsed().as_secs_f64(),
-            "prefill"
-        );
-        Ok(logits)
+        self.last_logits((ids.len() - 1) % rows + 1)
+    }
+    /// Reads up to `pass_rows` prompt tokens in one pass.
+    pub(crate) fn read(
+        &mut self,
+        s: &mut Sequence,
+        ids: &[u32],
+        media: &[Option<&[f32]>],
+    ) -> Result<()> {
+        match (&self.chunk, ids) {
+            (None, &[id]) => self.step(s, id, media[0], false).map(drop),
+            _ => self.forward(&mut [Part {
+                sequence: s,
+                first_row: 0,
+                ids,
+                media,
+                tree: None,
+            }]),
+        }
+    }
+    /// The logits after a pass of `rows` prompt tokens.
+    pub(crate) fn last_logits(&self, rows: usize) -> Result<Vec<f32>> {
+        if let Some(c) = &self.chunk {
+            let hidden = self.config.hidden_size;
+            self.gpu
+                .copy(&c.x, (rows - 1) * hidden, &self.a.x, 0, hidden)?;
+        }
+        self.logits()
     }
     /// Negative log-likelihood of the next token and the model's own choice at
     /// every `stride`th row of `ids`, whose last token is only predicted.
-    pub fn score(&mut self, ids: &[u32], stride: usize) -> Result<Vec<(f64, usize)>> {
+    pub fn score(
+        &mut self,
+        s: &mut Sequence,
+        ids: &[u32],
+        stride: usize,
+    ) -> Result<Vec<(f64, usize)>> {
         const ROWS: usize = 64;
         let c = self.config.clone();
         let rows = self.chunk.as_ref().context("scoring needs batches")?.rows;
@@ -1317,7 +1266,7 @@ impl Model {
         let mut scores = Vec::new();
         for (index, tokens) in ids[..ids.len() - 1].chunks(rows).enumerate() {
             let base = index * rows;
-            self.forward_chunk(tokens, &vec![None; tokens.len()], None)?;
+            self.read(s, tokens, &vec![None; tokens.len()])?;
             let chunk = self.chunk.as_ref().unwrap();
             self.gpu.norm(
                 &chunk.x,
@@ -1356,23 +1305,22 @@ impl Model {
         }
         Ok(scores)
     }
-    /// One batched pass over consecutive tokens, or over the rows of `tree`.
-    fn forward_chunk(
-        &mut self,
-        ids: &[u32],
-        media: &[Option<&[f32]>],
-        tree: Option<&crate::gpu::TreeRows>,
-    ) -> Result<()> {
+    /// One batched pass over the rows of all `parts`, one after the other.
+    fn forward(&mut self, parts: &mut [Part]) -> Result<()> {
+        for p in parts.iter_mut() {
+            p.sequence.reserve(p.sequence.position + p.ids.len())?;
+        }
         let c = &self.config;
-        let a = self.chunk.as_ref().unwrap();
+        let a = self.chunk.as_ref().context("no batched passes")?;
         let g = &self.gpu;
+        let ids: Vec<u32> = parts.iter().flat_map(|p| p.ids).copied().collect();
+        let media = parts.iter().flat_map(|p| p.media.iter().zip(p.first_row..));
         let n = ids.len();
-        let pos = self.position;
         let padded = n.next_multiple_of(16);
         let hidden = c.hidden_size;
         let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         ensure!(n > 0 && n <= a.rows, "invalid prefill chunk");
-        g.wait_aside()?;
+        g.begin_pass()?;
         ensure!(
             ids.iter().all(|&t| (t as usize) < c.vocab_size),
             "token out of range"
@@ -1389,7 +1337,7 @@ impl Model {
             hidden,
         )?;
         g.norm(&a.x, None, None, &a.x, n, hidden, c.rms_norm_eps, 0)?;
-        for (row, feature) in media.iter().enumerate() {
+        for (feature, row) in media {
             if let Some(feature) = feature {
                 ensure!(feature.len() == hidden, "invalid media embedding");
                 a.x.write_at(
@@ -1428,26 +1376,35 @@ impl Model {
                 }
             }
             g.mark("qkvg")?;
-            g.prepare_qk(
-                &a.q,
-                &a.k,
-                &a.v,
-                &l.kv,
-                n,
-                qh,
-                kvh,
-                dim,
-                pos,
-                c.rms_norm_eps,
-                c.layer_rope_theta[i],
-                c.qk_scale_factor,
-                tree,
-            )?;
-            g.mark("rope")?;
-            g.prefill_attention(
-                &a.q, &a.k, &a.v, &l.kv, &a.attn, pos, n, qh, kvh, dim, &a.gate, tree,
-            )?;
-            g.mark(if l.kv.ring().window == self.max_context {
+            let (eps, theta, scale) = (c.rms_norm_eps, c.layer_rope_theta[i], c.qk_scale_factor);
+            if let [p] = &*parts {
+                let (kv, pos) = (&p.sequence.caches[i], p.sequence.position);
+                let tree = p.tree.as_ref();
+                g.prepare_qk(
+                    &a.q, &a.k, &a.v, kv, n, qh, kvh, dim, pos, eps, theta, scale, tree,
+                )?;
+                g.mark("rope")?;
+                g.prefill_attention(
+                    &a.q, &a.k, &a.v, kv, &a.attn, pos, n, qh, kvh, dim, &a.gate, tree,
+                )?;
+            } else {
+                let lanes = parts.iter().map(|p| AttentionLane {
+                    cache: &p.sequence.caches[i],
+                    pos: p.sequence.position,
+                    rows: p.ids.len(),
+                    tree: p.tree.as_ref(),
+                });
+                let lanes: Vec<_> = lanes.collect();
+                g.attend_lanes(
+                    [&a.q, &a.k, &a.v],
+                    &a.gate,
+                    &a.attn,
+                    &lanes,
+                    (qh, kvh, dim),
+                    (eps, theta, scale),
+                )?;
+            }
+            g.mark(if parts[0].sequence.caches[i].is_paged() {
                 "attention_global"
             } else {
                 "attention_local"
@@ -1499,7 +1456,9 @@ impl Model {
             }
             g.mark("norm")?;
         }
-        self.advance(n);
+        for p in parts {
+            p.sequence.advance(p.ids.len());
+        }
         if let Some(d) = &mut self.dflash {
             d.rows = n;
         }
