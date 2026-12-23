@@ -164,9 +164,9 @@ struct Block {
     operands: Buffer,
     screen_scores: Buffer,
     screen_workspace: Buffer,
-    candidate_scores: Buffer,
-    candidates: Buffer,
-    selector_hidden: Buffer,
+    /// What the selector reads: its hidden state `[rows, rank]`, then the
+    /// scores and the ids of the candidates `[steps, top_k]`.
+    selector: Buffer,
 }
 /// Activations of the context rows that a verify pass kept.
 struct ContextRows {
@@ -426,9 +426,7 @@ impl Draft {
             operands: Buffer::new(Lowbit::operand_bytes(inter))?,
             screen_scores: Buffer::new(rows * head.rows * 4)?,
             screen_workspace: Buffer::new(unsafe { dr_screen_workspace(rows as _) })?,
-            candidate_scores: Buffer::new(rows * top_k * 4)?,
-            candidates: Buffer::new(rows * top_k * 4)?,
-            selector_hidden: Buffer::zeros(rows * d.selector_rank)?,
+            selector: Buffer::new(rows * (d.selector_rank * 2 + top_k * 8))?,
         };
         let context = ContextRows {
             hidden: Buffer::zeros(rows * hidden)?,
@@ -713,6 +711,9 @@ impl Draft {
         let drafted = unsafe { p(&b.normalized).byte_add(hidden * 2) };
         let head = &model.head;
         let top_k = d.selector_top_k;
+        let rank = d.selector_rank;
+        let (scores_at, listed) = (rows * rank * 2, steps * top_k * 4);
+        let ids_at = scores_at + listed;
         let screened = ScreenedHead::new(head, self.head_screen.as_ref(), self.vocab);
         check(unsafe {
             dr_screen_topk(
@@ -722,29 +723,26 @@ impl Draft {
                 top_k as _,
                 p(&b.screen_scores),
                 p(&b.screen_workspace),
-                p(&b.candidate_scores),
-                p(&b.candidates),
+                p(&b.selector).byte_add(scores_at),
+                p(&b.selector).byte_add(ids_at),
             )
         })?;
-        let rank = d.selector_rank;
         g.matmul16(
             &self.selector_projection.weight,
             &b.normalized,
-            &b.selector_hidden,
+            &b.selector,
             rank,
             rows,
             hidden,
         )?;
-        let candidates = b.candidates.read(steps * top_k * 4)?;
-        let unary = b.candidate_scores.read(steps * top_k * 4)?;
-        let hidden = b.selector_hidden.read((steps + 1) * rank * 2)?;
+        let read = b.selector.read(ids_at + listed)?;
         fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
             bytes.as_chunks().0.iter().copied().map(word).collect()
         }
         Ok(Lattice {
-            candidates: &words(&candidates, u32::from_le_bytes),
-            unary: &words(&unary, f32::from_le_bytes),
-            hidden: &hidden[rank * 2..]
+            candidates: &words(&read[ids_at..], u32::from_le_bytes),
+            unary: &words(&read[scores_at..ids_at], f32::from_le_bytes),
+            hidden: &read[rank * 2..scores_at]
                 .as_chunks::<2>()
                 .0
                 .iter()
