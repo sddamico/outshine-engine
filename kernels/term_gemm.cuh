@@ -24,10 +24,10 @@ struct alignas(128) TermGemm {
 };
 
 // Two warps side by side cover `Rows` weight rows each, and `TokenWarps` such
-// pairs 16 * `Tokens` tokens each.
-template <int TokenWarps, int Tokens, int Rows> struct TermTile {
+// pairs 16 * `Tokens` tokens each. `Splits` such groups take the stages in turn.
+template <int TokenWarps, int Tokens, int Rows, int Splits> struct TermTile {
   static constexpr int tokens = TokenWarps * Tokens * 16, rows = 2 * Rows;
-  static constexpr int warps = 2 * TokenWarps, threads = 32 * warps;
+  static constexpr int warps = 2 * TokenWarps, threads = 32 * warps * Splits;
   static_assert(tokens <= 128 && 128 % tokens == 0 && Rows % 16 == 0);
   // Rows that do not divide the 128 of a scale block may lie in two of them.
   static constexpr int row_blocks = 128 % Rows ? 2 : 1;
@@ -37,11 +37,14 @@ template <int TokenWarps, int Tokens, int Rows> struct TermTile {
     alignas(512) uint8_t w[2][Rows * TG_BYTES];
     alignas(16) uint8_t xs[2][TG_SCALES], ws[2][row_blocks][TG_SCALES];
   };
-  static constexpr int fit = (TG_SMEM - 512) / sizeof(Stage);
+  static constexpr int fit =
+      (TG_SMEM - 512 - (Splits - 1) * tokens * rows * 4) / sizeof(Stage);
   static constexpr int stages = fit < 4 ? fit : 4;
+  static_assert(stages % Splits == 0);
   struct Shared {
     Stage stage[stages];
     BulkRing<stages> ring;
+    float sums[Splits > 1 ? Splits - 1 : 1][Splits > 1 ? tokens : 1][rows];
   };
   static constexpr int bytes = sizeof(Stage::x) + sizeof(Stage::w) +
                                sizeof(Stage::xs) + sizeof(Stage::ws);
@@ -130,15 +133,16 @@ __device__ __forceinline__ void tg_fill(const TermGemm &p,
 
 // A block takes every `gridDim.x`-th tile. The copies of a tile start while
 // the block computes the one before.
-template <int TokenWarps, int Tokens, int Rows>
-__global__ void __launch_bounds__(64 * TokenWarps, 1)
+template <int TokenWarps, int Tokens, int Rows, int Splits>
+__global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
     term_gemm(const __grid_constant__ TermGemm p) {
-  using Tile = TermTile<TokenWarps, Tokens, Rows>;
+  using Tile = TermTile<TokenWarps, Tokens, Rows, Splits>;
   extern __shared__ __align__(1024) uint8_t term_gemm_smem[];
   auto &shared = *reinterpret_cast<typename Tile::Shared *>(term_gemm_smem);
   constexpr int stages = Tile::stages, columns = Rows / 8;
   const int stages_of_tile = p.columns / TG_COLUMNS;
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int split = threadIdx.x / (32 * Tile::warps);
+  const int warp = threadIdx.x / 32 % Tile::warps, lane = threadIdx.x % 32;
   const int side = warp % 2, first_token = warp / 2 * Tokens * 16;
 
   TermOrigin at = tg_origin<Tile>(p, blockIdx.x);
@@ -149,8 +153,9 @@ __global__ void __launch_bounds__(64 * TokenWarps, 1)
   }
   __syncthreads();
 
-  int step = 0;
-  for (int tile = blockIdx.x; tile < p.tiles; tile += gridDim.x) {
+  int first = 0; // step of the tile
+  for (int tile = blockIdx.x; tile < p.tiles;
+       tile += gridDim.x, first += stages_of_tile) {
     const bool more = tile + int(gridDim.x) < p.tiles;
     const TermOrigin next = more ? tg_origin<Tile>(p, tile + gridDim.x) : at;
     const bool live = at.token + first_token < p.tokens;
@@ -164,7 +169,8 @@ __global__ void __launch_bounds__(64 * TokenWarps, 1)
         for (int i = 0; i < 4; i++)
           acc[m][n][i] = 0;
 
-    for (int k = 0; k < stages_of_tile; k++, step++) {
+    for (int k = split; k < stages_of_tile; k += Splits) {
+      const int step = first + k;
       const auto &stage = shared.stage[step % stages];
       shared.ring.wait(step);
 #pragma unroll
@@ -224,12 +230,43 @@ __global__ void __launch_bounds__(64 * TokenWarps, 1)
       }
     }
 
+    if constexpr (Splits > 1) {
+      const auto sum = [&](int part, int m, int n, int i) -> float2 & {
+        return *reinterpret_cast<float2 *>(
+            &shared.sums[part][first_token + 16 * m + 8 * i + lane / 4]
+                        [side * Rows + 8 * n + lane % 4 * 2]);
+      };
+      const auto exchange = [&](auto &&move) {
+#pragma unroll
+        for (int m = 0; m < Tokens; m++)
+#pragma unroll
+          for (int n = 0; n < columns; n++)
+#pragma unroll
+            for (int i = 0; i < 2; i++)
+              move(acc[m][n] + 2 * i, m, n, i);
+      };
+      // The sums of the last tile have been read.
+      __syncthreads();
+      if (split)
+        exchange([&](float *mine, int m, int n, int i) {
+          sum(split - 1, m, n, i) = {mine[0], mine[1]};
+        });
+      __syncthreads();
+      if (split == 0)
+        exchange([&](float *mine, int m, int n, int i) {
+#pragma unroll
+          for (int part = 0; part < Splits - 1; part++) {
+            const float2 other = sum(part, m, n, i);
+            mine[0] += other.x, mine[1] += other.y;
+          }
+        });
+    }
 #pragma unroll
     for (int m = 0; m < Tokens; m++)
 #pragma unroll
       for (int i = 0; i < 2; i++) {
         const int token = at.token + first_token + 16 * m + 8 * i + lane / 4;
-        if (token >= p.tokens)
+        if (split || token >= p.tokens)
           continue;
         const float scale = p.alpha[at.part] * p.inverse[token];
         const int width = p.rows[at.part];
@@ -276,11 +313,11 @@ static int tg_tiles(const TermGemm &p, int tokens, int rows) {
     down += (p.rows[i] + rows - 1) / rows;
   return down * ((p.tokens + tokens - 1) / tokens);
 }
-template <int TokenWarps, int Tokens, int Rows>
+template <int TokenWarps, int Tokens, int Rows, int Splits>
 static int launch_term_gemm(TermGemm p, const void *x, const void *const *w,
                             int sms) {
-  using Tile = TermTile<TokenWarps, Tokens, Rows>;
-  constexpr auto kernel = term_gemm<TokenWarps, Tokens, Rows>;
+  using Tile = TermTile<TokenWarps, Tokens, Rows, Splits>;
+  constexpr auto kernel = term_gemm<TokenWarps, Tokens, Rows, Splits>;
   constexpr int smem = sizeof(typename Tile::Shared);
   static_assert(smem <= TG_SMEM);
   static const cudaError_t sized = cudaFuncSetAttribute(
@@ -296,11 +333,12 @@ static int launch_term_gemm(TermGemm p, const void *x, const void *const *w,
   CU(cudaGetLastError());
   return 0;
 }
-template <int TokenWarps, int Tokens, int Rows>
-constexpr TermShape term_shape = {16 * TokenWarps * Tokens, 2 * Rows,
-                                  launch_term_gemm<TokenWarps, Tokens, Rows>};
+template <int TokenWarps, int Tokens, int Rows, int Splits = 1>
+constexpr TermShape term_shape = {
+    16 * TokenWarps * Tokens, 2 * Rows,
+    launch_term_gemm<TokenWarps, Tokens, Rows, Splits>};
 constexpr TermShape term_shapes[] = {
-    term_shape<2, 1, 32>, term_shape<4, 1, 32>, term_shape<4, 1, 64>,  term_shape<4, 1, 80>,
+    term_shape<2, 1, 32, 2>, term_shape<4, 1, 32>, term_shape<4, 1, 64>,  term_shape<4, 1, 80>,
     term_shape<4, 2, 64>, term_shape<4, 2, 80>,  term_shape<4, 2, 112>,
     term_shape<4, 2, 160>};
 // Relative time of a product: every round of blocks takes as long as a full
