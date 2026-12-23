@@ -381,7 +381,7 @@ __global__ void __launch_bounds__(CA_THREADS)
 
 // The fewest splits that leave few SMs idle in the last round of blocks.
 static int chunk_attention_splits(int blocks, int tiles, int limit, int sms) {
-  limit = std::min({128, std::max(1, tiles / 2), limit});
+  limit = std::min({128, std::max(1, tiles), limit});
   int best = 1;
   float filled = 0;
   for (int s = 1; s <= limit; s++) {
