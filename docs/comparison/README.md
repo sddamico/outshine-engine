@@ -13,7 +13,14 @@ December 22, 2026.
 ## Running it
 
 Each launcher starts one server, waits until it answers, runs the command and stops the
-server. Nothing else may use the GPU.
+server. Nothing else may use the GPU, and a busy CPU costs up to 15%. To outrank other
+programs of the same user, start `bench.slice` with a high weight and prefix the launcher with
+`systemd-run --user --scope --slice=bench.slice`:
+
+```sh
+systemctl --user start bench.slice
+systemctl --user set-property --runtime bench.slice CPUWeight=10000
+```
 
 ```sh
 cd docs/comparison
@@ -42,7 +49,7 @@ Infernix ran with a chat template that differs from Meta's only in leaving code 
 
 `data/<measurement>/<engine>-<commit>.json` holds one row per reply: `tokens` generated,
 `seconds` until the client had the reply, and `first`, the seconds of the request for one token
-before it. `edits` are the suite's edits and summaries with up to 4,096 tokens. `prompts` and
+before it. A `-2` marks a second run. `edits` are the suite's edits and summaries with up to 4,096 tokens. `prompts` and
 `no-drafter` hold lists for each prompt length: seconds, prompt tokens and cached tokens, or
 tokens a second and tokens.
 

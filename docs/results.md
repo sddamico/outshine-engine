@@ -11,7 +11,7 @@ of the next section. The 120 prompts are Loopy's, answered greedily with up to
 
 | Measurement | Loopy | Infernix | mengine | Outshine |
 | --- | ---: | ---: | ---: | ---: |
-| Coding turns, greedy | 340.5 tok/s | 409.4 tok/s | 259.7 tok/s | **540.9 tok/s** |
+| Coding turns, greedy | 351.7 tok/s | 409.4 tok/s | 259.7 tok/s | **540.9 tok/s** |
 | Coding turns, sampled | | 379.2 tok/s | 217.5 tok/s | **500.5 tok/s** |
 | 120 prompts | **429.0 tok/s** | 405.2 tok/s | 239.1 tok/s | 423.9 tok/s |
 | of them, 80 chats | **375.7 tok/s** | 332.3 tok/s | 203.7 tok/s | 355.6 tok/s |
@@ -19,22 +19,24 @@ of the next section. The 120 prompts are Loopy's, answered greedily with up to
 | 20 summaries | 671.5 tok/s | 861.4 tok/s | 469.4 tok/s | **864.9 tok/s** |
 | 20 code edits, 4,096 tokens | | 449.0 tok/s | | **465.4 tok/s** |
 | 20 summaries, 4,096 tokens | | 711.3 tok/s | | **760.8 tok/s** |
-| New prompt of 4K tokens | 728 ms | 254 ms | 424 ms | **243 ms** |
-| New prompt of 32K | 6.74 s | 2.30 s | 2.75 s | **2.05 s** |
+| New prompt of 4K tokens | 725 ms | 254 ms | 424 ms | **243 ms** |
+| New prompt of 32K | 6.72 s | 2.30 s | 2.75 s | **2.05 s** |
 | New prompt of 131K | | 13.36 s | 17.31 s | **10.68 s** |
-| Turn of 390 tokens after 4K | 81.6 ms | 50.9 ms | 174 ms | **33.0 ms** |
-| Turn of 390 tokens after 32K | 127 ms | 64.5 ms | 98.6 ms | **36.6 ms** |
+| Turn of 390 tokens after 4K | 82.4 ms | 50.9 ms | 174 ms | **33.0 ms** |
+| Turn of 390 tokens after 32K | 126 ms | 64.5 ms | 98.6 ms | **36.6 ms** |
 | Turn of 390 tokens after 131K | | 114.2 ms | 189 ms | **52.1 ms** |
 
-Turn by turn, greedy replies are 2.04 times as fast as Loopy's (95% 1.90–2.18),
+Turn by turn, greedy replies are 1.91 times as fast as Loopy's (95% 1.79–2.03),
 1.40 times Infernix's (1.34–1.46) and 2.39 times mengine's (2.26–2.52). Loopy
 leads on chats because it accepts more drafts a round. It falls behind on replies
 that copy from the conversation, such as tool calls and edits, and after long
 prompts. Its preset is tuned for a context of 8,192 tokens; the coding turns need
 77,824.
 
-- Loopy's coding turns and prompt times are provisional: other programs were
-  loading the CPU during them, which costs this engine about 15% on coding turns
+- Loopy's coding turns and prompt times are the second of two runs, each followed
+  by one of this engine, which reached 545.5 and 547.5 tok/s. Other programs kept
+  the CPU busy, so all four ran at a higher CPU priority. Loopy's first run
+  reached 350.5
 - Loopy ran Meta's INT4 GGUF, the others Meta's NVFP4 checkpoint. It decodes
   Glimmer only greedily, and the largest context tried was 77,824
 - Without a thinking budget, Infernix ends the reasoning of a reply of 1,024
