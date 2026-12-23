@@ -2,13 +2,14 @@
 
 use crate::{
     engine::{self, Engine, Job, QUEUE},
+    gemini,
     messages::{self, Request},
     responses,
 };
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::StatusCode,
     response::{
         IntoResponse, Response, Sse,
@@ -18,7 +19,7 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use std::{convert::Infallible, net::SocketAddr, sync::mpsc, thread::JoinHandle};
+use std::{convert::Infallible, future::ready, net::SocketAddr, sync::mpsc, thread::JoinHandle};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{mpsc as async_mpsc, oneshot},
@@ -30,6 +31,8 @@ struct App {
     jobs: mpsc::SyncSender<Job>,
     default_temperature: f32,
 }
+/// Why a request got no reply, which each API reports in its own form.
+type Refusal = (StatusCode, String);
 fn error(status: StatusCode, message: &str) -> Response {
     (status,Json(json!({"type":"error","error":{"type":if status==StatusCode::BAD_REQUEST{"invalid_request_error"}else{"api_error"},"message":message}}))).into_response()
 }
@@ -39,7 +42,7 @@ async fn enqueue(
     app: &App,
     prepared: messages::Prepared,
     count_only: bool,
-) -> std::result::Result<async_mpsc::UnboundedReceiver<Value>, Box<Response>> {
+) -> std::result::Result<async_mpsc::UnboundedReceiver<Value>, Refusal> {
     let (tx, rx) = async_mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     if app
@@ -52,18 +55,18 @@ async fn enqueue(
         })
         .is_err()
     {
-        return Err(Box::new(error(
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "inference queue is full",
-        )));
+            "inference queue is full".into(),
+        ));
     }
     match ready_rx.await {
         Ok(Ok(())) => Ok(rx),
-        Ok(Err(e)) => Err(Box::new(error(StatusCode::BAD_REQUEST, &e))),
-        Err(_) => Err(Box::new(error(
+        Ok(Err(e)) => Err((StatusCode::BAD_REQUEST, e)),
+        Err(_) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
-            "inference worker unavailable",
-        ))),
+            "inference worker unavailable".into(),
+        )),
     }
 }
 fn sse(event: &Value) -> Event {
@@ -87,7 +90,7 @@ async fn submit(
     let stream = prepared.generation.stream && !count_only;
     let mut rx = match enqueue(&app, prepared, count_only).await {
         Ok(rx) => rx,
-        Err(refused) => return *refused,
+        Err((status, message)) => return error(status, &message),
     };
     if stream {
         let events = UnboundedReceiverStream::new(rx).map(|event| Ok::<_, Infallible>(sse(&event)));
@@ -144,7 +147,7 @@ async fn responses(
     };
     let mut rx = match enqueue(&app, prepared, false).await {
         Ok(rx) => rx,
-        Err(refused) => return *refused,
+        Err((status, message)) => return error(status, &message),
     };
     if stream {
         let events = UnboundedReceiverStream::new(rx).flat_map(move |event| {
@@ -167,6 +170,39 @@ async fn responses(
         );
     }
     Json(response).into_response()
+}
+/// The streaming method of the model that the path names.
+async fn gemini(
+    State(app): State<App>,
+    Path(call): Path<String>,
+    payload: std::result::Result<Json<gemini::Request>, JsonRejection>,
+) -> Response {
+    let events = async {
+        let model = call.strip_suffix(":streamGenerateContent").ok_or_else(|| {
+            let message = format!("{call} is not served; use streamGenerateContent");
+            (StatusCode::NOT_FOUND, message)
+        })?;
+        let Json(request) = payload.map_err(|e| (StatusCode::BAD_REQUEST, e.body_text()))?;
+        let prepared = request
+            .translate(model)
+            .and_then(|request| request.prepare(app.default_temperature))
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+        enqueue(&app, prepared, false).await
+    };
+    let events = match events.await {
+        Ok(rx) => UnboundedReceiverStream::new(rx),
+        Err((status, message)) => {
+            return (status, Json(gemini::error(status.as_u16(), &message))).into_response();
+        }
+    };
+    let mut translator = gemini::Translator::default();
+    let chunks = events.filter_map(move |event| {
+        let chunk = translator.chunk(&event);
+        ready(chunk.map(|chunk| Ok::<_, Infallible>(Event::default().data(chunk.to_string()))))
+    });
+    // Google's client takes the comment that a keep-alive usually is for a broken chunk.
+    let idle = KeepAlive::new().event(Event::default().data("{}"));
+    Sse::new(chunks).keep_alive(idle).into_response()
 }
 async fn count(
     State(app): State<App>,
@@ -243,6 +279,7 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     startup_rx.await?.map_err(anyhow::Error::msg)?;
     let router=Router::new().route("/v1/messages",post(messages)).route("/v1/messages/count_tokens",post(count))
         .route("/v1/responses",post(responses))
+        .route("/v1beta/models/{call}",post(gemini))
         .route("/health",get(||async{Json(json!({"status":"ok","model":messages::MODEL}))}))
         .route("/v1/models",get(||async{Json(json!({"data":[{"id":messages::MODEL,"type":"model","display_name":"Muse Glimmer 1.5"}],"has_more":false}))}))
         .layer(DefaultBodyLimit::max(64*1024*1024)).with_state(App{jobs, default_temperature});

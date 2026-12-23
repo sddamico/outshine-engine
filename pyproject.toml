@@ -1,7 +1,7 @@
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["docs/comparison", "tests"]
+src = ["docs/comparison", "tests", "tests/integration"]
 
 [tool.ruff.format]
 exclude = ["*.md"] # code blocks in the docs are kept as written
@@ -15,20 +15,22 @@ ignore = [
   "D100", "D101", "D102", "D103", "D105", "D107", # a docstring is there when it says more than the name
   "CPY001", # LICENSE covers every file
   "EM", "TRY003", # a message is easiest to read in the raise itself
-  "PT",     # pytest style; the tests use unittest and plain asserts
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"{docs/comparison,tests,tools}/*.py" = [
+"{docs/comparison,tests,tools}/**/*.py" = [
   "INP001", # scripts, not packages
 ]
-"{docs/comparison,tests}/*.py" = [
+"{docs/comparison,tests}/**/*.py" = [
   "T201",    # print is their output
   "S101",    # assert is how they report a failed check
   "S310",    # URLs are http, from constants or the caller
   "S311",    # random test data, no secrets
   "S603", "S607", # fixed commands, found on PATH
   "PLR2004", # sizes, limits and argument counts
+]
+"tests/*.py" = [
+  "PT", # pytest style; these are scripts and unittest
 ]
 "tests/{benchmark,llama_compare}.py" = [
   "SIM905", # a long word list is easier to read as text
@@ -37,8 +39,14 @@ ignore = [
   "N812", # C for ctypes and F for torch.nn.functional are the usual names
 ]
 
+[tool.pytest.ini_options]
+testpaths = ["tests/integration"]
+pythonpath = ["tests", "tests/integration"]
+addopts = "--import-mode=importlib"
+
 [tool.basedpyright]
 include = ["docs/comparison", "tests", "tools"]
+extraPaths = ["docs/comparison", "tests", "tests/integration"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 # safetensors, tokenizers and parts of torch have no complete types, so these

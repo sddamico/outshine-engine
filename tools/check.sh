@@ -12,7 +12,7 @@ trap 'rm -rf "$logs"' EXIT
 shopt -s globstar
 kernels=(kernels/*)
 benches=(tools/*.cu)
-scripts=(tools/*.sh docs/**/*.sh tools/outshine-code)
+scripts=(tools/*.sh docs/**/*.sh tools/outshine-code .githooks/*)
 
 rust() {
   cargo fmt --check

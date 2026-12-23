@@ -126,6 +126,23 @@ pub enum Content<B = Block> {
     Text(String),
     Blocks(Vec<B>),
 }
+/// Adds what `role` wrote. Other APIs split the reasoning, text and calls of a
+/// reply, which are one turn here.
+pub fn append(messages: &mut Vec<Message>, role: Role, blocks: Vec<Block>) {
+    if role == Role::Assistant
+        && let Some(Message {
+            role: Role::Assistant,
+            content: Content::Blocks(turn),
+        }) = messages.last_mut()
+    {
+        turn.extend(blocks);
+        return;
+    }
+    messages.push(Message {
+        role,
+        content: Content::Blocks(blocks),
+    });
+}
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {

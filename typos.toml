@@ -1,3 +1,6 @@
+[files]
+extend-exclude = ["tests/fixtures/replies.json"] # written by the model
+
 [default]
 # Base64, commits and numbers of the tests and documents
 extend-ignore-re = ['"(data|signature)":"[^"]+"', '\b[0-9a-f]{7}\b', '0x[0-9a-f]+u?']

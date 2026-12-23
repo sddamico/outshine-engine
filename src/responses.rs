@@ -159,15 +159,6 @@ fn tools(entries: Vec<ToolEntry>) -> Result<Vec<Tool>> {
     }
     Ok(tools)
 }
-fn effort(name: &str) -> Result<Effort> {
-    Ok(match name {
-        "none" | "minimal" | "low" => Effort::Low,
-        "medium" => Effort::Medium,
-        "high" => Effort::High,
-        "xhigh" | "max" => Effort::XHigh,
-        _ => bail!("unknown reasoning effort {name}"),
-    })
-}
 fn image(url: &str) -> Result<Source> {
     let (media_type, data) = url
         .strip_prefix("data:")
@@ -195,8 +186,8 @@ fn text(parts: Vec<Part>) -> String {
         .collect()
 }
 impl Item {
-    fn message(self) -> Result<Message> {
-        let (role, blocks) = match self {
+    fn blocks(self) -> Result<(Role, Vec<Block>)> {
+        Ok(match self {
             Self::Message { role, content } => {
                 let block = |part| {
                     Ok(match part {
@@ -257,18 +248,14 @@ impl Item {
                     }],
                 )
             }
-        };
-        Ok(Message {
-            role,
-            content: Content::Blocks(blocks),
         })
     }
 }
-fn item(mut value: Value) -> Result<Message> {
+fn item(mut value: Value) -> Result<(Role, Vec<Block>)> {
     if let Some(fields) = value.as_object_mut() {
         fields.entry("type").or_insert_with(|| "message".into());
     }
-    Item::deserialize(value)?.message()
+    Item::deserialize(value)?.blocks()
 }
 fn conversation(input: Input) -> Result<Vec<Message>> {
     let items = match input {
@@ -282,21 +269,8 @@ fn conversation(input: Input) -> Result<Vec<Message>> {
     };
     let mut messages: Vec<Message> = Vec::new();
     for (index, value) in items.into_iter().enumerate() {
-        let next = item(value).with_context(|| format!("input[{index}]"))?;
-        // Reasoning, text and calls are items of their own, but one turn.
-        match (messages.last_mut(), next) {
-            (
-                Some(Message {
-                    role: Role::Assistant,
-                    content: Content::Blocks(turn),
-                }),
-                Message {
-                    role: Role::Assistant,
-                    content: Content::Blocks(blocks),
-                },
-            ) => turn.extend(blocks),
-            (_, next) => messages.push(next),
-        }
+        let (role, blocks) = item(value).with_context(|| format!("input[{index}]"))?;
+        messages::append(&mut messages, role, blocks);
     }
     Ok(messages)
 }
@@ -341,7 +315,7 @@ impl Request {
                 display: Some(display),
             }),
             output_config: Some(OutputConfig {
-                effort: strength.as_deref().map(effort).transpose()?,
+                effort: strength.as_deref().map(Effort::named).transpose()?,
             }),
         };
         Ok((request, translator))

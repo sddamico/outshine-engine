@@ -1,6 +1,6 @@
 # Outshine
 
-Outshine is a Rust inference engine for Muse Glimmer 1.5 on the RTX 5090. It serves the Messages API for Claude Code and the Responses API for Codex. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
+Outshine is a Rust inference engine for Muse Glimmer 1.5 on the RTX 5090. It serves the Messages API for Claude Code, the Responses API for Codex and the Gemini API for Antigravity's CLI. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
 
 On 160 turns recorded from Claude Code sessions it generates 580 tokens a second, against 409 for Infernix, 352 for Loopy and 260 for mengine on the same card. [Results](docs/results.md) has the other measurements, including the ones it loses.
 
@@ -312,48 +312,55 @@ The server does not implement URL media, hosted tools, Files API references, doc
 
 To use it from Codex, set `wire_api` to `responses` and `base_url` to `http://127.0.0.1:8001/v1` for a model provider.
 
+## Gemini contract
+
+`POST /v1beta/models/muse-glimmer-1.5-30b:streamGenerateContent` translates to the Messages contract in the same way. It takes text, base64 images and video in `inlineData`, function declarations with `parametersJsonSchema`, function calls with their responses, `systemInstruction` and `generationConfig`. The other methods return 404.
+
+- Thoughts come back in `thoughtSignature` of the next part, encoded but not encrypted. `thinkingConfig.includeThoughts` also shows them. Send the parts back unchanged
+- `thinkingLevel` sets the effort. `thinkingBudget` has no effect
+- Google's tools, such as `googleSearch`, are left out of the prompt
+
+To use it from Antigravity's CLI, export `GEMINI_API_KEY` with any value and `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8001`, add the model to `~/.gemini/antigravity-cli/settings.json`, and start `agy --model Outshine`:
+
+```json
+{
+  "modelProvider": "gemini",
+  "customModelsConfig": {
+    "customModels": {
+      "outshine": { "modelName": "gemini-api://models/muse-glimmer-1.5-30b", "label": "Outshine" }
+    }
+  }
+}
+```
+
 ## Validation
 
-See [docs/results.md](docs/results.md) for measurements and transcripts, and [docs/comparison](docs/comparison/README.md) for the scripts and raw data behind the comparison with other engines. Core checks:
+See [docs/results.md](docs/results.md) for measurements and transcripts, and [docs/comparison](docs/comparison/README.md) for the scripts and raw data behind the comparison with other engines. Two commands run all checks:
 
 ```sh
-mise install # the linters
-PYTHON=~/.venv/bin/python tools/check.sh
-cargo build --release
-./target/release/outshine-engine inspect models/Muse-Glimmer-1.5-30B-NVFP4
-./target/release/outshine-engine self-test
+mise install                                 # the linters
+git config core.hooksPath .githooks          # runs tools/check.sh before each push
+PYTHON=~/.venv/bin/python tools/check.sh     # two minutes, no GPU
+PYTHON=~/.venv/bin/python tools/gpu-tests.sh # eleven minutes, needs the whole GPU
 ```
 
-`tools/check.sh` runs everything that needs no GPU: Clippy, rustfmt and the unit tests, clang-tidy, clang-format and nvcc with warnings as errors for the kernels and benchmarks, Ruff and basedpyright, ShellCheck and shfmt, `cargo deny`, `cargo machete` and `typos`. The rules are strict and any finding fails the run. A rule that is off has its reason next to it, in `Cargo.toml`, `.clang-tidy`, `pyproject.toml`, `.shellcheckrc` or `deny.toml`. An exception in the code needs a reason too. It needs clang-tidy and clang-format from the system, and a Python with PyTorch in `PYTHON`.
+`tools/check.sh` runs everything that needs no GPU: Clippy, rustfmt and the unit tests, clang-tidy, clang-format and nvcc with warnings as errors for the kernels and benchmarks, Ruff and basedpyright, ShellCheck and shfmt, `cargo deny`, `cargo machete` and `typos`. The rules are strict and any finding fails the run. A rule that is off has its reason next to it, in `Cargo.toml`, `.clang-tidy`, `pyproject.toml`, `.shellcheckrc` or `deny.toml`. An exception in the code needs a reason too. It needs clang-tidy and clang-format from the system, and a Python with PyTorch and pytest in `PYTHON`. For the hook, set `PYTHON` in the shell or in `mise.local.toml`.
 
-With the server running, prepare the fixtures using Python with Pillow installed, then exercise the API:
+`tools/gpu-tests.sh` runs three suites. Give it a name to run only one. It builds to `target/tests`, so a server that runs from `target/release` keeps its binary.
 
-```sh
-python3 tests/prepare_media.py
-python3 tests/http_smoke.py
-python3 tests/greedy.py
-```
+- `integration` starts a server and talks to it over HTTP, in three minutes:
+  - The three APIs: replies, streams, token counts, stop reasons, tool calls, images, video and refused requests
+  - 40 turns of recorded coding sessions, whose replies must stay the same to the letter
+  - Four conversations at once, follow-ups that reuse the cache, clients that hang up, and a full queue
+  - The cache file over a restart, and damaged or foreign ones
+  - Claude Code, Codex and Antigravity's CLI, each of which fixes a function in a sandbox that reaches only the server. They have to be installed, with `bwrap` and `socat`
+  - Speed and GPU memory, at most 5% slower and 64 MiB larger than recorded on an RTX 5090
+- `kernels` compares CUDA outputs with independent eager calculations in PyTorch, including sliding-cache wraparound and full and window vision attention, and the whole vision encoder with Meta's
+- `engine` runs the ignored Rust tests on the full checkpoint: the cache to the bit, drafts, sampling and conversations side by side
 
-With the server stopped, run the full-checkpoint tests serially to fit in VRAM:
-
-```sh
-cargo test --release --locked -- --ignored --test-threads=1
-```
+After a change that is meant to alter replies or speed, `tools/gpu-tests.sh integration --record` saves the new ones in `tests/fixtures`, where the diff shows them. Other arguments go to pytest, such as `-k gemini`. The recorded sessions start on an empty server, one after the other: rounding depends on how many tokens are read at a time, so the cache and other conversations can turn a tie between two tokens.
 
 Performance is measured with `tests/benchmark.py` against a running server and compared between commits; see [docs/benchmarking.md](docs/benchmarking.md) and the [optimization ledger](docs/optimization-ledger.md).
-
-The numerical reference tests require PyTorch, NumPy, Pillow, and safetensors. They compare CUDA outputs against independent eager calculations, including sliding-cache wraparound and full/window vision attention. `tests/vision_reference.py` compares the entire encoder against what the `vision` and `video` commands saved for the fixtures.
-
-```sh
-mkdir -p artifacts
-/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a -Xcompiler -fPIC -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/liboutshine_cuda.so
-python3 tests/kernels.py
-python3 tests/head_scales.py
-./target/release/outshine-engine vision models/Muse-Glimmer-1.5-30B-NVFP4 artifacts/shapes.png
-python3 tests/vision_reference.py image
-./target/release/outshine-engine video models/Muse-Glimmer-1.5-30B-NVFP4 artifacts/moving-ball.mp4
-python3 tests/vision_reference.py video
-```
 
 ## Sources
 

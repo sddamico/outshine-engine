@@ -513,6 +513,55 @@ fn conversations_side_by_side_keep_to_their_own_text() {
     }
 }
 
+/// The tokens of each prompt with its reply, once all of them are answered.
+fn answered(engine: &mut Engine, questions: &[Value]) -> Vec<Transcript> {
+    let _received: Vec<_> = questions.iter().map(|q| engine.submit(q)).collect();
+    engine.finish();
+    let answered = questions.iter().map(|question| {
+        let prompt = engine.prompt(question);
+        let live = engine.seats.iter().map(|seat| &seat.slot.live);
+        let mut own = live.filter(|live| live.common(&prompt) == prompt.ids.len());
+        own.next().unwrap().clone()
+    });
+    answered.collect()
+}
+
+/// How many rows a round verifies depends on the other conversations, and with it the
+/// rounding. Reading one prompt in other chunks moves its best logits by up to 2.7, so
+/// replies may part where two tokens are about as good, but nowhere else.
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn conversations_side_by_side_differ_from_alone_only_at_ties() {
+    let mut engine = engine_for(4, 4 * CONTEXT, 0);
+    let mut questions = questions(&source(0, 200));
+    for question in &mut questions {
+        question["max_tokens"] = json!(1500);
+    }
+    let mut alone = Vec::new();
+    for question in &questions {
+        engine.forget();
+        alone.extend(answered(&mut engine, std::slice::from_ref(question)));
+    }
+    engine.forget();
+    let together = answered(&mut engine, &questions);
+    for (alone, together) in alone.iter().zip(&together) {
+        let same = alone.common(together);
+        let (Some(&a), Some(&b)) = (alone.ids.get(same), together.ids.get(same)) else {
+            continue;
+        };
+        let mut before = alone.clone();
+        before.truncate(same);
+        engine.forget();
+        let (_, logits, _) = engine.results(&before);
+        let best = logits.iter().copied().fold(f32::MIN, f32::max);
+        let [a, b] = [a, b].map(|token| best - logits[token as usize]);
+        assert!(
+            a.max(b) < 2.,
+            "at token {same}, {a} and {b} below the best one"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires both checkpoints and exclusive GPU access"]
 fn parallel_requests_read_a_shared_system_prompt_once() {

@@ -1,5 +1,5 @@
 use crate::vision::Media;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
@@ -12,6 +12,18 @@ pub enum Effort {
     High,
     #[serde(alias = "max")]
     XHigh,
+}
+impl Effort {
+    /// The nearest to a level of the clients that name more of them than Glimmer has.
+    pub fn named(level: &str) -> Result<Self> {
+        Ok(match level {
+            "none" | "minimal" | "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "xhigh" | "max" => Self::XHigh,
+            _ => bail!("unknown reasoning effort {level}"),
+        })
+    }
 }
 
 /// `json.dumps(value, ensure_ascii=False)`, which rendered the tool schemas and

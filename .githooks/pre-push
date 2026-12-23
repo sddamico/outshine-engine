@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Runs the checks that need no GPU. `git config core.hooksPath .githooks` turns it on.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec mise exec -- tools/check.sh
