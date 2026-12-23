@@ -251,7 +251,7 @@ extern "C" int dr_attention(const void *q, const void *k, const void *v,
   block.on = true;
   block.first = low;
   for (int i = 0; i < rows; i++) {
-    block.reads[i] = (1u << rows) - 1;
+    block.reads[i] = ~0u >> (32 - rows);
     block.depth[i] = i;
   }
   int splits =

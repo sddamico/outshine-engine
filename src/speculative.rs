@@ -3,13 +3,16 @@
 //! target scores every row in one pass and its draws pick the path. The first
 //! draw the tree did not draft becomes the next anchor.
 //!
-//! A tree that is one chain is all the drafter is sure of for its whole block.
-//! Where the text and that chain repeat earlier text of the request, the
-//! tokens that followed there are drafted after it.
+//! Where the likeliest drafts are one chain as long as the drafter's block, and
+//! the text and that chain repeat earlier text of the request, the tokens that
+//! followed there are drafted after it in place of the other drafts.
 
 use crate::{copy::Text, sampling::Sampler};
 use anyhow::{Result, ensure};
 use std::time::Instant;
+
+/// Rows the drafter fills in at a time, the anchor's included. No draft is deeper.
+pub const BLOCK: usize = 16;
 
 /// Drafted continuations of an anchor, in verification order: row 0 is the
 /// anchor and every later row follows its parent, which precedes it.
@@ -61,6 +64,14 @@ impl Tree {
     }
     pub fn is_chain(&self) -> bool {
         self.parents.iter().skip(1).zip(0..).all(|(&p, i)| p == i)
+    }
+    /// Whether the first `BLOCK` rows are one chain.
+    fn starts_with_a_block(&self) -> bool {
+        self.rows() >= BLOCK && (1..BLOCK).all(|row| self.parents[row] == row - 1)
+    }
+    fn truncate(&mut self, rows: usize) {
+        self.tokens.truncate(rows);
+        self.parents.truncate(rows);
     }
     /// Adds `drafts` as a chain after the last row.
     pub fn extend(&mut self, drafts: &[u32]) {
@@ -117,7 +128,8 @@ pub trait Target {
 }
 
 pub trait Drafter<T> {
-    /// Drafts continuations of `token` for the draws that `sampler` makes next.
+    /// Drafts continuations of `token` for the draws that `sampler` makes next,
+    /// the likeliest first.
     fn propose(&mut self, target: &T, token: u32, sampler: &Sampler) -> Result<Tree>;
     fn observe(&mut self, target: &T, rows: usize) -> Result<()>;
 }
@@ -220,9 +232,14 @@ pub fn decode<T: Target, D: Drafter<T>>(
         }
         let started = Instant::now();
         let mut tree = drafter.propose(target, anchor, sampler)?;
-        let drafted = tree.drafts();
-        if tree.is_chain() {
-            tree.extend(text.after(&tree.tokens()[1..]));
+        let mut drafted = tree.drafts();
+        if tree.starts_with_a_block() {
+            let copy = text.after(&tree.tokens()[1..BLOCK]);
+            if !copy.is_empty() {
+                drafted = BLOCK - 1;
+                tree.truncate(BLOCK);
+                tree.extend(copy);
+            }
         }
         // The draw after the last kept draft is emitted too.
         tree.limit_depth(max_tokens - tokens - 1);
@@ -312,10 +329,12 @@ mod tests {
     }
 
     /// Proposes the true continuation, corrupted after `correct[call]` tokens.
-    /// With `decoys`, a wrong draft precedes every true one.
+    /// With `decoys`, a wrong draft precedes every true one. `spare` wrong drafts
+    /// follow the chain of the others.
     struct FakeDraft {
         correct: Vec<usize>,
         decoys: bool,
+        spare: usize,
         calls: usize,
         observed: Vec<(usize, usize)>,
         anchors: Vec<usize>,
@@ -325,6 +344,7 @@ mod tests {
             Self {
                 correct,
                 decoys,
+                spare: 0,
                 calls: 0,
                 observed: vec![(0, PROMPT)],
                 anchors: Vec::new(),
@@ -350,6 +370,9 @@ mod tests {
                         _ => GARBAGE - 1,
                     },
                 );
+            }
+            for _ in 0..self.spare {
+                tree.push(0, GARBAGE - 2);
             }
             Ok(tree)
         }
@@ -468,6 +491,17 @@ mod tests {
         let trees = FakeDraft::new(vec![15; 10], true);
         let (_, decoded, _, _) = run_after(&truth, &truth, trees, 60, None);
         assert_eq!(decoded.stats.copied, 0);
+        // The copy takes the place of drafts beside the chain, which stay
+        // without one.
+        for (prompt, drafted, copied) in [(&truth[..], 31, 16), (&[], 46, 0)] {
+            let mut spare = chains();
+            spare.spare = 8;
+            let (_, decoded, _, _) = run_after(prompt, &truth, spare, 33, None);
+            assert_eq!(
+                (decoded.stats.drafted, decoded.stats.copied),
+                (drafted, copied)
+            );
+        }
     }
 
     #[test]

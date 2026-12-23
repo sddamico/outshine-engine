@@ -300,11 +300,12 @@ template <int TokenWarps, int Tokens, int Rows>
 constexpr TermShape term_shape = {16 * TokenWarps * Tokens, 2 * Rows,
                                   launch_term_gemm<TokenWarps, Tokens, Rows>};
 constexpr TermShape term_shapes[] = {
-    term_shape<4, 1, 32>, term_shape<4, 1, 64>,  term_shape<4, 1, 80>,
+    term_shape<2, 1, 32>, term_shape<4, 1, 32>, term_shape<4, 1, 64>,  term_shape<4, 1, 80>,
     term_shape<4, 2, 64>, term_shape<4, 2, 80>,  term_shape<4, 2, 112>,
     term_shape<4, 2, 160>};
 // Relative time of a product: every round of blocks takes as long as a full
-// one. Fitted to measurements of all shapes at 64 to 1,024 tokens.
+// one. Fitted to measurements of the wide shapes at 64 to 1,024 tokens; the
+// narrow one only wins up to its 32 tokens.
 static int tg_cost(const TermGemm &p, const TermShape &s, int sms) {
   const int rounds = (tg_tiles(p, s.tokens, s.rows) + sms - 1) / sms;
   return rounds * (7300 + s.tokens * s.rows);

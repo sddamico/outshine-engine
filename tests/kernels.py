@@ -1,6 +1,7 @@
 """Compare the CUDA ABI against independent Torch calculations on the actual GPU."""
 import ctypes as C
 import pathlib
+import itertools
 import random
 import torch
 
@@ -268,7 +269,7 @@ for rows in (17, 100, 190, 250, 380, 500, 700, 1000):
 
 
 class TreeRows(C.Structure):
-    _fields_ = [("reads", C.c_uint16 * 16), ("depth", C.c_uint8 * 16)]
+    _fields_ = [("reads", C.c_uint32 * 32), ("depth", C.c_uint8 * 32)]
 
 def tree_rows(parents):
     tree = TreeRows()
@@ -565,14 +566,14 @@ for window, capacity, longest in [(300, 700, 150), (517, 4000, 600), (9000, 9000
 # Rows of a draft tree read the history their depth allows and, of the chunk,
 # their ancestors and themselves. The chunk straddles a key tile, the window
 # starts inside the history and the ring wraps.
-parents = [0, 0, 1, 0, 2, 3, 3, 6, 4, 8, 5, 10, 0, 12, 13, 9]
-tree = tree_rows(parents)
-depth = torch.tensor(list(tree.depth), device=device)
-reads = torch.tensor([[tree.reads[row] >> key & 1 for key in range(16)] for row in range(16)], device=device, dtype=torch.bool)
-for window, capacity, pos in [(2048, 2368, 2300), (2048, 2368, 9), (8192, 8192, 4470), (8192, 8192, 8176), (4200, 4300, 9000)]:
-    history = min(pos, capacity - 16)
-    q = (torch.randn(16, qh, dim, device=device) * sharpness).to(dtype)
-    k, v = (torch.randn(16, kvh, dim, device=device, dtype=dtype) for _ in range(2))
+parents = [0, 0, 1, 0, 2, 3, 3, 6, 4, 8, 5, 10, 0, 12, 13, 9, *range(15, 27), 5, 27, 0, 30]
+for n, (window, capacity, pos) in itertools.product((16, 32), [(2048, 2368, 2300), (2048, 2368, 9), (8192, 8192, 4470), (8192, 8192, 8160), (4200, 4300, 9000)]):
+    tree = tree_rows(parents[:n])
+    depth = torch.tensor(list(tree.depth)[:n], device=device)
+    reads = torch.tensor([[tree.reads[row] >> key & 1 for key in range(n)] for row in range(n)], device=device, dtype=torch.bool)
+    history = min(pos, capacity - n)
+    q = (torch.randn(n, qh, dim, device=device) * sharpness).to(dtype)
+    k, v = (torch.randn(n, kvh, dim, device=device, dtype=dtype) for _ in range(2))
     kc = torch.randn(capacity, kvh, dim, device=device, dtype=dtype)
     vc = torch.randn_like(kc)
     # Row 5 would pick row 4, which is on another branch. Row 12 picks the
@@ -582,12 +583,12 @@ for window, capacity, pos in [(2048, 2368, 2300), (2048, 2368, 9), (8192, 8192, 
     if edge >= 0:
         kc[edge % capacity, 0] = (q[12, 0].float() * 4).to(dtype)
     out = torch.empty_like(q)
-    call("gl_tree_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), pos, 16, capacity, window, qh, kvh, dim, ctx, None, C.byref(tree), None)
+    call("gl_tree_attention", ptr(q), ptr(k), ptr(v), ptr(kc), ptr(vc), ptr(out), pos, n, capacity, window, qh, kvh, dim, ctx, None, C.byref(tree), None)
     past = torch.arange(pos - history, pos, device=device)
     hidden = torch.cat([pos + depth[:, None] - past[None, :] >= window, ~reads], 1)
     keys, values = (torch.cat([cache[past % capacity], chunk]).float() for cache, chunk in ((kc, k), (vc, v)))
     exact = (q.float(), keys, values)
-    coarse = min(pos, window) >= 4096
+    coarse = n > 16 or min(pos, window) >= 4096
     check_eight_bits(out, attend(*map(eight_bits, exact), hidden) if coarse else attend(*exact, hidden))
 
 # Keeping rows 0, 3, 6 and 7 of a pass moves them to its first four slots.

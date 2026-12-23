@@ -1247,9 +1247,9 @@ __device__ __forceinline__ void rotate_pair(float lo, float hi, int position,
 // Rows of a verify pass that form a draft tree instead of a chain. Row i keeps
 // slot pos + i of the chunk, sits `depth[i]` positions after row 0 and reads
 // the chunk rows in `reads[i]`: its ancestors and itself.
-constexpr int TREE_ROWS = 16;
+constexpr int TREE_ROWS = 32;
 struct ChunkTree {
-  uint16_t reads[TREE_ROWS];
+  uint32_t reads[TREE_ROWS];
   uint8_t depth[TREE_ROWS];
   bool on;
   int first; // position of the oldest key in the cache

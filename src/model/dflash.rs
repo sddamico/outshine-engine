@@ -268,9 +268,10 @@ mod tests {
     use super::*;
     use crate::model::MemoryMode;
     use crate::sampling::Sampler;
+    use crate::speculative::BLOCK;
 
     /// Rows of a chain tree with the longest copy.
-    const COPIED: usize = TreeRows::ROWS + crate::copy::LONG_EXTENSION;
+    const COPIED: usize = BLOCK + crate::copy::LONG_EXTENSION;
 
     fn model() -> Model {
         model_of(4096)
@@ -594,7 +595,7 @@ mod tests {
             pairs.map(|(a, b)| apart(a, b)).collect()
         };
         let (long, short) = (mean(&apart(&long)), mean(&apart(&short)));
-        println!("rows past 16 of a chain against passes of 16: {long}, passes of 5: {short}");
+        println!("rows past 32 of a chain against passes of 32: {long}, passes of 5: {short}");
         assert!(long < 3. * short);
         Ok(())
     }

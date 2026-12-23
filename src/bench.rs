@@ -21,6 +21,8 @@ const SCORE_STRIDE: usize = 8;
 const PASS_ROWS: [usize; 11] = [1, 4, 8, 12, 16, 20, 24, 28, 32, 48, 64];
 /// Rows of the passes that score the text.
 const SCORED_ROWS: [usize; 2] = [16, 32];
+/// Rows of the branching trees whose passes are timed.
+const TREE_ROWS: [usize; 4] = [16, 20, 24, 32];
 const PASS_SAMPLES: usize = 12;
 const ROUND_TOKENS: usize = 300;
 const VERIFIED_TOKENS: usize = 4096;
@@ -156,6 +158,22 @@ pub fn rounds(
             }
             passes.push(json!({"rows": rows, "ms": median(samples)}));
         }
+        let mut trees = Vec::new();
+        for rows in TREE_ROWS {
+            // Two drafts follow each row, as far as the rows go.
+            let mut tree = Tree::new(ids[depth]);
+            for row in 1..rows {
+                tree.push((row - 1) / 2, ids[depth + row]);
+            }
+            let mut samples = Vec::new();
+            for _ in 0..PASS_SAMPLES {
+                let started = Instant::now();
+                model.verify_sampled(&tree, &mut sampler())?;
+                samples.push(milliseconds(started));
+                model.keep(&[])?;
+            }
+            trees.push(json!({"rows": rows, "ms": median(samples)}));
+        }
         let mut plain = Vec::new();
         for _ in 0..PASS_SAMPLES {
             let started = Instant::now();
@@ -186,6 +204,7 @@ pub fn rounds(
             "tokens": depth,
             "plain_ms": median(plain),
             "pass_ms": passes,
+            "tree_ms": trees,
             "tokens_per_verify": stats.tokens_per_verify(),
             "rounds": stats.verifies,
             "copied": stats.copied,

@@ -11,7 +11,7 @@ const OCCURRENCES: usize = 8;
 /// Tokens compared between occurrences.
 const SHARED: usize = 64;
 /// The drafts a copy adds to a round. With a whole block they fill the 32 rows
-/// a chain pass takes at one price, and fewer than half are accepted.
+/// of every other pass, and fewer than half are accepted.
 const EXTENSION: usize = 16;
 /// The drafts it adds once `SHARED` tokens agree, as in a file written anew:
 /// most are accepted, and 64 rows take 2 ms more than 32.

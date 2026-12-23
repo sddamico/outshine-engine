@@ -850,11 +850,11 @@ impl Gpu {
 /// after the first.
 #[repr(C)]
 pub struct TreeRows {
-    reads: [u16; Self::ROWS],
+    reads: [u32; Self::ROWS],
     depth: [u8; Self::ROWS],
 }
 impl TreeRows {
-    pub const ROWS: usize = 16;
+    pub const ROWS: usize = 32;
     /// `parents[row]` precedes `row`; row 0 is the root.
     pub fn new(parents: &[usize]) -> Result<Self> {
         ensure!(

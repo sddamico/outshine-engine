@@ -20,9 +20,9 @@ use crate::sampling::Sampler;
 use crate::{
     cache::Rows,
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, Projection, f32_bf16},
+    gpu::{Buffer, Gpu, Projection, TreeRows, f32_bf16},
     model::{Format, MEDIA_HEADROOM, Matrix, Model},
-    speculative::Tree,
+    speculative::{BLOCK, Tree},
 };
 use anyhow::{Context, Result, bail, ensure};
 use lattice::{Codebook, Lattice};
@@ -360,7 +360,7 @@ impl Draft {
                 && !c.is_causal
                 && c.layer_types.len() == c.num_hidden_layers
                 && c.layer_types.iter().all(|t| t == "sliding_attention")
-                && d.block_size == 16
+                && d.block_size == BLOCK
                 && d.selector_top_k == 16
                 && hidden.is_multiple_of(d.conv_group_size)
                 && (d.target_layer_ids.len() * hidden).is_multiple_of(64)
@@ -701,7 +701,9 @@ impl Draft {
         let c = &self.config;
         let d = &c.dflash_config;
         let rows = d.block_size;
-        let steps = (rows - 1).min(model.max_context.saturating_sub(pos + 1));
+        // The tree fills a verify pass, which must fit the context.
+        let pass = TreeRows::ROWS.min(model.max_context.saturating_sub(pos));
+        let steps = (rows - 1).min(pass.saturating_sub(1));
         if steps == 0 {
             return Ok(Tree::new(token));
         }
@@ -847,7 +849,7 @@ impl Draft {
             predecessor: &self.predecessor,
             successor: &self.successor,
         }
-        .grow(token, steps + 1, |step, token| sampler.noise(step, token)))
+        .grow(token, pass, |step, token| sampler.noise(step, token)))
     }
 
     /// Products of `n` BF16 rows at `x` with copies of one width and code size.

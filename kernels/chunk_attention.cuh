@@ -115,7 +115,8 @@ __device__ __forceinline__ float ca_largest(const float (&x)[4]) {
 
 // Grid: [tiles, keys and values of each KV head]. A warp encodes the four keys of
 // one MMA column group, a lane four dimensions of each.
-__global__ void __launch_bounds__(CA_THREADS) chunk_codes(const __grid_constant__ ChunkAttention a) {
+template <int Warps>
+__global__ void __launch_bounds__(Warps * 32) chunk_codes(const __grid_constant__ ChunkAttention a) {
   __shared__ __align__(16) uint8_t tile[CA_KEYS * CA_DIM];
   const int kh = blockIdx.y / 2, lane = threadIdx.x % 32;
   const bool values = blockIdx.y % 2;
@@ -124,7 +125,7 @@ __global__ void __launch_bounds__(CA_THREADS) chunk_codes(const __grid_constant_
   const bf16 *cache = values ? a.vc : a.kc, *chunk = values ? a.v : a.k;
   ChunkTile &out = a.tiles[size_t(blockIdx.y) * a.slots +
                            (a.first_tile + blockIdx.x) % a.slots];
-  for (int group = threadIdx.x / 32; group < CA_KEYS / 4; group += CA_WARPS) {
+  for (int group = threadIdx.x / 32; group < CA_KEYS / 4; group += Warps) {
     uint32_t code[4][4];
 #pragma unroll
     for (int i = 0; i < 4; i++) {
@@ -155,7 +156,7 @@ __global__ void __launch_bounds__(CA_THREADS) chunk_codes(const __grid_constant_
     }
   }
   __syncthreads();
-  for (int i = threadIdx.x; i < int(sizeof(tile)) / 16; i += CA_THREADS)
+  for (int i = threadIdx.x; i < int(sizeof(tile)) / 16; i += Warps * 32)
     reinterpret_cast<uint4 *>(out.codes)[i] =
         reinterpret_cast<const uint4 *>(tile)[i];
 }
@@ -404,6 +405,15 @@ static int extend_codes(HistoryCodes &codes, int end, int first, int tiles) {
   return missing;
 }
 
+// Blocks that have an SM each finish sooner with all of its threads.
+static void launch_chunk_codes(const ChunkAttention &a, int sms) {
+  const dim3 grid(a.tile_count, 2 * CA_KV_HEADS);
+  if (int(grid.x * grid.y) <= sms)
+    chunk_codes<32><<<grid, 1024>>>(a);
+  else
+    chunk_codes<CA_WARPS><<<grid, CA_THREADS>>>(a);
+}
+
 static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
                                           bf16 *out, const bf16 *gate,
                                           HistoryCodes *codes) {
@@ -452,7 +462,7 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
       coded.first_tile = std::max(a.first_tile, missing);
       coded.tile_count -= coded.first_tile - a.first_tile;
       if (coded.tile_count > 0)
-        chunk_codes<<<dim3(coded.tile_count, 2 * CA_KV_HEADS), CA_THREADS>>>(coded);
+        launch_chunk_codes(coded, c->sms);
       attend<<<dim3(blocks, CA_KV_HEADS, a.splits), CA_THREADS, smem>>>(a);
     }
     const size_t done = size_t(a.first_row) * row_heads * CA_DIM;
