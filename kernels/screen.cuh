@@ -4,10 +4,10 @@
 // scores.
 //
 // The drafter needs the best few rows of the output head for each drafted
-// position, not every logit. A 2-bit copy of the head scores every row, and
-// only the rows that score best there get exact logits: the copy streams half
-// the head's bytes.
-constexpr int SC_K = 6656, SC_BITS = 2, SC_RUN = 64, SC_LISTS = 64, SC_DEPTH = 16,
+// position, not every logit. A 1-bit copy of the head scores every row, and
+// only the rows that score best there get exact logits: the copy streams a
+// quarter of the head's bytes.
+constexpr int SC_K = 6656, SC_BITS = 1, SC_RUN = 64, SC_LISTS = 64, SC_DEPTH = 16,
               SC_LISTED = 256, SC_RANKED = 128;
 
 struct Pick {

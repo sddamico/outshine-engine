@@ -154,7 +154,7 @@ struct DFlashConfig {
 /// Code widths of the copies that stand in for the drafter's matrices. On
 /// recorded replies 4 bits everywhere draft as far as the originals, and 3 bits
 /// in the MLP lose 0.6% of the accepted drafts for a quarter less to read.
-const HEAD_BITS: i32 = 2;
+const HEAD_BITS: i32 = 1;
 const MLP_BITS: i32 = 3;
 const PROJECTION_BITS: i32 = 4;
 
@@ -262,7 +262,7 @@ pub struct Draft {
     hidden_norm: Buffer,
     norm: Buffer,
     selector_projection: Matrix,
-    /// The target head's 2-bit copy, when memory allowed one.
+    /// The target head's low-bit copy, when memory allowed one.
     head_screen: Option<Lowbit>,
     predecessor: Codebook,
     successor: Codebook,
@@ -547,7 +547,7 @@ impl Draft {
         })
     }
 
-    /// Fits the 2-bit copy of the target's head that `propose` lists its
+    /// Fits the low-bit copy of the target's head that `propose` lists its
     /// candidates from, if media keep their room. Everything else that stays
     /// on the GPU must be loaded by now.
     pub fn screen_head(&mut self, model: &Model) -> Result<()> {
@@ -1042,7 +1042,7 @@ mod tests {
         Ok(())
     }
 
-    /// Trees drafted through the head's 2-bit copy must follow a text as far
+    /// Trees drafted through the head's low-bit copy must follow a text as far
     /// as those drafted through the head.
     #[test]
     #[ignore = "requires both checkpoints and exclusive GPU access"]

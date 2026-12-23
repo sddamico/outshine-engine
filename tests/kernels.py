@@ -1043,22 +1043,24 @@ def fit_lowbit(bits, dense, packed, scales, scale):
          C.c_float(scale), ptr(records), rows, k)
     parts = records.view(rows // 16, k // 64, 128 * bits + 32)
     # Lane 4q + t, MMA, byte c, register j = h + 2 * half.
-    shifts = torch.arange(4, device=device)
-    fitted = parts[..., :256].reshape(rows // 16, k // 64, 8, 4, 2, 4, 1) >> 2 * shifts & 3
-    high = parts[..., 256:128 * bits]
-    if bits == 3:
-        high = high.reshape(rows // 16, k // 64, 8, 4, 1, 4, 1)
-        mma = torch.arange(2, device=device).view(2, 1, 1)
-        fitted = fitted | (high >> 4 * mma + shifts & 1) << 2
-    elif bits == 4:
-        high = high.reshape(rows // 16, k // 64, 8, 4, 2, 4, 1)
-        fitted = fitted | (high >> 2 * shifts & 3) << 2
-    fitted = (fitted.float() - 2 ** (bits - 1)).view(rows // 16, k // 64, 8, 4, 2, 4, 2, 2)
+    words = lambda data, count: data.reshape(rows // 16, k // 64, 8, 4, count, 4, 1)
+    pairs = 2 * torch.arange(4, device=device)
+    odd = torch.arange(8, device=device).view(2, 1, 4)
+    if bits == 1:
+        fitted = (words(parts[..., :128], 1) >> odd & 1).float() * 2 - 1
+    else:
+        fitted = words(parts[..., :256], 2) >> pairs & 3
+        if bits == 3:
+            fitted = fitted | (words(parts[..., 256:384], 1) >> odd & 1) << 2
+        elif bits == 4:
+            fitted = fitted | (words(parts[..., 256:512], 2) >> pairs & 3) << 2
+        fitted = fitted.float() - 2 ** (bits - 1)
+    fitted = fitted.view(rows // 16, k // 64, 8, 4, 2, 4, 2, 2)
     fitted = fitted.permute(0, 7, 2, 1, 4, 6, 3, 5)
     scale = parts[..., 128 * bits:].reshape(rows // 16, k // 64, 8, 2, 2).view(dtype).float()
     fitted = (fitted * scale.permute(0, 3, 2, 1, 4)[..., None, None, None]).reshape(rows, k)
     error = (fitted - dense).square().sum() / dense.square().sum()
-    assert error < {2: 0.2, 3: 0.06, 4: 0.02}[bits], f"{bits}-bit copy: squared error {error:.4f}"
+    assert error < {1: 0.75, 2: 0.2, 3: 0.06, 4: 0.02}[bits], f"{bits}-bit copy: squared error {error:.4f}"
     torch.testing.assert_close(fitted.norm(dim=1), dense.norm(dim=1), atol=0, rtol=0.01)
     return records, fitted
 
@@ -1101,12 +1103,12 @@ for bits, k, heights, n in [(2, 6656, [1664], 16), (3, 6656, [4080, 48], 16), (3
     for (_, fitted), out in zip(copies, outs):
         torch.testing.assert_close(out.float(), rounded_columns(x) @ fitted.T, atol=0.02, rtol=0.005)
 
-# The screened head scores every row from a 2-bit copy of the head and returns
+# The screened head scores every row from a 1-bit copy of the head and returns
 # the best of the exact logits of the rows that score best there.
 rows, k, vocab, steps, top, listed = 8192, 6656, 8000, 15, 16, 256
 packed, scales, dense = nvfp4(rows, k)
 x = torch.randn(steps, k, device=device, dtype=dtype)
-screen, fitted = fit_lowbit(2, dense, packed, scales, .125)
+screen, fitted = fit_lowbit(1, dense, packed, scales, .125)
 scores = torch.empty(steps, rows, device=device)
 work = torch.empty(lib.dr_screen_workspace(steps), device=device, dtype=torch.uint8)
 values = torch.empty(steps, top, device=device)

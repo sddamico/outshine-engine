@@ -138,10 +138,11 @@ GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glim
 The assistant supports greedy decoding and sampling with `top_k` up to 64. For
 higher values, sampling runs on the target alone. The five-layer drafter scores
 16 candidates for each of the next 15 tokens, and the host grows the 15
-likeliest paths into a tree of drafts. The candidates are the best of the 256
-tokens that a 2-bit copy of the vocabulary head scores highest, by their exact
-logits: the copy reads half the head's bytes, which takes 0.2 ms off a round.
-It takes 361 MiB and is fitted if 6 GiB stay free after everything else is
+likeliest paths into a tree of drafts. The drafter runs on copies of its
+weights with 3 bits in the MLP and 4 elsewhere, fitted when it loads: they draft
+0.7% fewer accepted tokens and take 0.5 ms off a round. The candidates are the
+best of the 256 tokens that a 1-bit copy of the vocabulary head scores highest,
+by their exact logits. The copy takes 200 MiB and is fitted if 6 GiB stay free after everything else is
 loaded, as at the default context; otherwise the head scores every token. The
 memory-saving modes never fit it. The target verifies the anchor and the
 tree in one 16-row pass: a row reads the context, its ancestors and itself, at

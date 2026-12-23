@@ -6,13 +6,15 @@
 // The target checks every drafted token, so a copy that streams fewer bytes
 // costs at most an accepted draft. The format (signed codes with a scale per
 // 64 weights) and its fit follow Infernix's screened head (Apache-2.0,
-// src/ops/screened_head).
+// src/ops/screened_head); the 1-bit head is Loopy's idea.
 //
 // A record holds 64 weights of 16 rows as the A operands of two m16n8k32 INT8
-// MMAs. Lane l's words of low code bits lie at byte 8l, one per MMA: bits
-// 8c + 2j of a word belong to byte c of the lane's operand register j. The
-// words of the higher bits follow, then a word of two BF16 scales for each
-// pair of rows q and q + 8. Codes are stored plus 2^(Bits - 1).
+// MMAs: four registers j a lane and MMA, a code in each byte c. Codes of two
+// bits and more are stored plus 2^(Bits - 1), one bit stands for -1 or 1. Bit
+// pairs of a code lie at bits 8c + 2j of a word for each MMA, a bit left over
+// at bit 8c + 4 * mma + j of one word for both. The lanes' words of the low
+// pair come first, then those of the rest, then a word of two BF16 scales for
+// each pair of rows q and q + 8.
 constexpr int LB_WARPS = 8, LB_COLUMNS = 16, LB_TERMS = 3;
 template <int Bits> constexpr int lowbit_record = 128 * Bits + 32;
 
@@ -26,6 +28,36 @@ struct LowbitTerms {
   int first[LB_TERMS + 1]; // block of each term
 };
 
+template <int Bits> struct LowbitWords {
+  static constexpr int rest_words = Bits == 1 ? 1 : Bits - 2;
+  static constexpr int rest_bytes = Bits == 1 ? 0 : 256; // where they start
+  uint2 low;
+  uint32_t rest[2], scales;
+  __device__ __forceinline__ void load(const uint8_t *record, int lane) {
+    if constexpr (Bits > 1)
+      low = __ldcs((const uint2 *)record + lane);
+    if constexpr (rest_words == 1)
+      rest[0] = __ldcs((const uint32_t *)(record + rest_bytes) + lane);
+    if constexpr (rest_words == 2) {
+      uint2 pair = __ldcs((const uint2 *)(record + rest_bytes) + lane);
+      rest[0] = pair.x, rest[1] = pair.y;
+    }
+    scales = __ldg((const uint32_t *)(record + 128 * Bits) + lane / 4);
+  }
+  __device__ __forceinline__ uint32_t operand(int mma, int j) const {
+    uint32_t bits = 0;
+    if constexpr (rest_words == 1)
+      bits = rest[0] >> (4 * mma + j) & 0x01010101u;
+    if constexpr (rest_words == 2)
+      bits = rest[mma] >> (2 * j) & 0x03030303u;
+    if constexpr (Bits == 1)
+      return (bits * 2 + 0x7f7f7f7fu) ^ 0x80808080u;
+    bits = bits << 2 | ((mma ? low.y : low.x) >> (2 * j) & 0x03030303u);
+    constexpr uint32_t offset = 0x80 - (1 << (Bits - 1));
+    return (bits + offset * 0x01010101u) ^ 0x80808080u;
+  }
+};
+
 // One thread fits the 64 weights of rows q and q + 8 of a record: codes times
 // the scale of least squared error among fractions of the largest weight in
 // either sign, then stretched to the weights' norm. `scales` is null for BF16
@@ -33,6 +65,7 @@ struct LowbitTerms {
 template <int Bits>
 __global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global,
                            uint8_t *records, int rows, int k) {
+  using Words = LowbitWords<Bits>;
   constexpr int half = 1 << (Bits - 1);
   const int groups = k / 64;
   size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x, item = i / (8 * groups);
@@ -40,7 +73,7 @@ __global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global
   if (item * 16 >= size_t(rows))
     return;
   uint8_t *record = records + (item * groups + group) * lowbit_record<Bits>;
-  uint32_t low[4][2] = {}, high[4][2] = {}, fitted = 0;
+  uint32_t low[4][2] = {}, rest[4][2] = {}, fitted = 0;
   for (int h = 0; h < 2; h++) {
     size_t row = item * 16 + quad + h * 8;
     float x[64], top = 0, energy = 0;
@@ -55,10 +88,12 @@ __global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global
     if (top == 0)
       continue;
     auto code = [&](float value, float step) {
+      if (Bits == 1)
+        return copysignf(1.f, value);
       return fminf(fmaxf(rintf(value / step), float(-half)), float(half - 1));
     };
     float best = INFINITY, step = 0;
-    for (int f = 0; f < 34; f++) {
+    for (int f = 0; f < (Bits == 1 ? 1 : 34); f++) {
       float candidate = (f % 2 ? -1.f : 1.f) * (.3f + .05f * (f / 2)) * top / half;
       float error = 0;
       for (int n = 0; n < 64; n++) {
@@ -72,23 +107,26 @@ __global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global
     for (int n = 0; n < 64; n++) {
       float c = code(x[n], step);
       squares += c * c;
-      uint32_t bits = int(c) + half;
+      uint32_t bits = Bits == 1 ? c > 0 : int(c) + half;
       int in = n % 32, mma = n / 32, j = h + in / 16 * 2, byte = 8 * (in % 4);
-      uint32_t *lows = low[in % 16 / 4], *highs = high[in % 16 / 4];
-      lows[mma] |= (bits & 3) << (byte + 2 * j);
-      if (Bits == 3)
-        highs[0] |= (bits >> 2) << (byte + 4 * mma + j);
+      if (Bits > 1) {
+        low[in % 16 / 4][mma] |= (bits & 3) << (byte + 2 * j);
+        bits >>= 2;
+      }
+      if (Bits % 2)
+        rest[in % 16 / 4][0] |= bits << (byte + 4 * mma + j);
       else
-        highs[mma] |= (bits >> 2) << (byte + 2 * j);
+        rest[in % 16 / 4][mma] |= bits << (byte + 2 * j);
     }
     bf16 stretched = bf16(copysignf(sqrtf(energy / squares), step));
     fitted |= uint32_t(*reinterpret_cast<const uint16_t *>(&stretched)) << (16 * h);
   }
   for (int t = 0; t < 4; t++) {
     int lane = quad * 4 + t;
-    *(uint2 *)(record + lane * 8) = make_uint2(low[t][0], low[t][1]);
-    for (int j = 0; j < Bits - 2; j++)
-      ((uint32_t *)(record + 256))[lane * (Bits - 2) + j] = high[t][j];
+    if (Bits > 1)
+      *(uint2 *)(record + lane * 8) = make_uint2(low[t][0], low[t][1]);
+    for (int i = 0; i < Words::rest_words; i++)
+      ((uint32_t *)(record + Words::rest_bytes))[lane * Words::rest_words + i] = rest[t][i];
   }
   *(uint32_t *)(record + 128 * Bits + quad * 4) = fitted;
 }
@@ -132,30 +170,6 @@ __global__ void lowbit_encode(const bf16 *x, uint4 *operands, int columns, int k
   if (part == 0)
     ((float *)(operands + k))[group * LB_COLUMNS + column] = top / 127;
 }
-
-template <int Bits> struct LowbitWords {
-  uint2 low;
-  uint32_t high[Bits > 2 ? Bits - 2 : 1], scales;
-  __device__ __forceinline__ void load(const uint8_t *record, int lane) {
-    low = __ldcs((const uint2 *)(record + lane * 8));
-    if constexpr (Bits == 3) {
-      high[0] = __ldcs((const uint32_t *)(record + 256) + lane);
-    } else if constexpr (Bits == 4) {
-      uint2 pair = __ldcs((const uint2 *)(record + 256) + lane);
-      high[0] = pair.x, high[1] = pair.y;
-    }
-    scales = __ldg((const uint32_t *)(record + 128 * Bits) + lane / 4);
-  }
-  __device__ __forceinline__ uint32_t operand(int mma, int j) const {
-    uint32_t bits = (mma ? low.y : low.x) >> (2 * j) & 0x03030303u;
-    if constexpr (Bits == 3)
-      bits |= (high[0] >> (4 * mma + j) & 0x01010101u) << 2;
-    else if constexpr (Bits == 4)
-      bits |= (high[mma] >> (2 * j) & 0x03030303u) << 2;
-    constexpr uint32_t offset = 0x80 - (1 << (Bits - 1));
-    return (bits + offset * 0x01010101u) ^ 0x80808080u;
-  }
-};
 
 // out[column][row] of up to three matrices of the same width. A block takes
 // `Runs` runs of 16 rows and its warps split K. A warp loads each run's records
@@ -275,7 +289,7 @@ static void launch_lowbit_rows(const LowbitTerm *terms, int count,
 }
 
 static int lowbit_shape(int bits, int rows, int k) {
-  if (bits >= 2 && bits <= 4 && rows > 0 && rows % 16 == 0 &&
+  if (bits >= 1 && bits <= 4 && rows > 0 && rows % 16 == 0 &&
       k >= 2 * 64 * LB_WARPS && k % (64 * LB_WARPS) == 0)
     return 0;
   snprintf(error_text, sizeof(error_text), "unsupported %d-bit copy of %d x %d",
@@ -290,7 +304,10 @@ extern "C" int dr_lowbit_fit(int bits, const void *w, const void *scales,
   if (lowbit_shape(bits, rows, k))
     return -1;
   size_t threads = size_t(rows) / 16 * (k / 64) * 8;
-  auto fit = bits == 2 ? lowbit_fit<2> : bits == 3 ? lowbit_fit<3> : lowbit_fit<4>;
+  auto fit = bits == 1   ? lowbit_fit<1>
+             : bits == 2 ? lowbit_fit<2>
+             : bits == 3 ? lowbit_fit<3>
+                         : lowbit_fit<4>;
   fit<<<unsigned((threads + 255) / 256), 256>>>(
       (const uint8_t *)w, (const uint8_t *)scales, global, (uint8_t *)records,
       rows, k);
@@ -320,7 +337,8 @@ extern "C" int dr_lowbit_multiply(int bits, const LowbitTerm *terms, int count,
       return -1;
   launch_lowbit_encode(x, operands, columns, k);
   CU(cudaGetLastError());
-  auto launch = bits == 2   ? launch_lowbit_rows<2, bf16>
+  auto launch = bits == 1   ? launch_lowbit_rows<1, bf16>
+                : bits == 2 ? launch_lowbit_rows<2, bf16>
                 : bits == 3 ? launch_lowbit_rows<3, bf16>
                             : launch_lowbit_rows<4, bf16>;
   launch(terms, count, operands, columns, k);
