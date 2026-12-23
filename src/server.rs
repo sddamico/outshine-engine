@@ -1064,6 +1064,8 @@ mod tests {
         let question = "List fifty function names from this code.";
         let mut question = request(source(0, 200), question.into());
         question["stream"] = json!(true);
+        // Room for the reasoning, which sends no events, and then the list.
+        question["max_tokens"] = json!(4000);
         let prompt = engine.prompt(&question);
         let (ready, _accepted) = oneshot::channel();
         let (events, mut received) = async_mpsc::channel(1);
