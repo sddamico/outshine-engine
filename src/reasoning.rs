@@ -92,3 +92,43 @@ impl ReasoningGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::{collection::vec, prelude::*};
+
+    /// Whether the recent tokens inside passages that occur three times are a quarter.
+    fn mostly_repeated(tokens: &[u32]) -> bool {
+        let recent = tokens.len() - WINDOW;
+        let copies = |passage: &[u32]| tokens.windows(PASSAGE).filter(|w| *w == passage).count();
+        let mut repeated = vec![false; tokens.len()];
+        for start in recent..=tokens.len() - PASSAGE {
+            let passage = start..start + PASSAGE;
+            if copies(&tokens[passage.clone()]) >= 3 {
+                repeated[passage].fill(true);
+            }
+        }
+        repeated.iter().filter(|&&r| r).count() >= WINDOW / 4
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Passages of different lengths, each repeated a few times among new tokens.
+        #[test]
+        fn a_loop_is_a_quarter_of_repeated_passages(
+            parts in vec((1..200usize, 1..5usize, 0..300usize), 6..12),
+        ) {
+            let mut new = 0..;
+            let mut tokens = Vec::new();
+            for (length, copies, others) in parts {
+                let passage: Vec<u32> = new.by_ref().take(length).collect();
+                (0..copies).for_each(|_| tokens.extend(&passage));
+                tokens.extend(new.by_ref().take(others));
+            }
+            let expected = tokens.len() >= WINDOW && mostly_repeated(&tokens);
+            prop_assert_eq!(repeats(&tokens), expected);
+        }
+    }
+}

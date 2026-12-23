@@ -187,6 +187,7 @@ fn any_of(frames: &[usize]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn frames_are_spread_evenly_in_pairs() {
@@ -196,5 +197,16 @@ mod tests {
         assert_eq!(sample(10, 30.), [0, 9]);
         let long = sample(100_000, 25.);
         assert_eq!((long.len(), long[MAX_FRAMES - 1]), (MAX_FRAMES, 99_999));
+    }
+
+    proptest! {
+        #[test]
+        fn frames_come_in_order_from_the_whole_video(frames in 1..1_000_000usize, fps in 0.01..1000.) {
+            let chosen = sample(frames, fps);
+            prop_assert!(chosen.is_sorted_by(|a, b| a < b));
+            prop_assert_eq!(chosen[0], 0);
+            prop_assert!(frames == 1 || *chosen.last().unwrap() == frames - 1);
+            prop_assert!(chosen.len() == 1 || chosen.len().is_multiple_of(2) || frames < 4);
+        }
     }
 }

@@ -866,7 +866,7 @@ impl Engine {
         let Some(mut turn) = turn.take() else { return };
         self.clock += 1;
         *used = self.clock;
-        let closed = ended.and_then(|end| turn.close(&self.prompt, end, &mut self.tool_calls));
+        let closed = ended.and_then(|end| turn.close(end, &mut self.tool_calls));
         let kept = turn.append_reply(&self.prompt, &mut slot.live);
         slot.settle();
         if let Err(error) = closed.and(kept) {

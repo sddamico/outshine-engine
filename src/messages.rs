@@ -684,22 +684,37 @@ impl Request {
     }
 }
 
+/// Adds the types that `schema` names to `named`. False if it can allow others.
+fn types<'a>(schema: &'a Value, named: &mut Vec<&'a str>) -> bool {
+    if let Some(members) = ["anyOf", "oneOf"].iter().find_map(|k| schema[k].as_array()) {
+        let unknown = members.iter().filter(|member| !types(member, named));
+        return unknown.count() == 0;
+    }
+    match &schema["type"] {
+        Value::String(name) => named.push(name),
+        Value::Array(names) => named.extend(names.iter().filter_map(Value::as_str)),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => return false,
+    }
+    true
+}
+/// ATEM leaves strings unquoted. Where the schema also allows other types, what is no JSON
+/// is a string.
 fn atem_parameter(schema: &Value, raw: &str) -> serde_json::Result<Value> {
-    // ATEM leaves strings unquoted, including nullable MCP parameters.
-    let kind = &schema["type"];
-    let string = kind.as_array().map_or(kind == "string", |types| {
-        types.iter().any(|t| t == "string")
-            && types
-                .iter()
-                .all(|t| t == "string" || (t == "null" && raw != "null"))
-    });
-    if string {
-        Ok(Value::String(raw.into()))
-    } else {
-        serde_json::from_str(raw)
+    let mut named = Vec::new();
+    let known = types(schema, &mut named);
+    let is_string = |name: &&str| *name == "string";
+    let string = named.iter().any(is_string);
+    let mut others = named.iter().filter(|name| !is_string(name));
+    if known && string && others.all(|&name| name == "null" && raw != "null") {
+        return Ok(raw.into());
+    }
+    match serde_json::from_str(raw) {
+        Err(_) if string || !known => Ok(raw.into()),
+        parsed => parsed,
     }
 }
 
+const PARAMETER: &str = "<atem:parameter name=\"";
 pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: &str) -> Result<Value> {
     let tool = tools
         .iter()
@@ -717,13 +732,17 @@ pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: &str) -> Resu
                 && !tools.iter().any(|t| t.name == invoked)),
         "invoked tool does not match the recipient"
     );
-    let body = body
-        .split_once("</atem:invoke>")
-        .context("incomplete tool call")?
-        .0;
     let mut rest = body;
     let mut input = serde_json::Map::new();
-    while let Some((_, tail)) = rest.split_once("<atem:parameter name=\"") {
+    loop {
+        // An argument can hold the end tag too.
+        let (between, _) = rest
+            .split_once("</atem:invoke>")
+            .context("incomplete tool call")?;
+        if !between.contains(PARAMETER) {
+            break;
+        }
+        let (_, tail) = rest.split_once(PARAMETER).context("no parameter")?;
         let (name, tail) = tail.split_once("\">").context("invalid tool parameter")?;
         let (value, tail) = tail
             .split_once("</atem:parameter>")
@@ -757,8 +776,8 @@ pub struct Output {
     pub stop: Option<String>,
     header: String,
     recipient: Option<String>,
-    body: Vec<u32>,
-    decoded_bytes: usize,
+    /// What the model wrote in the open message, but for the text in `pending` and before.
+    body: Vec<u8>,
     pending: String,
     /// Reasoning of the open thinking block that `pending` already gave up.
     private: String,
@@ -776,7 +795,6 @@ impl Output {
             header: String::new(),
             recipient: None,
             body: Vec::new(),
-            decoded_bytes: 0,
             pending: String::new(),
             private: String::new(),
             opened: false,
@@ -791,74 +809,81 @@ impl Output {
         emit: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<bool> {
         self.ids.push(id);
-        if id == p.token("<|start|>")? {
-            self.header.clear();
-            return Ok(false);
-        }
-        if id == p.token("<|message|>")? {
-            self.recipient = Some(
-                self.header
-                    .split("to=")
-                    .nth(1)
-                    .unwrap_or("user")
-                    .trim()
-                    .to_owned(),
-            );
-            self.body.clear();
-            self.decoded_bytes = 0;
-            self.pending.clear();
-            self.opened = false;
-            return Ok(false);
-        }
+        let starts = id == p.token("<|start|>")?;
+        let opens = id == p.token("<|message|>")?;
         let turn_ends = p.ends_turn(id);
-        let end = turn_ends || id == p.token("<|eom|>")?;
-        let Some(recipient) = self.recipient.as_deref() else {
-            if !end {
-                self.header.push_str(&p.decode(&[id])?);
+        // A new message ends one that the model left open.
+        let interrupts = starts || opens;
+        let end = interrupts || turn_ends || id == p.token("<|eom|>")?;
+        if let Some(recipient) = self.recipient.take() {
+            if !end && !self.drops(&recipient) {
+                self.body.extend(p.bytes(id));
             }
-            return Ok(turn_ends);
-        };
-        let private = recipient == "self";
-        let dropped = private && self.reasoning == Reasoning::Dropped;
-        if !end && !dropped {
-            self.body.push(id);
+            self.read(&recipient, end, tools, stops, emit)?;
+            if self.stop.is_some() || end {
+                // The client never gets dropped reasoning or text after a stop.
+                if self.stop.is_none() && !self.drops(&recipient) {
+                    let block = self.opened.then(|| self.blocks.len() - 1);
+                    let end = self.ids.len() - usize::from(interrupts);
+                    self.finished.push((end, block));
+                }
+                self.close_block(emit)?;
+                self.header.clear();
+            } else {
+                self.recipient = Some(recipient);
+            }
+        } else if !end {
+            self.header.push_str(&String::from_utf8_lossy(&p.bytes(id)));
         }
-        if private {
-            if end || (self.stream && self.reasoning == Reasoning::Shown) {
-                self.flush_reasoning(p, end, emit)?;
-            }
-        } else if matches!(recipient, "user" | "commentary") {
-            if self.stream || !stops.is_empty() || end {
-                self.flush_text(p, stops, end, emit)?;
-            }
-        } else if end {
-            let index = self.blocks.len();
-            let block = tool_block(
-                &p.decode(&self.body)?,
-                recipient,
-                tools,
-                &format!("toolu_{}", next_id()),
-            )?;
-            emit(
-                json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}}),
-            )?;
-            emit(
-                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":block["input"].to_string()}}),
-            )?;
-            self.blocks.push(block);
-            self.opened = true;
-        }
-        if end || self.stop.is_some() {
-            // The client never gets dropped reasoning or text after a stop.
-            if self.stop.is_none() && !dropped {
-                let block = self.opened.then(|| self.blocks.len() - 1);
-                self.finished.push((self.ids.len(), block));
-            }
-            self.close_block(emit)?;
-            self.recipient = None;
+        if starts {
             self.header.clear();
+        }
+        if opens && self.stop.is_none() {
+            let (_, recipient) = self.header.split_once("to=").unwrap_or(("", "user"));
+            self.recipient = Some(recipient.trim().to_owned());
+            self.body.clear();
         }
         Ok(self.stop.is_some() || turn_ends)
+    }
+    fn drops(&self, recipient: &str) -> bool {
+        recipient == "self" && self.reasoning == Reasoning::Dropped
+    }
+    /// Hands on what is new in the open message.
+    fn read(
+        &mut self,
+        recipient: &str,
+        end: bool,
+        tools: &[Tool],
+        stops: &[String],
+        emit: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        match recipient {
+            "self" if end || (self.stream && self.reasoning == Reasoning::Shown) => {
+                self.flush_reasoning(end, emit)
+            }
+            "user" | "commentary" if end || self.stream || !stops.is_empty() => {
+                self.flush_text(stops, end, emit)
+            }
+            "self" | "user" | "commentary" => Ok(()),
+            tool if end => self.call(tool, tools, emit),
+            _ => Ok(()),
+        }
+    }
+    fn call(
+        &mut self,
+        tool: &str,
+        tools: &[Tool],
+        emit: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        let body = String::from_utf8_lossy(&self.body);
+        let block = tool_block(&body, tool, tools, &format!("toolu_{}", next_id()))?;
+        let arguments = block["input"].to_string();
+        let empty = json!({"type":"tool_use","id":block["id"],"name":block["name"],"input":{}});
+        let index = self.open_block(empty, emit)?;
+        self.blocks[index] = block;
+        emit(
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+        )
     }
     /// The finished messages as they will read once the client returns them.
     pub fn finished(&self, p: &Prompt) -> Result<Vec<Generated>> {
@@ -871,23 +896,31 @@ impl Output {
         });
         Ok(finished.collect())
     }
-    /// Moves the text of `body` to `pending`. Glimmer's byte-level tokens can
-    /// end in the middle of a code point. Decode that tail again with the next
-    /// token, but publish its valid prefix once.
-    fn decode_body(&mut self, p: &Prompt, end: bool) -> Result<()> {
-        if !self.body.is_empty() {
-            let decoded = p.decode(&self.body)?;
-            let valid = decoded.trim_end_matches('\u{fffd}');
-            let new = valid.get(self.decoded_bytes..);
-            self.pending.push_str(new.context("the text changed")?);
-            if valid.len() == decoded.len() || end {
-                self.body.clear();
-                self.decoded_bytes = 0;
-            } else {
-                self.decoded_bytes = valid.len();
+    /// Moves the text of `body` to `pending`. Glimmer's byte-level tokens can end in the
+    /// middle of a code point, whose bytes wait for the next token. A message that ends
+    /// there loses them.
+    fn decode_body(&mut self, end: bool) {
+        let mut rest = self.body.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.pending.push_str(text);
+                    rest = &[];
+                    break;
+                }
+                Err(error) => {
+                    let (valid, invalid) = rest.split_at(error.valid_up_to());
+                    self.pending.push_str(&String::from_utf8_lossy(valid));
+                    let Some(length) = error.error_len() else {
+                        rest = invalid;
+                        break;
+                    };
+                    self.pending.push(char::REPLACEMENT_CHARACTER);
+                    rest = &invalid[length..];
+                }
             }
         }
-        Ok(())
+        self.body = if end { Vec::new() } else { rest.to_vec() };
     }
     fn open_block(
         &mut self,
@@ -905,11 +938,10 @@ impl Output {
     }
     fn flush_reasoning(
         &mut self,
-        p: &Prompt,
         end: bool,
         emit: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
-        self.decode_body(p, end)?;
+        self.decode_body(end);
         if self.pending.is_empty() && !self.opened {
             return Ok(());
         }
@@ -938,12 +970,11 @@ impl Output {
     }
     fn flush_text(
         &mut self,
-        p: &Prompt,
         stops: &[String],
         end: bool,
         emit: &mut impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
-        self.decode_body(p, end)?;
+        self.decode_body(end);
         let mut until = self.pending.len();
         if let Some((i, s)) = stops
             .iter()
@@ -985,11 +1016,11 @@ impl Output {
         }
         Ok(())
     }
-    pub fn finish(&mut self, p: &Prompt, emit: &mut impl FnMut(Value) -> Result<()>) -> Result<()> {
+    pub fn finish(&mut self, emit: &mut impl FnMut(Value) -> Result<()>) -> Result<()> {
         match self.recipient.as_deref() {
-            Some("self") => self.flush_reasoning(p, true, emit)?,
+            Some("self") => self.flush_reasoning(true, emit)?,
             Some("user" | "commentary") if self.stop.is_none() => {
-                self.flush_text(p, &[], true, emit)?;
+                self.flush_text(&[], true, emit)?;
             }
             _ => {}
         }

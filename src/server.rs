@@ -254,6 +254,7 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     } = settings;
     let (jobs, rx) = mpsc::sync_channel::<Job>(QUEUE);
     let (startup_tx, startup_rx) = oneshot::channel();
+    let (running, ended) = oneshot::channel::<Infallible>();
     let engine::Settings {
         context,
         conversations,
@@ -265,15 +266,18 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
         escapes,
         ..
     } = settings;
-    let engine = std::thread::spawn(move || match Engine::load(&settings) {
-        Ok(engine) => {
-            if startup_tx.send(Ok(())).is_ok() {
-                engine.run(&rx);
+    let engine = std::thread::spawn(move || {
+        let _running = running;
+        match Engine::load(&settings) {
+            Ok(engine) => {
+                if startup_tx.send(Ok(())).is_ok() {
+                    engine.run(&rx);
+                }
             }
-        }
-        Err(e) => {
-            // Only a server that already stopped does not listen.
-            let _ = startup_tx.send(Err(format!("{e:#}")));
+            Err(e) => {
+                // Only a server that already stopped does not listen.
+                let _ = startup_tx.send(Err(format!("{e:#}")));
+            }
         }
     });
     startup_rx.await?.map_err(anyhow::Error::msg)?;
@@ -300,6 +304,8 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     tokio::select! {
         served = axum::serve(listener, router) => served?,
         signal = stopped() => signal?,
+        // It ends on its own only by a panic. A new process can serve again.
+        _ = ended => {}
     }
     Ok(engine)
 }

@@ -2,11 +2,14 @@
 
 use super::*;
 use crate::{
+    cache::Rows,
     draft::Anchor,
-    gpu::{Access, PAGE_BYTES},
+    gpu::{Access, PAGE_BYTES, PAGE_LAYERS},
     messages::Request,
+    tests::cases,
 };
-use std::ops::Range;
+use proptest::{collection::vec, prelude::*, sample::Index, test_runner::TestRunner};
+use std::{cell::RefCell, ops::Range};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const CHUNK: usize = 256;
@@ -701,4 +704,235 @@ fn a_claimed_page_stays_with_its_reply() {
     assert!(engine.claim(first, 2 * PAGE_TOKENS + 1).unwrap());
     assert!(!engine.claim(second, 2 * PAGE_TOKENS + 1).unwrap());
     assert_eq!(engine.seats[first].slot.sequence.held_pages(), 3);
+}
+
+/// What clients do to the engine.
+#[derive(Clone, Debug)]
+enum Act {
+    /// The client of a conversation asks about some lines of code, after the messages it
+    /// keeps. If its last request still runs, it hangs up first.
+    Ask {
+        client: usize,
+        kept: Index,
+        lines: (usize, usize),
+        max_tokens: usize,
+    },
+    HangUp(usize),
+    Steps(usize),
+    /// No requests for a while.
+    Pause,
+    Restart,
+}
+const CLIENTS: usize = 6;
+fn act() -> impl Strategy<Value = Act> {
+    let lines = (0..1000usize, 1..400usize);
+    let ask = (0..CLIENTS, any::<Index>(), lines, 1..300usize);
+    prop_oneof![
+        6 => ask.prop_map(|(client, kept, lines, max_tokens)| Act::Ask { client, kept, lines, max_tokens }),
+        2 => (0..CLIENTS).prop_map(Act::HangUp),
+        6 => (1..80usize).prop_map(Act::Steps),
+        1 => Just(Act::Pause),
+        1 => Just(Act::Restart),
+    ]
+}
+#[derive(Default)]
+struct Client {
+    messages: Vec<Value>,
+    received: Option<UnboundedReceiver<Value>>,
+}
+impl Client {
+    /// Takes the reply if it is complete.
+    fn receive(&mut self) {
+        let Some(received) = &mut self.received else {
+            return;
+        };
+        let events: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        assert!(
+            events.iter().all(|event| event["type"] != "error"),
+            "{events:?}"
+        );
+        if let Some(result) = events.iter().find(|event| event["type"] == "result") {
+            let content = result["message"]["content"].clone();
+            self.messages
+                .push(json!({"role":"assistant","content":content}));
+            self.received = None;
+        }
+    }
+}
+
+/// What the first layers hold of a conversation. Their numbers depend on little more than
+/// the token and its position, so rounding hardly moves them, and a wrong token does.
+struct Held {
+    conversation: Transcript,
+    /// The token of the first of `rows`, which hold its key and value in the first layer.
+    oldest: usize,
+    rows: Vec<Vec<f32>>,
+    /// Codes of the first global layer.
+    tiles: Vec<Vec<f32>>,
+}
+fn distance(a: &[f32], b: &[f32]) -> f32 {
+    let error: f32 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
+    (error / b.iter().map(|b| b * b).sum::<f32>()).sqrt()
+}
+impl Held {
+    fn by(engine: &Engine, seat: usize) -> Self {
+        let slot = &engine.seats[seat].slot;
+        let (sequence, tokens) = (&slot.sequence, slot.sequence.position);
+        assert_eq!(slot.live.ids.len(), tokens);
+        let oldest = sequence.oldest_ring_token();
+        let window = engine.model.config.sliding_window;
+        assert!(
+            oldest <= (tokens + 1).saturating_sub(window),
+            "the next token cannot read its window"
+        );
+        let rings: Vec<_> = sequence.ring_kv(Access::Read).take(2).collect();
+        let row = |ring: &Rows<'_>, floats: &[f32], token: usize| {
+            floats[token % ring.slots * ring.width..][..ring.width].to_vec()
+        };
+        let floats = rings.iter().map(|ring| {
+            let floats = ring.buffer.to_floats(ring.slots * ring.width);
+            (ring, floats.unwrap())
+        });
+        let floats: Vec<_> = floats.collect();
+        let rows = (oldest..tokens).map(|token| {
+            let parts = floats.iter().map(|(ring, floats)| row(ring, floats, token));
+            parts.collect::<Vec<_>>().concat()
+        });
+        let share = PAGE_BYTES / PAGE_LAYERS;
+        let pages = sequence.coded() / PAGE_TOKENS;
+        let tiles = (0..pages).flat_map(|i| {
+            let (pages, start) = sequence.page(i);
+            let bytes = pages.read(start * 2 + share).unwrap();
+            let tiles = bytes[start * 2..].chunks(128 * 132);
+            let codes = tiles.map(|tile| {
+                let codes = tile[..128 * 128].iter();
+                codes.map(|&code| f32::from(code.cast_signed())).collect()
+            });
+            codes.collect::<Vec<_>>()
+        });
+        Self {
+            conversation: slot.live.clone(),
+            oldest,
+            rows: rows.collect(),
+            tiles: tiles.collect(),
+        }
+    }
+    /// The largest differences of a row and of a tile.
+    fn distances(&self, other: &Self) -> [f32; 2] {
+        let first = self.oldest.max(other.oldest);
+        let rows = |held: &Self| held.rows[first - held.oldest..].to_vec();
+        let most = |a: &[Vec<f32>], b: &[Vec<f32>]| {
+            let distances = a.iter().zip(b).map(|(a, b)| distance(a, b));
+            distances.fold(0., f32::max)
+        };
+        [
+            most(&rows(self), &rows(other)),
+            most(&self.tiles, &other.tiles),
+        ]
+    }
+}
+
+impl Engine {
+    fn act(&mut self, clients: &mut [Client], act: &Act) {
+        match *act {
+            Act::Ask {
+                client,
+                ref kept,
+                lines: (skip, lines),
+                max_tokens,
+            } => {
+                let system = [source(0, 200), source(700, 60)][client % 2].clone();
+                let client = &mut clients[client];
+                client.received = None;
+                // Whole turns, so that a question comes next.
+                let turns = client.messages.len() / 2;
+                client.messages.truncate(2 * kept.index(turns + 1));
+                let mut question = request(system, source(skip, lines).into());
+                let asked = question["messages"][0].clone();
+                client.messages.push(asked);
+                question["messages"] = json!(client.messages);
+                question["max_tokens"] = json!(max_tokens);
+                client.received = Some(self.submit(&question));
+            }
+            Act::HangUp(client) => clients[client].received = None,
+            Act::Steps(steps) => (0..steps).for_each(|_| self.step()),
+            Act::Pause => {
+                self.finish();
+                self.back_up();
+            }
+            Act::Restart => {
+                self.finish();
+                let name = format!("outshine-acts-{}", std::process::id());
+                let path = std::env::temp_dir().join(name);
+                let root = self.root.clone();
+                let file = HostCache::file(&path, &[&root], &self.seats[0].slot);
+                self.cache_file = Some(file.unwrap());
+                self.store_cache();
+                self.forget();
+                self.host_cache = HostCache::new(4 << 30);
+                if path.exists() {
+                    self.open_cache();
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+        clients.iter_mut().for_each(Client::receive);
+        let held = self.seats.iter().map(|s| s.slot.sequence.held_pages());
+        let pages = self.pool.free() + held.sum::<usize>();
+        assert_eq!(pages, CONTEXT / PAGE_TOKENS, "pages got lost");
+    }
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn whatever_clients_do_every_slot_holds_its_conversation() {
+    // The rings of eight conversations are the shortest, so that most prompts wrap.
+    let mut engine = engine_for(8, CONTEXT, 4 << 30);
+    engine.seats.truncate(3);
+    let engine = RefCell::new(engine);
+    let mut runner = TestRunner::new(ProptestConfig {
+        failure_persistence: None,
+        max_shrink_iters: 1000,
+        max_shrink_time: 120_000,
+        ..ProptestConfig::with_cases(cases(6))
+    });
+    let ran = runner.run(&vec(act(), 5..40), |acts| {
+        let engine = &mut *engine.borrow_mut();
+        // The last run may have failed anywhere.
+        engine.waiting.clear();
+        engine.seats.iter_mut().for_each(|seat| seat.turn = None);
+        engine.forget();
+        engine.host_cache = HostCache::new(4 << 30);
+        let mut clients: Vec<_> = (0..CLIENTS).map(|_| Client::default()).collect();
+        for act in acts {
+            engine.act(&mut clients, &act);
+        }
+        engine.finish();
+        clients.iter_mut().for_each(Client::receive);
+        for client in &clients {
+            prop_assert!(client.received.is_none(), "a request has no answer");
+        }
+
+        let used = |seat: &Seat| !seat.slot.live.ids.is_empty();
+        let seats = (0..engine.seats.len()).filter(|&seat| used(&engine.seats[seat]));
+        let mut held: Vec<_> = seats.map(|seat| Held::by(engine, seat)).collect();
+        let stored: Vec<_> = engine.host_cache.transcripts().cloned().collect();
+        for conversation in stored.iter().take(4) {
+            engine.forget();
+            let (seat, reused, _) = engine.read(conversation, true);
+            prop_assert_eq!(reused, conversation.ids.len() - 1);
+            held.push(Held::by(engine, seat));
+        }
+        engine.host_cache = HostCache::new(0);
+        for held in held {
+            engine.forget();
+            let (seat, reused, _) = engine.read(&held.conversation, true);
+            prop_assert_eq!(reused, 0);
+            let [row, tile] = held.distances(&Held::by(engine, seat));
+            // Rounding moves them by up to 0.01 and 0.05, and one wrong token by more.
+            prop_assert!(row < 0.05 && tile < 0.1, "{row} {tile}");
+        }
+        Ok(())
+    });
+    ran.unwrap_or_else(|error| panic!("{error}"));
 }

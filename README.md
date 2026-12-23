@@ -341,13 +341,14 @@ Set `maxTokens` to the context of the server. Without it the client assumes 512,
 
 ## Validation
 
-See [docs/results.md](docs/results.md) for measurements and transcripts, and [docs/comparison](docs/comparison/README.md) for the scripts and raw data behind the comparison with other engines. Two commands run all checks:
+See [docs/results.md](docs/results.md) for measurements and transcripts, and [docs/comparison](docs/comparison/README.md) for the scripts and raw data behind the comparison with other engines. Three commands run all checks:
 
 ```sh
 mise install                                 # the linters
 git config core.hooksPath .githooks          # runs tools/check.sh before each push
 PYTHON=~/.venv/bin/python tools/check.sh     # two minutes, no GPU
-PYTHON=~/.venv/bin/python tools/gpu-tests.sh # eleven minutes, needs the whole GPU
+PYTHON=~/.venv/bin/python tools/gpu-tests.sh # thirteen minutes, needs the whole GPU
+tools/fuzz.sh 600                            # as many seconds as you give it, no GPU
 ```
 
 `tools/check.sh` runs everything that needs no GPU: Clippy, rustfmt and the unit tests, clang-tidy, clang-format and nvcc with warnings as errors for the kernels and benchmarks, Ruff and basedpyright, ShellCheck and shfmt, `cargo deny`, `cargo machete` and `typos`. The rules are strict and any finding fails the run. A rule that is off has its reason next to it, in `Cargo.toml`, `.clang-tidy`, `pyproject.toml`, `.shellcheckrc` or `deny.toml`. An exception in the code needs a reason too. It needs clang-tidy and clang-format from the system, and a Python with PyTorch and pytest in `PYTHON`. For the hook, set `PYTHON` in the shell or in `mise.local.toml`.
@@ -355,16 +356,20 @@ PYTHON=~/.venv/bin/python tools/gpu-tests.sh # eleven minutes, needs the whole G
 `tools/gpu-tests.sh` runs three suites. Give it a name to run only one. It builds to `target/tests`, so a server that runs from `target/release` keeps its binary.
 
 - `integration` starts a server and talks to it over HTTP, in three minutes:
-  - The three APIs: replies, streams, token counts, stop reasons, tool calls, images, video and refused requests
+  - The three APIs: replies, streams, token counts, stop reasons, tool calls, images, video, and refused or damaged requests
   - 40 turns of recorded coding sessions, whose replies must stay the same to the letter
   - Four conversations at once, follow-ups that reuse the cache, clients that hang up, and a full queue
   - The cache file over a restart, and damaged or foreign ones
   - Claude Code, Codex and Antigravity's CLI, each of which fixes a function in a sandbox that reaches only the server. They have to be installed, with `bwrap` and `socat`
   - Speed and GPU memory, at most 5% slower and 64 MiB larger than recorded on an RTX 5090
 - `kernels` compares CUDA outputs with independent eager calculations in PyTorch, including sliding-cache wraparound and full and window vision attention, and the whole vision encoder with Meta's
-- `engine` runs the ignored Rust tests on the full checkpoint: the cache to the bit, drafts, sampling and conversations side by side
+- `engine` runs the ignored Rust tests on the full checkpoint: the cache to the bit, drafts, sampling, conversations side by side, and random sessions of six clients that rewind, hang up and displace each other
 
 After a change that is meant to alter replies or speed, `tools/gpu-tests.sh integration --record` saves the new ones in `tests/fixtures`, where the diff shows them. Other arguments go to pytest, such as `-k gemini`. The recorded sessions start on an empty server, one after the other: rounding depends on how many tokens are read at a time, so the cache and other conversations can turn a tie between two tokens.
+
+Many unit tests are [properties](https://proptest-rs.github.io/proptest/) checked on random inputs. `PROPTEST_CASES=5000 cargo test reply` tries more of them. A failure prints the smallest input that shows it and saves its seed in `proptest-regressions`, which the next run tries first. Turn it into a plain test and delete the file.
+
+`tools/fuzz.sh` searches for inputs that break the checks in `src/properties.rs`, guided by the code they reach. It covers what reads input from outside: `request` for the bodies of the three APIs, `reply` for any tokens the model could sample, `image` for image files and `safetensors` for headers of checkpoints. What it learns stays in `fuzz/corpus`. An input that fails goes to `fuzz/artifacts`, and `cargo fuzz run --sanitizer none TARGET FILE` repeats it.
 
 Performance is measured with `tests/benchmark.py` against a running server and compared between commits; see [docs/benchmarking.md](docs/benchmarking.md) and the [optimization ledger](docs/optimization-ledger.md).
 

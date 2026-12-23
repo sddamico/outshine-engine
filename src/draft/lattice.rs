@@ -128,6 +128,7 @@ impl Lattice<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::{collection::vec, prelude::*};
 
     const QUIET: fn(usize, u32) -> f32 = |_, _| 0.;
 
@@ -156,42 +157,57 @@ mod tests {
         all
     }
 
-    #[test]
-    fn the_tree_holds_the_likeliest_paths_whatever_their_shape() {
-        let lattice = Lattice {
-            candidates: &[1, 2, 3, 3, 4, 5, 0, 1, 2],
-            unary: &[1., 0.8, -1., 0.2, 0., 0.1, 0.3, 0.3, -0.2],
-            transitions: &[
-                0.5, -1., 0., 0., 0., 0., 0., 0., 0., // after the anchor
-                -1., 1., 0.5, 2., -0.5, 0., 0.3, 0.1, 1.5, //
-                0.2, -2., 1., -1., 0., 3., 0.7, 0.4, -0.6,
-            ],
-            top_k: 3,
-        };
-        let mut ranked = paths(&lattice, 0, 0, &[], 1.);
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for rows in [1, 2, 5, 9, 40] {
-            let tree = lattice.grow(0, rows, QUIET);
+    /// The tokens from the anchor to each draft.
+    fn drafted(tree: &Tree) -> Vec<Vec<u32>> {
+        let mut paths = vec![Vec::new()];
+        for row in 1..tree.rows() {
+            let parent: &Vec<u32> = &paths[tree.parents()[row]];
+            paths.push([&parent[..], &[tree.tokens()[row]]].concat());
+        }
+        paths.split_off(1)
+    }
+
+    const TOP_K: usize = 3;
+    const STEPS: usize = 3;
+    fn scores(count: usize) -> impl Strategy<Value = Vec<f32>> {
+        vec(-3f32..3., count)
+    }
+
+    proptest! {
+        #[test]
+        fn the_tree_holds_the_likeliest_paths_whatever_their_shape(
+            unary in scores(STEPS * TOP_K),
+            transitions in scores(STEPS * TOP_K * TOP_K),
+            rows in 1..50usize,
+        ) {
+            let lattice = Lattice {
+                candidates: &[1, 2, 3, 3, 4, 5, 0, 1, 2],
+                unary: &unary,
+                transitions: &transitions,
+                top_k: TOP_K,
+            };
+            let mut ranked = paths(&lattice, 0, 0, &[], 1.);
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
             let drafts = (rows - 1).min(ranked.len());
-            assert_eq!(tree.drafts(), drafts);
-            let mut grown: Vec<Vec<u32>> = (1..tree.rows())
-                .map(|mut row| {
-                    let mut path = Vec::new();
-                    while row != 0 {
-                        path.push(tree.tokens()[row]);
-                        row = tree.parents()[row];
-                    }
-                    path.reverse();
-                    path
-                })
-                .collect();
+            // Which of two equal paths gets the last row is open.
+            prop_assume!(drafts == ranked.len() || drafts == 0 || ranked[drafts - 1].1 > ranked[drafts].1);
+            let mut grown = drafted(&lattice.grow(0, rows, QUIET));
             let mut expected: Vec<_> = ranked[..drafts].iter().map(|(p, _)| p.clone()).collect();
             grown.sort();
             expected.sort();
-            assert_eq!(grown, expected, "{rows} rows");
+            prop_assert_eq!(grown, expected);
         }
-        // Token 3 is the least likely first draft until the draw's noise favors it.
-        assert_eq!(ranked[0].0, [1]);
+    }
+
+    #[test]
+    fn the_noise_of_the_draw_favors_its_token() {
+        let lattice = Lattice {
+            candidates: &[1, 2, 3],
+            unary: &[1., 0.8, -1.],
+            transitions: &[0.; 9],
+            top_k: 3,
+        };
+        assert_eq!(lattice.grow(0, 2, QUIET).tokens(), [0, 1]);
         let favored = |step, token| if (step, token) == (0, 3) { 9. } else { 0. };
         assert_eq!(lattice.grow(0, 2, favored).tokens(), [0, 3]);
     }

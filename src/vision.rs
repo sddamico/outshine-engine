@@ -15,7 +15,7 @@ use std::path::Path;
 /// would take 1.5 GiB.
 const ATTENTION_ROWS: usize = 4096;
 /// Pixels along each side of a patch.
-const PATCH: usize = 14;
+pub const PATCH: usize = 14;
 /// Patches along each side of the square that one embedding covers.
 const MERGE: usize = 2;
 /// Entries along each side of the learned position table.
@@ -233,7 +233,7 @@ impl Vision {
         })
     }
     pub fn image(&self, g: &Gpu, bytes: &[u8]) -> Result<MediaFeatures> {
-        let image = image::load_from_memory(bytes)?.to_rgb8();
+        let image = decode(bytes)?;
         let media = Media::Image;
         let embeddings = self.frame_pair(g, [&image; 2], media)?;
         Ok(MediaFeatures {
@@ -252,16 +252,13 @@ impl Vision {
         frames: [&RgbImage; 2],
         media: Media,
     ) -> Result<Vec<Vec<f32>>> {
-        let (width, height) = frames[0].dimensions();
-        let (height, width) = smart_resize(height, width, media)?;
-        let (gh, gw) = (height as usize / PATCH, width as usize / PATCH);
+        let Patches {
+            pixels: patches,
+            rows: gh,
+            columns: gw,
+        } = Patches::of(frames, media)?;
         let tokens = gh * gw;
         let dim = self.width;
-        let patches = patches(
-            &frames.map(|frame| resize(frame, width, height, FilterType::Lanczos3)),
-            gh,
-            gw,
-        );
         let pixels = Buffer::floats(&patches)?;
         let x = Buffer::zeros(tokens * dim)?;
         let normal = Buffer::zeros(tokens * dim)?;
@@ -344,8 +341,31 @@ impl Vision {
     }
 }
 
-/// Normalized pixels of two frames by patch, frame, channel, row and column.
-fn patches(frames: &[RgbImage; 2], gh: usize, gw: usize) -> Vec<f32> {
+pub fn decode(image: &[u8]) -> Result<RgbImage> {
+    Ok(image::load_from_memory(image)?.to_rgb8())
+}
+
+/// Two frames, resized for the encoder.
+pub struct Patches {
+    /// Normalized, by patch, frame, channel, row and column.
+    pub pixels: Vec<f32>,
+    pub rows: usize,
+    pub columns: usize,
+}
+impl Patches {
+    pub fn of(frames: [&RgbImage; 2], media: Media) -> Result<Self> {
+        let (width, height) = frames[0].dimensions();
+        let (height, width) = smart_resize(height, width, media)?;
+        let (rows, columns) = (height as usize / PATCH, width as usize / PATCH);
+        let frames = frames.map(|frame| resize(frame, width, height, FilterType::Lanczos3));
+        Ok(Self {
+            pixels: normalized(&frames, rows, columns),
+            rows,
+            columns,
+        })
+    }
+}
+fn normalized(frames: &[RgbImage; 2], gh: usize, gw: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(gh * gw * 2 * 3 * PATCH * PATCH);
     for y in 0..gh {
         for x in 0..gw {
@@ -460,14 +480,23 @@ pub fn smart_resize(h: u32, w: u32, media: Media) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
-    #[test]
-    fn a_resized_image_fits_the_grid_and_the_budget() {
-        for (media, side, budget) in [(Media::Image, 28, 4096), (Media::Video, 56, 256)] {
-            for (h, w) in [(480, 640), (2048, 4096), (31, 29), (4096, 256)] {
-                let (h, w) = smart_resize(h, w, media).unwrap();
-                assert_eq!([h % side, w % side], [0, 0]);
-                assert!((h / side) * (w / side) <= budget);
+    proptest! {
+        /// An image too narrow for the budget is refused.
+        #[test]
+        fn a_resized_image_fits_the_grid_and_the_budget(
+            h in 1..100_000u32, w in 1..100_000u32, video in any::<bool>(),
+        ) {
+            let (media, side, budget) =
+                if video { (Media::Video, 56, 256) } else { (Media::Image, 28, 4096) };
+            match smart_resize(h, w, media) {
+                Ok((y, x)) => {
+                    prop_assert_eq!([y % side, x % side], [0, 0]);
+                    let tokens = (y / side) * (x / side);
+                    prop_assert!((1..=budget).contains(&tokens));
+                }
+                Err(_) => prop_assert!(h.max(w) / h.min(w) >= budget / 2),
             }
         }
     }

@@ -27,6 +27,7 @@ skip = [
   { crate = "base64@0.13", reason = "tokenizers' spm_precompiled is behind" },
   { crate = "getrandom@0.3", reason = "tokenizers' rand is behind its ahash" },
   { crate = "miniz_oxide@0.8", reason = "png is behind its own flate2" },
+  { crate = "rand_core@0.9", reason = "tokenizers' rand is behind proptest's" },
   { crate = "syn@2", reason = "tokenizers' derive macros are behind serde's" },
 ]
 

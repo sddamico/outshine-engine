@@ -114,10 +114,10 @@ impl Turn {
     }
 
     /// Sends the end of the reply.
-    pub fn close(&mut self, p: &Prompt, end: End, calls: &mut GeneratedCalls) -> Result<()> {
+    pub fn close(&mut self, end: End, calls: &mut GeneratedCalls) -> Result<()> {
         let events = &self.events;
         let mut emit = |event| events.send(event).context("client disconnected");
-        self.output.finish(p, &mut emit)?;
+        self.output.finish(&mut emit)?;
         let Output { blocks, stop, .. } = &self.output;
         calls.remember(blocks);
         let reason = if stop.is_some() {

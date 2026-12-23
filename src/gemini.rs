@@ -327,6 +327,13 @@ impl Translator {
                 self.call = Some((event["content_block"].clone(), String::new()));
                 None
             }
+            // Reasoning right after other reasoning, whose signature needs a part of its own.
+            "content_block_start"
+                if event["content_block"]["type"] == "thinking" && self.signature.is_some() =>
+            {
+                let part = self.signed(json!({"text":""}));
+                Some(self.candidate(&part))
+            }
             "content_block_delta" => self.delta(&event["delta"]),
             "content_block_stop" => {
                 let (call, arguments) = self.call.take()?;

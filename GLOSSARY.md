@@ -18,6 +18,7 @@
 - **Messages**: the Anthropic-compatible HTTP request and streaming response contract
 - **Responses**: the OpenAI-compatible contract that Codex uses, translated to and from Messages
 - **Gemini**: the Google-compatible contract that Antigravity's CLI uses, translated to and from Messages
+- **Property**: what has to hold for every input, such as "a returned reply repeats the sampled tokens". `src/properties.rs` holds those that the property tests and the fuzz targets share
 - **Recorded replies**: what the engine answers to 40 turns of coding sessions on an empty server at temperature 0. A change that alters them on purpose records them anew
 - **Namespace**: a named group of tools in a Responses request, which Glimmer calls as `namespace.function`
 - **Media features**: normalized vision encoder output replacing image/video placeholder embeddings

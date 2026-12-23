@@ -316,6 +316,7 @@ pub fn round(
 mod tests {
     use super::*;
     use anyhow::ensure;
+    use proptest::{collection::vec, option, prelude::*, sample::Index};
 
     const GARBAGE: u32 = u32::MAX;
     const PROMPT: usize = 7;
@@ -481,28 +482,52 @@ mod tests {
         assert_eq!((walk.path, walk.next), (vec![0], 21));
     }
 
-    #[test]
-    fn limit_depth_drops_deeper_drafts_and_keeps_their_siblings() {
-        let mut tree = Tree::new(1);
-        let a = tree.push(0, 10);
-        let deep = tree.push(a, 11);
-        tree.push(deep, 12);
-        tree.push(0, 20);
-        tree.limit_depth(2);
-        assert_eq!(tree.tokens(), [1, 10, 11, 20]);
-        assert_eq!(tree.parents(), [0, 0, 1, 0]);
-    }
+    proptest! {
+        /// Few tokens, so that the text repeats and copies go on into other places.
+        #[test]
+        fn a_reply_is_what_the_target_alone_would_write(
+            prompt in vec(0..3u32, 0..80),
+            truth in vec(0..3u32, 150),
+            correct in vec(0..=15usize, 0..40),
+            decoys in any::<bool>(),
+            spare in 0..3usize,
+            max_tokens in 1..100usize,
+            stop in option::of(0..4u32),
+        ) {
+            let mut draft = FakeDraft::new(correct, decoys);
+            draft.spare = spare;
+            let (emitted, (reply, end), target, draft) =
+                run_after(&prompt, &truth, draft, max_tokens, stop);
+            let stopped = truth[..max_tokens].iter().position(|&t| Some(t) == stop);
+            let length = stopped.map_or(max_tokens, |at| at + 1);
+            prop_assert_eq!(&emitted, &truth[..length]);
+            prop_assert_eq!(reply.tokens, length);
+            prop_assert_eq!(end, if stopped.is_some() { End::Done } else { End::Budget });
+            // Like plain decode, never feeds the target the last token of the budget.
+            prop_assert!(target.deepest < PROMPT + max_tokens);
+            let stats = reply.stats;
+            prop_assert!(stats.accepted <= stats.drafted && stats.copies_accepted <= stats.copied);
+            observes_in_order(&target, &draft);
+        }
 
-    #[test]
-    fn output_matches_the_target_whatever_the_draft_gets_right() {
-        let truth = truth();
-        for decoys in [false, true] {
-            for correct in [vec![15; 10], vec![0; 60], vec![3, 0, 15, 7, 1, 0, 2, 15]] {
-                let draft = FakeDraft::new(correct, decoys);
-                let (emitted, decoded, _, _) = run(&truth, draft, 60, None);
-                assert_eq!(emitted, truth[..60]);
-                assert_eq!((decoded.0.tokens, decoded.1), (60, End::Budget));
+        #[test]
+        fn a_tree_cut_to_a_depth_keeps_the_paths_up_to_there(
+            parents in vec(any::<Index>(), 0..40), depth in 0..8usize,
+        ) {
+            let mut tree = Tree::new(0);
+            for (token, parent) in (1..).zip(parents) {
+                tree.push(parent.index(tree.rows()), token);
             }
+            // Each token occurs once and so names its row.
+            let parent_tokens = |tree: &Tree| -> Vec<(u32, u32)> {
+                let parents = tree.parents().iter().map(|&p| tree.tokens()[p]);
+                tree.tokens().iter().copied().zip(parents).collect()
+            };
+            let depths = tree.depths();
+            let mut expected = parent_tokens(&tree);
+            expected.retain(|&(token, _)| depths[token as usize] <= depth);
+            tree.limit_depth(depth);
+            prop_assert_eq!(parent_tokens(&tree), expected);
         }
     }
 

@@ -19,6 +19,11 @@ rust() {
   cargo clippy --locked --all-targets -- -D warnings
   cargo test --locked
 }
+# `tools/fuzz.sh` runs them.
+fuzz_targets() {
+  RUSTFLAGS="--cfg fuzzing -D warnings" cargo check --locked \
+    --manifest-path fuzz/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-check"
+}
 dependencies() {
   cargo deny check
   cargo machete
@@ -63,6 +68,7 @@ start() {
   pids+=($!)
 }
 start rust rust
+start fuzz-targets fuzz_targets
 start dependencies dependencies
 start spelling spelling
 start python python_lint

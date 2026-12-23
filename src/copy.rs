@@ -116,22 +116,15 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::{
+        collection::{SizeRange, vec},
+        prelude::*,
+    };
 
     fn text(ids: &[u32]) -> Text {
         let mut text = Text::default();
         text.resume(ids);
         text
-    }
-
-    /// A pseudo-random text over few tokens, so runs recur.
-    fn noisy(seed: u32, len: usize) -> Vec<u32> {
-        let mut state = seed;
-        (0..len)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) % 2
-            })
-            .collect()
     }
 
     #[test]
@@ -190,15 +183,41 @@ mod tests {
         assert_eq!(text.after(&[15, 16, 99]), [0u32; 0]);
     }
 
-    #[test]
-    fn a_text_resumed_from_any_other_is_the_text_read_at_once() {
-        for seed in 0..40 {
-            let (a, b) = (noisy(seed, 300), noisy(seed + 1000, 300));
-            let shared = seed as usize * 7;
-            let next = [&a[..shared], &b[..]].concat();
-            let mut resumed = text(&a);
+    /// Texts over few tokens, so that runs recur.
+    fn tokens(length: impl Into<SizeRange>) -> impl Strategy<Value = Vec<u32>> {
+        vec(0..2u32, length)
+    }
+
+    proptest! {
+        #[test]
+        fn a_text_resumed_from_any_other_is_the_text_read_at_once(
+            shared in tokens(0..200), a in tokens(0..200), b in tokens(0..200),
+        ) {
+            let next = [&shared[..], &b].concat();
+            let mut resumed = text(&[shared, a].concat());
             resumed.resume(&next);
-            assert_eq!(resumed, text(&next));
+            prop_assert_eq!(resumed, text(&next));
+        }
+
+        #[test]
+        fn a_copy_comes_from_the_best_of_the_latest_occurrences(
+            // The second half can repeat the first.
+            half in tokens(0..150), other in tokens(0..20), drafts in tokens(0..16),
+        ) {
+            let ids = [&half[..], &other, &half].concat();
+            let whole = [&ids[..], &drafts].concat();
+            let shared = |end: usize| {
+                let pairs = ids[..end].iter().rev().zip(whole.iter().rev().take(SHARED));
+                pairs.take_while(|(a, b)| a == b).count()
+            };
+            let occurrences = (0..ids.len()).rev().filter(|&end| shared(end) >= MATCH);
+            let best = occurrences.take(OCCURRENCES).max_by_key(|&end| (shared(end), end));
+            let expected = best.map_or(&[][..], |end| {
+                let most = if shared(end) == SHARED { LONG_EXTENSION } else { EXTENSION };
+                &ids[end..ids.len().min(end + most)]
+            });
+            let text = text(&ids);
+            prop_assert_eq!(text.after(&drafts), expected);
         }
     }
 }

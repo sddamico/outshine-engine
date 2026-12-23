@@ -136,6 +136,19 @@ pub struct Prompt {
     placeholders: [u32; 2],
     turn_ends: [u32; 2],
 }
+/// The byte that a letter of a byte-level token stands for. Printable bytes of Latin-1 stand
+/// for themselves, and the others follow it in order.
+fn byte(letter: char) -> Option<u8> {
+    let code = u32::from(letter);
+    u8::try_from(match code {
+        0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff => code,
+        0x100..=0x120 => code - 0x100,
+        0x121..=0x142 => code - 0x121 + 0x7f,
+        0x143 => 0xad,
+        _ => return None,
+    })
+    .ok()
+}
 fn token_id(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<u32> {
     let id = tokenizer.token_to_id(text);
     id.with_context(|| format!("missing token {text}"))
@@ -410,6 +423,18 @@ impl Prompt {
         self.tokenizer
             .decode(ids, false)
             .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+    /// The bytes that the token `id` stands for, which can be a part of a character.
+    pub fn bytes(&self, id: u32) -> Vec<u8> {
+        let token = self.tokenizer.id_to_token(id).unwrap_or_default();
+        let mut bytes = Vec::with_capacity(token.len());
+        for letter in token.chars() {
+            match byte(letter) {
+                Some(byte) => bytes.push(byte),
+                None => bytes.extend_from_slice(letter.encode_utf8(&mut [0; 4]).as_bytes()),
+            }
+        }
+        bytes
     }
     pub fn token(&self, text: &str) -> Result<u32> {
         token_id(&self.tokenizer, text)

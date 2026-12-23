@@ -23,6 +23,34 @@ pub struct Checkpoint {
     shards: BTreeMap<String, Shard>,
     index: BTreeMap<String, String>,
 }
+/// The tensors that the header of a shard lists, all within the `size` bytes that follow it.
+pub fn tensors(header: &[u8], size: u64) -> Result<BTreeMap<String, TensorInfo>> {
+    let mut header: serde_json::Value = serde_json::from_slice(header)?;
+    header
+        .as_object_mut()
+        .context("invalid header")?
+        .remove("__metadata__");
+    let tensors: BTreeMap<String, TensorInfo> = serde_json::from_value(header)?;
+    for (key, t) in &tensors {
+        let width = match t.dtype.as_str() {
+            "F32" => 4u64,
+            "BF16" | "F16" => 2,
+            "U8" | "F8_E4M3" | "F8_E8M0" => 1,
+            x => bail!("unsupported dtype {x} in {key}"),
+        };
+        let bytes = t
+            .shape
+            .iter()
+            .try_fold(width, |n, &d| n.checked_mul(d as u64))
+            .context("tensor size overflow")?;
+        let [start, end] = t.data_offsets;
+        ensure!(
+            end >= start && end <= size && end - start == bytes,
+            "invalid tensor bounds {key}"
+        );
+    }
+    Ok(tensors)
+}
 impl Checkpoint {
     pub fn open(root: &Path) -> Result<Self> {
         let index: serde_json::Value =
@@ -49,30 +77,7 @@ impl Checkpoint {
             );
             let mut data = vec![0; usize::try_from(len)?];
             file.read_exact(&mut data)?;
-            let mut header: serde_json::Value = serde_json::from_slice(&data)?;
-            header
-                .as_object_mut()
-                .context("invalid header")?
-                .remove("__metadata__");
-            let tensors: BTreeMap<String, TensorInfo> = serde_json::from_value(header)?;
-            for (key, t) in &tensors {
-                let bytes = match t.dtype.as_str() {
-                    "F32" => 4,
-                    "BF16" | "F16" => 2,
-                    "U8" | "F8_E4M3" | "F8_E8M0" => 1,
-                    x => bail!("unsupported dtype {x} in {key}"),
-                };
-                let count = t
-                    .shape
-                    .iter()
-                    .try_fold(1usize, |n, d| n.checked_mul(*d))
-                    .context("tensor size overflow")?;
-                let [start, end] = t.data_offsets;
-                ensure!(
-                    end >= start && end <= size - len - 8 && end - start == count as u64 * bytes,
-                    "invalid tensor bounds {key}"
-                );
-            }
+            let tensors = tensors(&data, size - len - 8)?;
             shards.insert(
                 name.clone(),
                 Shard {
@@ -122,5 +127,33 @@ impl Checkpoint {
     }
     pub fn tensor_count(&self) -> usize {
         self.index.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::{collection::vec, prelude::*, sample::select};
+    use serde_json::json;
+
+    proptest! {
+        #[test]
+        fn a_tensor_has_as_many_bytes_as_its_shape_says(
+            dtype in select(&[("F32", 4), ("BF16", 2), ("U8", 1)][..]),
+            shape in vec(prop_oneof![0..5u64, Just(1 << 62)], 0..3),
+            start in 0..10u64,
+            length in 0..200u64,
+            size in 0..200u64,
+        ) {
+            let (dtype, width) = dtype;
+            let end = start + length;
+            let header = json!({"w":{"dtype":dtype,"shape":shape,"data_offsets":[start,end]}});
+            let bytes: u128 = shape.iter().map(|&d| u128::from(d)).product::<u128>() * width;
+            let fits = end <= size && bytes == length.into();
+            let read = tensors(header.to_string().as_bytes(), size);
+            // Some products overflow before a zero.
+            prop_assert!(read.is_err() || fits, "{header} in {size} bytes");
+            prop_assert!(read.is_ok() || !fits || shape.contains(&(1 << 62)), "{header}");
+        }
     }
 }

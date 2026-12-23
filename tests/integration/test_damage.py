@@ -1,0 +1,63 @@
+"""Requests that arrive damaged. `tools/fuzz.sh` tries far more of them without the model."""
+
+import base64
+import json
+import random
+import urllib.error
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from outshine import GEMINI, MESSAGES, RESPONSES, ROOT, Json, Server, question, text
+
+SEEDS = ROOT / "fuzz/seeds/request"
+VALUES = [None, True, -1, 2**64, 0.5, "", "<|eot|>", [], {}, [[]], {"type": "text"}]
+
+
+def places(value: Json | list[Any]) -> Iterator[tuple[Any, Any]]:
+    """Walk over all fields and items, as the containers and their keys."""
+    for key, inner in value.items() if isinstance(value, dict) else enumerate(value):
+        yield value, key
+        if isinstance(inner, dict | list):
+            yield from places(inner)
+
+
+def damaged(body: Json, chance: random.Random) -> bytes:
+    """Change one value, or the bytes."""
+    kind = chance.choice(["value", "value", "value", "missing", "cut", "byte"])
+    if kind in {"value", "missing"}:
+        container, key = chance.choice(list(places(body)))
+        if kind == "value":
+            container[key] = chance.choice(VALUES)
+        else:
+            del container[key]
+    data = bytearray(json.dumps(body).encode())
+    if kind == "cut":
+        del data[chance.randrange(len(data)) :]
+    if kind == "byte":
+        data[chance.randrange(len(data))] = chance.randrange(256)
+    return bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("path", "seed"), [(MESSAGES, "messages"), (RESPONSES, "responses"), (GEMINI, "gemini")]
+)
+def test_damaged_requests_are_answered_or_refused(server: Server, path: str, seed: str) -> None:
+    chance = random.Random(seed)
+    image = base64.b64encode((ROOT / "fuzz/seeds/image/alpha.png").read_bytes())
+    # The first byte is the API's number, and the images are stubs.
+    whole = (SEEDS / seed).read_bytes()[1:].replace(b"YQ==", image)
+    refused = 0
+    requests = 150
+    for _ in range(requests):
+        body = damaged(json.loads(whole), chance)
+        try:
+            with server.send(path, body) as response:
+                response.read()
+        except urllib.error.HTTPError as error:
+            with error:
+                assert error.code == 400, (body, error.read())
+            refused += 1
+    assert 0 < refused < requests
+    assert text(server.ask(question("What is 19 + 23? Reply with only the number."))) == "42"
