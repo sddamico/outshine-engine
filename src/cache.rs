@@ -6,14 +6,19 @@
 //! next token can read from them. Bringing 50K tokens back takes tens of
 //! milliseconds; recomputing them takes seconds.
 
+mod file;
+
 use crate::{
     draft::Draft,
     gpu::{Access, Buffer, Gpu, Storage},
+    messages::GeneratedCalls,
     model::Model,
     prompt::Transcript,
 };
 use anyhow::{Context, Result, ensure};
-use std::{ops::Range, rc::Rc};
+pub(crate) use file::CacheFile;
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, ops::Range, path::Path, rc::Rc};
 
 /// Bytes of a host page. Global KV pages hold whole multiples of tokens.
 const PAGE: usize = 16 << 20;
@@ -127,10 +132,11 @@ fn split(tokens: Range<usize>, slots: usize, next: &Range<usize>) -> [Vec<Range<
     [taken, kept]
 }
 
-struct Conversation {
+#[derive(Serialize, Deserialize)]
+struct Conversation<Page = Rc<Buffer>> {
     transcript: Transcript,
-    global: Vec<Rc<Buffer>>,
-    rings: Vec<Rc<Buffer>>,
+    global: Vec<Page>,
+    rings: Vec<Page>,
     /// Oldest token in `rings`.
     first: usize,
     /// Oldest token the drafter saw.
@@ -139,15 +145,25 @@ struct Conversation {
     shared: bool,
     used: u64,
 }
-impl Conversation {
+impl<Page> Conversation<Page> {
     fn position(&self) -> usize {
         self.transcript.ids.len()
     }
     fn can_resume(&self, position: usize, window: usize) -> bool {
         (position + 1).saturating_sub(window) >= self.first
     }
+    fn with_pages<T>(&self, mut page: impl FnMut(&Page) -> T) -> Conversation<T> {
+        Conversation {
+            transcript: self.transcript.clone(),
+            global: self.global.iter().map(&mut page).collect(),
+            rings: self.rings.iter().map(&mut page).collect(),
+            first: self.first,
+            draft_first: self.draft_first,
+            shared: self.shared,
+            used: self.used,
+        }
+    }
 }
-
 /// A conversation on its way to the host, and its tokens that are still on the
 /// GPU only.
 struct Move {
@@ -208,6 +224,64 @@ impl HostCache {
             .max_by_key(|&(_, n)| n)
     }
 
+    /// The file at `path` for conversations of this model, from the directories
+    /// `checkpoints`.
+    pub fn file(
+        path: &Path,
+        checkpoints: &[&Path],
+        model: &Model,
+        draft: Option<&Draft>,
+    ) -> Result<CacheFile> {
+        let layouts = [
+            global(model, Access::Read),
+            rings(model, draft, Access::Read),
+        ];
+        let layouts = layouts.map(|l| l.rows.iter().map(|r| (r.slots, r.width)).collect());
+        CacheFile::new(path, checkpoints, layouts)
+    }
+    /// Writes all conversations to `file`, with the tool calls they contain.
+    pub fn store(&mut self, gpu: &Gpu, file: &CacheFile, calls: &GeneratedCalls) -> Result<()> {
+        if self.conversations.is_empty() {
+            return Ok(());
+        }
+        gpu.sync()?;
+        let mut pages = Vec::new();
+        let mut numbers = HashMap::new();
+        let mut number = |page: &Rc<Buffer>| {
+            *numbers.entry(Rc::as_ptr(page)).or_insert_with(|| {
+                pages.push(page.clone());
+                pages.len() - 1
+            })
+        };
+        let conversations = self.conversations.iter().map(|c| c.with_pages(&mut number));
+        let conversations = conversations.collect();
+        file.write(pages.iter().map(|p| p.host()), conversations, calls.clone())?;
+        tracing::info!(
+            pages = pages.len(),
+            "conversations written to the cache file"
+        );
+        Ok(())
+    }
+    /// Fills the empty cache from `file` and returns the tool calls in it.
+    pub fn open(&mut self, file: &CacheFile) -> Result<GeneratedCalls> {
+        let stored = file.open()?;
+        let count = stored.checksums.len();
+        ensure!(
+            count <= self.limit,
+            "the file is larger than the host cache"
+        );
+        let mut pages: Vec<Buffer> = (0..count).map(|_| (self.pin)()).collect::<Result<_>>()?;
+        stored.read(pages.iter_mut().map(Buffer::host_mut))?;
+        let pages: Vec<_> = pages.into_iter().map(Rc::new).collect();
+        let conversations = stored.conversations.iter();
+        self.conversations = conversations
+            .map(|c| c.with_pages(|&n| pages[n].clone()))
+            .collect();
+        self.clock = self.conversations.iter().map(|c| c.used).max().unwrap_or(0);
+        self.allocated = count;
+        tracing::info!(pages = count, "conversations read from the cache file");
+        Ok(stored.calls)
+    }
     /// Pages no other conversation holds become free.
     fn recycle(&mut self, pages: impl IntoIterator<Item = Rc<Buffer>>) {
         self.spare

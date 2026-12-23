@@ -77,6 +77,11 @@ fn host_cache() -> anyhow::Result<usize> {
     Ok(mebibytes << 20)
 }
 
+/// File that keeps the host cache from one run of the server to the next.
+fn cache_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("GLIMMER_CACHE_FILE").map(Into::into)
+}
+
 fn escapes() -> anyhow::Result<prompt::Escapes> {
     match std::env::var("GLIMMER_ESCAPES").as_deref() {
         Ok("control") | Err(std::env::VarError::NotPresent) => Ok(prompt::Escapes::ControlTokens),
@@ -131,7 +136,7 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4");
             let port = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(8001);
             let context = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(8192);
-            tokio::runtime::Runtime::new()?.block_on(server::serve(server::Settings {
+            server::serve(server::Settings {
                 root: root.into(),
                 context,
                 port,
@@ -142,8 +147,9 @@ fn main() -> anyhow::Result<()> {
                 temperature: default_temperature()?,
                 reasoning_guard: reasoning_guard()?,
                 host_cache: host_cache()?,
+                cache_file: cache_file(),
                 escapes: escapes()?,
-            }))
+            })
         }
         Some("generate") => {
             let root = std::path::Path::new(

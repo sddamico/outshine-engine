@@ -1,5 +1,5 @@
 use crate::{
-    cache::HostCache,
+    cache::{CacheFile, HostCache},
     copy::Text,
     draft::Draft,
     messages::{self, GeneratedCalls, Output, Request},
@@ -32,9 +32,13 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc as async_mpsc, oneshot};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::{mpsc as async_mpsc, oneshot},
+};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -172,6 +176,8 @@ pub struct Settings {
     pub reasoning_guard: bool,
     /// Bytes of host memory for conversations displaced from the GPU.
     pub host_cache: usize,
+    /// Keeps the host cache from one run to the next.
+    pub cache_file: Option<PathBuf>,
     pub escapes: Escapes,
 }
 
@@ -191,6 +197,7 @@ struct Engine {
     /// Where the reply to the last request starts in `live`.
     reply: usize,
     host_cache: HostCache,
+    cache_file: Option<CacheFile>,
     tool_calls: GeneratedCalls,
     draft: Option<Draft>,
     /// The tokens of the last speculative request, which the next one usually extends.
@@ -237,7 +244,13 @@ impl Engine {
                 }
             }
         }
-        Ok(Self {
+        let checkpoints: Vec<_> = std::iter::once(root).chain(&settings.draft_root).collect();
+        let checkpoints: Vec<_> = checkpoints.into_iter().map(PathBuf::as_path).collect();
+        let cache_file = settings.cache_file.as_ref();
+        let cache_file = cache_file
+            .map(|path| HostCache::file(path, &checkpoints, &model, draft.as_ref()))
+            .transpose()?;
+        let mut engine = Self {
             reasoning_guard: settings.reasoning_guard,
             seed: settings.seed,
             model,
@@ -248,11 +261,38 @@ impl Engine {
             live: Transcript::default(),
             reply: 0,
             host_cache: HostCache::new(settings.host_cache),
+            cache_file,
             tool_calls: GeneratedCalls::default(),
             draft,
             text: Text::default(),
             speculative_totals: speculative::Stats::default(),
-        })
+        };
+        engine.open_cache();
+        Ok(engine)
+    }
+    fn open_cache(&mut self) {
+        let Some(file) = &self.cache_file else {
+            return;
+        };
+        match self.host_cache.open(file) {
+            Ok(calls) => self.tool_calls = calls,
+            Err(error) => tracing::warn!(%error, "starting without the cache file"),
+        }
+    }
+    /// Writes the cache file for the next run, with the live conversation.
+    fn store_cache(&mut self) {
+        let Some(file) = &self.cache_file else {
+            return;
+        };
+        let (model, draft, live) = (&self.model, self.draft.as_ref(), self.live.clone());
+        let end = live.ids.len();
+        if end >= WORTH_SAVING {
+            self.host_cache.save(model, draft, live, false, end);
+            self.host_cache.finish(model, draft);
+        }
+        if let Err(error) = self.host_cache.store(&model.gpu, file, &self.tool_calls) {
+            tracing::warn!(%error, "cache file not written");
+        }
     }
     fn media(&mut self, prepared: &messages::Prepared) -> Result<()> {
         let mut features = Vec::new();
@@ -679,7 +719,24 @@ impl Engine {
         Ok(())
     }
 }
-pub async fn serve(settings: Settings) -> Result<()> {
+/// Serves until SIGINT or SIGTERM, which cut off running requests.
+pub fn serve(settings: Settings) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let engine = runtime.block_on(listen(settings))?;
+    // Closes all connections, which ends the engine's work.
+    drop(runtime);
+    engine.join().ok().context("inference worker panicked")
+}
+async fn stopped() -> Result<()> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        interrupt = tokio::signal::ctrl_c() => interrupt?,
+        _ = terminate.recv() => {}
+    }
+    Ok(())
+}
+/// Returns the engine's thread once the server has to stop.
+async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     let Settings {
         context,
         port,
@@ -693,7 +750,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
     } = settings;
     let (jobs, rx) = mpsc::sync_channel::<Job>(QUEUE);
     let (startup_tx, startup_rx) = oneshot::channel();
-    std::thread::spawn(move || match Engine::load(&settings) {
+    let engine = std::thread::spawn(move || match Engine::load(&settings) {
         Ok(mut engine) => {
             let _ = startup_tx.send(Ok(()));
             while let Some(job) = engine.next_job(&rx) {
@@ -701,6 +758,9 @@ pub async fn serve(settings: Settings) -> Result<()> {
                     tracing::warn!(error=%e,"request cancelled");
                 }
             }
+            engine.store_cache();
+            // The end of the process frees its memory sooner.
+            std::mem::forget(engine);
         }
         Err(e) => {
             let _ = startup_tx.send(Err(e.to_string()));
@@ -723,19 +783,19 @@ pub async fn serve(settings: Settings) -> Result<()> {
         reasoning_guard,
         "Messages API ready"
     );
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    Ok(())
+    tokio::select! {
+        served = axum::serve(listener, router) => served?,
+        signal = stopped() => signal?,
+    }
+    Ok(engine)
 }
 
 /// GPU tests: `cargo test --release server -- --ignored --test-threads=1`.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use crate::gpu::Access;
+    use std::{cell::Cell, ops::Range};
 
     const CHUNK: usize = 256;
 
@@ -751,6 +811,7 @@ mod tests {
             temperature: 0.,
             reasoning_guard: false,
             host_cache,
+            cache_file: None,
             escapes: Escapes::default(),
         })
         .unwrap()
@@ -787,6 +848,22 @@ mod tests {
                 .unwrap()
                 .propose(&self.model, 42, &greedy);
             (reused, logits, drafts.unwrap())
+        }
+        /// Keeps only what the cache file holds, and fills the GPU with another
+        /// conversation.
+        fn restart(&mut self) {
+            let path = std::env::temp_dir().join(format!("glimmer-restart-{}", std::process::id()));
+            let root = self.root.clone();
+            let file = HostCache::file(&path, &[&root], &self.model, self.draft.as_ref());
+            self.cache_file = Some(file.unwrap());
+            self.store_cache();
+            self.forget();
+            let text = source(1000, 400);
+            let displacing = self.prompt(&request(source(700, 300), text.into()));
+            self.results(&displacing);
+            self.host_cache = HostCache::new(4 << 30);
+            self.open_cache();
+            std::fs::remove_file(path).unwrap();
         }
         /// The next request finds nothing on the GPU.
         fn forget(&mut self) {
@@ -937,6 +1014,102 @@ mod tests {
         assert_eq!(reused, prompt.ids.len() - 1);
         assert!(restored == logits, "logits differ after the move");
         assert_eq!(restored_drafts, drafts);
+    }
+
+    /// Rows of the global layers, then of the sliding layers and the drafter, for
+    /// tokens before the rings wrap.
+    fn kv(engine: &Engine, global: Range<usize>, rings: Range<usize>) -> Vec<Vec<u8>> {
+        let rows = |r: crate::cache::Rows, tokens: &Range<usize>| {
+            let bytes = r.buffer.read(tokens.end * r.width * 2).unwrap();
+            bytes[tokens.start * r.width * 2..].to_vec()
+        };
+        let model = &engine.model;
+        let recent = model.sliding_kv(Access::Read);
+        let recent = recent.chain(engine.draft.as_ref().unwrap().context_kv());
+        let all = model.global_kv(Access::Read).map(|r| rows(r, &global));
+        all.chain(recent.map(|r| rows(r, &rings))).collect()
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn a_conversation_continues_after_a_restart() {
+        let mut engine = engine(4 << 30);
+        let mut question = request(
+            source(0, 200),
+            json!([{"type":"text","text":source(200, 300)}]),
+        );
+        let prompt = engine.align(&mut question);
+        let tokens = prompt.ids.len();
+        assert!(tokens < engine.model.ring_slots);
+        let (_, logits, drafts) = engine.results(&prompt);
+        // What the next token reads.
+        let window = tokens + 1 - engine.model.config.sliding_window..tokens;
+        let expected = kv(&engine, 0..tokens, window.clone());
+
+        engine.restart();
+        let (reused, restored, restored_drafts) = engine.results(&prompt);
+        assert_eq!(reused, tokens - 1);
+        assert!(restored == logits, "logits differ after the restart");
+        assert_eq!(restored_drafts, drafts);
+        let read = kv(&engine, 0..tokens, window);
+        for (i, (kept, read)) in expected.iter().zip(read).enumerate() {
+            assert!(*kept == read, "buffer {i} differs after the restart");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires both checkpoints and exclusive GPU access"]
+    fn a_reply_cut_off_by_a_stop_is_kept_as_far_as_it_was_computed() {
+        let mut engine = engine(4 << 30);
+        let question = "List fifty function names from this code.";
+        let mut question = request(source(0, 200), question.into());
+        question["stream"] = json!(true);
+        let prompt = engine.prompt(&question);
+        let (ready, _accepted) = oneshot::channel();
+        let (events, mut received) = async_mpsc::channel(1);
+        let client =
+            std::thread::spawn(move || (0..40).all(|_| received.blocking_recv().is_some()));
+        engine
+            .execute(Job {
+                prepared: prepare(&question),
+                count_only: false,
+                ready,
+                events,
+            })
+            .unwrap();
+        assert!(client.join().unwrap(), "the reply ended before the stop");
+        let live = engine.live.clone();
+        let tokens = live.ids.len();
+        assert!(tokens > prompt.ids.len());
+        let last = tokens - 1..tokens;
+        let cut = kv(&engine, last.clone(), last.clone());
+        engine.restart();
+        let stored = engine.host_cache.transcripts().any(|t| t.ids == live.ids);
+        assert!(stored, "the reply was not stored");
+
+        engine.host_cache = HostCache::new(0);
+        engine.forget();
+        engine.read(&live, true, || false).unwrap();
+        let target = cut.len() - engine.draft.as_ref().unwrap().context_kv().count();
+        let floats = |bytes: &[u8]| -> Vec<f32> {
+            let pairs = bytes.as_chunks::<2>().0.iter();
+            pairs
+                .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+                .collect()
+        };
+        let cold = kv(&engine, last.clone(), last);
+        let errors = cut.iter().zip(&cold).take(target).map(|(cut, cold)| {
+            let (a, b) = (floats(cut), floats(cold));
+            let error: f32 = a.iter().zip(&b).map(|(a, b)| (a - b).powi(2)).sum();
+            (error / b.iter().map(|b| b * b).sum::<f32>()).sqrt()
+        });
+        // Rounding adds up over the layers when passes are split in another way.
+        // The first ones agree within 0.005, and differ by 0.28 at another token.
+        let error = errors.fold(f32::INFINITY, f32::min);
+        assert!(
+            error < 0.05,
+            "the last row is not of the last token: {error}"
+        );
     }
 
     #[test]

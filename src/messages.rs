@@ -360,7 +360,7 @@ fn tool_result(
 /// Arguments of recent tool calls as the model wrote them. Clients fill in
 /// defaults before they send a call back, which would change tokens that are
 /// already in the KV cache.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct GeneratedCalls {
     inputs: HashMap<String, Value>,
     /// Ids from oldest to newest.

@@ -123,7 +123,7 @@ pub struct Prompt {
 /// Text of a conversation, as the template renders it, with the token ids it
 /// stands for. Generated turns keep the ids the model sampled, even where they
 /// spell something else than the turn the client sends back.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Transcript {
     text: String,
     pub ids: Vec<u32>,
@@ -133,7 +133,7 @@ pub struct Transcript {
     /// First token of each image or video, with a hash of its data.
     media: Vec<(usize, u64)>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Cut {
     byte: usize,
     token: usize,
