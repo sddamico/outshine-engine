@@ -181,7 +181,7 @@ extern "C" int dr_gemm4(const void *w, const void *scales, float global,
 // All draft layers observe the same hidden rows. Grouping their small
 // K/V matrices fills the SMs without changing the four-way reduction.
 extern "C" int dr_kv(const Projection *p, int count, const void *x, int n) {
-  if ((count != 2 && count != 10) || n < 1 || n > 16)
+  if (count < 1 || count > 10 || n < 1 || n > 16)
     return -1;
   DraftKv args{};
   for (int i = 0; i < count; i++)

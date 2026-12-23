@@ -1031,39 +1031,88 @@ for rows in [1, 7, 16]:
         call("dr_conv", ptr(x), ptr(delta), ptr(base), ptr(out), rows, side)
         assert torch.equal(out, expected), f"draft convolution {rows=} {side=}"
 
+class LowbitTerm(C.Structure):
+    _fields_ = [("records", C.c_void_p), ("out", C.c_void_p), ("rows", C.c_int)]
+
+
+def fit_lowbit(bits, dense, packed, scales, scale):
+    """A copy's records, and its weights decoded by the layout in lowbit.cuh."""
+    rows, k = dense.shape
+    records = torch.empty(lib.dr_lowbit_bytes(bits, rows, k), device=device, dtype=torch.uint8)
+    call("dr_lowbit_fit", bits, ptr(packed), None if scales is None else ptr(scales),
+         C.c_float(scale), ptr(records), rows, k)
+    parts = records.view(rows // 16, k // 64, 128 * bits + 32)
+    # Lane 4q + t, MMA, byte c, register j = h + 2 * half.
+    shifts = torch.arange(4, device=device)
+    fitted = parts[..., :256].reshape(rows // 16, k // 64, 8, 4, 2, 4, 1) >> 2 * shifts & 3
+    high = parts[..., 256:128 * bits]
+    if bits == 3:
+        high = high.reshape(rows // 16, k // 64, 8, 4, 1, 4, 1)
+        mma = torch.arange(2, device=device).view(2, 1, 1)
+        fitted = fitted | (high >> 4 * mma + shifts & 1) << 2
+    elif bits == 4:
+        high = high.reshape(rows // 16, k // 64, 8, 4, 2, 4, 1)
+        fitted = fitted | (high >> 2 * shifts & 3) << 2
+    fitted = (fitted.float() - 2 ** (bits - 1)).view(rows // 16, k // 64, 8, 4, 2, 4, 2, 2)
+    fitted = fitted.permute(0, 7, 2, 1, 4, 6, 3, 5)
+    scale = parts[..., 128 * bits:].reshape(rows // 16, k // 64, 8, 2, 2).view(dtype).float()
+    fitted = (fitted * scale.permute(0, 3, 2, 1, 4)[..., None, None, None]).reshape(rows, k)
+    error = (fitted - dense).square().sum() / dense.square().sum()
+    assert error < {2: 0.2, 3: 0.06, 4: 0.02}[bits], f"{bits}-bit copy: squared error {error:.4f}"
+    torch.testing.assert_close(fitted.norm(dim=1), dense.norm(dim=1), atol=0, rtol=0.01)
+    return records, fitted
+
+
+def rounded_columns(x):
+    # Torch divides a number by a tensor as a product with the reciprocal.
+    top = x.float().abs().amax(1, keepdim=True)
+    return torch.round(x.float() * (torch.full_like(top, 127) / top)) * (top / 127)
+
+
+def nvfp4(rows, k):
+    codes = torch.randint(16, (rows, k), device=device, dtype=torch.uint8)
+    packed = codes[:, ::2] | (codes[:, 1::2] << 4)
+    scales = torch.randint(32, 65, (rows, k // 16), dtype=torch.uint8, device=device)
+    dense = levels[codes.long()] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1) / 8
+    return packed, scales, dense
+
+
+for name in ["dr_lowbit_bytes", "dr_lowbit_operand_bytes", "dr_screen_workspace"]:
+    getattr(lib, name).restype = C.c_size_t
+# One product takes copies of any heights; blocks of two runs of 16 rows and
+# blocks of one share the last run differently.
+for bits, k, heights, n in [(2, 6656, [1664], 16), (3, 6656, [4080, 48], 16), (3, 19968, [6656], 9),
+                            (4, 6656, [4096, 1024, 1024], 16), (4, 1024, [16], 1), (4, 4096, [6656], 16)]:
+    x = torch.randn(n, k, device=device, dtype=dtype)
+    copies = []
+    for rows in heights:
+        if rows == 1664:
+            weights = torch.randn(rows, k, device=device, dtype=dtype)
+            copies.append(fit_lowbit(bits, weights.float(), weights, None, 1))
+        else:
+            packed, scales, dense = nvfp4(rows, k)
+            copies.append(fit_lowbit(bits, dense, packed, scales, .125))
+    outs = [torch.empty(n, rows, device=device, dtype=dtype) for rows in heights]
+    terms = (LowbitTerm * len(heights))(*[LowbitTerm(ptr(records), ptr(out), out.shape[1])
+                                          for (records, _), out in zip(copies, outs)])
+    operands = torch.empty(lib.dr_lowbit_operand_bytes(k), device=device, dtype=torch.uint8)
+    call("dr_lowbit_multiply", bits, terms, len(heights), ptr(x), ptr(operands), n, k)
+    for (_, fitted), out in zip(copies, outs):
+        torch.testing.assert_close(out.float(), rounded_columns(x) @ fitted.T, atol=0.02, rtol=0.005)
+
 # The screened head scores every row from a 2-bit copy of the head and returns
 # the best of the exact logits of the rows that score best there.
-lib.dr_screen_bytes.restype = C.c_size_t
-lib.dr_screen_workspace.restype = C.c_size_t
 rows, k, vocab, steps, top, listed = 8192, 6656, 8000, 15, 16, 256
-codes = torch.randint(16, (rows, k), device=device, dtype=torch.uint8)
-packed = codes[:, ::2] | (codes[:, 1::2] << 4)
-scales = torch.randint(32, 65, (rows, k // 16), dtype=torch.uint8, device=device)
-dense = levels[codes.long()] * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1) / 8
+packed, scales, dense = nvfp4(rows, k)
 x = torch.randn(steps, k, device=device, dtype=dtype)
-screen = torch.empty(lib.dr_screen_bytes(rows), device=device, dtype=torch.uint8)
-call("dr_screen_fit", ptr(packed), ptr(scales), C.c_float(.125), ptr(screen), rows, k)
-# A record: lane 4q + t holds two words of 16 codes, then each row pair's scales.
-record = screen.view(rows // 16, k // 64, 288)
-words = record[..., :256].reshape(rows // 16, k // 64, 8, 4, 2, 4, 1)
-fitted = (words >> (2 * torch.arange(4, device=device)) & 3).float() - 2
-fitted = fitted.view(rows // 16, k // 64, 8, 4, 2, 4, 2, 2).permute(0, 7, 2, 1, 4, 6, 3, 5)
-scale = record[..., 256:].reshape(rows // 16, k // 64, 8, 2, 2).view(dtype).float()
-fitted = (fitted * scale.permute(0, 3, 2, 1, 4)[..., None, None, None]).reshape(rows, k)
-error = (fitted - dense).square().sum() / dense.square().sum()
-print(f"screen fit: relative squared error {error:.4f}")
-assert error < 0.2, "the 2-bit copy must fit the head"
-torch.testing.assert_close(fitted.norm(dim=1), dense.norm(dim=1), atol=0, rtol=0.01)
+screen, fitted = fit_lowbit(2, dense, packed, scales, .125)
 scores = torch.empty(steps, rows, device=device)
 work = torch.empty(lib.dr_screen_workspace(steps), device=device, dtype=torch.uint8)
 values = torch.empty(steps, top, device=device)
 ids = torch.empty_like(values, dtype=torch.int32)
 call("dr_screen_topk", ptr(screen), ptr(packed), ptr(scales), C.c_float(.125), ptr(x), steps,
      rows, vocab, top, ptr(scores), ptr(work), ptr(values), ptr(ids))
-# Torch divides a number by a tensor as a product with the reciprocal.
-top_value = x.float().abs().amax(1, keepdim=True)
-column = torch.round(x.float() * (torch.full_like(top_value, 127) / top_value))
-torch.testing.assert_close(scores, column @ fitted.T, atol=0.05, rtol=0.0001)
+torch.testing.assert_close(scores, rounded_columns(x) @ fitted.T, atol=0.005, rtol=0.0001)
 best = scores[:, :vocab].topk(listed).indices
 exact = (x.float() @ dense.T).gather(1, best).topk(top)
 torch.testing.assert_close(values, exact.values, atol=0.0005, rtol=0.0001)
@@ -1074,4 +1123,4 @@ call("dr_screen_topk", None, ptr(packed), ptr(scales), C.c_float(.125), ptr(x), 
 exact = (x.float() @ dense.T)[:, :vocab].topk(top)
 torch.testing.assert_close(values, exact.values, atol=0.0005, rtol=0.0001)
 assert torch.equal(ids.long(), exact.indices), "full head candidates"
-print("PASS: NVFP4 MLP, verification head, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention and screened head")
+print("PASS: NVFP4 MLP, verification head, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention, low-bit copies and screened head")

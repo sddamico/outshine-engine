@@ -73,13 +73,24 @@ unsafe extern "C" {
         kvheads: i32,
         dim: i32,
     ) -> i32;
-    fn dr_screen_bytes(rows: i32) -> usize;
-    fn dr_screen_fit(
+    fn dr_lowbit_bytes(bits: i32, rows: i32, k: i32) -> usize;
+    fn dr_lowbit_fit(
+        bits: i32,
         w: *const c_void,
         scales: *const c_void,
         global: f32,
-        screen: *mut c_void,
+        records: *mut c_void,
         rows: i32,
+        k: i32,
+    ) -> i32;
+    fn dr_lowbit_operand_bytes(k: i32) -> usize;
+    fn dr_lowbit_multiply(
+        bits: i32,
+        terms: *const LowbitTerm,
+        count: i32,
+        x: *const c_void,
+        operands: *mut c_void,
+        columns: i32,
         k: i32,
     ) -> i32;
     fn dr_screen_workspace(columns: i32) -> usize;
@@ -140,26 +151,79 @@ struct DFlashConfig {
     selector_top_k: usize,
 }
 
+/// Code widths of the copies that stand in for the drafter's matrices. On
+/// recorded replies 4 bits everywhere draft as far as the originals, and 3 bits
+/// in the MLP lose 0.6% of the accepted drafts for a quarter less to read.
+const HEAD_BITS: i32 = 2;
+const MLP_BITS: i32 = 3;
+const PROJECTION_BITS: i32 = 4;
+
+/// Copy of a matrix with a few bits a weight.
+struct Lowbit {
+    records: Buffer,
+    bits: i32,
+    rows: usize,
+    cols: usize,
+}
+#[repr(C)]
+struct LowbitTerm {
+    records: *const c_void,
+    out: *mut c_void,
+    rows: i32,
+}
+impl Lowbit {
+    fn bytes(m: &Matrix, bits: i32) -> usize {
+        unsafe { dr_lowbit_bytes(bits, m.rows as _, m.cols as _) }
+    }
+    fn fit(m: &Matrix, bits: i32) -> Result<Self> {
+        ensure!(
+            m.format != Format::Mxfp8,
+            "no low-bit copy of MXFP8 weights"
+        );
+        let records = Buffer::new(Self::bytes(m, bits))?;
+        let scales = m.scales.as_ref().map_or(std::ptr::null_mut(), Buffer::p);
+        check(unsafe {
+            dr_lowbit_fit(
+                bits,
+                m.weight.p(),
+                scales,
+                m.global,
+                records.p(),
+                m.rows as _,
+                m.cols as _,
+            )
+        })?;
+        Ok(Self {
+            records,
+            bits,
+            rows: m.rows,
+            cols: m.cols,
+        })
+    }
+}
+
 /// Grouped dynamic convolution: `base` is [2 sides, taps, hidden] and the
 /// projection yields per-row deltas [2 sides, taps, groups].
 struct Conv {
     base: Buffer,
-    projection: Matrix,
+    projection: Lowbit,
 }
 struct Layer {
     input_norm: Buffer,
     post_attn_norm: Buffer,
     attn_conv: Conv,
     mlp_conv: Conv,
-    q: Matrix,
-    k: Matrix,
-    v: Matrix,
-    o: Matrix,
+    q: Lowbit,
+    k: Lowbit,
+    v: Lowbit,
+    o: Lowbit,
+    context_k: Matrix,
+    context_v: Matrix,
     q_norm: Buffer,
     k_norm: Buffer,
-    gate: Matrix,
-    up: Matrix,
-    down: Matrix,
+    gate: Lowbit,
+    up: Lowbit,
+    down: Lowbit,
     kc: Buffer,
     vc: Buffer,
 }
@@ -179,6 +243,7 @@ struct Block {
     gate: Buffer,
     up: Buffer,
     product: Buffer,
+    operands: Buffer,
     screen_scores: Buffer,
     screen_workspace: Buffer,
     candidate_scores: Buffer,
@@ -198,7 +263,7 @@ pub struct Draft {
     norm: Buffer,
     selector_projection: Matrix,
     /// The target head's 2-bit copy, when memory allowed one.
-    head_screen: Option<Buffer>,
+    head_screen: Option<Lowbit>,
     predecessor: Codebook,
     successor: Codebook,
     layers: Vec<Layer>,
@@ -357,13 +422,16 @@ impl Draft {
                         &format!("{base}.{name}.base_kernel"),
                         &[2, taps, hidden],
                     )?,
-                    projection: matrix(
-                        &mut ck,
-                        g,
-                        &format!("{base}.{name}.kernel_projection"),
-                        Format::Bf16,
-                        2 * taps * groups,
-                        hidden,
+                    projection: Lowbit::fit(
+                        &matrix(
+                            &mut ck,
+                            g,
+                            &format!("{base}.{name}.kernel_projection"),
+                            Format::Bf16,
+                            2 * taps * groups,
+                            hidden,
+                        )?,
+                        PROJECTION_BITS,
                     )?,
                 })
             };
@@ -379,13 +447,17 @@ impl Draft {
                     cols,
                 )
             };
-            let q = nvfp4("self_attn.q_proj", qh * dim, hidden)?;
-            let k = nvfp4("self_attn.k_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
-            let v = nvfp4("self_attn.v_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
-            let o = nvfp4("self_attn.o_proj", hidden, qh * dim)?;
-            let gate = nvfp4("mlp.gate_proj", inter, hidden)?;
-            let up = nvfp4("mlp.up_proj", inter, hidden)?;
-            let down = nvfp4("mlp.down_proj", hidden, inter)?;
+            let context_k =
+                nvfp4("self_attn.k_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
+            let context_v =
+                nvfp4("self_attn.v_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
+            let mut copy =
+                |name: &str, bits, rows, cols| Lowbit::fit(&nvfp4(name, rows, cols)?, bits);
+            let q = copy("self_attn.q_proj", PROJECTION_BITS, qh * dim, hidden)?;
+            let o = copy("self_attn.o_proj", PROJECTION_BITS, hidden, qh * dim)?;
+            let gate = copy("mlp.gate_proj", MLP_BITS, inter, hidden)?;
+            let up = copy("mlp.up_proj", MLP_BITS, inter, hidden)?;
+            let down = copy("mlp.down_proj", MLP_BITS, hidden, inter)?;
             layers.push(Layer {
                 input_norm: vector(
                     &mut ck,
@@ -400,9 +472,11 @@ impl Draft {
                 attn_conv,
                 mlp_conv,
                 q,
-                k,
-                v,
+                k: Lowbit::fit(&context_k, PROJECTION_BITS)?,
+                v: Lowbit::fit(&context_v, PROJECTION_BITS)?,
                 o,
+                context_k,
+                context_v,
                 q_norm: vector(&mut ck, &format!("{base}.self_attn.q_norm.weight"), &[dim])?,
                 k_norm: vector(&mut ck, &format!("{base}.self_attn.k_norm.weight"), &[dim])?,
                 gate,
@@ -431,6 +505,7 @@ impl Draft {
             gate: Buffer::zeros(rows * inter)?,
             up: Buffer::zeros(rows * inter)?,
             product: Buffer::zeros(rows * inter)?,
+            operands: Buffer::new(unsafe { dr_lowbit_operand_bytes(inter as _) })?,
             screen_scores: Buffer::new(rows * head.rows * 4)?,
             screen_workspace: Buffer::new(unsafe { dr_screen_workspace(rows as _) })?,
             candidate_scores: Buffer::new(rows * top_k * 4)?,
@@ -477,24 +552,13 @@ impl Draft {
     /// on the GPU must be loaded by now.
     pub fn screen_head(&mut self, model: &Model) -> Result<()> {
         let head = &model.head;
-        let bytes = unsafe { dr_screen_bytes(head.rows as _) };
+        let bytes = Lowbit::bytes(head, HEAD_BITS);
         if model.gpu.free_bytes()? < bytes + MEDIA_HEADROOM {
             tracing::info!(bytes, "no room for the head screen");
             return Ok(());
         }
-        let screen = Buffer::new(bytes)?;
-        check(unsafe {
-            dr_screen_fit(
-                head.weight.p(),
-                head.scales.as_ref().unwrap().p(),
-                head.global,
-                screen.p(),
-                head.rows as _,
-                head.cols as _,
-            )
-        })?;
+        self.head_screen = Some(Lowbit::fit(head, HEAD_BITS)?);
         tracing::info!(bytes, "fitted the head screen");
-        self.head_screen = Some(screen);
         Ok(())
     }
 
@@ -555,7 +619,8 @@ impl Draft {
             normalize(t.hidden)?;
             t.terms.encode(g, t.hidden, rows, hidden)?;
             for l in &self.layers {
-                t.terms.multiply(g, [(&l.k, t.k), (&l.v, t.v)], rows)?;
+                t.terms
+                    .multiply(g, [(&l.context_k, t.k), (&l.context_v, t.v)], rows)?;
                 store(l, t.k, t.v)?;
             }
         } else {
@@ -566,9 +631,9 @@ impl Draft {
                 let l = &self.layers[i / 2];
                 let (k, v) = &t.kv[i / 2];
                 if i % 2 == 0 {
-                    projection(&l.k, k)
+                    projection(&l.context_k, k)
                 } else {
-                    projection(&l.v, v)
+                    projection(&l.context_v, v)
                 }
             });
             check(unsafe { dr_kv(matrices.as_ptr(), 10, Buffer::p(&t.hidden), rows as _) })?;
@@ -672,11 +737,12 @@ impl Draft {
                 eps,
                 0,
             )?;
-            self.conv_in(g, &l.attn_conv, &b.normalized, rows)?;
-            let x = Buffer::p(&b.convolved);
-            self.nvfp4(&l.q, x, &b.q, rows)?;
-            let kv = [projection(&l.k, &b.k), projection(&l.v, &b.v)];
-            check(unsafe { dr_kv(kv.as_ptr(), 2, x, rows as _) })?;
+            self.conv_in(&l.attn_conv, &b.normalized, rows)?;
+            self.multiply(
+                &b.convolved,
+                [(&l.q, &b.q), (&l.k, &b.k), (&l.v, &b.v)],
+                rows,
+            )?;
             g.norm(&b.q, Some(&l.q_norm), None, &b.q, rows * qh, dim, eps, 0)?;
             g.norm(&b.k, Some(&l.k_norm), None, &b.k, rows * kvh, dim, eps, 0)?;
             g.rope_rows(&b.q, rows, qh, dim, pos, theta, 1.)?;
@@ -701,7 +767,7 @@ impl Draft {
                     dim as _,
                 )
             })?;
-            self.nvfp4(&l.o, p(&b.attn), &b.projected, rows)?;
+            self.multiply(&b.attn, [(&l.o, &b.projected)], rows)?;
             self.conv_out(&l.attn_conv, &b.projected, rows)?;
             g.norm(
                 &b.x,
@@ -713,12 +779,10 @@ impl Draft {
                 eps,
                 0,
             )?;
-            self.conv_in(g, &l.mlp_conv, &b.normalized, rows)?;
-            let x = p(&b.convolved);
-            self.nvfp4(&l.gate, x, &b.gate, rows)?;
-            self.nvfp4(&l.up, x, &b.up, rows)?;
+            self.conv_in(&l.mlp_conv, &b.normalized, rows)?;
+            self.multiply(&b.convolved, [(&l.gate, &b.gate), (&l.up, &b.up)], rows)?;
             g.element(&b.gate, Some(&b.up), &b.product, rows * inter, 1, 1.)?;
-            self.nvfp4(&l.down, p(&b.product), &b.projected, rows)?;
+            self.multiply(&b.product, [(&l.down, &b.projected)], rows)?;
             self.conv_out(&l.mlp_conv, &b.projected, rows)?;
         }
         g.norm(
@@ -740,7 +804,7 @@ impl Draft {
             dr_screen_topk(
                 self.head_screen
                     .as_ref()
-                    .map_or(std::ptr::null(), |s| p(s).cast_const()),
+                    .map_or(std::ptr::null(), |s| p(&s.records).cast_const()),
                 p(&head.weight),
                 p(head.scales.as_ref().unwrap()),
                 head.global,
@@ -786,6 +850,39 @@ impl Draft {
         .grow(token, steps + 1, |step, token| sampler.noise(step, token)))
     }
 
+    /// Products of `n` BF16 rows at `x` with copies of one width and code size.
+    fn multiply<const N: usize>(
+        &self,
+        x: &Buffer,
+        copies: [(&Lowbit, &Buffer); N],
+        n: usize,
+    ) -> Result<()> {
+        let (bits, cols) = (copies[0].0.bits, copies[0].0.cols);
+        ensure!(
+            x.byte_len() >= n * cols * 2
+                && copies.iter().all(|(m, out)| {
+                    (m.bits, m.cols) == (bits, cols) && out.byte_len() >= n * m.rows * 2
+                }),
+            "invalid low-bit product"
+        );
+        let terms = copies.map(|(m, out)| LowbitTerm {
+            records: m.records.p(),
+            out: out.p(),
+            rows: m.rows as _,
+        });
+        check(unsafe {
+            dr_lowbit_multiply(
+                bits,
+                terms.as_ptr(),
+                N as _,
+                x.p(),
+                self.block.operands.p(),
+                n as _,
+                cols as _,
+            )
+        })
+    }
+
     /// W4A16 product of `n` BF16 rows at `x` into `out`.
     fn nvfp4(&self, m: &Matrix, x: *mut c_void, out: &Buffer, n: usize) -> Result<()> {
         ensure!(
@@ -814,17 +911,9 @@ impl Draft {
 
     /// Projects the convolution deltas from `x` and convolves it into
     /// `block.convolved`; the deltas stay in `block.coeff` for `conv_out`.
-    fn conv_in(&self, g: &Gpu, conv: &Conv, x: &Buffer, rows: usize) -> Result<()> {
+    fn conv_in(&self, conv: &Conv, x: &Buffer, rows: usize) -> Result<()> {
         let b = &self.block;
-        let hidden = self.config.hidden_size;
-        g.matmul16(
-            &conv.projection.weight,
-            x,
-            &b.coeff,
-            conv.projection.rows,
-            rows,
-            hidden,
-        )?;
+        self.multiply(x, [(&conv.projection, &b.coeff)], rows)?;
         self.convolve(conv, x, &b.convolved, rows, 0)
     }
     fn conv_out(&self, conv: &Conv, x: &Buffer, rows: usize) -> Result<()> {
