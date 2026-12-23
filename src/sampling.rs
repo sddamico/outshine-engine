@@ -12,6 +12,22 @@ pub struct Candidate {
     pub id: u32,
 }
 
+/// The likeliest next tokens after a row of the target, best first. Those whose
+/// logit exceeds `limit` are the best of the vocabulary; no other token's does.
+#[derive(Clone, Copy, Debug)]
+pub struct Ranked {
+    pub top: [Candidate; VERIFY_TOP_K],
+    pub limit: f32,
+}
+impl From<[Candidate; VERIFY_TOP_K]> for Ranked {
+    fn from(top: [Candidate; VERIFY_TOP_K]) -> Self {
+        Self {
+            top,
+            limit: f32::NEG_INFINITY,
+        }
+    }
+}
+
 /// Draws by the Gumbel-max rule: the token of the nucleus whose logit plus
 /// noise is largest, which takes each token with its probability. The noise
 /// depends only on the seed, the number of the draw and the token, so a
@@ -99,17 +115,20 @@ impl Sampler {
         ranked.select_nth_unstable_by(k - 1, order);
         ranked.truncate(k);
         ranked.sort_unstable_by(order);
-        self.draw(&ranked)
+        self.draw(|s| {
+            s.settle(&ranked, f32::NEG_INFINITY)
+                .context("empty sampling distribution")
+        })
     }
 
-    /// Draws from candidates ranked by falling logit. A control token of the
-    /// guard takes a draw too, so that draw `n` always decides token `n`.
-    fn draw(&mut self, ranked: &[Candidate]) -> Result<u32> {
+    /// Takes the token that `settle` finds. A control token of the guard takes
+    /// a draw too, so that draw `n` always decides token `n`.
+    fn draw(&mut self, settle: impl FnOnce(&Self) -> Result<u32>) -> Result<u32> {
         let control = self.guard.as_mut().and_then(ReasoningGuard::next_control);
         let token = match control {
             Some(token) => token,
             None => {
-                let token = self.largest(ranked)?;
+                let token = settle(self)?;
                 if let Some(guard) = &mut self.guard {
                     guard.observe(token);
                 }
@@ -120,33 +139,76 @@ impl Sampler {
         Ok(token)
     }
 
-    /// The token of the nucleus with the largest noisy logit.
-    fn largest(&self, ranked: &[Candidate]) -> Result<u32> {
-        let top = ranked.first().context("empty sampling distribution")?.logit;
-        let weight = |c: &Candidate| ((c.logit - top) / self.temperature).exp();
-        let sum: f32 = ranked.iter().map(weight).sum();
+    /// The token that the next draw takes from candidates ranked by falling
+    /// logit: the one of the nucleus with the largest noisy logit, or the
+    /// likeliest when greedy. `None` if it depends on the logits of tokens at
+    /// or below `limit`, in whose place others may belong.
+    fn settle(&self, ranked: &[Candidate], limit: f32) -> Option<u32> {
+        let top = ranked.first()?.logit;
+        let known = ranked.iter().take_while(|c| c.logit > limit).count();
+        let (sure, unsure) = ranked.split_at(known);
+        if self.greedy() {
+            // Ties go to the largest id, as in `sample`.
+            let tied = sure.iter().take_while(|c| c.logit == top);
+            return tied.last().map(|c| c.id);
+        }
+        let weight = |logit: f32| ((logit - top) / self.temperature).exp();
+        let least: f32 = sure.iter().map(|c| weight(c.logit)).sum();
+        let most = least + unsure.len() as f32 * weight(limit);
         // The nucleus ends with the candidate that reaches top-p.
-        let mut before = 0.;
-        let nucleus = ranked.iter().take_while(|c| {
-            let inside = before / sum < self.top_p;
-            before += weight(c);
-            inside
-        });
-        Ok(nucleus
-            .map(|c| (c.logit + self.noise(0, c.id), c.id))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .context("empty sampling distribution")?
-            .1)
+        let nucleus = |sum: f32| {
+            let mut before = 0.;
+            let inside = |c: &&Candidate| {
+                let inside = before / sum < self.top_p;
+                before += weight(c.logit);
+                inside
+            };
+            sure.iter().take_while(inside).count()
+        };
+        let largest = |nucleus: usize| {
+            let noisy = sure[..nucleus]
+                .iter()
+                .map(|c| (c.logit + self.noise(0, c.id), c.id));
+            noisy.max_by(|a, b| a.0.total_cmp(&b.0)).map(|c| c.1)
+        };
+        let (shortest, longest) = (nucleus(least), nucleus(most));
+        if !unsure.is_empty() && longest == known {
+            return None;
+        }
+        largest(shortest).filter(|_| shortest == longest || largest(shortest) == largest(longest))
     }
 
     /// Walks the tree by this sampler's draws from the target's rows. Each
     /// walked row is drawn once, in output order; other rows consume no draws.
-    pub fn walk(&mut self, rows: &[[Candidate; VERIFY_TOP_K]], tree: &Tree) -> Result<Walk> {
+    /// `exact` ranks the whole vocabulary after a row whose draw `rows` leaves
+    /// open.
+    pub fn walk(
+        &mut self,
+        tree: &Tree,
+        rows: &[Ranked],
+        exact: impl Fn(usize) -> Result<Ranked>,
+    ) -> Result<Walk> {
         ensure!(
-            !self.greedy() && self.can_verify() && self.top_k > 0 && rows.len() == tree.rows(),
+            self.can_verify() && rows.len() == tree.rows(),
             "invalid verification settings"
         );
-        tree.walk(|row| self.draw(&rows[row][..self.top_k]))
+        let top = if self.greedy() {
+            VERIFY_TOP_K
+        } else {
+            self.top_k
+        };
+        let settle = |s: &Self, row: usize| {
+            if let Some(token) = s.settle(&rows[row].top[..top], rows[row].limit) {
+                return Ok(token);
+            }
+            let ranked = exact(row)?;
+            s.settle(&ranked.top[..top], ranked.limit)
+                .context("empty sampling distribution")
+        };
+        if self.greedy() {
+            return tree.walk(|row| settle(self, row));
+        }
+        tree.walk(|row| self.draw(|s| settle(s, row)))
     }
 }
 
@@ -180,13 +242,57 @@ mod tests {
                 }
                 tree.push(*path.last().unwrap(), u32::MAX);
                 let mut sampler = new();
-                let walk = sampler.walk(&vec![row; tree.rows()], &tree)?;
+                let rows = vec![Ranked::from(row); tree.rows()];
+                let walk = sampler.walk(&tree, &rows, |_| unreachable!())?;
                 assert_eq!((walk.path, walk.next), (path, truth[n]));
                 assert_eq!(sampler.sample(&logits)?, truth[n + 1]);
             }
         }
         assert!(!Sampler::new(1., 0.95, 65, 1).can_verify());
         Ok(())
+    }
+
+    #[test]
+    fn a_draw_settled_without_all_logits_is_the_draw_from_all() {
+        const VOCAB: usize = 300;
+        let random = |i: usize, salt: u64| noise_bits(salt, 0, i as u32) as f64 / u64::MAX as f64;
+        for (temperature, top_p, top_k) in [(1., 0.95, 64), (0.8, 0.7, 20), (0., 1., 1)] {
+            let mut settled = [0; 2];
+            for case in 0..4000 {
+                // Steep rows and flat ones, in steps coarse enough to tie.
+                let spread = 4. + 40. * random(0, case);
+                let logits: Vec<f32> = (0..VOCAB)
+                    .map(|i| {
+                        ((spread * random(i, case + 5000)).powi(2) / 40. * 4.).round() as f32 / 4.
+                    })
+                    .collect();
+                let mut order: Vec<usize> = (0..VOCAB).collect();
+                order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+                // Of the tokens up to the limit only some are listed.
+                let limit = logits[order[(random(1, case) * 60.) as usize]];
+                let listed = order
+                    .iter()
+                    .filter(|&&i| logits[i] > limit || random(i, case + 9000) < 0.5);
+                let ranked: Vec<_> = listed
+                    .take(if temperature == 0. {
+                        VERIFY_TOP_K
+                    } else {
+                        top_k
+                    })
+                    .map(|&i| Candidate {
+                        logit: logits[i],
+                        id: i as u32,
+                    })
+                    .collect();
+                let mut sampler = Sampler::new(temperature, top_p, top_k, case);
+                let settle = sampler.settle(&ranked, limit);
+                settled[usize::from(settle.is_some())] += 1;
+                if let Some(token) = settle {
+                    assert_eq!(token, sampler.sample(&logits).unwrap(), "case {case}");
+                }
+            }
+            assert!(settled.iter().all(|&count| count > 200), "{settled:?}");
+        }
     }
 
     #[test]

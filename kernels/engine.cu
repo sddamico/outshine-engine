@@ -2718,17 +2718,6 @@ __global__ void argmax_rows(const bf16 *logits, int *ids, int width,
   }
 }
 
-template <int Partitions>
-static int select_rows(Context *ctx, const bf16 *logits, int *ids, int width,
-                       int n, int *host_id = nullptr) {
-  int *winners = (int *)ctx->workspace;
-  argmax_rows<true><<<dim3(Partitions, n), 256>>>(logits, winners, width);
-  CU(cudaGetLastError());
-  argmax_rows<false><<<dim3(1, n), Partitions>>>(logits, ids, width, winners, host_id);
-  CU(cudaGetLastError());
-  return 0;
-}
-
 extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
                                size_t src_pitch, size_t bytes, size_t rows) {
   CU(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, bytes, rows,
@@ -2738,9 +2727,13 @@ extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
 
 extern "C" int gl_argmax(Context *ctx, const void *logits, void *ids, int width,
                          int slot) {
-  if (select_rows<256>(ctx, (const bf16 *)logits, (int *)ids, width, 1,
-                       ctx->host_ids + slot))
-    return -1;
+  constexpr int partitions = 256;
+  int *winners = (int *)ctx->workspace;
+  argmax_rows<true><<<partitions, 256>>>((const bf16 *)logits, winners, width);
+  CU(cudaGetLastError());
+  argmax_rows<false><<<1, partitions>>>((const bf16 *)logits, (int *)ids, width,
+                                        winners, ctx->host_ids + slot);
+  CU(cudaGetLastError());
   CU(cudaEventRecord(ctx->ready[slot]));
   return 0;
 }

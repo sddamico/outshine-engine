@@ -20,21 +20,17 @@ use crate::sampling::Sampler;
 use crate::{
     cache::Rows,
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, Projection, TreeRows, f32_bf16},
-    model::{Format, MEDIA_HEADROOM, Matrix, Model},
+    gpu::{Buffer, Gpu, Projection, TreeRows, check, f32_bf16},
+    lowbit::{HeadCopy, Lowbit, ScreenedHead},
+    model::{Format, Matrix, Model},
     speculative::{BLOCK, Tree},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use lattice::{Codebook, Lattice};
 use serde::Deserialize;
-use std::{
-    ffi::{CStr, c_char, c_void},
-    fs::File,
-    path::Path,
-};
+use std::{ffi::c_void, fs::File, path::Path};
 
 unsafe extern "C" {
-    fn gl_error() -> *const c_char;
     fn dr_kv(p: *const Projection, count: i32, x: *const c_void, n: i32) -> i32;
     fn dr_gemm4(
         w: *const c_void,
@@ -73,51 +69,17 @@ unsafe extern "C" {
         kvheads: i32,
         dim: i32,
     ) -> i32;
-    fn dr_lowbit_bytes(bits: i32, rows: i32, k: i32) -> usize;
-    fn dr_lowbit_fit(
-        bits: i32,
-        w: *const c_void,
-        scales: *const c_void,
-        global: f32,
-        records: *mut c_void,
-        rows: i32,
-        k: i32,
-    ) -> i32;
-    fn dr_lowbit_operand_bytes(k: i32) -> usize;
-    fn dr_lowbit_multiply(
-        bits: i32,
-        terms: *const LowbitTerm,
-        count: i32,
-        x: *const c_void,
-        operands: *mut c_void,
-        columns: i32,
-        k: i32,
-    ) -> i32;
     fn dr_screen_workspace(columns: i32) -> usize;
     fn dr_screen_topk(
-        screen: *const c_void,
-        w: *const c_void,
-        scales: *const c_void,
-        global: f32,
+        head: *const ScreenedHead,
         x: *const c_void,
         columns: i32,
-        rows: i32,
-        vocab: i32,
         top_k: i32,
         scores: *mut c_void,
         workspace: *mut c_void,
         values: *mut c_void,
         indices: *mut c_void,
     ) -> i32;
-}
-fn check(code: i32) -> Result<()> {
-    if code != 0 {
-        bail!(
-            "{}",
-            unsafe { CStr::from_ptr(gl_error()) }.to_string_lossy()
-        );
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -157,50 +119,6 @@ struct DFlashConfig {
 const HEAD_BITS: i32 = 1;
 const MLP_BITS: i32 = 3;
 const PROJECTION_BITS: i32 = 4;
-
-/// Copy of a matrix with a few bits a weight.
-struct Lowbit {
-    records: Buffer,
-    bits: i32,
-    rows: usize,
-    cols: usize,
-}
-#[repr(C)]
-struct LowbitTerm {
-    records: *const c_void,
-    out: *mut c_void,
-    rows: i32,
-}
-impl Lowbit {
-    fn bytes(m: &Matrix, bits: i32) -> usize {
-        unsafe { dr_lowbit_bytes(bits, m.rows as _, m.cols as _) }
-    }
-    fn fit(m: &Matrix, bits: i32) -> Result<Self> {
-        ensure!(
-            m.format != Format::Mxfp8,
-            "no low-bit copy of MXFP8 weights"
-        );
-        let records = Buffer::new(Self::bytes(m, bits))?;
-        let scales = m.scales.as_ref().map_or(std::ptr::null_mut(), Buffer::p);
-        check(unsafe {
-            dr_lowbit_fit(
-                bits,
-                m.weight.p(),
-                scales,
-                m.global,
-                records.p(),
-                m.rows as _,
-                m.cols as _,
-            )
-        })?;
-        Ok(Self {
-            records,
-            bits,
-            rows: m.rows,
-            cols: m.cols,
-        })
-    }
-}
 
 /// Grouped dynamic convolution: `base` is [2 sides, taps, hidden] and the
 /// projection yields per-row deltas [2 sides, taps, groups].
@@ -263,7 +181,7 @@ pub struct Draft {
     norm: Buffer,
     selector_projection: Matrix,
     /// The target head's low-bit copy, when memory allowed one.
-    head_screen: Option<Lowbit>,
+    head_screen: Option<HeadCopy>,
     predecessor: Codebook,
     successor: Codebook,
     layers: Vec<Layer>,
@@ -505,7 +423,7 @@ impl Draft {
             gate: Buffer::zeros(rows * inter)?,
             up: Buffer::zeros(rows * inter)?,
             product: Buffer::zeros(rows * inter)?,
-            operands: Buffer::new(unsafe { dr_lowbit_operand_bytes(inter as _) })?,
+            operands: Buffer::new(Lowbit::operand_bytes(inter))?,
             screen_scores: Buffer::new(rows * head.rows * 4)?,
             screen_workspace: Buffer::new(unsafe { dr_screen_workspace(rows as _) })?,
             candidate_scores: Buffer::new(rows * top_k * 4)?,
@@ -549,16 +467,9 @@ impl Draft {
 
     /// Fits the low-bit copy of the target's head that `propose` lists its
     /// candidates from, if media keep their room. Everything else that stays
-    /// on the GPU must be loaded by now.
+    /// on the GPU, but for the target's own copy, must be loaded by now.
     pub fn screen_head(&mut self, model: &Model) -> Result<()> {
-        let head = &model.head;
-        let bytes = Lowbit::bytes(head, HEAD_BITS);
-        if model.gpu.free_bytes()? < bytes + MEDIA_HEADROOM {
-            tracing::info!(bytes, "no room for the head screen");
-            return Ok(());
-        }
-        self.head_screen = Some(Lowbit::fit(head, HEAD_BITS)?);
-        tracing::info!(bytes, "fitted the head screen");
+        self.head_screen = HeadCopy::fit(&model.gpu, &model.head, HEAD_BITS)?;
         Ok(())
     }
 
@@ -802,18 +713,12 @@ impl Draft {
         let drafted = unsafe { p(&b.normalized).byte_add(hidden * 2) };
         let head = &model.head;
         let top_k = d.selector_top_k;
+        let screened = ScreenedHead::new(head, self.head_screen.as_ref(), self.vocab);
         check(unsafe {
             dr_screen_topk(
-                self.head_screen
-                    .as_ref()
-                    .map_or(std::ptr::null(), |s| p(&s.records).cast_const()),
-                p(&head.weight),
-                p(head.scales.as_ref().unwrap()),
-                head.global,
+                &screened,
                 drafted,
                 steps as _,
-                head.rows as _,
-                self.vocab as _,
                 top_k as _,
                 p(&b.screen_scores),
                 p(&b.screen_workspace),
@@ -859,30 +764,7 @@ impl Draft {
         copies: [(&Lowbit, &Buffer); N],
         n: usize,
     ) -> Result<()> {
-        let (bits, cols) = (copies[0].0.bits, copies[0].0.cols);
-        ensure!(
-            x.byte_len() >= n * cols * 2
-                && copies.iter().all(|(m, out)| {
-                    (m.bits, m.cols) == (bits, cols) && out.byte_len() >= n * m.rows * 2
-                }),
-            "invalid low-bit product"
-        );
-        let terms = copies.map(|(m, out)| LowbitTerm {
-            records: m.records.p(),
-            out: out.p(),
-            rows: m.rows as _,
-        });
-        check(unsafe {
-            dr_lowbit_multiply(
-                bits,
-                terms.as_ptr(),
-                N as _,
-                x.p(),
-                self.block.operands.p(),
-                n as _,
-                cols as _,
-            )
-        })
+        Lowbit::multiply(copies, x, &self.block.operands, n)
     }
 
     /// W4A16 product of `n` BF16 rows at `x` into `out`.

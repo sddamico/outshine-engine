@@ -1,15 +1,22 @@
 #pragma once
 
-// The drafter's screened head. Included after lowbit.cuh, whose copies it
-// scores.
+// The screened head. Included after lowbit.cuh, whose copies it scores.
 //
-// The drafter needs the best few rows of the output head for each drafted
-// position, not every logit. A 1-bit copy of the head scores every row, and
-// only the rows that score best there get exact logits: the copy streams a
-// quarter of the head's bytes.
-constexpr int SC_K = 6656, SC_BITS = 1, SC_RUN = 64, SC_LISTS = 64, SC_DEPTH = 16,
-              SC_LISTED = 256, SC_RANKED = 128;
+// Drafting and sampling need the best few rows of the output head for each
+// position, not every logit. A low-bit copy of the head scores every row, and
+// only the rows that score best there get exact logits: a 1-bit copy streams a
+// quarter of the head's bytes, a 3-bit one three quarters.
+constexpr int SC_K = 6656, SC_RUN = 64, SC_LISTS = 64, SC_DEPTH = 16,
+              SC_PICKS = SC_LISTS * SC_DEPTH, SC_RANKED = 128,
+              SC_COLUMNS = 32; // of one product
 
+struct ScreenedHead {
+  const uint8_t *copy; // null to list by the head itself
+  int bits;
+  const uint8_t *w, *scales;
+  float global;
+  int rows, vocab;
+};
 struct Pick {
   float value;
   int index;
@@ -82,10 +89,12 @@ __global__ void screen_lists(const float *scores, int rows, int vocab,
 }
 
 // The best `keep` of a column's `count` picks, best first, ties to the lower
-// index. A block ranks SC_RANKED of them against all. `out_values` may be null.
+// index, and the value of the one after them. A block ranks SC_RANKED of them
+// against all. `out_values` and `next` may be null.
 __global__ void screen_rank(const float *values, const int *indices, int count,
-                            int keep, float *out_values, int *out_indices) {
-  __shared__ Pick picks[SC_LISTS * SC_DEPTH];
+                            int keep, float *out_values, int *out_indices,
+                            float *next) {
+  __shared__ Pick picks[SC_PICKS];
   size_t first = size_t(blockIdx.x) * count;
   for (int i = threadIdx.x; i < count; i += blockDim.x)
     picks[i] = {values[first + i], indices[first + i]};
@@ -94,6 +103,8 @@ __global__ void screen_rank(const float *values, const int *indices, int count,
   int rank = 0;
   for (int j = 0; j < count; j++)
     rank += pick_before(picks[j], mine);
+  if (rank == keep && next)
+    next[blockIdx.x] = mine.value;
   if (rank >= keep)
     return;
   out_indices[blockIdx.x * keep + rank] = mine.index;
@@ -101,13 +112,47 @@ __global__ void screen_rank(const float *values, const int *indices, int count,
     out_values[blockIdx.x * keep + rank] = mine.value;
 }
 
-// Exact logits of each column's listed rows, a warp a row: BF16 weights and
+// What the logit of a row that was not listed can be at most: the best score
+// among those, plus the copy's largest error, `error` times the length of the
+// column, plus what rounding to BF16 adds. `limits` holds the scores that
+// screen_rank found after the listed ones; a row that is in no list scores at
+// most as the last pick of its list.
+__global__ void screen_limits(const float *values, const bf16 *x, float error,
+                              float *limits) {
+  __shared__ float parts[SC_LISTS][2];
+  const int column = blockIdx.x;
+  const float last = values[(size_t(column) * SC_LISTS + threadIdx.x) * SC_DEPTH +
+                            SC_DEPTH - 1];
+  float squares = 0;
+  for (int i = threadIdx.x; i < SC_K; i += SC_LISTS) {
+    const float value = float(x[size_t(column) * SC_K + i]);
+    squares += value * value;
+  }
+  parts[threadIdx.x][0] = last, parts[threadIdx.x][1] = squares;
+  __syncthreads();
+  if (threadIdx.x)
+    return;
+  float score = limits[column], sum = 0;
+  for (int i = 0; i < SC_LISTS; i++)
+    score = fmaxf(score, parts[i][0]), sum += parts[i][1];
+  const float limit = score + error * sqrtf(sum);
+  limits[column] = limit + fabsf(limit) / 256;
+}
+
+// Exact logits of each column's `listed` rows, a warp a row: BF16 weights and
 // FP32 sums, as dr_gemm4 multiplies.
-__global__ void screen_exact(const uint8_t *w, const uint8_t *scales, float global,
-                             const bf16 *x, const int *listed, float *exact) {
+__global__ void screen_exact(const __grid_constant__ ScreenedHead h, const bf16 *x,
+                             const int *rows, int listed, float *exact, bool rounded) {
   int column = blockIdx.y, lane = threadIdx.x % 32;
-  int slot = column * SC_LISTED + blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  size_t row = listed[slot];
+  int slot = column * listed + blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  size_t row = rows[slot];
+  // Scores that are not numbers leave the lists empty.
+  if (row >= size_t(h.vocab)) {
+    if (lane == 0)
+      exact[slot] = INFINITY;
+    return;
+  }
+  const auto *w = h.w, *scales = h.scales;
   auto packed = (const uint4 *)(w + row * (SC_K / 2));
   auto scale = (const uint16_t *)(scales + row * (SC_K / 16));
   auto input = (const uint4 *)(x + size_t(column) * SC_K);
@@ -118,7 +163,7 @@ __global__ void screen_exact(const uint8_t *w, const uint8_t *scales, float glob
     const uint32_t words[4] = {nibbles.x, nibbles.y, nibbles.z, nibbles.w};
 #pragma unroll
     for (int word = 0; word < 4; word++) {
-      float s = (word < 2 ? pair.x : pair.y) * global;
+      float s = (word < 2 ? pair.x : pair.y) * h.global;
       uint4 values = input[i * 4 + word];
       const uint32_t in[4] = {values.x, values.y, values.z, values.w};
       const uint32_t weights[4] = {dg_dequant_byte_e2m1x2<0>(words[word], s),
@@ -135,55 +180,97 @@ __global__ void screen_exact(const uint8_t *w, const uint8_t *scales, float glob
   for (int delta = 16; delta; delta /= 2)
     sum += __shfl_xor_sync(0xffffffff, sum, delta);
   if (lane == 0)
-    exact[slot] = sum;
+    exact[slot] = rounded ? float(bf16(sum)) : sum;
 }
 
 // Column operands, the lists' picks, the listed rows and their exact logits.
-extern "C" size_t dr_screen_workspace(int columns) {
-  return lowbit_operand_bytes(SC_K) + size_t(columns) * (SC_LISTS * SC_DEPTH + SC_LISTED) * 8;
+static size_t screen_workspace(int columns, int listed) {
+  return lowbit_operand_bytes(columns, SC_K) + size_t(columns) * (SC_PICKS + listed) * 8;
 }
-// The `top_k` best rows below `vocab` for each of `columns` rows of `x`, best
-// first with their exact logits, among the SC_LISTED rows the copy scores
-// best. Without a copy the head itself scores the rows. `scores` holds
-// `columns` x `rows` floats.
-extern "C" int dr_screen_topk(const void *screen, const void *w,
-                              const void *scales, float global, const void *x,
-                              int columns, int rows, int vocab, int top_k,
-                              void *scores, void *workspace, void *out_values,
-                              void *out_indices) {
-  if (columns < 1 || columns > 16 || rows % 16 || vocab > rows ||
-      vocab < SC_LISTS * SC_RUN || top_k < 1 || top_k > SC_LISTED) {
+// The `keep` best rows below `vocab` for each of `columns` rows of `x`, best
+// first with their exact logits, among the `listed` rows the copy scores best.
+// `scores` holds `columns` x `rows` floats. With `limits`, the logits are
+// rounded to BF16 as the head's are, and a column's limit is what no other row
+// exceeds while scores are off by at most `error` times the column's length.
+static int launch_screen(const ScreenedHead &h, const bf16 *x, int columns,
+                         int listed, int keep, float *scores, void *workspace,
+                         float *out_values, int *out_indices, float error,
+                         float *limits) {
+  if (columns < 1 || columns > SC_COLUMNS || h.rows % 16 || h.vocab > h.rows ||
+      h.vocab < SC_LISTS * SC_RUN || keep < 1 || keep >= listed ||
+      listed >= SC_PICKS || listed % SC_RANKED || h.bits < 1 || h.bits > 3) {
     snprintf(error_text, sizeof(error_text),
-             "unsupported screened head: %d columns, %d of %d rows, top %d",
-             columns, vocab, rows, top_k);
+             "unsupported screened head: %d columns, %d of %d rows, top %d of %d",
+             columns, h.vocab, h.rows, keep, listed);
     return -1;
   }
   auto operands = (int8_t *)workspace;
-  auto values = (float *)(operands + lowbit_operand_bytes(SC_K));
-  auto indices = (int *)(values + size_t(columns) * SC_LISTS * SC_DEPTH);
-  auto listed = indices + size_t(columns) * SC_LISTS * SC_DEPTH;
-  auto exact = (float *)(listed + size_t(columns) * SC_LISTED);
-  auto input = (const bf16 *)x;
-  if (screen) {
-    launch_lowbit_encode(input, operands, columns, SC_K);
+  auto values = (float *)(operands + lowbit_operand_bytes(columns, SC_K));
+  auto indices = (int *)(values + size_t(columns) * SC_PICKS);
+  auto rows = indices + size_t(columns) * SC_PICKS;
+  auto exact = (float *)(rows + size_t(columns) * listed);
+  if (h.copy) {
+    launch_lowbit_encode(x, operands, columns, SC_K);
     CU(cudaGetLastError());
-    const LowbitTerm head{(const uint8_t *)screen, scores, rows};
-    launch_lowbit_rows<SC_BITS, float>(&head, 1, operands, columns, SC_K);
+    const LowbitTerm head{h.copy, scores, h.rows};
+    (h.bits == 1   ? launch_lowbit_rows<1, float>
+     : h.bits == 2 ? launch_lowbit_rows<2, float>
+                   : launch_lowbit_rows<3, float>)(&head, 1, operands, columns, SC_K);
     CU(cudaGetLastError());
-  } else if (dr_gemm4(w, scales, global, x, scores, rows, columns, SC_K, 1)) {
+  } else if (dr_gemm4(h.w, h.scales, h.global, x, scores, h.rows, columns, SC_K, 1)) {
     return -1;
   }
-  screen_lists<<<dim3(columns, SC_LISTS), 256>>>((const float *)scores, rows,
-                                                 vocab, values, indices);
+  screen_lists<<<dim3(columns, SC_LISTS), 256>>>(scores, h.rows, h.vocab, values,
+                                                 indices);
   CU(cudaGetLastError());
-  screen_rank<<<dim3(columns, SC_LISTS * SC_DEPTH / SC_RANKED), SC_RANKED>>>(
-      values, indices, SC_LISTS * SC_DEPTH, SC_LISTED, nullptr, listed);
+  screen_rank<<<dim3(columns, SC_PICKS / SC_RANKED), SC_RANKED>>>(
+      values, indices, SC_PICKS, listed, nullptr, rows, limits);
   CU(cudaGetLastError());
-  screen_exact<<<dim3(SC_LISTED / 8, columns), 256>>>(
-      (const uint8_t *)w, (const uint8_t *)scales, global, input, listed, exact);
+  if (limits)
+    screen_limits<<<columns, SC_LISTS>>>(values, x, error, limits);
   CU(cudaGetLastError());
-  screen_rank<<<dim3(columns, SC_LISTED / SC_RANKED), SC_RANKED>>>(
-      exact, listed, SC_LISTED, top_k, (float *)out_values, (int *)out_indices);
+  screen_exact<<<dim3(listed / 8, columns), 256>>>(h, x, rows, listed, exact,
+                                                   limits != nullptr);
   CU(cudaGetLastError());
+  screen_rank<<<dim3(columns, listed / SC_RANKED), SC_RANKED>>>(
+      exact, rows, listed, keep, out_values, out_indices, nullptr);
+  CU(cudaGetLastError());
+  return 0;
+}
+
+constexpr int SC_DRAFTED = 256; // rows listed for a drafted token
+extern "C" size_t dr_screen_workspace(int columns) {
+  return screen_workspace(columns, SC_DRAFTED);
+}
+extern "C" int dr_screen_topk(const ScreenedHead *head, const void *x, int columns,
+                              int top_k, void *scores, void *workspace,
+                              void *out_values, void *out_indices) {
+  return launch_screen(*head, (const bf16 *)x, columns, SC_DRAFTED, top_k,
+                       (float *)scores, workspace, (float *)out_values,
+                       (int *)out_indices, 0, nullptr);
+}
+
+constexpr int SC_SAMPLED = 512, SC_KEEP = 64; // rows listed and kept for a draw
+extern "C" size_t gl_screen_workspace(int columns) {
+  return screen_workspace(SC_COLUMNS, SC_SAMPLED) +
+         size_t(columns) * (SC_KEEP * 8 + 4);
+}
+// The 64 best rows of each of `columns` rows of `x` and what no other row's logit
+// exceeds, into host memory: `columns` x 64 logits, as many ids, the limits.
+// `scores` holds SC_COLUMNS x `rows` floats.
+extern "C" int gl_screen_top64(const ScreenedHead *head, const void *x, int columns,
+                               float error, void *scores, void *workspace,
+                               void *host) {
+  auto logits = (float *)((char *)workspace + screen_workspace(SC_COLUMNS, SC_SAMPLED));
+  auto ids = (int *)(logits + size_t(columns) * SC_KEEP);
+  auto limits = (float *)(ids + size_t(columns) * SC_KEEP);
+  for (int first = 0; first < columns; first += SC_COLUMNS)
+    if (launch_screen(*head, (const bf16 *)x + size_t(first) * SC_K,
+                      std::min(SC_COLUMNS, columns - first), SC_SAMPLED, SC_KEEP,
+                      (float *)scores, workspace, logits + first * SC_KEEP,
+                      ids + first * SC_KEEP, error, limits + first))
+      return -1;
+  CU(cudaMemcpy(host, logits, size_t(columns) * (SC_KEEP * 8 + 4),
+                cudaMemcpyDeviceToHost));
   return 0;
 }

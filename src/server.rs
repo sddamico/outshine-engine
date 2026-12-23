@@ -241,6 +241,7 @@ impl Engine {
                 Some(draft) => {
                     model.keep_history_codes()?;
                     draft.screen_head(&model)?;
+                    model.screen_head()?;
                 }
             }
         }

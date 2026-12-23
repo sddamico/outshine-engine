@@ -14,10 +14,9 @@ __global__ void __launch_bounds__(HEAD_TILES * 128, Rows > 16 ? 1 : 2)
       blockIdx.x, w, scales, global, x, logits, vocab, n, width);
 }
 
-extern "C" int gl_greedy_rows(Context *ctx, const uint8_t *w,
-                              const uint8_t *scales, float global,
-                              const bf16 *x, bf16 *logits, int *ids, int vocab,
-                              int width, int n) {
+extern "C" int gl_head_rows(const uint8_t *w, const uint8_t *scales, float global,
+                            const bf16 *x, bf16 *logits, int vocab, int width,
+                            int n) {
   if (width % 256 || vocab % 16 || n < 1 || n > verify_rows) {
     snprintf(error_text, sizeof(error_text),
              "expected a width divisible by 256, a vocabulary divisible by 16 "
@@ -34,5 +33,5 @@ extern "C" int gl_greedy_rows(Context *ctx, const uint8_t *w,
             logits + size_t(first) * vocab, vocab, rows, width);
     CU(cudaGetLastError());
   }
-  return select_rows<128>(ctx, logits, ids, vocab, n);
+  return 0;
 }

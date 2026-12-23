@@ -342,14 +342,12 @@ unsafe extern "C" {
         rows: i32,
         host: *mut Candidate,
     ) -> i32;
-    fn gl_greedy_rows(
-        ctx: *mut c_void,
+    fn gl_head_rows(
         w: *const c_void,
         scales: *const c_void,
         global: f32,
         x: *const c_void,
         logits: *mut c_void,
-        ids: *mut c_void,
         rows: i32,
         width: i32,
         n: i32,
@@ -383,7 +381,7 @@ fn fits_terms(packed: &Buffer, scales: &Buffer, n: usize, k: usize) -> Result<()
     );
     Ok(())
 }
-fn check(code: i32) -> Result<()> {
+pub fn check(code: i32) -> Result<()> {
     if code != 0 {
         bail!(
             "{}",
@@ -1915,36 +1913,32 @@ impl Gpu {
         );
         Ok(ranked)
     }
-    /// Greedy next id for each of `n` activation rows through a W4A16 head of
-    /// `m` rows, using `logits` as `[n, m]` scratch. `ids` receives `n` i32.
-    pub fn greedy_rows(
+    /// Logits `[n, m]` of `n` activation rows from row `first` of `x` on through
+    /// a W4A16 head of `m` rows.
+    pub fn head_rows(
         &self,
         w: &Buffer,
         s: &Buffer,
         g: f32,
         x: &Buffer,
         logits: &Buffer,
-        ids: &Buffer,
-        m: usize,
-        k: usize,
+        [m, k]: [usize; 2],
+        first: usize,
         n: usize,
     ) -> Result<()> {
-        x.fits(n * k)?;
+        x.fits((first + n) * k)?;
         logits.fits(n * m)?;
-        ensure!(ids.bytes >= n * 4, "id buffer too small");
         ensure!(
             w.bytes >= m * k / 2 && s.bytes >= m * k / 16,
             "invalid NVFP4 matrix"
         );
         check(unsafe {
-            gl_greedy_rows(
-                self.ctx.as_ptr(),
+            gl_head_rows(
                 w.p(),
                 s.p(),
                 g,
-                x.p(),
+                x.p().byte_add(first * k * 2),
                 logits.p(),
-                ids.p(),
                 m as _,
                 k as _,
                 n as _,

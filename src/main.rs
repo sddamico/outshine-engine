@@ -4,6 +4,7 @@ mod checkpoint;
 mod copy;
 mod draft;
 mod gpu;
+mod lowbit;
 mod messages;
 mod model;
 mod prompt;

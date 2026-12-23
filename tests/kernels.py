@@ -190,8 +190,6 @@ def check_verify_head():
     packed = torch.randint(256, (vocab, width // 2), dtype=torch.uint8, device=device)
     scales = torch.randint(127, (vocab, width // 16), dtype=torch.uint8, device=device)
     x = torch.randn(40, width, dtype=dtype, device=device)
-    # Every token ties on this row.
-    x[1].zero_()
     # One context in three places of a pass, two of them in one batch.
     x[17] = x[39] = x[2]
     exact = torch.cat([x.double() @ (nvfp4(w, s) * scale).to(dtype).double().T
@@ -202,12 +200,8 @@ def check_verify_head():
 
     def verify(n):
         logits = torch.full_like(decoded, float("nan"))
-        ids = torch.full((40,), -1, dtype=torch.int32, device=device)
-        call("gl_greedy_rows", ctx, ptr(packed), ptr(scales), C.c_float(scale), ptr(x), ptr(logits),
-             ptr(ids), vocab, width, n)
-        assert logits[n:].isnan().all() and (ids[n:] == -1).all()
-        # Ties go to the largest id, as in decode.
-        assert torch.equal(ids[:n], vocab - 1 - logits[:n].flip(1).argmax(1))
+        call("gl_head_rows", ptr(packed), ptr(scales), C.c_float(scale), ptr(x), ptr(logits), vocab, width, n)
+        assert logits[n:].isnan().all()
         return logits[:n]
 
     logits = verify(40)
@@ -1081,7 +1075,7 @@ def nvfp4(rows, k):
     return packed, scales, dense
 
 
-for name in ["dr_lowbit_bytes", "dr_lowbit_operand_bytes", "dr_screen_workspace"]:
+for name in ["dr_lowbit_bytes", "dr_lowbit_operand_bytes", "dr_screen_workspace", "gl_screen_workspace"]:
     getattr(lib, name).restype = C.c_size_t
 # One product takes copies of any heights; blocks of two runs of 16 rows and
 # blocks of one share the last run differently.
@@ -1104,27 +1098,57 @@ for bits, k, heights, n in [(2, 6656, [1664], 16), (3, 6656, [4080, 48], 16), (3
     for (_, fitted), out in zip(copies, outs):
         torch.testing.assert_close(out.float(), rounded_columns(x) @ fitted.T, atol=0.02, rtol=0.005)
 
-# The screened head scores every row from a 1-bit copy of the head and returns
+# The screened head scores every row from a low-bit copy of the head and returns
 # the best of the exact logits of the rows that score best there.
-rows, k, vocab, steps, top, listed = 8192, 6656, 8000, 15, 16, 256
+class ScreenedHead(C.Structure):
+    _fields_ = [("copy", C.c_void_p), ("bits", C.c_int), ("weight", C.c_void_p), ("scales", C.c_void_p),
+                ("scale", C.c_float), ("rows", C.c_int), ("vocab", C.c_int)]
+
+rows, k, vocab = 8192, 6656, 8000
 packed, scales, dense = nvfp4(rows, k)
+def screened_head(bits):
+    copy, fitted = fit_lowbit(bits, dense, packed, scales, .125) if bits else (None, None)
+    return copy, fitted, ScreenedHead(ptr(copy), bits or 1, ptr(packed), ptr(scales), .125, rows, vocab)
+
+steps, top, listed = 15, 16, 256
 x = torch.randn(steps, k, device=device, dtype=dtype)
-screen, fitted = fit_lowbit(1, dense, packed, scales, .125)
 scores = torch.empty(steps, rows, device=device)
 work = torch.empty(lib.dr_screen_workspace(steps), device=device, dtype=torch.uint8)
 values = torch.empty(steps, top, device=device)
 ids = torch.empty_like(values, dtype=torch.int32)
-call("dr_screen_topk", ptr(screen), ptr(packed), ptr(scales), C.c_float(.125), ptr(x), steps,
-     rows, vocab, top, ptr(scores), ptr(work), ptr(values), ptr(ids))
+copy, fitted, head = screened_head(1)
+call("dr_screen_topk", C.byref(head), ptr(x), steps, top, ptr(scores), ptr(work), ptr(values), ptr(ids))
 torch.testing.assert_close(scores, rounded_columns(x) @ fitted.T, atol=0.005, rtol=0.0001)
 best = scores[:, :vocab].topk(listed).indices
 exact = (x.float() @ dense.T).gather(1, best).topk(top)
 torch.testing.assert_close(values, exact.values, atol=0.0005, rtol=0.0001)
 assert torch.equal(ids.long(), best.gather(1, exact.indices)), "screened head candidates"
 # Without a copy the head itself lists the rows.
-call("dr_screen_topk", None, ptr(packed), ptr(scales), C.c_float(.125), ptr(x), steps,
-     rows, vocab, top, ptr(scores), ptr(work), ptr(values), ptr(ids))
+_, _, head = screened_head(0)
+call("dr_screen_topk", C.byref(head), ptr(x), steps, top, ptr(scores), ptr(work), ptr(values), ptr(ids))
 exact = (x.float() @ dense.T)[:, :vocab].topk(top)
 torch.testing.assert_close(values, exact.values, atol=0.0005, rtol=0.0001)
 assert torch.equal(ids.long(), exact.indices), "full head candidates"
+
+# For the target's draws it also bounds the logits of the rows it did not list.
+# Two of the passes take more rows than one product.
+copy, fitted, head = screened_head(3)
+scores = torch.empty(32, rows, device=device)
+for n in (1, 16, 17, 32, 64):
+    x = torch.randn(n, k, device=device, dtype=dtype) * torch.logspace(-1, 1, n, device=device, dtype=dtype)[:, None]
+    exact = (x.double() @ dense.double().T).to(dtype).float()[:, :vocab]
+    error = ((rounded_columns(x) @ fitted.T)[:, :vocab] - exact).abs().amax(1) / x.float().norm(dim=1)
+    work = torch.empty(lib.gl_screen_workspace(n), device=device, dtype=torch.uint8)
+    host = torch.empty(n * 129)
+    call("gl_screen_top64", C.byref(head), ptr(x), n, C.c_float(error.max().item()), ptr(scores), ptr(work), ptr(host))
+    logits, ids = host[:n * 64].view(n, 64).to(device), host[n * 64:n * 128].view(torch.int32).view(n, 64).to(device).long()
+    limits = host[n * 128:].to(device)
+    assert (logits.diff(dim=1) <= 0).all()
+    torch.testing.assert_close(logits, exact.gather(1, ids), atol=0, rtol=1 / 128)
+    unlisted = exact.scatter(1, ids, -torch.inf)
+    # The rows below the 64 best may still be listed ones.
+    assert (unlisted.amax(1) <= torch.maximum(limits, logits[:, -1])).all(), "a row exceeds its limit"
+    # A limit near the scores, not one that nothing could exceed.
+    kth = (rounded_columns(x) @ fitted.T)[:, :vocab].topk(513).values[:, -1]
+    assert (limits - kth <= 4 * error.max() * x.float().norm(dim=1)).all(), "loose limits"
 print("PASS: NVFP4 MLP, verification head, norms, sliding cache, split-KV decode, chunked prefill, vision, draft attention, low-bit copies and screened head")

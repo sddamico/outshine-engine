@@ -131,12 +131,21 @@ __global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global
   *(uint32_t *)(record + 128 * Bits + quad * 4) = fitted;
 }
 
+// Vectors that the operands of LB_COLUMNS columns take.
+__host__ __device__ constexpr size_t lowbit_set(int k) {
+  return k + k / 64 * LB_COLUMNS / 4;
+}
+
 // BF16 columns as the B operands of a copy's MMAs, INT8 by a scale for each 64
 // values of a column. A group takes 1,024 bytes: lane l's operands for columns
 // 0-7 at byte 32l and for columns 8-15 after them, the first MMA's two
 // registers before the second's. The groups' 16 scales each follow the last
-// group. A thread writes the 16 bytes of one lane and column.
+// group. A thread writes the 16 bytes of one lane and column. Every LB_COLUMNS
+// columns have operands of their own.
 __global__ void lowbit_encode(const bf16 *x, uint4 *operands, int columns, int k) {
+  x += size_t(blockIdx.y) * LB_COLUMNS * k;
+  operands += blockIdx.y * lowbit_set(k);
+  columns -= blockIdx.y * LB_COLUMNS;
   const int i = blockIdx.x * blockDim.x + threadIdx.x, group = i / 64;
   const int column = i % 64 / 4, part = i % 4;
   if (group >= k / 64)
@@ -173,8 +182,8 @@ __global__ void lowbit_encode(const bf16 *x, uint4 *operands, int columns, int k
 
 // out[column][row] of up to three matrices of the same width. A block takes
 // `Runs` runs of 16 rows and its warps split K. A warp loads each run's records
-// two steps ahead.
-template <int Bits, int Runs, int PerSm, typename Out>
+// two steps ahead. `Sets` is how many times LB_COLUMNS columns it takes.
+template <int Bits, int Sets, int Runs, int PerSm, typename Out>
 __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
     lowbit_rows(const __grid_constant__ LowbitTerms list,
                 const uint4 *__restrict__ columns, int k, int count) {
@@ -200,7 +209,8 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
   Words now[Runs], next[2][Runs];
   load(next[0]);
   load(next[1]);
-  float acc[Runs][2][4]{};
+  constexpr int tiles = 2 * Sets;
+  float acc[Runs][tiles][4]{};
   const uint4 *operands = columns + warp * 64 + lane * 2;
   const float2 *scales = (const float2 *)(columns + k) + warp * 8 + lane % 4;
   for (int g = warp; g < groups; g += LB_WARPS) {
@@ -211,13 +221,19 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
     }
     if (g + 2 * LB_WARPS < groups)
       load(next[1]);
-    const uint4 b[2] = {__ldg(operands), __ldg(operands + 1)};
-    const float2 column[2] = {__ldg(scales), __ldg(scales + 4)};
+    uint4 b[tiles];
+    float2 column[tiles];
+#pragma unroll
+    for (int tile = 0; tile < tiles; tile++) {
+      const size_t set = tile / 2 * lowbit_set(k);
+      b[tile] = __ldg(operands + set + tile % 2);
+      column[tile] = __ldg((const float2 *)((const uint4 *)scales + set) + tile % 2 * 4);
+    }
     operands += LB_WARPS * 64;
     scales += LB_WARPS * 8;
 #pragma unroll
     for (int r = 0; r < Runs; r++) {
-      int c[2][4]{};
+      int c[tiles][4]{};
 #pragma unroll
       for (int mma = 0; mma < 2; mma++) {
         uint32_t a[4];
@@ -225,14 +241,14 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
         for (int j = 0; j < 4; j++)
           a[j] = now[r].operand(mma, j);
 #pragma unroll
-        for (int tile = 0; tile < 2; tile++)
+        for (int tile = 0; tile < tiles; tile++)
           ca_mma_s8(c[tile], a, mma ? b[tile].z : b[tile].x,
                     mma ? b[tile].w : b[tile].y);
       }
       const float row[2] = {__uint_as_float(now[r].scales << 16),
                             __uint_as_float(now[r].scales & 0xffff0000u)};
 #pragma unroll
-      for (int tile = 0; tile < 2; tile++)
+      for (int tile = 0; tile < tiles; tile++)
 #pragma unroll
         for (int i = 0; i < 4; i++)
           acc[r][tile][i] +=
@@ -240,19 +256,22 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
     }
   }
 
-  __shared__ float partial[LB_WARPS][LB_COLUMNS][16];
-  const int column = threadIdx.x / 16, row = threadIdx.x % 16;
+  __shared__ float partial[LB_WARPS][Sets * LB_COLUMNS][16];
 #pragma unroll
   for (int r = 0; r < Runs; r++) {
     if (r)
       __syncthreads();
 #pragma unroll
-    for (int tile = 0; tile < 2; tile++)
+    for (int tile = 0; tile < tiles; tile++)
 #pragma unroll
       for (int i = 0; i < 4; i++)
         partial[warp][tile * 8 + lane % 4 * 2 + i % 2][quad + i / 2 * 8] = acc[r][tile][i];
     __syncthreads();
-    if (column < count && run0 + r < runs) {
+#pragma unroll
+    for (int set = 0; set < Sets; set++) {
+      const int column = set * LB_COLUMNS + threadIdx.x / 16, row = threadIdx.x % 16;
+      if (column >= count || run0 + r >= runs)
+        continue;
       float sum = 0;
 #pragma unroll
       for (int i = 0; i < LB_WARPS; i++)
@@ -262,7 +281,7 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
     }
   }
 }
-template <int Bits, int Runs, int PerSm, typename Out>
+template <int Bits, int Sets, int Runs, int PerSm, typename Out>
 static void launch_lowbit_runs(const LowbitTerm *terms, int count,
                                const void *operands, int columns, int k) {
   LowbitTerms list{};
@@ -271,21 +290,23 @@ static void launch_lowbit_runs(const LowbitTerm *terms, int count,
       list.terms[i] = terms[i];
     list.first[i + 1] = list.first[i] + (list.terms[i].rows / 16 + Runs - 1) / Runs;
   }
-  lowbit_rows<Bits, Runs, PerSm, Out><<<list.first[LB_TERMS], LB_WARPS * 32>>>(
+  lowbit_rows<Bits, Sets, Runs, PerSm, Out><<<list.first[LB_TERMS], LB_WARPS * 32>>>(
       list, (const uint4 *)operands, k, columns);
 }
 // Blocks of two runs read the operands half as often, but leave SMs idle when
-// there are few rows.
+// there are few rows. 17 to 32 columns share one reading of the records.
 template <int Bits, typename Out>
 static void launch_lowbit_rows(const LowbitTerm *terms, int count,
                                const void *operands, int columns, int k) {
   int rows = 0;
   for (int i = 0; i < count; i++)
     rows += terms[i].rows;
-  if (rows < 4096)
-    launch_lowbit_runs<Bits, 1, 4, Out>(terms, count, operands, columns, k);
+  if (columns > LB_COLUMNS)
+    launch_lowbit_runs<Bits, 2, 2, 2, Out>(terms, count, operands, columns, k);
+  else if (rows < 4096)
+    launch_lowbit_runs<Bits, 1, 1, 4, Out>(terms, count, operands, columns, k);
   else
-    launch_lowbit_runs<Bits, 2, 3, Out>(terms, count, operands, columns, k);
+    launch_lowbit_runs<Bits, 1, 2, 3, Out>(terms, count, operands, columns, k);
 }
 
 static int lowbit_shape(int bits, int rows, int k) {
@@ -314,13 +335,15 @@ extern "C" int dr_lowbit_fit(int bits, const void *w, const void *scales,
   CU(cudaGetLastError());
   return 0;
 }
-static size_t lowbit_operand_bytes(int k) {
-  return size_t(k) * sizeof(uint4) + k / 64 * LB_COLUMNS * sizeof(float);
+static size_t lowbit_operand_bytes(int columns, int k) {
+  return (columns + LB_COLUMNS - 1) / LB_COLUMNS * lowbit_set(k) * sizeof(uint4);
 }
 static void launch_lowbit_encode(const void *x, void *operands, int columns, int k) {
-  lowbit_encode<<<(k + 255) / 256, 256>>>((const bf16 *)x, (uint4 *)operands, columns, k);
+  lowbit_encode<<<dim3((k + 255) / 256, (columns + LB_COLUMNS - 1) / LB_COLUMNS), 256>>>((const bf16 *)x, (uint4 *)operands, columns, k);
 }
-extern "C" size_t dr_lowbit_operand_bytes(int k) { return lowbit_operand_bytes(k); }
+extern "C" size_t dr_lowbit_operand_bytes(int k) {
+  return lowbit_operand_bytes(LB_COLUMNS, k);
+}
 // BF16 products of up to 16 columns, `columns` x `k` at `x`, with up to three
 // copies of the same width.
 extern "C" int dr_lowbit_multiply(int bits, const LowbitTerm *terms, int count,
