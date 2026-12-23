@@ -25,12 +25,13 @@
 - **Baseline and candidate**: the reference commit and the commit being judged against it by `tests/benchmark.py compare`
 - **Optimization ledger**: `docs/optimization-ledger.md`, the record of every attempted optimization and its verdict
 - **DFlash2 draft**: the Muse Glimmer assistant checkpoint that scores 16 candidates for each of the 15 tokens after an anchor token from target hidden taps
-- **Head screen**: a copy of the vocabulary head in 2-bit weights that ranks every token for the draft; the 16 candidates of a step are the best exact logits among the 256 tokens it ranks highest
+- **Head screen**: a copy of the vocabulary head in low-bit weights that ranks every token, so that only the highest need exact logits: 256 of a 1-bit copy for the 16 candidates of a draft step, 512 of a 3-bit copy for the target's 64
+- **Limit**: the most that the logit of a token the target's head screen did not list can be, from the best score among those and the copy's largest error. A draw that such a token could change is made again from the whole head
 - **Draft lattice**: the draft's score for each candidate at each of the 15 steps given the token before it; `0.7 ×` the scores plus `0.5 ×` the draw noise is the logit of the candidate following that token
 - **Draw noise**: the Gumbel noise that a sampled draw adds to each token's logit before it takes the largest of the nucleus. It is fixed by the seed, the number of the draw and the token, so the draft reads the noise of draws the target has yet to make. Zero when greedy
-- **Draft tree**: the 15 likeliest paths of a draft lattice, as drafts that each follow the anchor or an earlier draft.
+- **Draft tree**: the 31 likeliest paths of a draft lattice, as drafts that each follow the anchor or an earlier draft
 - **Taps**: post-residual outputs of target decoder layers 1, 13, 25, 37 and 49 for each row of the last batched forward pass, laid out `[rows, 5, hidden]`
-- **Verify**: one batched target pass over the 16 rows of a draft tree, each reading the context, its ancestors and itself at the position of its depth, that gives the target's next-token logits after each row. A chain with its copy is a chunk of up to 32 rows
+- **Verify**: one batched target pass over the 32 rows of a draft tree, each reading the context, its ancestors and itself at the position of its depth, that gives the target's next-token logits after each row. A chain with its copy is a chunk of up to 64 rows
 - **Copy**: the 16 tokens that followed an earlier occurrence of the request's last 8 tokens, the drafted chain included, drafted after that chain. Only a draft tree that is one chain is continued
 - **Walk**: following the target's own draws through a verified draft tree from the anchor: a draw that is a drafted child of the current row moves to it, and the first draw that is not ends the walk and becomes the next anchor. Only walked rows consume draws
 - **Keep**: moving the walked rows' keys, values and taps to the front of the pass, so the KV cache holds the emitted sequence

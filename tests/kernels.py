@@ -243,9 +243,11 @@ def check_terms(rows, width, heights):
         outs.append(torch.full((rows + 1, height), float("nan"), device=device, dtype=dtype))
     alphas = [.013 + .004 * i for i in range(parts)]
     pointers = lambda tensors: (C.c_void_p * parts)(*(t.data_ptr() for t in tensors))
-    call("gl_multiply_terms", ctx, pointers(w for w, _, _ in weights), pointers(s for _, _, s in weights),
-         (C.c_float * parts)(*alphas), (C.c_int * parts)(*heights), pointers(outs), parts,
-         ptr(packed), ptr(xs), ptr(inverse), rows, width)
+    def multiply(outs):
+        call("gl_multiply_terms", ctx, pointers(w for w, _, _ in weights), pointers(s for _, _, s in weights),
+             (C.c_float * parts)(*alphas), (C.c_int * parts)(*heights), pointers(outs), parts,
+             ptr(packed), ptr(xs), ptr(inverse), rows, width)
+    multiply(outs)
     for (w, scales, _), out, alpha in zip(weights, outs, alphas):
         weight = nvfp4(w, scales)
         expected = decoded @ weight.T * alpha
@@ -253,10 +255,20 @@ def check_terms(rows, width, heights):
         slack = expected.abs() / 256 + 1e-5 * alpha * decoded.norm(dim=1)[:, None] * weight.norm(dim=1)
         assert ((out[:rows].float() - expected).abs() <= slack).all(), f"{rows} rows of {width} differ"
         assert out[rows:].isnan().all(), "wrote past the last row"
+    # The product starts while its rows are still being encoded, and must not
+    # read what the buffers held before.
+    other = x.flip(0)
+    for _ in range(4):
+        call("gl_quant4_terms", ptr(other), ptr(packed), ptr(xs), ptr(inverse), rows, width)
+        call("gl_quant4_terms", ptr(x), ptr(packed), ptr(xs), ptr(inverse), rows, width)
+        again = [torch.empty_like(out) for out in outs]
+        multiply(again)
+        for out, repeated in zip(outs, again):
+            assert torch.equal(repeated[:rows], out[:rows]), f"stale rows of {width} at {rows}"
 
 
 # Every tile shape, and more tiles than the GPU has SMs.
-for rows in (17, 100, 190, 250, 380, 500, 700, 1000):
+for rows in (17, 32, 100, 190, 250, 380, 500, 700, 1000):
     check_terms(rows, 6656, (4096, 4096, 256, 256))
     check_terms(rows, 4096, (6656,))
     check_terms(rows, 33280, (6656,))
@@ -720,18 +732,21 @@ def check_mlp(m, k):
         exact = nvfp4(packed48, row_scales).double() @ nvfp4(weights, scales).double().T
         exact *= C.c_float(.013).value
 
-        def down(rows):
+        def down(rows, *packed):
             out = torch.empty(rows, m, device=device, dtype=dtype)
             call("gl_quant4_tiled", ptr(gate), ptr(up), ptr(packed48), ptr(xs), rows, k,
                  C.c_float(.125))
-            call("gl_mlp_down_rows", ptr(weights), ptr(swizzled), ptr(packed48), ptr(xs),
-                 ptr(out), rows, C.c_float(.013))
+            call("gl_mlp_down_rows", ptr(weights), ptr(swizzled), *(packed or (None, None)),
+                 ptr(packed48), ptr(xs), ptr(out), rows, C.c_float(.013))
             return out
 
         direct = down(48)
         check_rounding(direct, batch, exact, "tiled down")
         for rows in (16, 32):
             assert torch.equal(down(rows), direct[:rows]), f"down depends on having {rows} rows"
+        for rows in (16, 32, 48):
+            assert torch.equal(down(rows, ptr(packed_scales), ptr(scale_bases)), direct[:rows]), (
+                f"down depends on how the scales are stored, {rows} rows")
 
         stream = torch.empty(weights.numel() // 64 * 63, **u8)
         invalid = torch.zeros(1, device=device, dtype=torch.int32)
@@ -1075,6 +1090,19 @@ def nvfp4(rows, k):
     return packed, scales, dense
 
 
+# The selector's scores for every pair of candidates of neighboring steps.
+steps, top, rank, vocab = 15, 16, 256, 5000
+tables = [torch.randn(vocab, rank, device=device).mul_(.2).to(dtype) for _ in range(2)]
+hidden = torch.randn(steps, rank, device=device, dtype=dtype)
+picks = torch.randint(vocab + 40, (steps, top), device=device, dtype=torch.int32)
+anchor = 17
+out = torch.empty(steps, top, top, device=device)
+call("dr_transitions", *map(ptr, tables), vocab, rank, ptr(hidden), ptr(picks), top, steps, anchor, ptr(out))
+rows = picks.long().clamp(max=vocab - 1)
+before = torch.cat([torch.full((1, top), anchor, device=device), rows[:-1]])
+gate = (tables[0][before].float() * hidden[:, None].float()).to(dtype).double()
+expected = gate @ tables[1][rows].double().transpose(1, 2)
+torch.testing.assert_close(out.double(), expected, rtol=0, atol=1e-5)
 for name in ["dr_lowbit_bytes", "dr_lowbit_operand_bytes", "dr_screen_workspace", "gl_screen_workspace"]:
     getattr(lib, name).restype = C.c_size_t
 # One product takes copies of any heights; blocks of two runs of 16 rows and

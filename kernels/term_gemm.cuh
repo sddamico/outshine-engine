@@ -101,23 +101,20 @@ __device__ __forceinline__ TermOrigin tg_origin(const TermGemm &p, int tile) {
     row -= (p.rows[part++] + Tile::rows - 1) / Tile::rows;
   return {part, row * Tile::rows, tile % across * Tile::tokens};
 }
-// Starts the copies of stage `k` of a tile as fill `step` of the ring.
+// Fill `step` of the ring is stage `k` of a tile. Starts the copies of its
+// weights.
 template <class Tile>
-__device__ __forceinline__ void tg_fill(const TermGemm &p,
-                                        typename Tile::Shared &shared,
-                                        TermOrigin at, int k, int step) {
+__device__ __forceinline__ void tg_fill_weights(const TermGemm &p,
+                                                typename Tile::Shared &shared,
+                                                TermOrigin at, int k, int step) {
   auto &to = shared.stage[step % Tile::stages];
   const unsigned barrier = shared.ring.barrier(step);
   const size_t block_bytes = size_t(8) * p.columns;
   shared.ring.expect(step, Tile::bytes);
 #pragma unroll
   for (int i = 0; i < 2; i++) {
-    const int row = at.row + i * Tile::rows / 2,
-              token = at.token + i * second_terms(p.tokens);
+    const int row = at.row + i * Tile::rows / 2;
     tg_copy_tile(to.w[i], &p.w[at.part], k * TG_BYTES, row, barrier);
-    tg_copy_tile(to.x[i], &p.x, k * TG_BYTES, token, barrier);
-    bulk_copy(to.xs[i], p.xs + token / 128 * block_bytes + k * TG_SCALES,
-              TG_SCALES, barrier);
     // Every stage has the same number of bytes, so a block past the end is
     // read as the last one.
 #pragma unroll
@@ -128,6 +125,22 @@ __device__ __forceinline__ void tg_fill(const TermGemm &p,
                         block_bytes +
                     k * TG_SCALES,
                 TG_SCALES, barrier);
+  }
+}
+// Starts the copies of its tokens.
+template <class Tile>
+__device__ __forceinline__ void tg_fill_tokens(const TermGemm &p,
+                                               typename Tile::Shared &shared,
+                                               TermOrigin at, int k, int step) {
+  auto &to = shared.stage[step % Tile::stages];
+  const unsigned barrier = shared.ring.barrier(step);
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    const int token = at.token + i * second_terms(p.tokens);
+    tg_copy_tile(to.x[i], &p.x, k * TG_BYTES, token, barrier);
+    bulk_copy(to.xs[i],
+              p.xs + token / 128 * (size_t(8) * p.columns) + k * TG_SCALES,
+              TG_SCALES, barrier);
   }
 }
 
@@ -146,11 +159,16 @@ __global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
   const int side = warp % 2, first_token = warp / 2 * Tokens * 16;
 
   TermOrigin at = tg_origin<Tile>(p, blockIdx.x);
+  // The kernel before is still encoding the tokens.
   if (threadIdx.x == 0) {
     shared.ring.init();
     for (int k = 0; k < stages; k++)
-      tg_fill<Tile>(p, shared, at, k, k);
+      tg_fill_weights<Tile>(p, shared, at, k, k);
   }
+  await_prerequisites();
+  if (threadIdx.x == 0)
+    for (int k = 0; k < stages; k++)
+      tg_fill_tokens<Tile>(p, shared, at, k, k);
   __syncthreads();
 
   int first = 0; // step of the tile
@@ -223,10 +241,13 @@ __global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
       }
       if (shared.ring.leave(step, Tile::warps)) {
         const int ahead = k + stages;
-        if (ahead < stages_of_tile)
-          tg_fill<Tile>(p, shared, at, ahead, step + stages);
-        else if (more)
-          tg_fill<Tile>(p, shared, next, ahead - stages_of_tile, step + stages);
+        const bool same = ahead < stages_of_tile;
+        if (same || more) {
+          const TermOrigin from = same ? at : next;
+          const int stage = same ? ahead : ahead - stages_of_tile;
+          tg_fill_weights<Tile>(p, shared, from, stage, step + stages);
+          tg_fill_tokens<Tile>(p, shared, from, stage, step + stages);
+        }
       }
     }
 
@@ -329,8 +350,8 @@ static int launch_term_gemm(TermGemm p, const void *x, const void *const *w,
     if (tg_map(&p.w[i], w[i], p.columns, p.rows[i], Rows))
       return -1;
   p.tiles = tg_tiles(p, Tile::tokens, Tile::rows);
-  kernel<<<std::min(p.tiles, sms), Tile::threads, smem>>>(p);
-  CU(cudaGetLastError());
+  CU(launch_kernel(kernel, dim3(std::min(p.tiles, sms)), dim3(Tile::threads), smem,
+                   true, p));
   return 0;
 }
 template <int TokenWarps, int Tokens, int Rows, int Splits = 1>
@@ -338,9 +359,9 @@ constexpr TermShape term_shape = {
     16 * TokenWarps * Tokens, 2 * Rows,
     launch_term_gemm<TokenWarps, Tokens, Rows, Splits>};
 constexpr TermShape term_shapes[] = {
-    term_shape<2, 1, 32, 2>, term_shape<4, 1, 32>, term_shape<4, 1, 64>,  term_shape<4, 1, 80>,
-    term_shape<4, 2, 64>, term_shape<4, 2, 80>,  term_shape<4, 2, 112>,
-    term_shape<4, 2, 160>};
+    term_shape<2, 1, 32, 2>, term_shape<4, 1, 32>, term_shape<4, 1, 64>,
+    term_shape<4, 1, 80>,    term_shape<4, 2, 64>, term_shape<4, 2, 80>,
+    term_shape<4, 2, 112>,   term_shape<4, 2, 160>};
 // Relative time of a product: every round of blocks takes as long as a full
 // one. Fitted to measurements of the wide shapes at 64 to 1,024 tokens; the
 // narrow one only wins up to its 32 tokens.

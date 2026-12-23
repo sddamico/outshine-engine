@@ -20,9 +20,9 @@ The ordinary text server builds optional GPU caches for single-token decode in t
 
 The model keeps its original weights for prefill. During loading, the radix-15 packer decodes every word and compares it with the checkpoint. If the checkpoint uses both zero codes, down falls back to the 3.22 GiB tiled layout and gate and up can use the original weights. Each cache is validated independently.
 
-DFlash2 verification scores up to 32 rows in one pass over the packed vocabulary head on BF16 Tensor Cores. Its logits can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
+DFlash2 verification ranks the next tokens of up to 32 rows by a 3-bit copy of the vocabulary head and computes exact logits for the best 512 of each, as [below](#dflash2). The logits are BF16 products of the checkpoint's weights. They can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
 
-Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass (1.8 GiB for 262,144 tokens) if 6 GiB stay free without the caches that media displaces, and otherwise computes them again in every pass, with the same results. The memory-saving modes never keep them. From 8,192 tokens on, single-token decode also reads the kept bytes in global attention, which rounds differently from its BF16 products. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer chunks split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `OUTSHINE_PREFILL_CHUNK` sets the chunk size; `OUTSHINE_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
+Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass (1.8 GiB for 262,144 tokens) if 6 GiB stay free without the caches that media displaces, and otherwise computes them again in every pass, with the same results. The memory-saving modes never keep them. From 8,192 tokens on, single-token decode also reads the kept bytes in global attention, which rounds differently from its BF16 products. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer passes split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `OUTSHINE_PREFILL_CHUNK` sets the chunk size; `OUTSHINE_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
 
 ## Build and run
 
@@ -137,18 +137,29 @@ OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release
 
 The assistant supports greedy decoding and sampling with `top_k` up to 64. For
 higher values, sampling runs on the target alone. The five-layer drafter scores
-16 candidates for each of the next 15 tokens, and the host grows the 15
+16 candidates for each of the next 15 tokens, and the host grows the 31
 likeliest paths into a tree of drafts. The drafter runs on copies of its
 weights with 3 bits in the MLP and 4 elsewhere, fitted when it loads: they draft
 0.7% fewer accepted tokens and take 0.5 ms off a round. The candidates are the
 best of the 256 tokens that a 1-bit copy of the vocabulary head scores highest,
-by their exact logits. The copy takes 200 MiB and is fitted if 6 GiB stay free after everything else is
-loaded, as at the default context; otherwise the head scores every token. The
-memory-saving modes never fit it. The target verifies the anchor and the
-tree in one 16-row pass: a row reads the context, its ancestors and itself, at
-the position of its depth. For sampling, a CUDA reduction retains each row's
-best 64 logits, breaking ties by ascending token ID. The host applies the
-model's soft cap, temperature and top-p to the requested top-k and walks the
+by their exact logits. The target verifies the anchor and the tree in one
+32-row pass: a row reads the context, its ancestors and itself, at the position
+of its depth.
+
+The target's own tokens need the best 64 logits of each row at most. A 3-bit copy
+of the head scores every token, and the best 512 get their exact logits, which
+takes 0.3 ms less than the whole head for 32 rows. The copy's scores also bound
+what any other token's logit can be: in 5.4 billion scores of recorded replies
+they missed by at most 0.075 of the hidden state's length, and the engine allows
+for 0.08. Where a token beyond the 512 could change the draw, the whole head
+scores the row and decides. That is 0.3% of the rows in chats and 1.9% in code
+when sampling, and none when greedy.
+
+The 1-bit copy takes 200 MiB and the 3-bit one 521 MiB. Each is fitted if 6 GiB
+stay free after everything else is loaded, as at the default context; otherwise
+the head scores every token. The memory-saving modes never fit them. The host
+applies the model's soft cap, temperature and top-p to the requested top-k,
+breaking ties by ascending token ID, and walks the
 tree by its draws: a draw that was drafted after the current row moves to that
 row, and the first one that was not becomes the next anchor. The walked rows'
 keys and values then move to the front of the pass. Every token is therefore

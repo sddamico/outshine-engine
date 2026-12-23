@@ -41,6 +41,7 @@ template <int Most>
 __global__ void __launch_bounds__(TERM_THREADS)
     quant4_terms(const bf16 *x, uint8_t *packed, uint8_t *scales,
                  float *inverse, int second, int groups) {
+  release_dependents();
   __shared__ unsigned tops[TERM_THREADS / 32];
   const int row = blockIdx.x, tid = threadIdx.x;
   uint4 data[Most][2];
