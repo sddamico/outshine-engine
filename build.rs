@@ -23,7 +23,7 @@ fn main() {
     assert!(
         Command::new("ar")
             .arg("crs")
-            .arg(out.join("libglimmer_cuda.a"))
+            .arg(out.join("liboutshine_cuda.a"))
             .arg(object)
             .status()
             .unwrap()
@@ -31,7 +31,7 @@ fn main() {
     );
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-search=native={cuda}/lib64");
-    println!("cargo:rustc-link-lib=static=glimmer_cuda");
+    println!("cargo:rustc-link-lib=static=outshine_cuda");
     for lib in ["cudart", "cublasLt", "cublas", "stdc++"] {
         println!("cargo:rustc-link-lib={lib}");
     }

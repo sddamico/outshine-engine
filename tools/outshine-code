@@ -2,25 +2,25 @@
 # Use the same context limit on both sides of the local Messages connection.
 set -euo pipefail
 port=${PORT:-8001}
-context=${GLIMMER_CONTEXT:-262144}
+context=${OUTSHINE_CONTEXT:-262144}
 native_context=1048576
 
 case ${1:-} in
   serve)
     root=$(dirname "$(dirname "$(realpath "$0")")")
-    model=${GLIMMER_MODEL_DIR:-$root/../Muse-Glimmer-1.5-30B-NVFP4}
-    export GLIMMER_DFLASH_DIR=${GLIMMER_DFLASH_DIR:-$model-assistant}
-    export GLIMMER_REASONING_GUARD=${GLIMMER_REASONING_GUARD:-1}
+    model=${OUTSHINE_MODEL_DIR:-$root/models/Muse-Glimmer-1.5-30B-NVFP4}
+    export OUTSHINE_DFLASH_DIR=${OUTSHINE_DFLASH_DIR:-$model-assistant}
+    export OUTSHINE_REASONING_GUARD=${OUTSHINE_REASONING_GUARD:-1}
     if [[ $context == "$native_context" ]]; then
-      export GLIMMER_LOW_VRAM=${GLIMMER_LOW_VRAM:-1}
+      export OUTSHINE_LOW_VRAM=${OUTSHINE_LOW_VRAM:-1}
     fi
-    exec "$root/target/release/glimmer-engine" serve "$model" "$port" "$context"
+    exec "$root/target/release/outshine-engine" serve "$model" "$port" "$context"
     ;;
   claude)
     shift
     unset ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK \
       CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
-    export ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_API_KEY=local-glimmer
+    export ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_API_KEY=local-outshine
     export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
     export ANTHROPIC_MODEL=muse-glimmer-1.5
     export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL
@@ -34,7 +34,7 @@ case ${1:-} in
       # A cold million-token prefill takes minutes between SSE events.
       export CLAUDE_STREAM_IDLE_TIMEOUT_MS=${CLAUDE_STREAM_IDLE_TIMEOUT_MS:-3600000}
     fi
-    exec claude --effort "${GLIMMER_EFFORT:-high}" "$@"
+    exec claude --effort "${OUTSHINE_EFFORT:-high}" "$@"
     ;;
   *)
     echo "usage: $0 serve | claude [Claude Code arguments...]" >&2

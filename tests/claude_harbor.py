@@ -52,10 +52,10 @@ def project(args, spec):
                 spec,
                 "-v", f"{socket}:/run/glimmer-api:ro",
                 "-v", f"{args.claude}:/opt/claude:ro",
-                "-v", f"{ROOT}/tools/glimmer-code:/opt/glimmer-code:ro",
+                "-v", f"{ROOT}/tools/outshine-code:/opt/outshine-code:ro",
                 "-v", f"{ROOT}/tests/claude_forward.py:/opt/forward.py:ro",
                 "-e", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1",
-                "-e", f"GLIMMER_EFFORT={args.effort}",
+                "-e", f"OUTSHINE_EFFORT={args.effort}",
             ) as cid:
                 # fmt: on
                 docker("exec", cid, "git", "config", "user.name", "Benchmark")
@@ -72,7 +72,7 @@ def run_client(args, task, out, spec):
         # fmt: off
         command = [
             "docker", "exec", cid,
-            "bash", "-c", 'export PATH="/opt:$PATH"; exec glimmer-code claude "$@"', "client",
+            "bash", "-c", 'export PATH="/opt:$PATH"; exec outshine-code claude "$@"', "client",
             "-p", (task / "instruction.md").read_text(), "--strict-mcp-config",
             "--setting-sources", "", "--no-session-persistence", "--max-turns", str(args.turns),
             "--tools", TOOLS, "--allowedTools", TOOLS, "--output-format", "stream-json", "--verbose",

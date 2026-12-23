@@ -7,7 +7,7 @@
 The GPU runs one server at a time, so baseline and candidate are measured one after the other with the same options.
 
 1. Build the commit: `cargo build --release --locked`
-2. Start the server with its log in a file: `./target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8001 8192 > artifacts/server-<label>.log 2>&1 &`
+2. Start the server with its log in a file: `./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 8192 > artifacts/server-<label>.log 2>&1 &`
 3. Wait for `Messages API ready`, then run the functional checks: `python3 tests/prepare_media.py && python3 tests/http_smoke.py`. A candidate that fails them is rejected without benchmarking
 4. Benchmark: `python3 tests/benchmark.py run --label <label> --commit <sha> --server-log artifacts/server-<label>.log`
 5. Stop the server and repeat steps 1–4 for the other commit
@@ -54,7 +54,7 @@ To check the noise band on its own, benchmark the baseline twice and compare the
 ## Prefill and quality without a server
 
 ```sh
-./target/release/glimmer-engine bench ../Muse-Glimmer-1.5-30B-NVFP4 code.txt 4096,32768,131072 32768 profile
+./target/release/outshine-engine bench models/Muse-Glimmer-1.5-30B-NVFP4 code.txt 4096,32768,131072 32768 profile
 ```
 
 The text file must hold 1,024 tokens more than the longest length. The run
@@ -71,7 +71,7 @@ prints one line of JSON:
 ## Speculative rounds without a server
 
 ```sh
-GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glimmer-engine rounds ../Muse-Glimmer-1.5-30B-NVFP4 code.txt 8192,65536
+OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/outshine-engine rounds models/Muse-Glimmer-1.5-30B-NVFP4 code.txt 8192,65536
 ```
 
 The run prints one line of JSON. `rounds` holds, for each number of tokens
@@ -168,9 +168,9 @@ per-layer cache types. The local llama.cpp build supports separate
 sliding-window K/V types.
 
 ```sh
-llama-server -m ../Muse-Glimmer-1.5-30B-NVFP4-GGUF/Muse-Glimmer-1.5-30B-NVFP4.gguf \
+llama-server -m models/Muse-Glimmer-1.5-30B-NVFP4-GGUF/Muse-Glimmer-1.5-30B-NVFP4.gguf \
   -ngl all -fa on -c 1048576 -np 1 --port 8012 --spec-type draft-dflash2 \
-  -md ../Muse-Glimmer-1.5-30B-NVFP4-GGUF/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
+  -md models/Muse-Glimmer-1.5-30B-NVFP4-GGUF/dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf \
   --spec-draft-n-max 15 --spec-draft-ngl all --cache-type-k q4_1 --cache-type-v q4_1 \
   --cache-type-k-swa f16 --cache-type-v-swa f16 -b 2048 -ub 512 --timeout 14400 -t 8 -tb 16
 ```
@@ -232,7 +232,7 @@ python3 tests/claude_harbor.py --effort medium --turns 45 --output artifacts/har
 
 These commands use the running server's sampling defaults. Record the
 temperature, reasoning guard and draft settings with each result. Use
-`GLIMMER_DEFAULT_TEMPERATURE=0` when launching the coding server to
+`OUTSHINE_DEFAULT_TEMPERATURE=0` when launching the coding server to
 compare against greedy decoding. The client sends the same task at each
 effort, and sampled runs can follow different paths.
 

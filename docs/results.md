@@ -61,7 +61,7 @@ formatting passed on `4bbdd06`, and Claude Code read, edited and resumed a
 145K-token session on it. The scores of 4,096 tokens of code equal those
 of the build before copy drafting.
 
-After a restart with `GLIMMER_CACHE_FILE`, the next turn of a 131K-token
+After a restart with `OUTSHINE_CACHE_FILE`, the next turn of a 131K-token
 conversation took 141 ms, where reading it again takes 10.5 s.
 
 On `5c88e42`, at the default 262,144 tokens:
@@ -655,7 +655,7 @@ result did not repeat.
 | DFlash2 full count, 536 input | 656.56 ms | 594.99 ms | 9.38% |
 | DFlash2 CSV to JSON, 619 input | 605.56 ms | 540.48 ms | 10.75% |
 
-With `GLIMMER_LOW_VRAM=1`, the same 25 requests including warmups matched
+With `OUTSHINE_LOW_VRAM=1`, the same 25 requests including warmups matched
 all 5,373 reference token IDs. The 34 fixed coding requests matched all
 2,168 IDs and took 23.06 s versus 22.08 s for the earlier default run.
 The HTTP smoke and greedy suites passed with and without DFlash2 in both
@@ -664,7 +664,7 @@ CUDA suite passed.
 
 ### Mapping just the input embeddings at `9f552b6`
 
-With `GLIMMER_LOW_VRAM=embeddings`, the 1,048,576-slot DFlash2 server
+With `OUTSHINE_LOW_VRAM=embeddings`, the 1,048,576-slot DFlash2 server
 had 356 MiB free on startup and 236 MiB after the snapshot. It returned
 `256` in 9.97 s on the same 47,057-token prompt and `64` in 0.53 s on
 the follow-up. The actual million-token retrieval below used mode `1`.
@@ -798,7 +798,7 @@ MLP scales let it start, but saving a prefix at a 1,024-token chunk still
 ran out of memory. Moving the 118 MiB snapshot to pinned RAM fixed that.
 All active KV entries stayed BF16 in VRAM.
 
-With `GLIMMER_LOW_VRAM=1` and a 1,024-token chunk, the 47,057-token
+With `OUTSHINE_LOW_VRAM=1` and a 1,024-token chunk, the 47,057-token
 source test returned `256` in 9.88 s. A 47,080-token follow-up returned
 `64` in 0.53 s, reusing 46,080 tokens.
 

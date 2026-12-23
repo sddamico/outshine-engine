@@ -4,3 +4,4 @@
 *.partial
 
 __pycache__/
+/models

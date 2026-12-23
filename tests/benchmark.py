@@ -1,4 +1,4 @@
-"""Benchmark a running Glimmer Engine server and compare baseline/candidate runs.
+"""Benchmark a running Outshine server and compare baseline/candidate runs.
 
   python3 tests/benchmark.py run --label baseline --server-log artifacts/server.log
   python3 tests/benchmark.py compare artifacts/bench/baseline.json artifacts/bench/candidate.json

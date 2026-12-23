@@ -57,7 +57,7 @@ def sandbox(root, cli, fff=None):
         "--bind", root / "work", "/work", "--chdir", "/work",
         "--bind", root / "home", "/home/test",
         "--ro-bind", cli, "/opt/claude",
-        "--ro-bind", ROOT / "tools/glimmer-code", "/opt/glimmer-code",
+        "--ro-bind", ROOT / "tools/outshine-code", "/opt/outshine-code",
         "--ro-bind", root / "api", "/run/api",
         *(["--ro-bind", fff, "/opt/fff-mcp"] if fff else []), "--",
     ]
@@ -73,7 +73,7 @@ def run(box, *args, input_text=None, timeout=180):
         "LANG": "C.UTF-8",
         "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1",
     }
-    for key in ("GLIMMER_CONTEXT", "GLIMMER_EFFORT"):
+    for key in ("OUTSHINE_CONTEXT", "OUTSHINE_EFFORT"):
         if key in os.environ:
             env[key] = os.environ[key]
     return subprocess.run(
@@ -99,7 +99,7 @@ def ask(box, prompt, session=None, *, minimum_input=0, fff=False):
     # fmt: off
     result = run(
         box, "bash", "-c",
-        'socat TCP4-LISTEN:8001,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/api & exec glimmer-code claude "$@"',
+        'socat TCP4-LISTEN:8001,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/api & exec outshine-code claude "$@"',
         "client", "-p", "--strict-mcp-config", *servers, "--setting-sources", "",
         "--max-turns", "8",
         "--allowedTools", allowed,
@@ -218,8 +218,8 @@ def main():
     fff = shutil.which("fff-mcp") if args.fff else None
     if args.fff and not fff:
         parser.error("--fff requires fff-mcp on PATH")
-    if args.native and os.getenv("GLIMMER_CONTEXT") != "1048576":
-        parser.error("--native requires GLIMMER_CONTEXT=1048576 for both client and server")
+    if args.native and os.getenv("OUTSHINE_CONTEXT") != "1048576":
+        parser.error("--native requires OUTSHINE_CONTEXT=1048576 for both client and server")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         work = root / "work"

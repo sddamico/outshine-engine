@@ -801,11 +801,11 @@ mod tests {
 
     fn engine(host_cache: usize) -> Engine {
         Engine::load(&Settings {
-            root: "../Muse-Glimmer-1.5-30B-NVFP4".into(),
+            root: "models/Muse-Glimmer-1.5-30B-NVFP4".into(),
             context: 32768,
             port: 0,
             prefill_chunk: CHUNK,
-            draft_root: Some("../Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
+            draft_root: Some("models/Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
             seed: None,
             memory_mode: MemoryMode::Device,
             temperature: 0.,

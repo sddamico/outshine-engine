@@ -1,6 +1,6 @@
-# Glimmer Engine
+# Outshine
 
-A Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5090. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
+Outshine is a Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5090. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
 
 By default the official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use custom SM120a NVFP4 Tensor Core kernels for single-token decode and for up to 16 rows. Gate and up share one activation quantization pass. Single-token decode and 16-row gate/up share an extra 812 MB of five-bit scale deltas. Outliers use the original E4M3 scale, preserving all scale values exactly. Other batched MLP products use cuBLASLt. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
 
@@ -20,17 +20,17 @@ The model keeps its original weights for prefill. During loading, the radix-15 p
 
 DFlash2 verification scores up to 32 rows in one pass over the packed vocabulary head on BF16 Tensor Cores. Its logits can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
 
-Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass (1.8 GiB for 262,144 tokens) if 6 GiB stay free without the caches that media displaces, and otherwise computes them again in every pass, with the same results. The memory-saving modes never keep them. From 8,192 tokens on, single-token decode also reads the kept bytes in global attention, which rounds differently from its BF16 products. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer chunks split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `GLIMMER_PREFILL_CHUNK` sets the chunk size; `GLIMMER_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
+Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass (1.8 GiB for 262,144 tokens) if 6 GiB stay free without the caches that media displaces, and otherwise computes them again in every pass, with the same results. The memory-saving modes never keep them. From 8,192 tokens on, single-token decode also reads the kept bytes in global attention, which rounds differently from its BF16 products. Up to 16 rows after fewer than 4,096 tokens use BF16 products instead. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer chunks split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. The memory-saving modes instead expand one matrix at a time for BF16 cuBLAS GEMM. Image and video embeddings are placed in their chunk rows. `OUTSHINE_PREFILL_CHUNK` sets the chunk size; `OUTSHINE_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](#prompt-cache) for what a request can skip.
 
 ## Build and run
 
 Requirements: Rust 1.100+, CUDA 13.5 at `/opt/cuda` (override with `CUDA_HOME`), an SM120 GPU, and FFmpeg/ffprobe for videos. The GPU must have room for the checkpoint; stop other model servers first.
 
 ```sh
-python3 tools/download.py ../Muse-Glimmer-1.5-30B-NVFP4
+python3 tools/download.py models/Muse-Glimmer-1.5-30B-NVFP4
 cargo build --release --locked
-./target/release/glimmer-engine self-test
-./target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8001 8192
+./target/release/outshine-engine self-test
+./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 8192
 ```
 
 The positional arguments to `serve` are checkpoint directory, port, and context limit. It binds to `127.0.0.1`. The model ID is `muse-glimmer-1.5`.
@@ -41,8 +41,6 @@ curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{
 
 Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code’s `max` to `xhigh`, the highest strength in Glimmer’s template and its default. Reasoning counts toward `max_tokens`. Requests that enable `thinking` get it back as a `thinking` block whose `signature` carries the text. Send the block back unchanged, as Claude Code does: the chat template keeps earlier reasoning in the prompt, and the prompt cache needs it to match. `"display": "omitted"` leaves the visible text empty. Use a sufficient token budget for reasoning-heavy requests.
 
-For this machine, the existing endpoint is managed by `local-llm.service`. Switching for a test is `systemctl stop local-llm.service`; after exiting Glimmer Engine, restore it with `systemctl start local-llm.service`. This project does not change that service or its selected model.
-
 ## Claude Code
 
 Follow [Build and run](#build-and-run) through the release build and download
@@ -50,14 +48,14 @@ the [DFlash2 assistant](#dflash2). With the GPU available, start the coding
 server from the engine checkout.
 
 ```sh
-./tools/glimmer-code serve
+./tools/outshine-code serve
 ```
 
 In the project you want to edit, run the client with the path to this
 checkout. Additional arguments go to [Claude Code](https://code.claude.com/docs/en/cli-reference).
 
 ```sh
-/path/to/glimmer-engine/tools/glimmer-code claude
+/path/to/outshine-engine/tools/outshine-code claude
 ```
 
 The launcher sets the [Messages endpoint](https://code.claude.com/docs/en/llm-gateway)
@@ -68,13 +66,13 @@ permissions. The launcher leaves the active system service alone.
 
 The coding server reserves 262,144 tokens by default. This accommodates
 the 32,000-token output budget that Claude Code 2.1.354 requested in our
-tests. Both commands read `PORT` and `GLIMMER_CONTEXT`. If you change
+tests. Both commands read `PORT` and `OUTSHINE_CONTEXT`. If you change
 either, set it for both commands. For native context, also see the memory
-settings below. Override `GLIMMER_MODEL_DIR` or `GLIMMER_DFLASH_DIR` on
+settings below. Override `OUTSHINE_MODEL_DIR` or `OUTSHINE_DFLASH_DIR` on
 the server to use other checkpoint locations.
 
-To use the full context for text, set `GLIMMER_CONTEXT=1048576` for both
-commands. At that size the launcher defaults to `GLIMMER_LOW_VRAM=1` on
+To use the full context for text, set `OUTSHINE_CONTEXT=1048576` for both
+commands. At that size the launcher defaults to `OUTSHINE_LOW_VRAM=1` on
 the server. It gives Claude Code's [streaming idle watchdog](https://code.claude.com/docs/en/network-config#streaming-idle-watchdogs)
 an hour for a cold prefill. You can override either setting. The client
 [uses the declared context](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id)
@@ -82,28 +80,28 @@ and can still compact or decline a prompt based on its own token estimate.
 
 The coding launcher loads DFlash2. When Claude Code omits sampling options,
 the engine uses the checkpoint's temperature 1.0, top-p 0.95 and top-k 64.
-Explicit options win. Set `GLIMMER_DEFAULT_TEMPERATURE=0` on the server for
-greedy decoding. Set `GLIMMER_EFFORT` on the client to adjust reasoning effort.
+Explicit options win. Set `OUTSHINE_DEFAULT_TEMPERATURE=0` on the server for
+greedy decoding. Set `OUTSHINE_EFFORT` on the client to adjust reasoning effort.
 
 For sampled turns the launcher enables a guard against repeated private
 reasoning. Every 512 tokens it checks the last 2,048 private tokens. If
 at least a quarter belong to 16-token sequences seen at least three times
 in the last 8,192, it closes the private message. The model can still choose
 a tool. A second attempt to reason goes directly to the answer. Control
-tokens count against the output budget. Set `GLIMMER_REASONING_GUARD=0`
+tokens count against the output budget. Set `OUTSHINE_REASONING_GUARD=0`
 on the server to disable this heuristic. The standalone server leaves it off.
 
 Text from users, tools and earlier replies cannot introduce control tokens. The
 server puts a space into strings that spell one, such as `<|eot|>`, and leaves
 code such as `f <| x`, `a <|> b` and `<video>` as it is. The checkpoint's
 template breaks up every `<|`, `<image>` and `<video>`, so the model sees files
-that differ from the ones it edits. Set `GLIMMER_ESCAPES=template` on the server
+that differ from the ones it edits. Set `OUTSHINE_ESCAPES=template` on the server
 for that behavior.
 
 ### Client smoke test
 
 For repeatable results, start the server with
-`GLIMMER_DEFAULT_TEMPERATURE=0 ./tools/glimmer-code serve` and use `GLIMMER_EFFORT=medium`
+`OUTSHINE_DEFAULT_TEMPERATURE=0 ./tools/outshine-code serve` and use `OUTSHINE_EFFORT=medium`
 for the test. With the server running, use the installed native Claude Code CLI
 on Linux. The test requires `bwrap`, `socat`, Git and Python 3. It uses an
 isolated home and project, and a socket to the local model. It verifies
@@ -117,7 +115,7 @@ of Rust and CUDA code from commit `9928cc9` and answers a follow-up
 after resuming. See [coding benchmarks](docs/benchmarking.md#claude-code-on-the-local-hard12-tasks)
 to run the two local ctxctl tasks in isolated containers.
 
-With the native text server, use `GLIMMER_CONTEXT=1048576 python3 tests/claude_code.py --native`
+With the native text server, use `OUTSHINE_CONTEXT=1048576 python3 tests/claude_code.py --native`
 for the same edit with generated Rust page tables on both sides of the
 source snapshot. This checks for at least a million input tokens on every
 turn in the second session. Allow ten minutes for the first prefill.
@@ -131,8 +129,8 @@ python3 tests/claude_code.py
 Download the [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) into a separate directory and point the server at it. Both checkpoints are already present on this machine.
 
 ```sh
-python3 tools/download.py --assistant ../Muse-Glimmer-1.5-30B-NVFP4-assistant
-GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8001 8192
+python3 tools/download.py --assistant models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 8192
 ```
 
 The assistant supports greedy decoding and sampling with `top_k` up to 64. For
@@ -175,12 +173,12 @@ Where 64 tokens agree, as in a file written anew, the copy is 48 tokens long
 and the chunk has 64 rows, which take 2 ms longer than 32 after 8K tokens and
 2.5 ms after 64K.
 
-`GLIMMER_SEED` seeds the first request's sampler, and each later request's one
+`OUTSHINE_SEED` seeds the first request's sampler, and each later request's one
 higher. Logs report acceptance, tokens per verification and the copies drafted
-and accepted. The prefill chunk must be at least 64. Omit `GLIMMER_DFLASH_DIR`
+and accepted. The prefill chunk must be at least 64. Omit `OUTSHINE_DFLASH_DIR`
 to run the target alone.
 
-The standalone server defaults to temperature 1. Set `GLIMMER_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](docs/benchmarking.md).
+The standalone server defaults to temperature 1. Set `OUTSHINE_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](docs/benchmarking.md).
 
 ## Prompt cache
 
@@ -196,17 +194,17 @@ replies the model generated.
   reply of more than about 13,000 tokens the copy from before the question stays,
   in case the client drops the reply. Conversations share the pages of a common
   beginning. The system prompt and tools are also kept on their own for
-  new sessions and subagents. `GLIMMER_HOST_CACHE_MIB` sets the limit (default
+  new sessions and subagents. `OUTSHINE_HOST_CACHE_MIB` sets the limit (default
   8192, 0 turns it off), and it drops to what the host can pin if that is less.
   100K tokens take about 1.5 GiB
 - An interrupted reply, or one with a malformed tool call, stays cached up to its
   last token
-- `GLIMMER_CACHE_FILE` names a file that keeps all of this over a restart. The
+- `OUTSHINE_CACHE_FILE` names a file that keeps all of this over a restart. The
   server writes it when SIGTERM or SIGINT stops it, and reads it before it serves.
   A crash loses what was cached since the last clean stop. The file is as large
   as the host cache in use and holds the text of the conversations, so only its
   owner can read it. A damaged file, or one from other checkpoints, another
-  context length or memory mode, or a larger `GLIMMER_HOST_CACHE_MIB`, is ignored
+  context length or memory mode, or a larger `OUTSHINE_HOST_CACHE_MIB`, is ignored
   with a warning
 
 SIGTERM and SIGINT cut off running replies.
@@ -219,7 +217,7 @@ SIGTERM and SIGINT cut off running replies.
   and drops the header
 
 The `prompt cache` log line reports what each request reused. Run with
-`RUST_LOG=info,glimmer_engine=debug` to see where a prompt departs from the
+`RUST_LOG=info,outshine_engine=debug` to see where a prompt departs from the
 last conversation.
 
 ## Native context on a 32 GiB RTX 5090
@@ -227,14 +225,14 @@ last conversation.
 For text with DFlash2, stop other GPU workloads first and run
 
 ```sh
-GLIMMER_LOW_VRAM=1 GLIMMER_DFLASH_DIR=../Muse-Glimmer-1.5-30B-NVFP4-assistant target/release/glimmer-engine serve ../Muse-Glimmer-1.5-30B-NVFP4 8012 1048576
+OUTSHINE_LOW_VRAM=1 OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8012 1048576
 ```
 
 The server keeps active BF16 keys and values on the GPU. It maps the input embedding and draft lookup tables into about 1 GiB of pinned system RAM, and sliding layers keep 4,096 tokens. It also skips the extra five-bit MLP scale layout, which can slow decode. Leave this mode off when the default fits.
 
-On a dedicated 5090, try `GLIMMER_LOW_VRAM=embeddings` to map just the 721 MiB input table. This retains the faster MLP scales and draft tables in VRAM. With the desktop moved off the GPU, 236 MiB remained after a 47K request at native capacity. Use `1` for more headroom.
+On a dedicated 5090, try `OUTSHINE_LOW_VRAM=embeddings` to map just the 721 MiB input table. This retains the faster MLP scales and draft tables in VRAM. With the desktop moved off the GPU, 236 MiB remained after a 47K request at native capacity. Use `1` for more headroom.
 
-With the desktop on the 5090 and the default 1,536-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `GLIMMER_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
+With the desktop on the 5090 and the default 1,536-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `OUTSHINE_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
 
 Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request takes about 6.5 minutes and the follow-up 0.7 s.
 
@@ -267,14 +265,14 @@ The server does not implement URL media, hosted tools, Files API references, doc
 
 ## Validation
 
-See [PROOF.md](PROOF.md) for measurements and transcripts. Core checks:
+See [docs/results.md](docs/results.md) for measurements and transcripts, and [docs/comparison](docs/comparison/README.md) for the scripts and raw data behind the comparison with other engines. Core checks:
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --release
-./target/release/glimmer-engine inspect ../Muse-Glimmer-1.5-30B-NVFP4
-./target/release/glimmer-engine self-test
+./target/release/outshine-engine inspect models/Muse-Glimmer-1.5-30B-NVFP4
+./target/release/outshine-engine self-test
 ```
 
 With the server running, prepare the fixtures using Python with Pillow installed, then exercise the API:
@@ -297,10 +295,10 @@ The numerical reference tests require PyTorch, NumPy, Pillow, and safetensors. T
 
 ```sh
 mkdir -p artifacts
-/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a -Xcompiler -fPIC -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/libglimmer_cuda.so
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a -Xcompiler -fPIC -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/liboutshine_cuda.so
 python3 tests/kernels.py
 python3 tests/head_scales.py
-./target/release/glimmer-engine vision ../Muse-Glimmer-1.5-30B-NVFP4 artifacts/shapes.png
+./target/release/outshine-engine vision models/Muse-Glimmer-1.5-30B-NVFP4 artifacts/shapes.png
 python3 tests/vision_reference.py
 ```
 

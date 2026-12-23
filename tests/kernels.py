@@ -5,7 +5,7 @@ import random
 import torch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-lib = C.CDLL(str(ROOT / "artifacts/libglimmer_cuda.so"))
+lib = C.CDLL(str(ROOT / "artifacts/liboutshine_cuda.so"))
 lib.gl_error.restype = C.c_char_p
 lib.gl_attention_workspace.restype = C.c_size_t
 lib.gl_history_codes.restype = C.c_size_t

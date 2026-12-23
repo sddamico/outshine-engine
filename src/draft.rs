@@ -949,10 +949,10 @@ mod tests {
     const CHUNK: usize = 400;
 
     fn load() -> Result<(Model, Draft)> {
-        let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+        let root = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4");
         let mut model = Model::load(root, 4096, CHUNK)?;
         model.enable_dflash()?;
-        let assistant = Path::new("../Muse-Glimmer-1.5-30B-NVFP4-assistant");
+        let assistant = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4-assistant");
         let draft = Draft::load(assistant, &model)?;
         Ok((model, draft))
     }
@@ -1051,7 +1051,7 @@ mod tests {
         const ANCHORS: usize = 240;
         let (mut model, mut draft) = load()?;
         let block = draft.config.dflash_config.block_size;
-        let prompt = crate::prompt::Prompt::load(Path::new("../Muse-Glimmer-1.5-30B-NVFP4"))?;
+        let prompt = crate::prompt::Prompt::load(Path::new("models/Muse-Glimmer-1.5-30B-NVFP4"))?;
         let ids = prompt.encode(include_str!("../kernels/engine.cu"))?;
         let observe = |m: &Model, rows| draft.observe(m, rows);
         model.prefill_observed(&ids[..PROMPT], &vec![None; PROMPT], || false, observe)?;

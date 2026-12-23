@@ -9,7 +9,7 @@ fn prompt() -> Prompt {
     prompt_with(Escapes::ControlTokens)
 }
 fn prompt_with(escapes: Escapes) -> Prompt {
-    let root = std::path::Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+    let root = std::path::Path::new("models/Muse-Glimmer-1.5-30B-NVFP4");
     Prompt::with_escapes(root, escapes).unwrap()
 }
 #[test]

@@ -44,11 +44,11 @@ if options.records:
 budget = 2048 if options.records else 1024 if options.complete else 64
 gguf = root.with_name(root.name + "-GGUF")
 env = os.environ.copy()
-env.pop("GLIMMER_DFLASH_DIR", None)
+env.pop("OUTSHINE_DFLASH_DIR", None)
 if options.engine:
-    args = ["target/release/glimmer-engine", "serve", root, "8012", "8192"]
+    args = ["target/release/outshine-engine", "serve", root, "8012", "8192"]
     if options.draft:
-        env["GLIMMER_DFLASH_DIR"] = str(root) + "-assistant"
+        env["OUTSHINE_DFLASH_DIR"] = str(root) + "-assistant"
 else:
     args = ["llama-server", "-m", str(next(gguf.glob("Muse-*.gguf"))), "-ngl", "all", "-fa", "on",
             "-c", "8192", "-np", "1", "--port", "8012"]

@@ -80,7 +80,7 @@ class StubEngine(http.server.BaseHTTPRequestHandler):
         seconds = time.monotonic() - started
         decode = body["max_tokens"] / (seconds - prefill)
         with open(self.log_path, "a") as log:
-            log.write(f"\x1b[2m2026-12-19T00:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mglimmer_engine::server\x1b[0m"
+            log.write(f"\x1b[2m2026-12-19T00:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2moutshine_engine::server\x1b[0m"
                       f"\x1b[2m:\x1b[0m request completed \x1b[3minput_tokens\x1b[0m\x1b[2m=\x1b[0m{len(ids)} "
                       f"\x1b[3moutput_tokens\x1b[0m\x1b[2m=\x1b[0m{body['max_tokens']} "
                       f"\x1b[3mprefill_seconds\x1b[0m\x1b[2m=\x1b[0m{prefill} "
@@ -208,13 +208,13 @@ def scaled(result, metric, factor):
 
 class LogParsing(unittest.TestCase):
     def test_plain_and_ansi_lines_parse_to_numbers(self):
-        plain = ("2026-12-19T00:00:00Z  INFO glimmer_engine::server: request completed input_tokens=662 "
+        plain = ("2026-12-19T00:00:00Z  INFO outshine_engine::server: request completed input_tokens=662 "
                  "output_tokens=40 prefill_seconds=27.5 reused_prompt_tokens=0 "
                  "decode_tokens_per_second=1.53e1 seconds=30.1")
         fields = benchmark.parse_log_line(plain)
         self.assertEqual(fields["input_tokens"], 662)
         self.assertEqual(fields["decode_tokens_per_second"], 15.3)
-        self.assertIsNone(benchmark.parse_log_line("2026  INFO glimmer_engine::model: prefill tokens=32 total=64"))
+        self.assertIsNone(benchmark.parse_log_line("2026  INFO outshine_engine::model: prefill tokens=32 total=64"))
 
 
 if __name__ == "__main__":

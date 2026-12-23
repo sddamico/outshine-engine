@@ -261,7 +261,7 @@ impl Model {
     }
 }
 
-/// GPU tests: `cargo test --release dflash -- --ignored`, with `GLIMMER_MODEL`
+/// GPU tests: `cargo test --release dflash -- --ignored`, with `OUTSHINE_MODEL`
 /// pointing at the target checkpoint.
 #[cfg(test)]
 mod tests {
@@ -277,8 +277,8 @@ mod tests {
     }
 
     fn model_of(context: usize) -> Model {
-        let root = std::env::var("GLIMMER_MODEL")
-            .unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4".into());
+        let root = std::env::var("OUTSHINE_MODEL")
+            .unwrap_or_else(|_| "models/Muse-Glimmer-1.5-30B-NVFP4".into());
         let mut m = Model::load_with_storage(
             std::path::Path::new(&root),
             context,
@@ -452,7 +452,7 @@ mod tests {
         norm(&mut a.iter().zip(b).map(|(x, y)| x - y)) / norm(&mut b.iter().copied())
     }
     fn root() -> String {
-        std::env::var("GLIMMER_MODEL").unwrap_or_else(|_| "../Muse-Glimmer-1.5-30B-NVFP4".into())
+        std::env::var("OUTSHINE_MODEL").unwrap_or_else(|_| "models/Muse-Glimmer-1.5-30B-NVFP4".into())
     }
     /// This repository's own source as tokens.
     fn source() -> Vec<u32> {

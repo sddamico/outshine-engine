@@ -1,8 +1,11 @@
 [package]
-name = "glimmer-engine"
+name = "outshine-engine"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+description = "Fast local inference for Muse Glimmer 1.5 on the RTX 5090"
+repository = "https://github.com/sddamico/outshine-engine"
+publish = false
 
 [dependencies]
 anyhow = "1"

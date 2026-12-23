@@ -4,7 +4,7 @@ from pathlib import Path
 from jinja2 import Environment
 from tokenizers import Tokenizer
 
-ROOT = Path(__file__).resolve().parents[2] / "Muse-Glimmer-1.5-30B-NVFP4"
+ROOT = Path(__file__).resolve().parents[1] / "models/Muse-Glimmer-1.5-30B-NVFP4"
 _TOKENIZER = Tokenizer.from_file(str(ROOT / "tokenizer.json"))
 _TEMPLATE = Environment(trim_blocks=True, lstrip_blocks=True).from_string(
     (ROOT / "chat_template.jinja").read_text().replace("{%- generation %}", "").replace("{%- endgeneration %}", ""))

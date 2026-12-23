@@ -9,7 +9,7 @@ fn head_logits(model: &Model) -> Result<Vec<u8>> {
 #[test]
 #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
 fn queued_greedy_matches_synchronous_logits_across_stops() -> Result<()> {
-    let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+    let root = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4");
     let mut model = Model::load(root, 256, 1)?;
     let mut expected = vec![12345];
     let mut states = Vec::new();
@@ -48,7 +48,7 @@ fn queued_greedy_matches_synchronous_logits_across_stops() -> Result<()> {
 #[test]
 #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
 fn compressed_head_scales_reproduce_raw_logits() -> Result<()> {
-    let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+    let root = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4");
     let mut model = Model::load(root, 256, 1)?;
     model.cache_head_scales()?;
     let mut compressed = model.compressed_head.take();
@@ -85,7 +85,7 @@ fn compressed_head_scales_reproduce_raw_logits() -> Result<()> {
 #[test]
 #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
 fn decode_caches_preserve_hidden_states_and_logits() -> Result<()> {
-    let root = Path::new("../Muse-Glimmer-1.5-30B-NVFP4");
+    let root = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4");
     let mut model = Model::load(root, 256, 1)?;
     let tokens =
         Prompt::load(root)?.encode("fn main() { println!(\"two plus two = {}\", 2 + 2); }")?;

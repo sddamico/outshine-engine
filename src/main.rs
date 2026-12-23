@@ -16,10 +16,10 @@ mod tests;
 mod video;
 mod vision;
 
-/// Prompt tokens per batched prefill pass. `GLIMMER_PREFILL_CHUNK=1` restores
+/// Prompt tokens per batched prefill pass. `OUTSHINE_PREFILL_CHUNK=1` restores
 /// token-by-token prefill for A/B comparison.
 fn prefill_chunk() -> anyhow::Result<usize> {
-    Ok(std::env::var("GLIMMER_PREFILL_CHUNK")
+    Ok(std::env::var("OUTSHINE_PREFILL_CHUNK")
         .ok()
         .map(|v| v.parse())
         .transpose()?
@@ -29,29 +29,29 @@ fn prefill_chunk() -> anyhow::Result<usize> {
 /// Directory of the DFlash2 assistant checkpoint. When set, greedy requests
 /// and sampled ones with `top_k` up to 64 decode speculatively against it.
 fn dflash_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("GLIMMER_DFLASH_DIR").map(Into::into)
+    std::env::var_os("OUTSHINE_DFLASH_DIR").map(Into::into)
 }
 
-/// `GLIMMER_SEED` seeds the sampler of the first request and one more for
+/// `OUTSHINE_SEED` seeds the sampler of the first request and one more for
 /// each request after it, for repeatable comparisons.
 fn seed() -> anyhow::Result<Option<u64>> {
-    Ok(std::env::var("GLIMMER_SEED")
+    Ok(std::env::var("OUTSHINE_SEED")
         .ok()
         .map(|v| v.parse())
         .transpose()?)
 }
 
 fn memory_mode() -> anyhow::Result<model::MemoryMode> {
-    match std::env::var("GLIMMER_LOW_VRAM").as_deref() {
+    match std::env::var("OUTSHINE_LOW_VRAM").as_deref() {
         Ok("1") => Ok(model::MemoryMode::LowVram),
         Ok("embeddings") => Ok(model::MemoryMode::MappedEmbeddings),
         Err(std::env::VarError::NotPresent) | Ok("0") => Ok(model::MemoryMode::Device),
-        _ => anyhow::bail!("GLIMMER_LOW_VRAM must be 0, 1 or embeddings"),
+        _ => anyhow::bail!("OUTSHINE_LOW_VRAM must be 0, 1 or embeddings"),
     }
 }
 
 fn default_temperature() -> anyhow::Result<f32> {
-    let value = match std::env::var("GLIMMER_DEFAULT_TEMPERATURE") {
+    let value = match std::env::var("OUTSHINE_DEFAULT_TEMPERATURE") {
         Ok(s) => s.parse()?,
         Err(std::env::VarError::NotPresent) => 1.,
         Err(e) => return Err(e.into()),
@@ -60,16 +60,16 @@ fn default_temperature() -> anyhow::Result<f32> {
 }
 
 fn reasoning_guard() -> anyhow::Result<bool> {
-    match std::env::var("GLIMMER_REASONING_GUARD").as_deref() {
+    match std::env::var("OUTSHINE_REASONING_GUARD").as_deref() {
         Ok("1") => Ok(true),
         Ok("0") | Err(std::env::VarError::NotPresent) => Ok(false),
-        _ => anyhow::bail!("GLIMMER_REASONING_GUARD must be 0 or 1"),
+        _ => anyhow::bail!("OUTSHINE_REASONING_GUARD must be 0 or 1"),
     }
 }
 
 /// Pinned host memory for conversations displaced from the GPU, in bytes.
 fn host_cache() -> anyhow::Result<usize> {
-    let mebibytes: usize = std::env::var("GLIMMER_HOST_CACHE_MIB")
+    let mebibytes: usize = std::env::var("OUTSHINE_HOST_CACHE_MIB")
         .ok()
         .map(|v| v.parse())
         .transpose()?
@@ -79,14 +79,14 @@ fn host_cache() -> anyhow::Result<usize> {
 
 /// File that keeps the host cache from one run of the server to the next.
 fn cache_file() -> Option<std::path::PathBuf> {
-    std::env::var_os("GLIMMER_CACHE_FILE").map(Into::into)
+    std::env::var_os("OUTSHINE_CACHE_FILE").map(Into::into)
 }
 
 fn escapes() -> anyhow::Result<prompt::Escapes> {
-    match std::env::var("GLIMMER_ESCAPES").as_deref() {
+    match std::env::var("OUTSHINE_ESCAPES").as_deref() {
         Ok("control") | Err(std::env::VarError::NotPresent) => Ok(prompt::Escapes::ControlTokens),
         Ok("template") => Ok(prompt::Escapes::Template),
-        _ => anyhow::bail!("GLIMMER_ESCAPES must be control or template"),
+        _ => anyhow::bail!("OUTSHINE_ESCAPES must be control or template"),
     }
 }
 
@@ -104,7 +104,7 @@ fn main() -> anyhow::Result<()> {
             let root = std::path::Path::new(
                 args.get(2)
                     .map(String::as_str)
-                    .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4"),
+                    .unwrap_or("models/Muse-Glimmer-1.5-30B-NVFP4"),
             );
             let image = args.get(3).ok_or_else(|| {
                 anyhow::anyhow!("vision/video requires checkpoint and media path")
@@ -133,7 +133,7 @@ fn main() -> anyhow::Result<()> {
             let root = args
                 .get(2)
                 .map(String::as_str)
-                .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4");
+                .unwrap_or("models/Muse-Glimmer-1.5-30B-NVFP4");
             let port = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(8001);
             let context = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(8192);
             server::serve(server::Settings {
@@ -155,7 +155,7 @@ fn main() -> anyhow::Result<()> {
             let root = std::path::Path::new(
                 args.get(2)
                     .map(String::as_str)
-                    .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4"),
+                    .unwrap_or("models/Muse-Glimmer-1.5-30B-NVFP4"),
             );
             let text = args
                 .get(3)
@@ -226,7 +226,7 @@ fn main() -> anyhow::Result<()> {
                 .split(',')
                 .map(str::parse)
                 .collect::<Result<_, _>>()?;
-            let drafter = dflash_dir().context("rounds requires GLIMMER_DFLASH_DIR")?;
+            let drafter = dflash_dir().context("rounds requires OUTSHINE_DFLASH_DIR")?;
             bench::rounds(
                 root.as_ref(),
                 &drafter,
@@ -240,13 +240,13 @@ fn main() -> anyhow::Result<()> {
             let root = args
                 .get(2)
                 .map(String::as_str)
-                .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4");
+                .unwrap_or("models/Muse-Glimmer-1.5-30B-NVFP4");
             let ckpt = checkpoint::Checkpoint::open(std::path::Path::new(root))?;
             tracing::info!(tensors = ckpt.tensor_count(), "checkpoint validated");
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: glimmer-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
+            "usage: outshine-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
         ),
     }
 }
