@@ -316,6 +316,7 @@ impl Layer {
             return gpu.mlp_down_rows(
                 &m.weight,
                 m.swizzled.as_ref().unwrap(),
+                m.packed_scales.as_ref(),
                 &scratch.packed,
                 &scratch.scales,
                 out,

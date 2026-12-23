@@ -49,6 +49,8 @@ unsafe extern "C" {
     fn gl_mlp_down_rows(
         w: *const c_void,
         ws: *const c_void,
+        packed: *const c_void,
+        bases: *const c_void,
         x: *const c_void,
         xs: *const c_void,
         out: *mut c_void,
@@ -1386,6 +1388,7 @@ impl Gpu {
         &self,
         w: &Buffer,
         ws: &Buffer,
+        packed: Option<&PackedScales>,
         x: &Buffer,
         xs: &Buffer,
         out: &Buffer,
@@ -1403,7 +1406,20 @@ impl Gpu {
                 && xs.bytes >= 128 * K / 16,
             "invalid tiled down shape or buffers"
         );
-        check(unsafe { gl_mlp_down_rows(w.p(), ws.p(), x.p(), xs.p(), out.p(), n as _, alpha) })
+        let (deltas, bases) = packed.map(|p| (&p.data, &p.bases)).unzip();
+        check(unsafe {
+            gl_mlp_down_rows(
+                w.p(),
+                ws.p(),
+                ptr(deltas),
+                ptr(bases),
+                x.p(),
+                xs.p(),
+                out.p(),
+                n as _,
+                alpha,
+            )
+        })
     }
     pub fn mlp_gate_up_packed(
         &self,

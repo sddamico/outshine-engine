@@ -625,36 +625,45 @@ __global__ void __launch_bounds__(row_warps * 32, 3)
 }
 
 // All 416 blocks run at once, three to an SM.
-template <int Tiles>
+template <int Tiles, bool Packed>
 __global__ void __launch_bounds__(row_warps * 32, 3)
-    mlp_down_rows(const unsigned *__restrict__ w,
-                  const unsigned *__restrict__ ws, const uint4 *__restrict__ x,
-                  const unsigned *__restrict__ xs, bf16 *out, float alpha) {
-  constexpr int M = down_rows, K = down_width;
+    mlp_down_rows(PackedMlp m, const uint4 *__restrict__ x,
+                  const unsigned *__restrict__ xs) {
+  constexpr int M = down_rows, K = down_width, steps = K / 64;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int row = lane / 4, first = blockIdx.x * row_groups * 8 + row;
   // Read whole sectors, as in mlp_mma_p5_accum_d2.
-  w += size_t(first & ~2) * (K / 8) + warp * 8 + lane % 4 + ((row & 2) ? 4 : 0);
-  const unsigned *scales[row_groups];
+  const unsigned *w = m.w + size_t(first & ~2) * (K / 8) + warp * 8 + lane % 4 +
+                      ((row & 2) ? 4 : 0);
+  const unsigned *swizzled[row_groups];
+  unsigned bases[row_groups];
 #pragma unroll
-  for (int g = 0; g < row_groups; g++)
-    scales[g] = ws + scale_idx(first + g * 8, 0, K / 16) / 4 + warp * 128;
+  for (int g = 0; g < row_groups; g++) {
+    swizzled[g] = m.ws_swizzled + scale_idx(first + g * 8, 0, K / 16) / 4;
+    if constexpr (Packed)
+      bases[g] = unsigned(__ldg(m.ws_bases + first + g * 8)) * 0x01010101u;
+  }
+  const unsigned *packed =
+      m.ws_packed + (size_t(blockIdx.x) * row_groups * steps + warp) * 5 + lane;
   TiledRows<Tiles, K> rows(x, xs, warp, lane);
 
   unsigned p0[row_groups], p4[row_groups], next[row_groups];
-  const auto load = [&]() {
+  const auto load = [&](int i) {
 #pragma unroll
     for (int g = 0; g < row_groups; g++) {
       p0[g] = __ldcs(w + g * K);
       p4[g] = __ldcs(w + g * K + 2 * (K / 8));
-      next[g] = __ldg(scales[g]);
-      scales[g] += row_warps * 128;
+      if constexpr (Packed)
+        next[g] = lane < 5 ? __ldcs(packed + g * steps * 5) : 0u;
+      else
+        next[g] = __ldg(swizzled[g] + i * 128);
     }
     w += row_warps * 8;
+    packed += row_warps * 5;
   };
   float acc[row_groups][Tiles][4]{};
-  load();
-  for (int i = warp; i < K / 64; i += row_warps) {
+  load(warp);
+  for (int i = warp; i < steps; i += row_warps) {
     unsigned w0[row_groups], w1[row_groups], scale[row_groups];
 #pragma unroll
     for (int g = 0; g < row_groups; g++) {
@@ -664,12 +673,17 @@ __global__ void __launch_bounds__(row_warps * 32, 3)
       w1[g] = (lane & 8) ? p4[g] : other;
       scale[g] = next[g];
     }
-    if (i + row_warps < K / 64)
-      load();
+    if (i + row_warps < steps)
+      load(i + row_warps);
+    if constexpr (Packed)
+#pragma unroll
+      for (int g = 0; g < row_groups; g++)
+        scale[g] =
+            decode_scales5_row(scale[g], row * 20, bases[g], swizzled[g], i);
     rows.load();
 #pragma unroll
     for (int g = 0; g < row_groups; g++)
       rows.multiply(acc[g], w0[g], w1[g], scale[g]);
   }
-  reduce_rows<M>(acc, out, alpha);
+  reduce_rows<M>(acc, m.out, m.alpha);
 }

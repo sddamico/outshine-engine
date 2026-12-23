@@ -20,13 +20,13 @@ use crate::sampling::Sampler;
 use crate::{
     cache::Rows,
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, Projection, TreeRows, check, f32_bf16},
+    gpu::{Buffer, Gpu, Projection, TreeRows, check},
     lowbit::{HeadCopy, Lowbit, ScreenedHead},
     model::{Format, Matrix, Model},
     speculative::{BLOCK, Tree},
 };
 use anyhow::{Context, Result, ensure};
-use lattice::{Codebook, Lattice};
+use lattice::Lattice;
 use serde::Deserialize;
 use std::{ffi::c_void, fs::File, path::Path};
 
@@ -68,6 +68,18 @@ unsafe extern "C" {
         qheads: i32,
         kvheads: i32,
         dim: i32,
+    ) -> i32;
+    fn dr_transitions(
+        predecessor: *const c_void,
+        successor: *const c_void,
+        vocab: i32,
+        rank: i32,
+        hidden: *const c_void,
+        candidates: *const c_void,
+        top_k: i32,
+        steps: i32,
+        anchor: i32,
+        transitions: *mut c_void,
     ) -> i32;
     fn dr_screen_workspace(columns: i32) -> usize;
     fn dr_screen_topk(
@@ -164,9 +176,12 @@ struct Block {
     operands: Buffer,
     screen_scores: Buffer,
     screen_workspace: Buffer,
-    /// What the selector reads: its hidden state `[rows, rank]`, then the
-    /// scores and the ids of the candidates `[steps, top_k]`.
-    selector: Buffer,
+    /// The selector's hidden state `[rows, rank]`.
+    selector_hidden: Buffer,
+    /// What the host reads of a block: the candidates `[steps, top_k]`, their
+    /// scores and what each adds after every candidate of the step before,
+    /// `[steps, top_k, top_k]`.
+    lattice: Buffer,
 }
 /// Activations of the context rows that a verify pass kept.
 struct ContextRows {
@@ -182,8 +197,9 @@ pub struct Draft {
     selector_projection: Matrix,
     /// The target head's low-bit copy, when memory allowed one.
     head_screen: Option<HeadCopy>,
-    predecessor: Codebook,
-    successor: Codebook,
+    /// The selector's rows of a token as the one before and as the candidate.
+    predecessor: Buffer,
+    successor: Buffer,
     layers: Vec<Layer>,
     block: Block,
     context: ContextRows,
@@ -316,13 +332,13 @@ impl Draft {
             hidden,
         )?;
         let shape_of = [c.vocab_size, d.selector_rank];
-        let mut codebook = |name: &str| -> Result<Codebook> {
+        let mut codebook = |name: &str| -> Result<Buffer> {
             let info = ck.info(name)?;
             ensure!(
                 info.dtype == "BF16" && info.shape == shape_of,
                 "draft tensor {name} must be BF16 {shape_of:?}"
             );
-            Ok(Codebook::new(ck.read(name)?, d.selector_rank))
+            Buffer::upload_in(&ck.read(name)?, g.lookup_storage)
         };
         let predecessor = codebook("candidate_selector.predecessor_codebook")?;
         let successor = codebook("candidate_selector.successor_codebook")?;
@@ -426,7 +442,8 @@ impl Draft {
             operands: Buffer::new(Lowbit::operand_bytes(inter))?,
             screen_scores: Buffer::new(rows * head.rows * 4)?,
             screen_workspace: Buffer::new(unsafe { dr_screen_workspace(rows as _) })?,
-            selector: Buffer::new(rows * (d.selector_rank * 2 + top_k * 8))?,
+            selector_hidden: Buffer::zeros(rows * d.selector_rank)?,
+            lattice: Buffer::new(rows * top_k * (2 + top_k) * 4)?,
         };
         let context = ContextRows {
             hidden: Buffer::zeros(rows * hidden)?,
@@ -712,8 +729,9 @@ impl Draft {
         let head = &model.head;
         let top_k = d.selector_top_k;
         let rank = d.selector_rank;
-        let (scores_at, listed) = (rows * rank * 2, steps * top_k * 4);
-        let ids_at = scores_at + listed;
+        let listed = steps * top_k * 4;
+        let part = |offset| unsafe { p(&b.lattice).byte_add(offset) };
+        let (ids, scores, transitions) = (part(0), part(listed), part(2 * listed));
         let screened = ScreenedHead::new(head, self.head_screen.as_ref(), self.vocab);
         check(unsafe {
             dr_screen_topk(
@@ -723,34 +741,44 @@ impl Draft {
                 top_k as _,
                 p(&b.screen_scores),
                 p(&b.screen_workspace),
-                p(&b.selector).byte_add(scores_at),
-                p(&b.selector).byte_add(ids_at),
+                scores,
+                ids,
             )
         })?;
         g.matmul16(
             &self.selector_projection.weight,
             &b.normalized,
-            &b.selector,
+            &b.selector_hidden,
             rank,
             rows,
             hidden,
         )?;
-        let read = b.selector.read(ids_at + listed)?;
+        check(unsafe {
+            dr_transitions(
+                p(&self.predecessor),
+                p(&self.successor),
+                self.config.vocab_size as _,
+                rank as _,
+                p(&b.selector_hidden).byte_add(rank * 2),
+                ids,
+                top_k as _,
+                steps as _,
+                token as _,
+                transitions,
+            )
+        })?;
+        let read = b.lattice.read(listed * (2 + top_k))?;
+        let (ids, scores) = read.split_at(listed);
         fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
             bytes.as_chunks().0.iter().copied().map(word).collect()
         }
+        let scores = words(scores, f32::from_le_bytes);
+        let (unary, transitions) = scores.split_at(steps * top_k);
         Ok(Lattice {
-            candidates: &words(&read[ids_at..], u32::from_le_bytes),
-            unary: &words(&read[scores_at..ids_at], f32::from_le_bytes),
-            hidden: &read[rank * 2..scores_at]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| f32_bf16(u16::from_le_bytes(*b)))
-                .collect::<Vec<_>>(),
+            candidates: &words(ids, u32::from_le_bytes),
+            unary,
+            transitions,
             top_k,
-            predecessor: &self.predecessor,
-            successor: &self.successor,
         }
         .grow(token, pass, |step, token| sampler.noise(step, token)))
     }

@@ -1098,18 +1098,24 @@ extern "C" int gl_mlp_gate_up_packed(const PackedMlp *p, const void *x,
   CU(cudaGetLastError());
   return 0;
 }
-extern "C" int gl_mlp_down_rows(const void *w, const void *ws, const void *x,
-                                const void *xs, void *out, int n, float alpha) {
+// Without the five-bit scales `packed` and `bases` are null.
+extern "C" int gl_mlp_down_rows(const void *w, const void *ws, const void *packed,
+                                const void *bases, const void *x, const void *xs,
+                                void *out, int n, float alpha) {
   if (!tiled_rows(n)) {
     snprintf(error_text, sizeof(error_text), "unsupported down rows %d", n);
     return -1;
   }
-  const auto kernel = n == 16   ? mlp_down_rows<1>
-                      : n == 32 ? mlp_down_rows<2>
-                                : mlp_down_rows<3>;
-  kernel<<<down_rows / (8 * row_groups), row_warps * 32>>>(
-      (const unsigned *)w, (const unsigned *)ws, (const uint4 *)x,
-      (const unsigned *)xs, (bf16 *)out, alpha);
+  constexpr decltype(&mlp_down_rows<1, true>) kernels[][2] = {
+      {mlp_down_rows<1, false>, mlp_down_rows<1, true>},
+      {mlp_down_rows<2, false>, mlp_down_rows<2, true>},
+      {mlp_down_rows<3, false>, mlp_down_rows<3, true>}};
+  const PackedMlp m{(const unsigned *)w, (const unsigned *)packed,
+                    (const uint8_t *)bases, (const unsigned *)ws, (bf16 *)out,
+                    alpha};
+  kernels[n / 16 - 1][packed != nullptr]<<<down_rows / (8 * row_groups),
+                                  row_warps * 32>>>(m, (const uint4 *)x,
+                                                    (const unsigned *)xs);
   CU(cudaGetLastError());
   return 0;
 }

@@ -230,6 +230,68 @@ constexpr int DA_SPLITS = 32;
 static int draft_attention_splits(int keys) {
   return std::min(DA_SPLITS, (keys + PA_KEYS - 1) / PA_KEYS);
 }
+// Scores of the candidates of every step after each candidate of the step before,
+// or after the anchor at the first: `transitions[step][previous][candidate]` is
+// `sum_r P[previous][r] h[step][r] S[candidate][r]`, with `P h` a BF16 product as
+// in the reference selector. A block takes a step, a thread one pair.
+constexpr int DS_RANK = 256, DS_TOP = 16;
+__global__ void __launch_bounds__(DS_TOP * DS_TOP)
+    draft_transitions(const uint32_t *__restrict__ predecessor,
+                      const uint32_t *__restrict__ successor, int vocab,
+                      const uint32_t *__restrict__ hidden,
+                      const int *__restrict__ candidates, int anchor,
+                      float *__restrict__ transitions) {
+  constexpr int words = DS_RANK / 2;
+  __shared__ float2 gate[DS_TOP][words], next[DS_TOP][words];
+  const int step = blockIdx.x, tid = threadIdx.x;
+  const auto *mine = candidates + step * DS_TOP;
+  if (tid < words) {
+    // Tokens past the codebooks share their last row.
+    const auto value = [&](const uint32_t *codebook, int token) {
+      const uint32_t word = codebook[size_t(min(token, vocab - 1)) * words + tid];
+      return __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 &>(word));
+    };
+    const uint32_t word = hidden[step * words + tid];
+    const float2 h =
+        __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 &>(word));
+    float2 before[DS_TOP], after[DS_TOP];
+#pragma unroll
+    for (int c = 0; c < DS_TOP; c++) {
+      before[c] = value(predecessor, step ? mine[c - DS_TOP] : anchor);
+      after[c] = value(successor, mine[c]);
+    }
+#pragma unroll
+    for (int c = 0; c < DS_TOP; c++) {
+      gate[c][tid] = __bfloat1622float2(
+          __floats2bfloat162_rn(before[c].x * h.x, before[c].y * h.y));
+      next[c][tid] = after[c];
+    }
+  }
+  __syncthreads();
+  const int previous = tid / DS_TOP, candidate = tid % DS_TOP;
+  float sum = 0;
+  for (int i = 0; i < words; i++) {
+    const float2 a = gate[previous][i], b = next[candidate][i];
+    sum += a.x * b.x + a.y * b.y;
+  }
+  transitions[step * DS_TOP * DS_TOP + tid] = sum;
+}
+extern "C" int dr_transitions(const void *predecessor, const void *successor,
+                              int vocab, int rank, const void *hidden,
+                              const void *candidates, int top_k, int steps,
+                              int anchor, void *transitions) {
+  if (rank != DS_RANK || top_k != DS_TOP || steps < 1) {
+    snprintf(error_text, sizeof(error_text),
+             "unsupported selector: rank %d, top %d", rank, top_k);
+    return -1;
+  }
+  draft_transitions<<<steps, DS_TOP * DS_TOP>>>(
+      (const uint32_t *)predecessor, (const uint32_t *)successor, vocab,
+      (const uint32_t *)hidden, (const int *)candidates, anchor,
+      (float *)transitions);
+  CU(cudaGetLastError());
+  return 0;
+}
 extern "C" size_t dr_attention_workspace(int kvheads, int window, int rows) {
   return size_t(kvheads) * draft_attention_splits(window + rows) * PA_ROWS *
          (PA_DIM + 2) * sizeof(float);
