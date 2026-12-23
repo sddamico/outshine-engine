@@ -197,6 +197,8 @@ replies the model generated.
   100K tokens take about 1.5 GiB
 - An interrupted reply, or one with a malformed tool call, stays cached up to its
   last token
+
+SIGTERM and SIGINT cut off running replies.
 - The template can spell a returned reply differently: it breaks control tokens in
   content, reformats JSON arguments and drops blank messages. The server recognises each
   finished message by its text in the next prompt and keeps the tokens the model

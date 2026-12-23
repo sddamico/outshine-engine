@@ -131,7 +131,7 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or("../Muse-Glimmer-1.5-30B-NVFP4");
             let port = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(8001);
             let context = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(8192);
-            tokio::runtime::Runtime::new()?.block_on(server::serve(server::Settings {
+            server::serve(server::Settings {
                 root: root.into(),
                 context,
                 port,
@@ -143,7 +143,7 @@ fn main() -> anyhow::Result<()> {
                 reasoning_guard: reasoning_guard()?,
                 host_cache: host_cache()?,
                 escapes: escapes()?,
-            }))
+            })
         }
         Some("generate") => {
             let root = std::path::Path::new(

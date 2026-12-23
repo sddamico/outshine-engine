@@ -32,9 +32,13 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc as async_mpsc, oneshot};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::{mpsc as async_mpsc, oneshot},
+};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -679,7 +683,24 @@ impl Engine {
         Ok(())
     }
 }
-pub async fn serve(settings: Settings) -> Result<()> {
+/// Serves until SIGINT or SIGTERM, which cut off running requests.
+pub fn serve(settings: Settings) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let engine = runtime.block_on(listen(settings))?;
+    // Closes all connections, which ends the engine's work.
+    drop(runtime);
+    engine.join().ok().context("inference worker panicked")
+}
+async fn stopped() -> Result<()> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        interrupt = tokio::signal::ctrl_c() => interrupt?,
+        _ = terminate.recv() => {}
+    }
+    Ok(())
+}
+/// Returns the engine's thread once the server has to stop.
+async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     let Settings {
         context,
         port,
@@ -693,7 +714,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
     } = settings;
     let (jobs, rx) = mpsc::sync_channel::<Job>(QUEUE);
     let (startup_tx, startup_rx) = oneshot::channel();
-    std::thread::spawn(move || match Engine::load(&settings) {
+    let engine = std::thread::spawn(move || match Engine::load(&settings) {
         Ok(mut engine) => {
             let _ = startup_tx.send(Ok(()));
             while let Some(job) = engine.next_job(&rx) {
@@ -701,6 +722,8 @@ pub async fn serve(settings: Settings) -> Result<()> {
                     tracing::warn!(error=%e,"request cancelled");
                 }
             }
+            // The end of the process frees its memory sooner.
+            std::mem::forget(engine);
         }
         Err(e) => {
             let _ = startup_tx.send(Err(e.to_string()));
@@ -723,12 +746,11 @@ pub async fn serve(settings: Settings) -> Result<()> {
         reasoning_guard,
         "Messages API ready"
     );
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    Ok(())
+    tokio::select! {
+        served = axum::serve(listener, router) => served?,
+        signal = stopped() => signal?,
+    }
+    Ok(engine)
 }
 
 /// GPU tests: `cargo test --release server -- --ignored --test-threads=1`.
