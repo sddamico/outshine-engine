@@ -15,8 +15,8 @@ __host__ __device__ __forceinline__ int second_terms(int rows) {
 __device__ __forceinline__ uint2 encode_term(float (&x)[16], uint8_t *scale) {
   float amax = 0;
 #pragma unroll
-  for (int i = 0; i < 16; i++)
-    amax = fmaxf(amax, fabsf(x[i]));
+  for (float i : x)
+    amax = fmaxf(amax, fabsf(i));
   const __nv_fp8_e4m3 rounded(fminf(448.f, fmaxf(0x1p-9f, amax / 6)));
   const float s = float(rounded), inverse = 1 / s;
   *scale = rounded.__x;
@@ -66,8 +66,8 @@ __global__ void __launch_bounds__(TERM_THREADS)
     tops[tid / 32] = top;
   __syncthreads();
 #pragma unroll
-  for (int i = 0; i < TERM_THREADS / 32; i++)
-    top = max(top, tops[i]);
+  for (unsigned int i : tops)
+    top = max(top, i);
   const int exponent = min(max(int(top >> 7), 11), 254);
   const float up = __int_as_float((264 - exponent) << 23);
   if (tid == 0)

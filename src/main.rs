@@ -20,6 +20,12 @@ mod tests;
 mod video;
 mod vision;
 
+use anyhow::Context;
+use std::path::Path;
+
+const CHECKPOINT: &str = "models/Muse-Glimmer-1.5-30B-NVFP4";
+const USAGE: &str = "usage: outshine-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>";
+
 /// Prompt tokens per batched prefill pass. `OUTSHINE_PREFILL_CHUNK=1` restores
 /// token-by-token prefill for A/B comparison.
 fn prefill_chunk() -> anyhow::Result<usize> {
@@ -30,7 +36,7 @@ fn prefill_chunk() -> anyhow::Result<usize> {
         .unwrap_or(1536))
 }
 
-/// Directory of the DFlash2 assistant checkpoint. When set, greedy requests
+/// Directory of the `DFlash2` assistant checkpoint. When set, greedy requests
 /// and sampled ones with `top_k` up to 64 decode speculatively against it.
 fn dflash_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("OUTSHINE_DFLASH_DIR").map(Into::into)
@@ -120,7 +126,32 @@ fn host() -> anyhow::Result<std::net::IpAddr> {
     })
 }
 
-use anyhow::Context;
+/// Arguments after the name of the command.
+struct Args(Vec<String>);
+impl Args {
+    fn get(&self, i: usize) -> Option<&str> {
+        self.0.get(i).map(String::as_str)
+    }
+    /// The first argument of every command.
+    fn checkpoint(&self) -> &Path {
+        Path::new(self.get(0).unwrap_or(CHECKPOINT))
+    }
+    fn number<T: std::str::FromStr<Err = std::num::ParseIntError>>(
+        &self,
+        i: usize,
+        default: T,
+    ) -> anyhow::Result<T> {
+        let Some(text) = self.get(i) else {
+            return Ok(default);
+        };
+        text.parse()
+            .with_context(|| format!("invalid number {text}"))
+    }
+    fn numbers(&self, i: usize, default: &str) -> anyhow::Result<Vec<usize>> {
+        let numbers = self.get(i).unwrap_or(default).split(',');
+        Ok(numbers.map(str::parse).collect::<Result<_, _>>()?)
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -128,161 +159,128 @@ fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("vision" | "video") => {
-            let root = std::path::Path::new(
-                args.get(2)
-                    .map(String::as_str)
-                    .unwrap_or("models/Muse-Glimmer-1.5-30B-NVFP4"),
-            );
-            let image = args.get(3).ok_or_else(|| {
-                anyhow::anyhow!("vision/video requires checkpoint and media path")
-            })?;
-            let gpu = gpu::Gpu::new()?;
-            let vision = vision::Vision::load(root, &gpu)?;
-            let result = if args[1] == "video" {
-                video::encode(&vision, &gpu, &std::fs::read(image)?, 8192)?
-            } else {
-                vision.image(&gpu, &std::fs::read(image)?)?
-            };
-            std::fs::create_dir_all("artifacts")?;
-            std::fs::write(
-                "artifacts/vision.f32",
-                result
-                    .embeddings
-                    .iter()
-                    .flatten()
-                    .flat_map(|x| x.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )?;
-            tracing::info!(tokens = result.embeddings.len(), "vision features saved");
-            Ok(())
-        }
-        Some("serve") => {
-            let root = args
-                .get(2)
-                .map(String::as_str)
-                .unwrap_or("models/Muse-Glimmer-1.5-30B-NVFP4");
-            let port = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(8001);
-            let context = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(8192);
-            server::serve(server::Settings {
-                engine: engine::Settings {
-                    root: root.into(),
-                    context,
-                    conversations: conversations()?,
-                    shared_context: shared_context(context)?,
-                    prefill_chunk: prefill_chunk()?,
-                    draft_root: dflash_dir(),
-                    seed: seed()?,
-                    memory_mode: memory_mode()?,
-                    reasoning_guard: reasoning_guard()?,
-                    host_cache: host_cache()?,
-                    cache_file: cache_file(),
-                    escapes: escapes()?,
-                },
-                address: (host()?, port).into(),
-                temperature: default_temperature()?,
-            })
-        }
-        Some("generate") => {
-            let root = std::path::Path::new(
-                args.get(2)
-                    .map(String::as_str)
-                    .unwrap_or("models/Muse-Glimmer-1.5-30B-NVFP4"),
-            );
-            let text = args
-                .get(3)
-                .map(String::as_str)
-                .unwrap_or("Reply with just the word hello.");
-            let prompt = prompt::Prompt::load(root)?;
-            let rendered = prompt.render(
-                &serde_json::json!([{"role":"user","content":text}]),
-                &serde_json::Value::Null,
-                prompt::Effort::Low,
-            )?;
-            let ids = prompt.encode(&rendered)?;
-            tracing::info!(prompt_tokens = ids.len(), "loading model");
-            let mut model = model::Model::load(root, 2048, prefill_chunk()?)?;
-            let mut sequence = model.sequence(&gpu::PagePool::new(model.max_context)?)?;
-            let start = std::time::Instant::now();
-            let mut logits =
-                model.prefill(&mut sequence, &ids, &vec![None; ids.len()], || false)?;
-            let mut output = Vec::new();
-            for _ in 0..128 {
-                let id = logits
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap()
-                    .0 as u32;
-                output.push(id);
-                if id == prompt.token("<|eot|>")? || id == 200001 {
-                    break;
-                }
-                logits = model.step(&mut sequence, id, None, true)?.unwrap();
-            }
-            let decoded = prompt.decode(&output)?;
-            std::fs::create_dir_all("artifacts")?;
-            std::fs::write("artifacts/generation.txt", decoded)?;
-            tracing::info!(
-                tokens = output.len(),
-                seconds = start.elapsed().as_secs_f32(),
-                "generation saved to artifacts/generation.txt"
-            );
-            Ok(())
-        }
-        Some("bench") => {
-            let root = args.get(2).context("bench requires a checkpoint")?;
-            let text = args.get(3).context("bench requires a text file")?;
-            let depths = args
-                .get(4)
-                .map_or("4096,32768", String::as_str)
-                .split(',')
-                .map(str::parse)
-                .collect::<Result<_, _>>()?;
-            let score = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(0);
-            bench::run(
-                root.as_ref(),
-                text.as_ref(),
-                prefill_chunk()?,
-                &bench::Options {
-                    depths,
-                    score,
-                    profile: args.get(6).is_some_and(|a| a == "profile"),
-                },
-            )
-        }
-        Some("rounds") => {
-            let root = args.get(2).context("rounds requires a checkpoint")?;
-            let text = args.get(3).context("rounds requires a text file")?;
-            let depths: Vec<_> = args
-                .get(4)
-                .map_or("8192,65536", String::as_str)
-                .split(',')
-                .map(str::parse)
-                .collect::<Result<_, _>>()?;
-            let drafter = dflash_dir().context("rounds requires OUTSHINE_DFLASH_DIR")?;
-            bench::rounds(
-                root.as_ref(),
-                &drafter,
-                text.as_ref(),
-                prefill_chunk()?,
-                &depths,
-            )
-        }
+    let mut args = std::env::args().skip(1);
+    let command = args.next();
+    let args = Args(args.collect());
+    match command.as_deref() {
+        Some("vision") => encode(vision::Media::Image, &args),
+        Some("video") => encode(vision::Media::Video, &args),
+        Some("serve") => serve(&args),
+        Some("generate") => generate(&args),
+        Some("bench") => measure(&args),
+        Some("rounds") => rounds(&args),
         Some("self-test") => gpu::self_test(),
         Some("inspect") => {
-            let root = args
-                .get(2)
-                .map(String::as_str)
-                .unwrap_or("models/Muse-Glimmer-1.5-30B-NVFP4");
-            let ckpt = checkpoint::Checkpoint::open(std::path::Path::new(root))?;
-            tracing::info!(tensors = ckpt.tensor_count(), "checkpoint validated");
+            let checkpoint = checkpoint::Checkpoint::open(args.checkpoint())?;
+            tracing::info!(tensors = checkpoint.tensor_count(), "checkpoint validated");
             Ok(())
         }
-        _ => anyhow::bail!(
-            "usage: outshine-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
-        ),
+        _ => anyhow::bail!(USAGE),
     }
+}
+
+/// Saves the embeddings of an image or a video, for `tests/vision_reference.py`.
+fn encode(media: vision::Media, args: &Args) -> anyhow::Result<()> {
+    let path = args
+        .get(1)
+        .context("a checkpoint and a file are required")?;
+    let data = std::fs::read(path)?;
+    let gpu = gpu::Gpu::new()?;
+    let vision = vision::Vision::load(args.checkpoint(), &gpu)?;
+    let result = match media {
+        vision::Media::Image => vision.image(&gpu, &data)?,
+        vision::Media::Video => video::encode(&vision, &gpu, &data, 8192)?,
+    };
+    let values = result.embeddings.iter().flatten();
+    std::fs::create_dir_all("artifacts")?;
+    std::fs::write(
+        "artifacts/vision.f32",
+        values.flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+    )?;
+    tracing::info!(tokens = result.embeddings.len(), "vision features saved");
+    Ok(())
+}
+
+fn serve(args: &Args) -> anyhow::Result<()> {
+    let port = args.number(1, 8001)?;
+    let context = args.number(2, 8192)?;
+    server::serve(server::Settings {
+        engine: engine::Settings {
+            root: args.checkpoint().into(),
+            context,
+            conversations: conversations()?,
+            shared_context: shared_context(context)?,
+            prefill_chunk: prefill_chunk()?,
+            draft_root: dflash_dir(),
+            seed: seed()?,
+            memory_mode: memory_mode()?,
+            reasoning_guard: reasoning_guard()?,
+            host_cache: host_cache()?,
+            cache_file: cache_file(),
+            escapes: escapes()?,
+        },
+        address: (host()?, port).into(),
+        temperature: default_temperature()?,
+    })
+}
+
+fn generate(args: &Args) -> anyhow::Result<()> {
+    let text = args.get(1).unwrap_or("Reply with just the word hello.");
+    let prompt = prompt::Prompt::load(args.checkpoint())?;
+    let rendered = prompt.render(
+        &serde_json::json!([{"role":"user","content":text}]),
+        &serde_json::Value::Null,
+        prompt::Effort::Low,
+    )?;
+    let ids = prompt.encode(&rendered)?;
+    tracing::info!(prompt_tokens = ids.len(), "loading model");
+    let mut model = model::Model::load(args.checkpoint(), 2048, prefill_chunk()?)?;
+    let mut sequence = model.sequence(&gpu::PagePool::new(model.max_context)?)?;
+    let start = std::time::Instant::now();
+    let mut logits = model.prefill(&mut sequence, &ids, &vec![None; ids.len()], || false)?;
+    let mut output = Vec::new();
+    while output.len() < 128 {
+        let id = sampling::likeliest(&logits)?;
+        output.push(id);
+        if prompt.ends_turn(id) {
+            break;
+        }
+        let next = model.step(&mut sequence, id, None, true)?;
+        logits = next.context("missing logits")?;
+    }
+    std::fs::create_dir_all("artifacts")?;
+    std::fs::write("artifacts/generation.txt", prompt.decode(&output)?)?;
+    tracing::info!(
+        tokens = output.len(),
+        seconds = start.elapsed().as_secs_f32(),
+        "generation saved to artifacts/generation.txt"
+    );
+    Ok(())
+}
+
+fn measure(args: &Args) -> anyhow::Result<()> {
+    let text = args
+        .get(1)
+        .context("bench requires a checkpoint and a text")?;
+    let options = bench::Options {
+        depths: args.numbers(2, "4096,32768")?,
+        score: args.number(3, 0)?,
+        profile: args.get(4) == Some("profile"),
+    };
+    bench::run(args.checkpoint(), text.as_ref(), prefill_chunk()?, &options)
+}
+
+fn rounds(args: &Args) -> anyhow::Result<()> {
+    let text = args
+        .get(1)
+        .context("rounds requires a checkpoint and a text")?;
+    let depths = args.numbers(2, "8192,65536")?;
+    let drafter = dflash_dir().context("rounds requires OUTSHINE_DFLASH_DIR")?;
+    bench::rounds(
+        args.checkpoint(),
+        &drafter,
+        text.as_ref(),
+        prefill_chunk()?,
+        &depths,
+    )
 }

@@ -1,0 +1,8 @@
+InheritParentConfig: true
+Checks:
+  # Benchmarks repeat their inputs, and whoever runs them types the arguments.
+  - -bugprone-random-generator-seed
+  - -bugprone-unchecked-string-to-number-conversion
+  - -cert-err34-c
+  - -cert-msc32-c
+  - -cert-msc51-cpp

@@ -88,14 +88,14 @@ impl Sequence {
     pub(crate) fn release(&mut self, tokens: usize) {
         self.pages.release(tokens);
     }
-    pub(crate) fn held_pages(&self) -> usize {
+    pub(crate) const fn held_pages(&self) -> usize {
         self.pages.held()
     }
     /// The buffer that holds page `i`, and where in it that starts, in elements.
     pub(crate) fn page(&self, i: usize) -> (&Buffer, usize) {
         self.pages.page(i)
     }
-    pub(crate) fn oldest_ring_token(&self) -> usize {
+    pub(crate) const fn oldest_ring_token(&self) -> usize {
         self.evicted
     }
     /// The caches hold a sequence of `position` tokens whose rings start at
@@ -126,13 +126,13 @@ impl Sequence {
         Ok(())
     }
     /// The next token at `position` can still read its whole sliding window.
-    pub fn can_resume(&self, position: usize) -> bool {
+    pub const fn can_resume(&self, position: usize) -> bool {
         position <= self.position && (position + 1).saturating_sub(self.window) >= self.evicted
     }
     /// Has the next pass encode everything it reads again. The rings must still hold
     /// all positions.
     #[cfg(test)]
-    pub(crate) fn forget_codes(&mut self) {
+    pub(crate) fn forget_codes(&self) {
         self.caches.iter().for_each(|kv| kv.set_coded(0));
     }
 }

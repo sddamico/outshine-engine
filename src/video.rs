@@ -1,133 +1,174 @@
 use crate::{
     gpu::Gpu,
-    vision::{MediaFeatures, Vision},
+    vision::{Media, MediaFeatures, Vision, smart_resize},
 };
 use anyhow::{Context, Result, ensure};
-use std::{os::unix::fs::DirBuilderExt, path::PathBuf, process::Command};
+use image::RgbImage;
+use std::{
+    fmt::Write,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+/// Frames a video gives at most, and for each second.
+const MAX_FRAMES: usize = 600;
+const FRAMES_PER_SECOND: f64 = 2.;
 
 struct Clip {
     dir: PathBuf,
 }
-impl Drop for Clip {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+impl Clip {
+    fn new(bytes: &[u8]) -> Result<Self> {
+        let name = format!("glimmer-video-{}", crate::messages::next_id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let clip = Self { dir };
+        std::fs::write(clip.input(), bytes)?;
+        Ok(clip)
+    }
+    fn input(&self) -> PathBuf {
+        self.dir.join("input.mp4")
+    }
+    fn frame(&self, i: usize) -> Result<RgbImage> {
+        // ffmpeg counts from one.
+        let path = self.dir.join(format!("frame-{:04}.png", i + 1));
+        Ok(image::open(path)?.to_rgb8())
     }
 }
+impl Drop for Clip {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+            tracing::warn!(%error, dir = %self.dir.display(), "a video stays on disk");
+        }
+    }
+}
+
+struct Stream {
+    frames: usize,
+    fps: f64,
+    height: u32,
+    width: u32,
+}
+
 pub fn encode(
     vision: &Vision,
     gpu: &Gpu,
     bytes: &[u8],
     max_tokens: usize,
 ) -> Result<MediaFeatures> {
-    let dir = std::env::temp_dir().join(format!("glimmer-video-{}", crate::messages::next_id()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let clip = Clip { dir };
-    let input = clip.dir.join("input.mp4");
-    std::fs::write(&input, bytes)?;
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-select_streams",
-            "v:0",
-            "-count_frames",
-            "-show_entries",
-            "stream=nb_read_frames,avg_frame_rate,width,height",
-            "-of",
-            "json",
-        ])
-        .arg(&input)
-        .output()?;
+    let media = Media::Video;
+    let clip = Clip::new(bytes)?;
+    let stream = probe(&clip.input())?;
+    let chosen = sample(stream.frames, stream.fps);
+    let (height, width) = smart_resize(stream.height, stream.width, media)?;
     ensure!(
-        probe.status.success(),
-        "video probing failed: {}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
-    let stream = &metadata["streams"][0];
-    let total = stream["nb_read_frames"]
-        .as_str()
-        .context("video frame count unavailable")?
-        .parse::<usize>()?;
-    let fps = stream["avg_frame_rate"]
-        .as_str()
-        .context("video frame rate unavailable")?;
-    let (numerator, denominator) = fps.split_once('/').context("invalid video frame rate")?;
-    let fps = numerator.parse::<f64>()? / denominator.parse::<f64>()?;
-    ensure!(
-        total > 0 && fps.is_finite() && fps > 0.,
-        "video has no usable frames"
-    );
-    let sampled = ((total as f64 * 2. / fps) as usize).min(600).min(total);
-    let sampled = (sampled / 2 * 2).max(2).min(total);
-    let indices: Vec<usize> = (0..sampled)
-        .map(|i| {
-            if sampled == 1 {
-                0
-            } else {
-                i * (total - 1) / (sampled - 1)
-            }
-        })
-        .collect();
-    let h = stream["height"].as_u64().context("missing height")? as usize;
-    let w = stream["width"].as_u64().context("missing width")? as usize;
-    let (h, w) = crate::vision::smart_resize(h, w, 256)?;
-    ensure!(
-        sampled.div_ceil(2) * (h / 28) * (w / 28) <= max_tokens,
+        chosen.len().div_ceil(2) * media.tokens(height, width) <= max_tokens,
         "video embeddings exceed context budget"
     );
-    let filter = format!("select={},scale={w}:{h}:flags=lanczos", any_of(&indices));
-    let decode = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-        ])
-        .arg(&input)
-        .args([
-            "-vf",
-            &filter,
-            "-fps_mode",
-            "passthrough",
-            "-frames:v",
-            &sampled.to_string(),
-        ])
-        .arg(clip.dir.join("frame-%04d.png"))
-        .output()?;
-    ensure!(
-        decode.status.success(),
-        "video decode failed: {}",
-        String::from_utf8_lossy(&decode.stderr)
-    );
+    extract(&clip, &chosen, height, width)?;
     let mut embeddings = Vec::new();
     let mut replacement = String::from("<|vid_start|>");
-    for i in (0..sampled).step_by(2) {
-        let first = image::open(clip.dir.join(format!("frame-{:04}.png", i + 1)))?.to_rgb8();
-        let second = image::open(
-            clip.dir
-                .join(format!("frame-{:04}.png", (i + 2).min(sampled))),
-        )?
-        .to_rgb8();
-        let features = vision.frame_pair(gpu, &first, &second, 256)?;
-        replacement.push_str(&format!("Time: {:.1}s", indices[i] as f64 / fps));
-        replacement.push_str(&"<|video|>".repeat(features.len()));
-        replacement.push_str(if i + 2 < sampled {
-            "<|vid_frame_separator|>"
-        } else {
-            "<|vid_end|>"
-        });
+    for (i, pair) in chosen.chunks(2).enumerate() {
+        let first = clip.frame(2 * i)?;
+        let second = match pair {
+            [_, _] => &clip.frame(2 * i + 1)?,
+            _ => &first,
+        };
+        let features = vision.frame_pair(gpu, [&first, second], media)?;
+        if i > 0 {
+            replacement.push_str("<|vid_frame_separator|>");
+        }
+        write!(replacement, "Time: {:.1}s", pair[0] as f64 / stream.fps)?;
+        replacement.push_str(&media.token().repeat(features.len()));
         embeddings.extend(features);
     }
+    replacement.push_str("<|vid_end|>");
     Ok(MediaFeatures {
+        media,
         replacement,
         embeddings,
-        token: 200091,
     })
+}
+
+fn probe(input: &Path) -> Result<Stream> {
+    let probed = Command::new("ffprobe")
+        .args(["-v", "error", "-protocol_whitelist", "file,pipe"])
+        .args(["-select_streams", "v:0", "-count_frames", "-show_entries"])
+        .arg("stream=nb_read_frames,avg_frame_rate,width,height")
+        .args(["-of", "json"])
+        .arg(input)
+        .output()?;
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&succeeded(probed, "video probing")?.stdout)?;
+    let stream = &metadata["streams"][0];
+    let text = |key: &str| {
+        let value = stream[key].as_str();
+        value.with_context(|| format!("the video has no {key}"))
+    };
+    let side = |key: &str| {
+        let value = stream[key].as_u64();
+        let value = value.with_context(|| format!("the video has no {key}"))?;
+        u32::try_from(value).with_context(|| format!("the video's {key} is too large"))
+    };
+    let (numerator, denominator) = text("avg_frame_rate")?
+        .split_once('/')
+        .context("invalid video frame rate")?;
+    let stream = Stream {
+        frames: text("nb_read_frames")?.parse()?,
+        fps: numerator.parse::<f64>()? / denominator.parse::<f64>()?,
+        height: side("height")?,
+        width: side("width")?,
+    };
+    ensure!(
+        stream.frames > 0 && stream.fps.is_finite() && stream.fps > 0.,
+        "video has no usable frames"
+    );
+    Ok(stream)
+}
+
+/// The frames to encode, spread evenly over all of them. An even number, unless there is
+/// only one.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a count of frames is not negative, and the conversion saturates"
+)]
+fn sample(frames: usize, fps: f64) -> Vec<usize> {
+    let wanted = (frames as f64 * FRAMES_PER_SECOND / fps) as usize;
+    let wanted = wanted.min(MAX_FRAMES).min(frames) / 2 * 2;
+    let count = wanted.max(2).min(frames);
+    let last = |count: usize| count.saturating_sub(1);
+    (0..count)
+        .map(|i| i * last(frames) / last(count).max(1))
+        .collect()
+}
+
+/// Writes the chosen frames as images of the given size.
+fn extract(clip: &Clip, frames: &[usize], height: u32, width: u32) -> Result<()> {
+    let select = any_of(frames);
+    let decoded = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin"])
+        .args(["-protocol_whitelist", "file,pipe", "-i"])
+        .arg(clip.input())
+        .arg("-vf")
+        .arg(format!(
+            "select={select},scale={width}:{height}:flags=lanczos"
+        ))
+        .args(["-fps_mode", "passthrough", "-frames:v"])
+        .arg(frames.len().to_string())
+        .arg(clip.dir.join("frame-%04d.png"))
+        .output()?;
+    succeeded(decoded, "video decoding").map(drop)
+}
+
+fn succeeded(output: Output, task: &str) -> Result<Output> {
+    ensure!(
+        output.status.success(),
+        "{task} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
 }
 
 /// An ffmpeg expression that holds for these frames. It nests, as ffmpeg takes no sum of
@@ -140,5 +181,20 @@ fn any_of(frames: &[usize]) -> String {
             let (a, b) = frames.split_at(frames.len() / 2);
             format!("({}+{})", any_of(a), any_of(b))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_spread_evenly_in_pairs() {
+        assert_eq!(sample(1, 30.), [0]);
+        assert_eq!(sample(8, 4.), [0, 2, 4, 7]);
+        // A clip shorter than a second still gives a pair.
+        assert_eq!(sample(10, 30.), [0, 9]);
+        let long = sample(100_000, 25.);
+        assert_eq!((long.len(), long[MAX_FRAMES - 1]), (MAX_FRAMES, 99_999));
     }
 }

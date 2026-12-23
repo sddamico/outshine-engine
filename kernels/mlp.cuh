@@ -88,9 +88,7 @@ __global__ void pack_scales5_bases(const uint8_t *__restrict__ src,
 
   uint64_t best = eval(t);
   if (t + 128 <= 224) {
-    uint64_t alt = eval(t + 128);
-    if (alt > best)
-      best = alt;
+    best = max(best, eval(t + 128));
   }
 
   __shared__ uint64_t red[128];
@@ -125,10 +123,10 @@ __global__ void pack_scales5_tiles(const uint8_t *__restrict__ src,
   for (int r = 0; r < 8; r++) {
     int base = int(bases[r0 + r]);
     const uint8_t *p = src + size_t(r0 + r) * blocks + b0;
-    unsigned d0 = unsigned(int(p[0]) - base);
-    unsigned d1 = unsigned(int(p[1]) - base);
-    unsigned d2 = unsigned(int(p[2]) - base);
-    unsigned d3 = unsigned(int(p[3]) - base);
+    auto d0 = unsigned(int(p[0]) - base);
+    auto d1 = unsigned(int(p[1]) - base);
+    auto d2 = unsigned(int(p[2]) - base);
+    auto d3 = unsigned(int(p[3]) - base);
     if ((d0 | d1 | d2 | d3) > 31u) {
       v[r] = 0xFFFFFu;
     } else {
@@ -162,9 +160,10 @@ decode_scales5(unsigned raw, int bit_pos, unsigned base_byte,
   return sw;
 }
 
-__device__ __forceinline__ void
-mma_n1_step(float &a, float &b, float &c, float &d, unsigned v0, unsigned v4,
-            unsigned p0, unsigned p4, unsigned sx, unsigned sw) {
+__device__ __forceinline__ void mma_n1_step(float &a, float &b, float &c,
+                                            float &d, unsigned v0, unsigned v4,
+                                            unsigned p0, unsigned p4,
+                                            unsigned sx, unsigned sw) {
   asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale."
                "scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, "
@@ -175,8 +174,8 @@ mma_n1_step(float &a, float &b, float &c, float &d, unsigned v0, unsigned v4,
 }
 
 template <int Warps>
-__device__ __forceinline__ void
-mlp_mma_n1_reduce(int blk, float a, float b, bf16 *out, float alpha) {
+__device__ __forceinline__ void mlp_mma_n1_reduce(int blk, float a, float b,
+                                                  bf16 *out, float alpha) {
   int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   int row = lane >> 2, col = lane & 3;
   __shared__ float partial[Warps][8];
@@ -210,15 +209,14 @@ mlp_mma_p5_accum_d2(int blk, const unsigned *__restrict__ w,
   int row = lane >> 2, col = lane & 3;
   int abs_row = blk * 8 + row;
 
-  unsigned base_byte = unsigned(__ldg(ws_bases + abs_row));
+  auto base_byte = unsigned(__ldg(ws_bases + abs_row));
   int bit_pos = row * 20;
 
   // Read four full sectors per instruction. Rows two apart share a
   // sector's worth of lanes, then exchange halves for the MMA layout.
-  const unsigned *wp = w + size_t(abs_row & ~2) * (K / 8) + warp * 8 +
-                       col + ((row & 2) ? 4 : 0);
-  const unsigned *sp =
-      ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
+  const unsigned *wp =
+      w + size_t(abs_row & ~2) * (K / 8) + warp * 8 + col + ((row & 2) ? 4 : 0);
+  const unsigned *sp = ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
   const unsigned *vp = x + warp * 8 + col;
   const unsigned *xsp = xs + warp * 128;
 
@@ -298,7 +296,8 @@ constexpr int down_width = 19968, down_rows = 6656, down_group = 64;
 constexpr int down_tile_words = 8 * 64 / 8;
 __device__ int down_tile(int b, int k, int row, int col) {
   int slice = (b / down_group) * (down_width / 64) + k;
-  return (slice * down_group + b % down_group) * down_tile_words + row * 8 + col;
+  return (slice * down_group + b % down_group) * down_tile_words + row * 8 +
+         col;
 }
 __global__ void tile_down(const unsigned *w, unsigned *out) {
   int b = blockIdx.x, k = blockIdx.y * 4 + (threadIdx.x >> 5);
@@ -327,20 +326,23 @@ __device__ __forceinline__ unsigned down_activation(const unsigned *p) {
 }
 
 template <int Chunks = 96>
-__device__ __forceinline__ void prefetch_next_query(int blk, const uint8_t *next_q) {
+__device__ __forceinline__ void prefetch_next_query(int blk,
+                                                    const uint8_t *next_q) {
   // Seed L2 with the next layer's first query rows during the reduction.
   constexpr int bytes = 64 * 1024;
   static_assert(Chunks * bytes <= 4096 * 6656 / 2);
   if (blk < Chunks && threadIdx.x == 0 && next_q) {
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
-                 :: "l"(next_q + blk * bytes), "r"(bytes));
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(
+                     next_q + blk * bytes),
+                 "r"(bytes));
   }
 }
 
 template <bool Tiled = false>
 __global__ void __launch_bounds__(4 * 32, 5)
     mlp_mma_p5_down_19968(PackedMlp m, const unsigned *__restrict__ x,
-                          const unsigned *__restrict__ xs, const uint8_t *next_q) {
+                          const unsigned *__restrict__ xs,
+                          const uint8_t *next_q) {
   constexpr int K = down_width;
   constexpr int Warps = 4;
   constexpr int ITERS = K / 64;
@@ -353,14 +355,13 @@ __global__ void __launch_bounds__(4 * 32, 5)
   int blk = blockIdx.x;
   int abs_row = blk * 8 + row;
 
-  unsigned base_byte = unsigned(__ldg(m.ws_bases + abs_row));
+  auto base_byte = unsigned(__ldg(m.ws_bases + abs_row));
   int bit_pos = row * 20;
 
   constexpr int stride = Warps * (Tiled ? down_group * down_tile_words : 8);
   const unsigned *wp = m.w + (Tiled ? down_tile(blk, warp, row, col)
                                     : abs_row * (K / 8) + warp * 8 + col);
-  const unsigned *sp =
-      m.ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
+  const unsigned *sp = m.ws_packed + (size_t(blk) * ITERS + warp) * 5 + lane;
   const unsigned *vp = x + warp * 8 + col;
   const unsigned *xsp = xs + warp * 128;
 
@@ -392,7 +393,8 @@ __global__ void __launch_bounds__(4 * 32, 5)
     raw[2] = (lane < 5) ? __ldcs(sp) : 0u;
     sx[2] = down_activation<Tiled>(xsp);
     {
-      unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
+      unsigned v0 = down_activation<Tiled>(vp),
+               v4 = down_activation<Tiled>(vp + 4);
       vp += Warps * 8;
       unsigned sw = decode_scales5(raw[0], bit_pos, base_byte, m.ws_swizzled,
                                    abs_row, i, BLOCKS);
@@ -408,7 +410,8 @@ __global__ void __launch_bounds__(4 * 32, 5)
     raw[0] = (lane < 5) ? __ldcs(sp) : 0u;
     sx[0] = down_activation<Tiled>(xsp);
     {
-      unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
+      unsigned v0 = down_activation<Tiled>(vp),
+               v4 = down_activation<Tiled>(vp + 4);
       vp += Warps * 8;
       unsigned sw = decode_scales5(raw[1], bit_pos, base_byte, m.ws_swizzled,
                                    abs_row, i, BLOCKS);
@@ -424,7 +427,8 @@ __global__ void __launch_bounds__(4 * 32, 5)
     raw[1] = (lane < 5) ? __ldcs(sp) : 0u;
     sx[1] = down_activation<Tiled>(xsp);
     {
-      unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
+      unsigned v0 = down_activation<Tiled>(vp),
+               v4 = down_activation<Tiled>(vp + 4);
       vp += Warps * 8;
       unsigned sw = decode_scales5(raw[2], bit_pos, base_byte, m.ws_swizzled,
                                    abs_row, i, BLOCKS);
@@ -440,7 +444,8 @@ __global__ void __launch_bounds__(4 * 32, 5)
     p4[2] = __ldcs(wp + 4);
     raw[2] = (lane < 5) ? __ldcs(sp) : 0u;
     sx[2] = down_activation<Tiled>(xsp);
-    unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
+    unsigned v0 = down_activation<Tiled>(vp),
+             v4 = down_activation<Tiled>(vp + 4);
     vp += Warps * 8;
     unsigned sw = decode_scales5(raw[0], bit_pos, base_byte, m.ws_swizzled,
                                  abs_row, i, BLOCKS);
@@ -448,7 +453,8 @@ __global__ void __launch_bounds__(4 * 32, 5)
     i += Warps;
   }
   {
-    unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
+    unsigned v0 = down_activation<Tiled>(vp),
+             v4 = down_activation<Tiled>(vp + 4);
     vp += Warps * 8;
     unsigned sw = decode_scales5(raw[1], bit_pos, base_byte, m.ws_swizzled,
                                  abs_row, i, BLOCKS);
@@ -456,7 +462,8 @@ __global__ void __launch_bounds__(4 * 32, 5)
     i += Warps;
   }
   {
-    unsigned v0 = down_activation<Tiled>(vp), v4 = down_activation<Tiled>(vp + 4);
+    unsigned v0 = down_activation<Tiled>(vp),
+             v4 = down_activation<Tiled>(vp + 4);
     unsigned sw = decode_scales5(raw[2], bit_pos, base_byte, m.ws_swizzled,
                                  abs_row, i, BLOCKS);
     mma_n1_step(a, b, c, d, v0, v4, p0[2], p4[2], sx[2], sw);
@@ -484,10 +491,11 @@ decode_scales5_row(unsigned raw, int bit_pos, unsigned base4,
   return sw;
 }
 
-__device__ __forceinline__ void
-mma_n16_step(float &a, float &b, float &c, float &d, unsigned v0, unsigned v1,
-             unsigned v2, unsigned v3, unsigned p0, unsigned p4, unsigned sx,
-             unsigned sw) {
+__device__ __forceinline__ void mma_n16_step(float &a, float &b, float &c,
+                                             float &d, unsigned v0, unsigned v1,
+                                             unsigned v2, unsigned v3,
+                                             unsigned p0, unsigned p4,
+                                             unsigned sx, unsigned sw) {
   asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale."
                "scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, "
@@ -509,25 +517,26 @@ mlp_mma_n16_reduce8(float (&partial)[8][128], int blk, int t, int warp, int row,
   if (t < 128) {
     float sum = 0;
 #pragma unroll
-    for (int j = 0; j < 8; j++)
-      sum += partial[j][t];
+    for (auto &part : partial)
+      sum += part[t];
     out[(t >> 3) * M + blk * 8 + (t & 7)] = bf16(alpha * sum);
   }
 }
 
 // Kernels for a few rows, 16 to a tile, whose activations gl_quant4_tiled lays
-// out. DRAM delivers a weight once for all of them. A block takes 16 weight rows
-// so that it reads the activations half as often as with eight.
+// out. DRAM delivers a weight once for all of them. A block takes 16 weight
+// rows so that it reads the activations half as often as with eight.
 constexpr int row_warps = 8, row_groups = 2; // of eight weight rows a warp
 template <int Tiles, int K> struct TiledRows {
   const uint4 *x;
   const unsigned *scales;
   uint4 v[Tiles];
   unsigned s[Tiles];
-  __device__ __forceinline__ TiledRows(const uint4 *x, const unsigned *scales,
-                                       int warp, int lane)
-      : x(x + warp * 32 + lane),
-        scales(scales + warp * 128 + (lane / 4 + 8 * (lane & 1)) * 4) {}
+  __device__ __forceinline__ TiledRows(const uint4 *tiles,
+                                       const unsigned *tile_scales, int warp,
+                                       int lane)
+      : x(tiles + warp * 32 + lane),
+        scales(tile_scales + warp * 128 + (lane / 4 + 8 * (lane & 1)) * 4) {}
   __device__ __forceinline__ void load() {
 #pragma unroll
     for (int i = 0; i < Tiles; i++) {

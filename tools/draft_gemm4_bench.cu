@@ -4,7 +4,8 @@
 //
 // Build and run:
 //   /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a \
-//     tools/draft_gemm4_bench.cu -lcublasLt -lcublas -o artifacts/draft_gemm4_bench
+//     tools/draft_gemm4_bench.cu -lcublasLt -lcublas -o
+//     artifacts/draft_gemm4_bench
 //   ./artifacts/draft_gemm4_bench [reps] [--sweep]
 #include "../kernels/engine.cu"
 #include <cmath>
@@ -126,17 +127,17 @@ static bool compare_exact(const char *label, const void *ref_dev,
       mismatches++;
     }
   }
-  printf("MISMATCH %-28s: %zu/%zu elems (first idx=%zu ref=0x%0*x got=0x%0*x)\n",
-         label, mismatches, elems, first_idx, float_out ? 8 : 4, first_ref,
-         float_out ? 8 : 4, first_got);
+  printf(
+      "MISMATCH %-28s: %zu/%zu elems (first idx=%zu ref=0x%0*x got=0x%0*x)\n",
+      label, mismatches, elems, first_idx, float_out ? 8 : 4, first_ref,
+      float_out ? 8 : 4, first_got);
   return false;
 }
 
 static void check_case(const char *tag, int m, int n, int k, float global,
                        bool float_out, const std::vector<uint8_t> &hw,
                        const std::vector<uint8_t> &hs,
-                       const std::vector<uint16_t> &hx,
-                       bool check_all_shapes) {
+                       const std::vector<uint16_t> &hx, bool check_all_shapes) {
   uint8_t *dw, *ds;
   bf16 *dx;
   void *dref, *dgot;
@@ -171,11 +172,11 @@ static void check_case(const char *tag, int m, int n, int k, float global,
     }
   }
 
-  cudaFree(dw);
-  cudaFree(ds);
-  cudaFree(dx);
-  cudaFree(dref);
-  cudaFree(dgot);
+  (void)cudaFree(dw);
+  (void)cudaFree(ds);
+  (void)cudaFree(dx);
+  (void)cudaFree(dref);
+  (void)cudaFree(dgot);
 }
 
 static void run_bitwise_suite() {
@@ -219,14 +220,15 @@ static void run_bitwise_suite() {
       for (size_t i = 0; i < hx.size(); i++)
         hx[i] = (i % 19 == 0) ? special_bf16[i % 12] : to_bf16(nd(rng));
     } else if (mode == 1) {
-      // Negative-zero cancellation: all -0.0 E2M1 (0x88) and -0.0 BF16 (0x8000).
+      // Negative-zero cancellation: all -0.0 E2M1 (0x88) and -0.0 BF16
+      // (0x8000).
       std::fill(hw.begin(), hw.end(), 0x88);
       std::fill(hs.begin(), hs.end(), 0x80);
       std::fill(hx.begin(), hx.end(), 0x8000);
     } else {
       // Include FP8 NaNs (0x7f, 0xff) and BF16 Inf/NaN.
-      for (size_t i = 0; i < hw.size(); i++)
-        hw[i] = uint8_t(rng());
+      for (unsigned char &i : hw)
+        i = uint8_t(rng());
       for (size_t i = 0; i < hs.size(); i++)
         hs[i] = uint8_t(i & 255);
       for (size_t i = 0; i < hx.size(); i++)
@@ -261,13 +263,15 @@ static void run_bitwise_suite() {
         char tag[64];
         snprintf(tag, sizeof(tag), "m%d-n%d-k%d-%s", m, n, k,
                  fo ? "f32" : "bf16");
-        check_case(tag, m, n, k, 3.1f / (448.0f * 6.0f), fo, hw, hs, hx,
-                   (n == 1 || n == 7 || n == 8 || n == 9 || n == 15 || n == 16));
+        check_case(
+            tag, m, n, k, 3.1f / (448.0f * 6.0f), fo, hw, hs, hx,
+            (n == 1 || n == 7 || n == 8 || n == 9 || n == 15 || n == 16));
       }
     }
   }
 
-  printf("All adversarial and edge-case bitwise checks PASSED (bit-identical).\n");
+  printf(
+      "All adversarial and edge-case bitwise checks PASSED (bit-identical).\n");
 }
 
 static float time_us(int copies, int iters,
@@ -285,8 +289,8 @@ static float time_us(int copies, int iters,
   CK(cudaEventSynchronize(b));
   float ms = 0.0f;
   CK(cudaEventElapsedTime(&ms, a, b));
-  cudaEventDestroy(a);
-  cudaEventDestroy(b);
+  (void)cudaEventDestroy(a);
+  (void)cudaEventDestroy(b);
   return ms * 1e3f / iters;
 }
 
@@ -313,15 +317,15 @@ int main(int argc, char **argv) {
   BenchShape shapes[] = {
       {"lm_head_n15", 202048, 6656, 15, true, 1},
       {"lm_head_n16", 202048, 6656, 16, true, 1},
-      {"lm_head_n8",  202048, 6656, 8,  true, 1},
-      {"lm_head_n1",  202048, 6656, 1,  true, 1},
-      {"gate/up_n16", 19968,  6656, 16, false, 4},
-      {"down_n16",    6656,  19968, 16, false, 4},
-      {"fc_n16",      6656,  33280, 16, false, 2},
-      {"o_proj_n16",  6656,   4096, 16, false, 10},
-      {"q_proj_n16",  4096,   6656, 16, false, 10},
-      {"k/v_n16",     1024,   6656, 16, false, 40},
-      {"k/v_n4",      1024,   6656, 4,  false, 40},
+      {"lm_head_n8", 202048, 6656, 8, true, 1},
+      {"lm_head_n1", 202048, 6656, 1, true, 1},
+      {"gate/up_n16", 19968, 6656, 16, false, 4},
+      {"down_n16", 6656, 19968, 16, false, 4},
+      {"fc_n16", 6656, 33280, 16, false, 2},
+      {"o_proj_n16", 6656, 4096, 16, false, 10},
+      {"q_proj_n16", 4096, 6656, 16, false, 10},
+      {"k/v_n16", 1024, 6656, 16, false, 40},
+      {"k/v_n4", 1024, 6656, 4, false, 40},
   };
 
   std::mt19937 rng(1234);
@@ -362,8 +366,10 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&dw, wbytes * s.copies));
     CK(cudaMalloc(&ds, sbytes * s.copies));
     for (int c = 0; c < s.copies; c++) {
-      CK(cudaMemcpy(dw + wbytes * c, hw.data(), wbytes, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(ds + sbytes * c, hs.data(), sbytes, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(dw + wbytes * c, hw.data(), wbytes,
+                    cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(ds + sbytes * c, hs.data(), sbytes,
+                    cudaMemcpyHostToDevice));
     }
     CK(cudaMalloc(&dx, xelems * 2));
     CK(cudaMemcpy(dx, hx.data(), xelems * 2, cudaMemcpyHostToDevice));
@@ -415,11 +421,11 @@ int main(int argc, char **argv) {
       }
     }
 
-    cudaFree(dw);
-    cudaFree(ds);
-    cudaFree(dx);
-    cudaFree(dref);
-    cudaFree(dgot);
+    (void)cudaFree(dw);
+    (void)cudaFree(ds);
+    (void)cudaFree(dx);
+    (void)cudaFree(dref);
+    (void)cudaFree(dgot);
   }
   return 0;
 }

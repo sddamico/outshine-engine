@@ -22,7 +22,7 @@ type End = NonZeroU32;
 
 /// The tokens of a request, prompt and reply, and where every run of `MATCH`
 /// of them occurs.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Text {
     tokens: Vec<u32>,
     latest: HashMap<[u32; MATCH], End>,
@@ -56,7 +56,7 @@ impl Text {
         let earlier = self
             .tokens
             .last_chunk()
-            .zip(End::new(self.tokens.len() as u32))
+            .zip(u32::try_from(self.tokens.len()).ok().and_then(End::new))
             .and_then(|(&run, end)| self.latest.insert(run, end));
         self.earlier.push(earlier);
     }

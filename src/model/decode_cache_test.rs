@@ -18,13 +18,8 @@ fn queued_greedy_matches_synchronous_logits_across_stops() -> Result<()> {
         model.step(&mut s, expected[i], None, false)?;
         model.project_logits()?;
         let logits = model.a.logits.to_floats(model.config.vocab_size)?;
-        let id = logits
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-            .unwrap()
-            .0;
-        expected.push(id as u32);
+        let best = (0..).zip(&logits).max_by(|(_, a), (_, b)| a.total_cmp(b));
+        expected.push(best.context("no logits")?.0);
         states.push(model.a.x.read(model.config.hidden_size * 2)?);
     }
     for (limit, take) in [(1, 1), (2, 2), (13, 4), (13, 1), (13, 13)] {

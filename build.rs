@@ -1,10 +1,10 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, error::Error, path::PathBuf, process::Command};
 
-fn main() {
+fn main() -> Result<(), Box<dyn Error>> {
     let cuda = env::var("CUDA_HOME").unwrap_or_else(|_| "/opt/cuda".into());
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
     let object = out.join("kernels.o");
-    let status = Command::new(format!("{cuda}/bin/nvcc"))
+    run(Command::new(format!("{cuda}/bin/nvcc"))
         .args([
             "-std=c++17",
             "-O3",
@@ -16,19 +16,11 @@ fn main() {
             "kernels/engine.cu",
             "-o",
         ])
-        .arg(&object)
-        .status()
-        .expect("CUDA compiler unavailable");
-    assert!(status.success(), "CUDA compilation failed");
-    assert!(
-        Command::new("ar")
-            .arg("crs")
-            .arg(out.join("liboutshine_cuda.a"))
-            .arg(object)
-            .status()
-            .unwrap()
-            .success()
-    );
+        .arg(&object))?;
+    run(Command::new("ar")
+        .arg("crs")
+        .arg(out.join("liboutshine_cuda.a"))
+        .arg(object))?;
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-search=native={cuda}/lib64");
     println!("cargo:rustc-link-lib=static=outshine_cuda");
@@ -38,4 +30,15 @@ fn main() {
     println!("cargo:rustc-link-arg=-Wl,-rpath,{cuda}/lib64");
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    Ok(())
+}
+fn run(command: &mut Command) -> Result<(), Box<dyn Error>> {
+    let program = command.get_program().display().to_string();
+    let status = command
+        .status()
+        .map_err(|error| format!("{program} cannot run: {error}"))?;
+    if !status.success() {
+        return Err(format!("{program} failed: {status}").into());
+    }
+    Ok(())
 }

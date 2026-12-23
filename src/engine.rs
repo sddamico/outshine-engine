@@ -17,7 +17,8 @@ use crate::{
     sampling::Sampler,
     slot::Slot,
     speculative::{self, BLOCK, End, Lane},
-    vision::Vision,
+    video,
+    vision::{Media, Vision},
 };
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
@@ -42,7 +43,7 @@ pub struct Settings {
     /// Tokens that the conversations on the GPU can have together.
     pub shared_context: usize,
     pub prefill_chunk: usize,
-    /// DFlash2 checkpoint; without one every token takes a full pass.
+    /// `DFlash2` checkpoint; without one every token takes a full pass.
     pub draft_root: Option<PathBuf>,
     pub seed: Option<u64>,
     pub memory_mode: MemoryMode,
@@ -87,7 +88,7 @@ impl Seat {
     fn replies(&self) -> bool {
         self.turn.as_ref().is_some_and(|turn| turn.reply.is_some())
     }
-    fn worth_saving(&self) -> bool {
+    const fn worth_saving(&self) -> bool {
         self.slot.live.ids.len() >= WORTH_SAVING
     }
     /// Whether `prompt` goes on with this conversation. A client that rewords the last
@@ -143,11 +144,6 @@ const REPLY_ROOM: usize = 32 << 10;
 const LANES: usize = VERIFY_ROWS / (2 * BLOCK);
 /// Tokens a reply without drafts gets while others wait for the GPU.
 const BURST: usize = 16;
-const IMAGE: u32 = 200092;
-const VIDEO: u32 = 200091;
-fn is_placeholder(token: u32) -> bool {
-    matches!(token, IMAGE | VIDEO)
-}
 
 /// Whether a waiting request can start.
 enum Place {
@@ -209,8 +205,8 @@ impl Engine {
                 }
             }
         }
-        let checkpoints: Vec<_> = std::iter::once(root).chain(&settings.draft_root).collect();
-        let checkpoints: Vec<_> = checkpoints.into_iter().map(PathBuf::as_path).collect();
+        let checkpoints = std::iter::once(root).chain(&settings.draft_root);
+        let checkpoints: Vec<_> = checkpoints.map(PathBuf::as_path).collect();
         let cache_file = settings.cache_file.as_ref();
         let cache_file = cache_file
             .map(|path| HostCache::file(path, &checkpoints, &seats[0].slot))
@@ -268,7 +264,7 @@ impl Engine {
         }
         self.store_cache();
         // The end of the process frees its memory sooner.
-        std::mem::forget(self);
+        let _ = std::mem::ManuallyDrop::new(self);
     }
     fn is_idle(&self) -> bool {
         self.waiting.is_empty() && self.seats.iter().all(|seat| seat.turn.is_none())
@@ -352,6 +348,7 @@ impl Engine {
         let read = match read {
             Ok(read) => read,
             Err(e) => {
+                // A client that hung up does not need the answer.
                 let _ = ready.send(Err(e.to_string()));
                 return;
             }
@@ -402,9 +399,9 @@ impl Engine {
     }
     fn media(&mut self, prepared: &messages::Prepared) -> Result<Features> {
         let mut features = Features::new();
-        for (video, source) in &prepared.media {
+        for (media, source) in &prepared.media {
             let mut hasher = DefaultHasher::new();
-            (video, &source.data).hash(&mut hasher);
+            (media, &source.data).hash(&mut hasher);
             let hash = hasher.finish();
             let waiting = self.waiting.iter().flat_map(|turn| &turn.features);
             let mut known = self
@@ -413,22 +410,25 @@ impl Engine {
                 .flat_map(|seat| &seat.features)
                 .chain(waiting);
             if let Some((_, known)) = known.find(|(h, _)| *h == hash) {
-                features.push((hash, known.clone()));
+                features.push((hash, Rc::clone(known)));
                 continue;
             }
             let data = base64::engine::general_purpose::STANDARD
                 .decode(&source.data)
                 .context("invalid media base64")?;
-            if self.vision.is_none() {
+            let vision = if let Some(vision) = &self.vision {
+                vision
+            } else {
                 self.model.release_decode_caches();
                 tracing::info!("loading vision encoder");
-                self.vision = Some(Vision::load(&self.root, &self.model.gpu)?);
-            }
-            let vision = self.vision.as_ref().unwrap();
-            let encoded = if *video {
-                crate::video::encode(vision, &self.model.gpu, &data, self.model.max_context)?
-            } else {
-                vision.image(&self.model.gpu, &data)?
+                self.vision
+                    .insert(Vision::load(&self.root, &self.model.gpu)?)
+            };
+            let encoded = match media {
+                Media::Video => {
+                    video::encode(vision, &self.model.gpu, &data, self.model.max_context)?
+                }
+                Media::Image => vision.image(&self.model.gpu, &data)?,
             };
             features.push((hash, Rc::new(encoded)));
         }
@@ -441,13 +441,10 @@ impl Engine {
         let features = self.media(prepared)?;
         let mut offset = 0;
         for (_, feature) in &features {
-            let marker = if feature.token == IMAGE {
-                "<|patch|>"
-            } else {
-                "<|video|>"
-            };
-            let index = rendered[offset..]
-                .find(marker)
+            let marker = feature.media.token();
+            let index = rendered
+                .get(offset..)
+                .and_then(|rest| rest.find(marker))
                 .context("media placeholder missing")?
                 + offset;
             rendered.replace_range(index..index + marker.len(), &feature.replacement);
@@ -457,7 +454,7 @@ impl Engine {
         let known = live.chain(self.host_cache.transcripts());
         let mut transcript = self.prompt.transcribe(&rendered, known)?;
         let mut placeholders = (0..transcript.ids.len())
-            .filter(|&i| is_placeholder(transcript.ids[i]))
+            .filter(|&i| self.prompt.is_placeholder(transcript.ids[i]))
             .collect::<Vec<_>>()
             .into_iter();
         for (hash, feature) in &features {
@@ -497,8 +494,9 @@ impl Engine {
         while let Some(turn) = self.waiting.get(i) {
             match self.place(&turn.prompt, turn.budget) {
                 Place::Seat(seat) => {
-                    let turn = self.waiting.remove(i).unwrap();
-                    if let Err(error) = self.start(seat, turn) {
+                    if let Some(turn) = self.waiting.remove(i)
+                        && let Err(error) = self.start(seat, turn)
+                    {
                         self.fail(seat, &error);
                     }
                 }
@@ -609,7 +607,7 @@ impl Engine {
         let tokens = turn.prompt.ids.len();
         let reserved = self.reservation(tokens, turn.budget);
         let prompt = turn.prompt.clone();
-        self.seats[seat].features = turn.features.clone();
+        self.seats[seat].features.clone_from(&turn.features);
         self.seats[seat].turn = Some(turn);
         let room = self.missing_pages(seat, reserved);
         ensure!(self.make_room(seat, room)?, "no room for the conversation");
@@ -666,7 +664,7 @@ impl Engine {
         // they are also kept on their own.
         let opening = self.prompt.first_message(&prompt.ids);
         let seat = &mut self.seats[seat];
-        let turn = seat.turn.as_mut().unwrap();
+        let turn = seat.turn.as_mut().context("the request is gone")?;
         turn.reused = reused;
         if opening >= WORTH_SAVING && reused < opening && opening < tokens {
             turn.opening = opening;
@@ -700,13 +698,15 @@ impl Engine {
             ids.len()
         };
         let end = part.min(start + model.pass_rows());
-        let read = ids[..start].iter().filter(|&&id| is_placeholder(id));
+        let read = ids[..start]
+            .iter()
+            .filter(|&&id| self.prompt.is_placeholder(id));
         let embeddings = turn.features.iter().flat_map(|(_, f)| &f.embeddings);
         let mut embeddings = embeddings.skip(read.count());
         let media: Vec<_> = ids[start..end]
             .iter()
             .map(|&id| {
-                let embedding = is_placeholder(id).then(|| embeddings.next());
+                let embedding = self.prompt.is_placeholder(id).then(|| embeddings.next());
                 embedding.flatten().map(Vec::as_slice)
             })
             .collect();
@@ -733,7 +733,7 @@ impl Engine {
     }
     fn begin_reply(&mut self, seat: usize, token: u32) {
         let Seat { turn, text, .. } = &mut self.seats[seat];
-        let turn = turn.as_mut().expect("a request was read");
+        let Some(turn) = turn else { return };
         let mut text = std::mem::take(text);
         if turn.speculative {
             text.resume(&turn.prompt.ids);
@@ -805,9 +805,10 @@ impl Engine {
         match speculative::round(&mut self.model, draft, &mut lanes) {
             Ok(rounds) => {
                 for (&i, (round, walk)) in seats.iter().zip(&rounds) {
-                    let turn = self.seats[i].turn.as_mut().expect("a request replies");
-                    let went = turn.advance(&self.prompt, round, walk);
-                    self.go_on(i, went);
+                    if let Some(turn) = &mut self.seats[i].turn {
+                        let went = turn.advance(&self.prompt, round, walk);
+                        self.go_on(i, went);
+                    }
                 }
             }
             Err(error) => seats.iter().for_each(|&i| self.fail(i, &error)),

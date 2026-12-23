@@ -101,9 +101,9 @@ enum ToolEntry {
         name: String,
         #[serde(default)]
         description: String,
-        tools: Vec<ToolEntry>,
+        tools: Vec<Self>,
     },
-    /// Tools that OpenAI's servers run, such as `web_search`, and free-form ones.
+    /// Tools that `OpenAI`'s servers run, such as `web_search`, and free-form ones.
     #[serde(other)]
     Unsupported,
 }
@@ -147,7 +147,7 @@ fn tools(entries: Vec<ToolEntry>) -> Result<Vec<Tool>> {
                             tools.push(function.tool(Some(Namespace {
                                 name: name.clone(),
                                 description: description.clone(),
-                            })))
+                            })));
                         }
                         ToolEntry::Namespace { .. } => bail!("namespaces cannot be nested"),
                         ToolEntry::Unsupported => {}
@@ -394,6 +394,7 @@ impl Translator {
         fields["output_index"] = self.output().len().into();
         self.event(kind, fields)
     }
+    #[expect(clippy::expect_used, reason = "`new` puts the list there")]
     fn output(&mut self) -> &mut Vec<Value> {
         self.response["output"]
             .as_array_mut()

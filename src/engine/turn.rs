@@ -82,19 +82,21 @@ impl Turn {
     }
     pub fn fail(&self, error: &anyhow::Error) {
         tracing::warn!(%error, "inference request failed");
+        // The client may be gone, which is one reason to fail.
         let _ = self
             .emit(json!({"type":"error","error":{"type":"api_error","message":error.to_string()}}));
     }
 
     /// Hands tokens to the client as `Reply` emits them.
-    fn feed(&mut self, p: &Prompt) -> (&mut Reply, impl FnMut(u32) -> Result<bool>) {
+    fn feed(&mut self, p: &Prompt) -> Result<(&mut Reply, impl FnMut(u32) -> Result<bool>)> {
         let (output, request, events) = (&mut self.output, &self.request, &self.events);
         let mut emit = |event| events.send(event).context("client disconnected");
         let feed = move |token| {
             let (tools, stops) = (&request.tools, &request.stop_sequences);
             output.feed(token, p, tools, stops, &mut emit)
         };
-        (self.reply.as_mut().expect("the prompt is read"), feed)
+        let reply = self.reply.as_mut().context("the prompt is not read")?;
+        Ok((reply, feed))
     }
     /// Starts the reply with the token after the prompt, which `text` holds.
     pub fn reply(&mut self, p: &Prompt, text: Text, token: u32) -> Result<Option<End>> {
@@ -103,11 +105,11 @@ impl Turn {
         self.emit_token(p, token)
     }
     pub fn emit_token(&mut self, p: &Prompt, token: u32) -> Result<Option<End>> {
-        let (reply, mut feed) = self.feed(p);
+        let (reply, mut feed) = self.feed(p)?;
         reply.emit(token, &mut feed)
     }
     pub fn advance(&mut self, p: &Prompt, round: &Round, walk: &Walk) -> Result<Option<End>> {
-        let (reply, feed) = self.feed(p);
+        let (reply, feed) = self.feed(p)?;
         reply.advance(round, walk, feed)
     }
 

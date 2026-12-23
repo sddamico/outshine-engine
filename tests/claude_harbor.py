@@ -7,21 +7,25 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
-from claude_code import ROOT, bridge, client_args
+from claude_code import ROOT, Arg, bridge, client_args
+
+type Json = dict[str, Any]
 
 TASKS = ("termenv-preserve-ansi-resets", "sqlfmt-create-table-ddl-formatting")
 TOOLS = "Read,Edit,Write,Bash,Glob,Grep"
 
 
-def docker(*args, **opts):
-    return subprocess.check_output(["docker", *args], **opts)
+def docker(*args: Arg) -> bytes:
+    return subprocess.check_output(["docker", *args])
 
 
 @contextmanager
-def container(spec, *options):
+def container(spec: Json, *options: str) -> Generator[str]:
     env = spec["environment"]
     image = env["docker_image"]
     if not image.startswith("public.ecr.aws/d3j8x8q7/swe-bench-202605:"):
@@ -29,9 +33,10 @@ def container(spec, *options):
     # fmt: off
     cid = docker(
         "run", "--rm", "-d", "--pull=never", "--network=none", "--cap-drop=ALL",
-        "--security-opt=no-new-privileges", f"--cpus={env['cpus']}", f"--memory={env['memory_mb']}m", "--pids-limit=512",
-        "-w", "/app", *options, image, "sleep", "infinity", text=True,
-    ).strip()
+        "--security-opt=no-new-privileges", f"--cpus={env['cpus']}",
+        f"--memory={env['memory_mb']}m", "--pids-limit=512",
+        "-w", "/app", *options, image, "sleep", "infinity",
+    ).decode().strip()
     # fmt: on
     try:
         yield cid
@@ -40,7 +45,7 @@ def container(spec, *options):
 
 
 @contextmanager
-def project(args, spec):
+def project(args: argparse.Namespace, spec: Json) -> Generator[str]:
     with tempfile.TemporaryDirectory() as tmp:
         socket = Path(tmp) / "messages"
         with bridge(socket, args.port):
@@ -64,10 +69,10 @@ def project(args, spec):
                 yield cid
 
 
-def run_client(args, task, out, spec):
+def run_client(args: argparse.Namespace, task: Path, out: Path, spec: Json) -> Json:
     base = spec["metadata"]["base_commit_hash"]
     with project(args, spec) as cid:
-        if docker("exec", cid, "git", "rev-parse", "HEAD", text=True).strip() != base:
+        if docker("exec", cid, "git", "rev-parse", "HEAD").decode().strip() != base:
             raise RuntimeError("task image does not match base commit")
         # fmt: off
         command = [
@@ -75,7 +80,8 @@ def run_client(args, task, out, spec):
             "bash", "-c", 'export PATH="/opt:$PATH"; exec outshine-code claude "$@"', "client",
             "-p", (task / "instruction.md").read_text(), "--strict-mcp-config",
             "--setting-sources", "", "--no-session-persistence", "--max-turns", str(args.turns),
-            "--tools", TOOLS, "--allowedTools", TOOLS, "--output-format", "stream-json", "--verbose",
+            "--tools", TOOLS, "--allowedTools", TOOLS,
+            "--output-format", "stream-json", "--verbose",
         ]
         # fmt: on
         start = time.monotonic()
@@ -95,9 +101,9 @@ def run_client(args, task, out, spec):
         return {"seconds": round(elapsed, 2), "exit": result.returncode, "patch_bytes": len(patch)}
 
 
-def summarize(events):
+def summarize(events: Path) -> Json:
     peak = 0
-    summary = {}
+    summary: Json = {}
     with events.open() as lines:
         for line in lines:
             event = json.loads(line)
@@ -116,7 +122,7 @@ def summarize(events):
     return {"peak_input_tokens": peak, **summary}
 
 
-def grade(task, out, spec):
+def grade(task: Path, out: Path, spec: Json) -> Json:
     with container(spec) as cid:
         docker("exec", cid, "mkdir", "-p", "/logs/artifacts", "/logs/verifier")
         docker("cp", task / "tests", f"{cid}:/tests")
@@ -133,12 +139,14 @@ def grade(task, out, spec):
     return json.loads((out / "verifier/reward.json").read_text())
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dataset", type=Path, default=Path.home() / ".local/state/ctxctl/harbor-datasets/hard12"
     )
-    parser.add_argument("--output", type=Path, required=True, help="new directory for patches and logs")
+    parser.add_argument(
+        "--output", type=Path, required=True, help="new directory for patches and logs"
+    )
     parser.add_argument("--task", choices=TASKS, action="append")
     parser.add_argument("--effort", choices=("low", "medium", "high"), required=True)
     parser.add_argument("--turns", type=int, default=100)
@@ -151,7 +159,7 @@ def main():
         spec = tomllib.loads((task / "task.toml").read_text())
         out = args.output / name
         out.mkdir()
-        report = {"task": name, "effort": args.effort, "max_turns": args.turns}
+        report: Json = {"task": name, "effort": args.effort, "max_turns": args.turns}
         report.update(run_client(args, task, out, spec))
         report.update(summarize(out / "events.jsonl"))
         report.update(grade(task, out, spec))

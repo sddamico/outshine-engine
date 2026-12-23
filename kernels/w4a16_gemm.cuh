@@ -3,7 +3,7 @@
 constexpr int DG_WARPS = 4, DG_K = 64;
 
 __device__ __forceinline__ void dg_cp_async_ca_16(void *dst, const void *src) {
-  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
                :
                : "r"(addr), "l"(src)
@@ -29,9 +29,11 @@ __device__ __forceinline__ void dg_ldmatrix_x2(uint32_t &r0, uint32_t &r1,
                : "=r"(r0), "=r"(r1)
                : "r"(smem_addr));
 }
-__device__ __forceinline__ void dg_mma_m16n8k16_bf16(
-    float &c0, float &c1, float &c2, float &c3, uint32_t a0, uint32_t a1,
-    uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+__device__ __forceinline__ void dg_mma_m16n8k16_bf16(float &c0, float &c1,
+                                                     float &c2, float &c3,
+                                                     uint32_t a0, uint32_t a1,
+                                                     uint32_t a2, uint32_t a3,
+                                                     uint32_t b0, uint32_t b1) {
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -76,9 +78,9 @@ __device__ __forceinline__ uint32_t dg_dequant_byte_e2m1x2(uint32_t word,
 
 // Transpose 16x64 packed NVFP4 weights (loaded as one uint4 per lane) across
 // each 4-lane quad directly into m16n8k16 A-fragment byte order for d=0..3.
-__device__ __forceinline__ void dg_transpose_w16x64(
-    uint4 p, bool odd, bool hi2, uint32_t &r0_lo, uint32_t &r1_lo,
-    uint32_t &r0_hi, uint32_t &r1_hi) {
+__device__ __forceinline__ void
+dg_transpose_w16x64(uint4 p, bool odd, bool hi2, uint32_t &r0_lo,
+                    uint32_t &r1_lo, uint32_t &r0_hi, uint32_t &r1_hi) {
   uint32_t even_lo = __byte_perm(p.x, p.z, 0x6420);
   uint32_t odd_lo = __byte_perm(p.x, p.z, 0x7531);
   uint32_t even_hi = __byte_perm(p.y, p.w, 0x6420);
@@ -155,11 +157,11 @@ __device__ __forceinline__ void compensated_add(float &sum, float &error,
 // ends closer to the exact product than gemv4.
 template <int WM, int MR, int NR, typename Out,
           bool Unroll2 = (WM != 2 || MR != 2), bool Compensated = false>
-__device__ __forceinline__ void w4a16_tile(int tile,
-                    const uint8_t *__restrict__ w,
-                    const uint8_t *__restrict__ scales, float global,
-                    const bf16 *__restrict__ x, Out *__restrict__ out, int m,
-                    int n, int k) {
+__device__ __forceinline__ void
+w4a16_tile(int tile, const uint8_t *__restrict__ w,
+           const uint8_t *__restrict__ scales, float global,
+           const bf16 *__restrict__ x, Out *__restrict__ out, int m, int n,
+           int k) {
   constexpr int SUM_ROWS = NR < 16 ? NR : 16; // reduced at a time
   constexpr int EP_STRIDE = 20;
   constexpr uint32_t X_STAGE_BYTES = sizeof(uint4) * DG_WARPS * NR * 8;
@@ -186,12 +188,14 @@ __device__ __forceinline__ void w4a16_tile(int tile,
 
   float acc[MR][NR / 8][4]{};
 
-  auto sync_k = [&]() {
+  auto sync_k = [&] {
     if constexpr (WM == 1) {
       __syncwarp();
     } else {
       int bar_id = warp_k + 1;
-      asm volatile("bar.sync %0, %1;\n" : : "r"(bar_id), "n"(WM * 32)
+      asm volatile("bar.sync %0, %1;\n"
+                   :
+                   : "r"(bar_id), "n"(WM * 32)
                    : "memory");
     }
   };
@@ -224,7 +228,7 @@ __device__ __forceinline__ void w4a16_tile(int tile,
 
   const int ldm_r = NR == 8 ? (lane & 7) : ((lane & 7) + ((lane >> 4) << 3));
   const int ldm_c0 = ((lane >> 3) & 1) ^ (lane & 7);
-  const uint32_t x_smem_base0 = static_cast<uint32_t>(
+  const auto x_smem_base0 = static_cast<uint32_t>(
       __cvta_generic_to_shared(&shared.x_buf[0][warp_k][ldm_r][0]));
 
   const size_t w_row_stride = size_t(k) >> 1;
@@ -236,9 +240,9 @@ __device__ __forceinline__ void w4a16_tile(int tile,
   for (int mr = 0; mr < MR; mr++) {
     int m0 = m_base + mr * 16;
     valid_m[mr] = (m0 < m);
-    size_t row = size_t(valid_m[mr] ? (m0 + load_row_off) : 0);
-    w_ptr[mr] = w + row * w_row_stride +
-                (size_t(warp_k) * DG_K + load_half * 32) / 2;
+    auto row = size_t(valid_m[mr] ? (m0 + load_row_off) : 0);
+    w_ptr[mr] =
+        w + row * w_row_stride + (size_t(warp_k) * DG_K + load_half * 32) / 2;
     s_ptr[mr] = scales + row * s_row_stride +
                 (size_t(warp_k) * DG_K + load_half * 32) / 16;
   }
@@ -399,8 +403,8 @@ __device__ __forceinline__ void w4a16_tile(int tile,
 template <bool N8>
 __global__ void __launch_bounds__(128, 5)
     w4a16_rows(Projection p, const bf16 *__restrict__ x, int m, int n, int k) {
-  w4a16_tile<1, 1, N8 ? 8 : 16, bf16, true, true>(blockIdx.x, p.w, p.scales, p.global, x,
-                                         p.out, m, n, k);
+  w4a16_tile<1, 1, N8 ? 8 : 16, bf16, true, true>(blockIdx.x, p.w, p.scales,
+                                                  p.global, x, p.out, m, n, k);
 }
 extern "C" int gl_gemm4_rows(const Projection *p, const void *x, int m, int n,
                              int k) {
@@ -409,8 +413,8 @@ extern "C" int gl_gemm4_rows(const Projection *p, const void *x, int m, int n,
              "unsupported W4A16 GEMM shape %dx%dx%d", m, n, k);
     return -1;
   }
-  (n <= 8 ? w4a16_rows<true> : w4a16_rows<false>)<<<m / 16, 128>>>(
-      *p, (const bf16 *)x, m, n, k);
+  (n <= 8 ? w4a16_rows<true>
+          : w4a16_rows<false>)<<<m / 16, 128>>>(*p, (const bf16 *)x, m, n, k);
   CU(cudaGetLastError());
   return 0;
 }
@@ -426,8 +430,8 @@ __global__ void __launch_bounds__(WM * 128, 8 / WM)
                            const bf16 *__restrict__ x, int n) {
   constexpr int large = 4096 / (16 * WM), small = 256 / (16 * WM);
   const int block = blockIdx.x, kv = block - 2 * large;
-  const Projection &p = kv < 0 ? (block < large ? a.q : a.gate)
-                               : (kv < small ? a.k : a.v);
+  const Projection &p =
+      kv < 0 ? (block < large ? a.q : a.gate) : (kv < small ? a.k : a.v);
   w4a16_tile<WM, 1, N8 ? 8 : 16, bf16, true, true>(
       kv < 0 ? block % large : kv % small, p.w, p.scales, p.global, x, p.out,
       kv < 0 ? 4096 : 256, n, 6656);
@@ -435,8 +439,8 @@ __global__ void __launch_bounds__(WM * 128, 8 / WM)
 template <int WM, bool N8>
 static void launch_project_attention_rows(const AttentionProjections &a,
                                           const bf16 *x, int n) {
-  project_attention_rows<WM, N8><<<2 * (4096 + 256) / (16 * WM), WM * 128>>>(
-      a, x, n);
+  project_attention_rows<WM, N8>
+      <<<2 * (4096 + 256) / (16 * WM), WM * 128>>>(a, x, n);
 }
 extern "C" int gl_project_attention_rows(const void *x, const Projection *p,
                                          int n) {

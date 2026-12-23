@@ -7,7 +7,8 @@ native_context=1048576
 
 case ${1:-} in
   serve)
-    root=$(dirname "$(dirname "$(realpath "$0")")")
+    script=$(realpath "$0")
+    root=${script%/*/*}
     model=${OUTSHINE_MODEL_DIR:-$root/models/Muse-Glimmer-1.5-30B-NVFP4}
     export OUTSHINE_DFLASH_DIR=${OUTSHINE_DFLASH_DIR:-$model-assistant}
     export OUTSHINE_REASONING_GUARD=${OUTSHINE_REASONING_GUARD:-1}

@@ -13,7 +13,7 @@ use crate::{
     speculative::{self, Lane, Reply, Tree},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
 
 const SUFFIXES: [usize; 4] = [16, 64, 400, 1024];
@@ -29,6 +29,14 @@ const ROUND_TOKENS: usize = 300;
 const VERIFIED_TOKENS: usize = 4096;
 /// Tokens before the first rounds, which load kernels and are not reported.
 const WARM_UP: usize = 1024;
+
+#[expect(
+    clippy::print_stdout,
+    reason = "the report is the output of the command"
+)]
+fn print(report: &Value) {
+    println!("{report}");
+}
 
 fn milliseconds(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1e3
@@ -89,7 +97,7 @@ pub fn run(root: &Path, text: &Path, chunk: usize, options: &Options) -> Result<
     let mut report = json!({"chunk": chunk, "cold": cold, "warm": warm});
     if options.score > 0 {
         s.position = 0;
-        report["score"] = scored(&model.score(&mut s, &ids[..options.score + 1], SCORE_STRIDE)?);
+        report["score"] = scored(&model.score(&mut s, &ids[..=options.score], SCORE_STRIDE)?);
     }
     if options.profile {
         s.position = 0;
@@ -101,11 +109,11 @@ pub fn run(root: &Path, text: &Path, chunk: usize, options: &Options) -> Result<
             report[format!("profile_{n}")] = json!(model.gpu.finish_profile());
         }
     }
-    println!("{report}");
+    print(&report);
     Ok(())
 }
 
-fn scored(rows: &[(f64, usize)]) -> serde_json::Value {
+fn scored(rows: &[(f64, usize)]) -> Value {
     let nll: Vec<f64> = rows.iter().map(|&(nll, _)| nll).collect();
     json!({
         "rows": nll.len(),
@@ -118,6 +126,26 @@ fn scored(rows: &[(f64, usize)]) -> serde_json::Value {
 fn median(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(f64::total_cmp);
     samples[samples.len() / 2]
+}
+
+const fn sampler() -> Sampler {
+    Sampler::new(1., 0.95, 64, 0x8ebb_c34a_8823_1d65)
+}
+
+/// Median time of a verify pass over `tree`, in milliseconds.
+fn verify_time(model: &mut Model, sequence: &mut Sequence, tree: &Tree) -> Result<f64> {
+    let mut samples = Vec::new();
+    for _ in 0..PASS_SAMPLES {
+        let started = Instant::now();
+        model.verify_sampled(&mut [Draws {
+            sequence: &mut *sequence,
+            tree,
+            sampler: &mut sampler(),
+        }])?;
+        samples.push(milliseconds(started));
+        model.keep(sequence, 0, &[])?;
+    }
+    Ok(median(samples))
 }
 
 /// Times plain decode steps, verify passes by row count and whole speculative
@@ -137,14 +165,6 @@ pub fn rounds(
         "text has {} tokens, too few for depth {deepest}",
         ids.len()
     );
-    let sampler = || Sampler::new(1., 0.95, 64, 0x8ebb_c34a_8823_1d65);
-    let verify = |model: &mut Model, sequence: &mut Sequence, tree: &Tree| {
-        model.verify_sampled(&mut [Draws {
-            sequence,
-            tree,
-            sampler: &mut sampler(),
-        }])
-    };
     let mut model = Model::load(root, deepest + VERIFIED_TOKENS + chunk, chunk)?;
     model.enable_dflash()?;
     let mut draft = Draft::load(draft_root, &model)?;
@@ -153,7 +173,7 @@ pub fn rounds(
     draft.screen_head(&model)?;
     model.screen_head()?;
     let mut report = Vec::new();
-    for &depth in [WARM_UP].iter().chain(depths) {
+    for &depth in std::iter::once(&WARM_UP).chain(depths) {
         s.position = 0;
         let logits = model.prefill_observed(
             &mut s,
@@ -165,14 +185,7 @@ pub fn rounds(
         let mut passes = Vec::new();
         for rows in PASS_ROWS {
             let chain = Tree::chain(ids[depth], &ids[depth + 1..depth + rows]);
-            let mut samples = Vec::new();
-            for _ in 0..PASS_SAMPLES {
-                let started = Instant::now();
-                verify(&mut model, &mut s, &chain)?;
-                samples.push(milliseconds(started));
-                model.keep(&mut s, 0, &[])?;
-            }
-            passes.push(json!({"rows": rows, "ms": median(samples)}));
+            passes.push(json!({"rows": rows, "ms": verify_time(&mut model, &mut s, &chain)?}));
         }
         let mut trees = Vec::new();
         for rows in TREE_ROWS {
@@ -181,14 +194,7 @@ pub fn rounds(
             for row in 1..rows {
                 tree.push((row - 1) / 2, ids[depth + row]);
             }
-            let mut samples = Vec::new();
-            for _ in 0..PASS_SAMPLES {
-                let started = Instant::now();
-                verify(&mut model, &mut s, &tree)?;
-                samples.push(milliseconds(started));
-                model.keep(&mut s, 0, &[])?;
-            }
-            trees.push(json!({"rows": rows, "ms": median(samples)}));
+            trees.push(json!({"rows": rows, "ms": verify_time(&mut model, &mut s, &tree)?}));
         }
         let mut plain = Vec::new();
         for _ in 0..PASS_SAMPLES {
@@ -243,6 +249,6 @@ pub fn rounds(
             model.score_verified(&mut s, &ids[deepest..=deepest + VERIFIED_TOKENS], rows)?;
         scores.push(json!({"rows": rows, "score": scored(&score)}));
     }
-    println!("{}", json!({"rounds": report, "scores": scores}));
+    print(&json!({"rounds": report, "scores": scores}));
     Ok(())
 }

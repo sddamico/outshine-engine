@@ -1,0 +1,53 @@
+Checks:
+  - '-*'
+  - bugprone-*
+  - cert-*
+  - clang-analyzer-*
+  - misc-*
+  - modernize-*
+  - performance-*
+  - readability-*
+  # Weights and codes are packed in the bits of plain ints.
+  - -bugprone-signed-bitwise
+  # The products are offsets inside a tile, or start with a size_t. The largest the model
+  # has, vocabulary times width, fits an int, and 64-bit indices cost registers.
+  - -bugprone-implicit-widening-of-multiplication-result
+  # It means array subscripts.
+  - -bugprone-integer-division
+  # Positions, rows, widths and head counts are all ints in the kernels' interface.
+  - -bugprone-easily-swappable-parameters
+  # bugprone-unused-return-value checks what matters here, the CUDA calls. This also
+  # wants the length that snprintf returns.
+  - -cert-err33-c
+  # The kernels are one translation unit, whose headers build on each other.
+  - -misc-include-cleaner
+  - -misc-use-anonymous-namespace
+  - -misc-use-internal-linkage
+  # It takes what inline assembly writes for constant.
+  - -misc-const-correctness
+  # The mathematics uses its usual short names, sizes and precedence.
+  - -readability-identifier-length
+  - -readability-magic-numbers
+  - -readability-math-missing-parentheses
+  # A kernel is one loop over its tile, and a split one costs registers.
+  - -readability-function-cognitive-complexity
+  # Kernels count and vote on conditions.
+  - -readability-implicit-bool-conversion
+  # Style that the code base does not follow.
+  - -modernize-avoid-c-arrays
+  - -modernize-avoid-c-style-cast
+  - -modernize-use-trailing-return-type
+  - -readability-avoid-nested-conditional-operator
+  - -readability-braces-around-statements
+  - -readability-inconsistent-ifelse-braces
+  - -readability-isolate-declaration
+  - -readability-trailing-comma
+  - -readability-uppercase-literal-suffix
+CheckOptions:
+  # blockIdx and threadIdx are unsigned.
+  bugprone-narrowing-conversions.WarnOnEquivalentBitWidth: false
+  bugprone-unused-return-value.AllowCastToVoid: true
+  bugprone-unused-return-value.CheckedReturnTypes: '^::cudaError$;^::cudaError_t$;^::cublasStatus_t$'
+  misc-non-private-member-variables-in-classes.IgnoreClassesWithAllMemberVariablesBeingPublic: true
+WarningsAsErrors: '*'
+HeaderFilterRegex: 'kernels/.*'

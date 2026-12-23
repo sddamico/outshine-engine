@@ -6,7 +6,7 @@ set -euo pipefail
 cache=$ROOT/artifacts/infernix-cache
 mkdir -p "$cache"
 CLEAN=$cache
-serve v1/models "$INFERNIX/build/apps/infernix-serve" \
+serve v1/models "${INFERNIX:?}/build/apps/infernix-serve" \
   "${ARTIFACT:-$WEIGHTS/Muse-Glimmer-1.5-30B-NVFP4-Infernix/Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix}" \
   --host 127.0.0.1 --port "${URL##*:}" --model-id muse-glimmer-1.5-30b \
   --ram-free-mib 24576 --host-context-mib 32768 --ssd-context-gib 64 --ssd-context-dir "$cache" \

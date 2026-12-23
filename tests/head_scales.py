@@ -1,5 +1,7 @@
-"""Compressed head scales must pack to the F4E layout of kernels/head_f4e.cuh
-and reproduce the raw single-token head bit for bit.
+"""Compare compressed head scales with their reference layout and the raw head.
+
+They must pack to the F4E layout of kernels/head_f4e.cuh and reproduce the
+raw single-token head bit for bit.
 
 Checks the device packer against a brute-force reference encoder and the
 F4E head against gl_gemv4 on five synthetic scale regimes and the
@@ -10,46 +12,57 @@ raw codes from the table, cover sign bits and NaN codes.
   -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/liboutshine_cuda.so
 python3 tests/head_scales.py
 """
+
 import ctypes as C
 import json
 import pathlib
+from collections.abc import Callable, Iterator
+from typing import Any
+
 import torch
 from safetensors import safe_open
+from torch import Tensor
+
+type Json = dict[str, Any]
+type Expect = Callable[[Json], bool]
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHECKPOINT = ROOT / "models/Muse-Glimmer-1.5-30B-NVFP4"
 lib = C.CDLL(str(ROOT / "artifacts/liboutshine_cuda.so"))
 lib.gl_error.restype = C.c_char_p
 device = "cuda"
-u8 = dict(device=device, dtype=torch.uint8)
+u8: Json = {"device": device, "dtype": torch.uint8}
 WIDTH, GROUPS, LANES, CODES, SENTINEL = 6656, 416, 32, 13, 0x7F
 # Odd, and at least the 32,768 rows from which gl_gemv4 takes the two-row
 # warp kernel, so the last warp holds one row.
 ROWS = 32771
 
 
-def call(name, *args):
+def call(name: str, *args: object) -> None:
     if getattr(lib, name)(*args):
         raise RuntimeError(lib.gl_error().decode())
 
 
-def ptr(t):
+def ptr(t: Tensor) -> C.c_void_p:
     return C.c_void_p(t.data_ptr())
 
 
-def to_lanes(scales):
-    """[rows, 416] scales to [rows * 32, 13], the codes each GEMV lane owns."""
+def to_lanes(scales: Tensor) -> Tensor:
+    """Reshape [rows, 416] scales to [rows * 32, 13], the codes each GEMV lane owns."""
     return scales.view(-1, CODES, LANES).transpose(1, 2).reshape(-1, CODES)
 
 
-def from_lanes(lanes):
+def from_lanes(lanes: Tensor) -> Tensor:
     return lanes.view(-1, LANES, CODES).transpose(1, 2).reshape(-1, GROUPS).contiguous()
 
 
-def reference(scales):
-    """Encodes as the benchmark's host encoder does: the lane minimum as base
-    when all codes fit, otherwise the lowest base 0..0x7e that leaves no
-    code, or one code 16..31 above or 1..16 below the nibble range, outside."""
+def reference(scales: Tensor) -> tuple[Tensor, Tensor, Json]:
+    """Encode as the benchmark's host encoder does.
+
+    The base is the lane minimum when all codes fit, otherwise the lowest base
+    0..0x7e that leaves no code, or one code 16..31 above or 1..16 below the
+    nibble range, outside.
+    """
     v = to_lanes(scales).long()
     n = v.shape[0]
     mn, mx = v.min(1).values, v.max(1).values
@@ -87,15 +100,21 @@ def reference(scales):
     index = sentinel.long().cumsum(0) - 1
     lo = torch.where(sentinel, index, lo)
     hi = torch.where(sentinel, SENTINEL << 20, hi)
-    table = torch.cat([v[sentinel], torch.zeros(int(sentinel.sum()), 3, device=device,
-                                                dtype=torch.long)], 1).to(torch.uint8)
-    stats = dict(base=torch.where(sentinel, SENTINEL, base), pos=pos, neg=neg,
-                 sentinels=int(sentinel.sum()), sign=bool((v[sentinel] >= 0x80).any()),
-                 nan=bool(((v[sentinel] & 0x7F) == 0x7F).any()))
+    table = torch.cat(
+        [v[sentinel], torch.zeros(int(sentinel.sum()), 3, device=device, dtype=torch.long)], 1
+    ).to(torch.uint8)
+    stats = {
+        "base": torch.where(sentinel, SENTINEL, base),
+        "pos": pos,
+        "neg": neg,
+        "sentinels": int(sentinel.sum()),
+        "sign": bool((v[sentinel] >= 0x80).any()),
+        "nan": bool(((v[sentinel] & 0x7F) == 0x7F).any()),
+    }
     return torch.stack([lo, hi], 1), table, stats
 
 
-def pack(scales):
+def pack(scales: Tensor) -> tuple[Tensor, Tensor, int]:
     rows = scales.shape[0]
     words = torch.empty(rows * LANES * 2, device=device, dtype=torch.int32)
     offsets = torch.empty(rows + 1, device=device, dtype=torch.int32)
@@ -106,7 +125,7 @@ def pack(scales):
     return words, table, count.value
 
 
-def activations(kind, seed):
+def activations(kind: str, seed: int) -> Tensor:
     g = torch.Generator(device=device).manual_seed(seed)
     x = torch.randn(WIDTH, device=device, generator=g)
     if kind == "heavy-tail":
@@ -115,34 +134,60 @@ def activations(kind, seed):
     return x.to(torch.bfloat16)
 
 
-def check(name, weights, scales, global_scale, expect):
+def check(name: str, weights: Tensor, scales: Tensor, global_scale: float, expect: Expect) -> None:
     words, table, count = pack(scales)
     ref_words, ref_table, stats = reference(scales)
-    assert count == stats["sentinels"], f"{name}: {count} exception lanes, expected {stats['sentinels']}"
-    assert torch.equal(words.view(-1, 2).long() & 0xFFFFFFFF, ref_words), \
+    assert count == stats["sentinels"], (
+        f"{name}: {count} exception lanes, expected {stats['sentinels']}"
+    )
+    assert torch.equal(words.view(-1, 2).long() & 0xFFFFFFFF, ref_words), (
         f"{name}: F4E words differ from the reference"
-    assert torch.equal(table[:count], ref_table), f"{name}: exception table differs from the reference"
+    )
+    assert torch.equal(table[:count], ref_table), (
+        f"{name}: exception table differs from the reference"
+    )
     assert expect(stats), f"{name}: regime misses its case"
     rows = scales.shape[0]
     for kind, seed in (("normal", 1), ("heavy-tail", 2)):
         x = activations(kind, seed)
         want = torch.full((rows,), float("nan"), device=device, dtype=torch.bfloat16)
         got = torch.full_like(want, -1.0)
-        call("gl_gemv4", ptr(weights), ptr(scales), C.c_float(global_scale), ptr(x), ptr(want),
-             rows, WIDTH)
-        call("gl_head_f4e", ptr(weights), ptr(words), ptr(table), C.c_float(global_scale), ptr(x),
-             ptr(got), rows)
+        call(
+            "gl_gemv4",
+            ptr(weights),
+            ptr(scales),
+            C.c_float(global_scale),
+            ptr(x),
+            ptr(want),
+            rows,
+            WIDTH,
+        )
+        call(
+            "gl_head_f4e",
+            ptr(weights),
+            ptr(words),
+            ptr(table),
+            C.c_float(global_scale),
+            ptr(x),
+            ptr(got),
+            rows,
+        )
         torch.cuda.synchronize()
         bad = int((got.view(torch.int16) != want.view(torch.int16)).sum())
         assert bad == 0, f"{name} {kind}: {bad} of {rows} logits differ"
     print(f"{name:10} rows {rows:6}  exception lanes {stats['sentinels']:7}  logits match")
 
 
-def edge_lanes():
-    """Sentinel bases, full nibble fields, both escape directions at both ends,
-    ranges one past each limit, zero and subnormal codes, sign bits and NaN."""
-    def fill(c):
+def edge_lanes() -> Tensor:
+    """Return the lanes at the limits of the encoding.
+
+    Sentinel bases, full nibble fields, both escape directions at both ends,
+    ranges one past each limit, zero and subnormal codes, sign bits and NaN.
+    """
+
+    def fill(c: int) -> list[int]:
         return [c] * CODES
+
     out = [fill(0x7E), fill(0x7F), fill(0x00), fill(0x80), fill(0xFF)]
     lane = fill(0x7E)
     lane[3] = lane[12] = 0x7F
@@ -159,8 +204,8 @@ def edge_lanes():
     lane = fill(0x40)
     lane[6:] = [0x5F] * 7
     out.append(lane)
-    out.append(lane[:12] + [0x60])
-    out.append(fill(0x5F)[:12] + [0x40])
+    out.append([*lane[:12], 0x60])
+    out.append([*fill(0x5F)[:12], 0x40])
     lane = fill(0x50)
     lane[2], lane[9] = 0x60, 0x61
     out.append(lane)
@@ -174,23 +219,27 @@ def edge_lanes():
     return torch.tensor(out, device=device)
 
 
-def regimes(rows):
+def regimes(rows: int) -> Iterator[tuple[str, Tensor, Expect]]:
     g = torch.Generator(device=device).manual_seed(17)
     n = rows * LANES
 
-    def randint(high, shape):
+    def randint(high: int, shape: tuple[int, ...]) -> Tensor:
         return torch.randint(high, shape, device=device, generator=g)
 
-    def rand(shape):
+    def rand(shape: tuple[int, ...]) -> Tensor:
         return torch.rand(shape, device=device, generator=g)
 
-    yield "narrow", (0x58 + randint(9, (rows, GROUPS))).to(torch.uint8), \
-        lambda s: s["sentinels"] == 0 and not (s["pos"] != 15).any()
+    yield (
+        "narrow",
+        (0x58 + randint(9, (rows, GROUPS))).to(torch.uint8),
+        lambda s: s["sentinels"] == 0 and not (s["pos"] != 15).any(),
+    )
 
-    realistic = (0x5C + 2.5 * torch.randn(rows, GROUPS, device=device, generator=g))
+    realistic = 0x5C + 2.5 * torch.randn(rows, GROUPS, device=device, generator=g)
     realistic = realistic.clamp(0x48, 0x7E).long()
-    realistic = torch.where(rand((rows, GROUPS)) < 1 / 200, 0x40 + randint(0x3F, (rows, GROUPS)),
-                            realistic).to(torch.uint8)
+    realistic = torch.where(
+        rand((rows, GROUPS)) < 1 / 200, 0x40 + randint(0x3F, (rows, GROUPS)), realistic
+    ).to(torch.uint8)
     yield "realistic", realistic, lambda s: s["sentinels"] > 0 and (s["pos"] != 15).any()
 
     # Every lane spans its full field width, and half of them carry one code
@@ -205,20 +254,36 @@ def regimes(rows):
     escaped = rand((n,)) < 0.5
     outlier = base + torch.where(rand((n,)) < 0.5, d, -d)
     wide[lane[escaped], randint(CODES, (n,))[escaped]] = outlier[escaped]
-    yield "wide", from_lanes((wide & 0xFF).to(torch.uint8)), \
-        lambda s: s["sentinels"] > 0 and (s["neg"] == 1).any() and \
-        ((s["pos"] != 15) & (s["neg"] == 0)).any()
+    yield (
+        "wide",
+        from_lanes((wide & 0xFF).to(torch.uint8)),
+        lambda s: (
+            s["sentinels"] > 0
+            and (s["neg"] == 1).any()
+            and ((s["pos"] != 15) & (s["neg"] == 0)).any()
+        ),
+    )
 
-    yield "extreme", randint(256, (rows, GROUPS)).to(torch.uint8), \
-        lambda s: s["sign"] and s["nan"] and s["sentinels"] > n // 2
+    yield (
+        "extreme",
+        randint(256, (rows, GROUPS)).to(torch.uint8),
+        lambda s: s["sign"] and s["nan"] and s["sentinels"] > n // 2,
+    )
 
     edges = to_lanes(realistic).clone()
     every_third = torch.arange(0, n, 3, device=device)
     table = edge_lanes()
     edges[every_third] = table[(every_third // 3) % len(table)].to(torch.uint8)
-    yield "edges", from_lanes(edges), \
-        lambda s: s["sign"] and s["nan"] and (s["base"] == 0x70).any() and \
-        all(((s["pos"] == k) & (s["neg"] == d)).any() for k in (0, 12) for d in (0, 1))
+    yield (
+        "edges",
+        from_lanes(edges),
+        lambda s: (
+            s["sign"]
+            and s["nan"]
+            and (s["base"] == 0x70).any()
+            and all(((s["pos"] == k) & (s["neg"] == d)).any() for k in (0, 12) for d in (0, 1))
+        ),
+    )
 
 
 for name, scales, expect in regimes(ROWS):
@@ -228,13 +293,18 @@ for name, scales, expect in regimes(ROWS):
 index = json.loads((CHECKPOINT / "model.safetensors.index.json").read_text())["weight_map"]
 
 
-def tensor(name):
+def tensor(name: str) -> Tensor:
     with safe_open(CHECKPOINT / index[name], framework="pt", device="cpu") as file:
         return file.get_tensor(name)
 
 
 head = tensor("lm_head.weight").to(device)
 head_scales = tensor("lm_head.weight_scale").view(torch.uint8).to(device).contiguous()
-check("checkpoint", head, head_scales, tensor("lm_head.weight_scale_2").item(),
-      lambda s: s["sentinels"] > 0 and (s["pos"] != 15).any())
+check(
+    "checkpoint",
+    head,
+    head_scales,
+    tensor("lm_head.weight_scale_2").item(),
+    lambda s: s["sentinels"] > 0 and (s["pos"] != 15).any(),
+)
 print("PASS: compressed head scales")

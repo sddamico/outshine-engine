@@ -63,13 +63,14 @@ template <int Bits> struct LowbitWords {
 // either sign, then stretched to the weights' norm. `scales` is null for BF16
 // weights.
 template <int Bits>
-__global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global,
-                           uint8_t *records, int rows, int k) {
+__global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales,
+                           float global, uint8_t *records, int rows, int k) {
   using Words = LowbitWords<Bits>;
   constexpr int half = 1 << (Bits - 1);
   const int groups = k / 64;
-  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x, item = i / (8 * groups);
-  int quad = i % 8, group = i / 8 % groups;
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x,
+         item = i / (8 * groups);
+  int quad = int(i % 8), group = int(i / 8 % groups);
   if (item * 16 >= size_t(rows))
     return;
   uint8_t *record = records + (item * groups + group) * lowbit_record<Bits>;
@@ -79,7 +80,8 @@ __global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global
     float x[64], top = 0, energy = 0;
     for (int n = 0; n < 64; n++) {
       size_t at = row * k + group * 64 + n;
-      x[n] = scales ? fp4(w[at / 2] >> (n % 2 * 4) & 15) * fp8(scales[at / 16]) * global
+      x[n] = scales ? fp4(w[at / 2] >> (n % 2 * 4) & 15) *
+                          fp8(scales[at / 16]) * global
                     : float(((const bf16 *)w)[at]);
       top = fmaxf(top, fabsf(x[n]));
       energy += x[n] * x[n];
@@ -94,10 +96,11 @@ __global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global
     };
     float best = INFINITY, step = 0;
     for (int f = 0; f < (Bits == 1 ? 1 : 34); f++) {
-      float candidate = (f % 2 ? -1.f : 1.f) * (.3f + .05f * (f / 2)) * top / half;
+      float candidate =
+          (f % 2 ? -1.f : 1.f) * (.3f + .05f * (f / 2)) * top / half;
       float error = 0;
-      for (int n = 0; n < 64; n++) {
-        float d = code(x[n], candidate) * candidate - x[n];
+      for (float &n : x) {
+        float d = code(n, candidate) * candidate - n;
         error += d * d;
       }
       if (error < best)
@@ -119,14 +122,16 @@ __global__ void lowbit_fit(const uint8_t *w, const uint8_t *scales, float global
         rest[in % 16 / 4][mma] |= bits << (byte + 2 * j);
     }
     bf16 stretched = bf16(copysignf(sqrtf(energy / squares), step));
-    fitted |= uint32_t(*reinterpret_cast<const uint16_t *>(&stretched)) << (16 * h);
+    fitted |= uint32_t(*reinterpret_cast<const uint16_t *>(&stretched))
+              << (16 * h);
   }
   for (int t = 0; t < 4; t++) {
     int lane = quad * 4 + t;
     if (Bits > 1)
       *(uint2 *)(record + lane * 8) = make_uint2(low[t][0], low[t][1]);
     for (int i = 0; i < Words::rest_words; i++)
-      ((uint32_t *)(record + Words::rest_bytes))[lane * Words::rest_words + i] = rest[t][i];
+      ((uint32_t *)(record + Words::rest_bytes))[lane * Words::rest_words + i] =
+          rest[t][i];
   }
   *(uint32_t *)(record + 128 * Bits + quad * 4) = fitted;
 }
@@ -142,7 +147,8 @@ __host__ __device__ constexpr size_t lowbit_set(int k) {
 // registers before the second's. The groups' 16 scales each follow the last
 // group. A thread writes the 16 bytes of one lane and column. Every LB_COLUMNS
 // columns have operands of their own.
-__global__ void lowbit_encode(const bf16 *x, uint4 *operands, int columns, int k) {
+__global__ void lowbit_encode(const bf16 *x, uint4 *operands, int columns,
+                              int k) {
   x += size_t(blockIdx.y) * LB_COLUMNS * k;
   operands += blockIdx.y * lowbit_set(k);
   columns -= blockIdx.y * LB_COLUMNS;
@@ -173,7 +179,8 @@ __global__ void lowbit_encode(const bf16 *x, uint4 *operands, int columns, int k
   for (int r = 0; r < 4; r++)
 #pragma unroll
     for (int c = 0; c < 4; c++)
-      words[r] |= uint32_t(__float2int_rn(value[r][c] * scale) & 255) << (8 * c);
+      words[r] |= uint32_t(__float2int_rn(value[r][c] * scale) & 255)
+                  << (8 * c);
   operands[group * 64 + (column % 8 * 4 + part) * 2 + column / 8] =
       make_uint4(words[0], words[1], words[2], words[3]);
   if (part == 0)
@@ -196,8 +203,9 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
   const uint8_t *records[Runs];
 #pragma unroll
   for (int r = 0; r < Runs; r++)
-    records[r] = m.records +
-                 (size_t(run0 + r < runs ? run0 + r : run0) * groups + warp) * record;
+    records[r] =
+        m.records +
+        (size_t(run0 + r < runs ? run0 + r : run0) * groups + warp) * record;
   using Words = LowbitWords<Bits>;
   const auto load = [&](Words(&to)[Runs]) {
 #pragma unroll
@@ -227,7 +235,8 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
     for (int tile = 0; tile < tiles; tile++) {
       const size_t set = tile / 2 * lowbit_set(k);
       b[tile] = __ldg(operands + set + tile % 2);
-      column[tile] = __ldg((const float2 *)((const uint4 *)scales + set) + tile % 2 * 4);
+      column[tile] =
+          __ldg((const float2 *)((const uint4 *)scales + set) + tile % 2 * 4);
     }
     operands += LB_WARPS * 64;
     scales += LB_WARPS * 8;
@@ -252,7 +261,8 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
 #pragma unroll
         for (int i = 0; i < 4; i++)
           acc[r][tile][i] +=
-              float(c[tile][i]) * (row[i / 2] * (i % 2 ? column[tile].y : column[tile].x));
+              float(c[tile][i]) *
+              (row[i / 2] * (i % 2 ? column[tile].y : column[tile].x));
     }
   }
 
@@ -265,17 +275,19 @@ __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
     for (int tile = 0; tile < tiles; tile++)
 #pragma unroll
       for (int i = 0; i < 4; i++)
-        partial[warp][tile * 8 + lane % 4 * 2 + i % 2][quad + i / 2 * 8] = acc[r][tile][i];
+        partial[warp][tile * 8 + lane % 4 * 2 + i % 2][quad + i / 2 * 8] =
+            acc[r][tile][i];
     __syncthreads();
 #pragma unroll
     for (int set = 0; set < Sets; set++) {
-      const int column = set * LB_COLUMNS + threadIdx.x / 16, row = threadIdx.x % 16;
+      const int column = set * LB_COLUMNS + threadIdx.x / 16,
+                row = threadIdx.x % 16;
       if (column >= count || run0 + r >= runs)
         continue;
       float sum = 0;
 #pragma unroll
-      for (int i = 0; i < LB_WARPS; i++)
-        sum += partial[i][column][row];
+      for (auto &part : partial)
+        sum += part[column][row];
       ((Out *)m.out)[size_t(column) * m.rows + (run0 + r) * 16 + row] =
           Out(sum);
     }
@@ -288,10 +300,12 @@ static void launch_lowbit_runs(const LowbitTerm *terms, int count,
   for (int i = 0; i < LB_TERMS; i++) {
     if (i < count)
       list.terms[i] = terms[i];
-    list.first[i + 1] = list.first[i] + (list.terms[i].rows / 16 + Runs - 1) / Runs;
+    list.first[i + 1] =
+        list.first[i] + (list.terms[i].rows / 16 + Runs - 1) / Runs;
   }
-  lowbit_rows<Bits, Sets, Runs, PerSm, Out><<<list.first[LB_TERMS], LB_WARPS * 32>>>(
-      list, (const uint4 *)operands, k, columns);
+  lowbit_rows<Bits, Sets, Runs, PerSm, Out>
+      <<<list.first[LB_TERMS], LB_WARPS * 32>>>(list, (const uint4 *)operands,
+                                                k, columns);
 }
 // Blocks of two runs read the operands half as often, but leave SMs idle when
 // there are few rows. 17 to 32 columns share one reading of the records.
@@ -329,17 +343,21 @@ extern "C" int dr_lowbit_fit(int bits, const void *w, const void *scales,
              : bits == 2 ? lowbit_fit<2>
              : bits == 3 ? lowbit_fit<3>
                          : lowbit_fit<4>;
-  fit<<<unsigned((threads + 255) / 256), 256>>>(
-      (const uint8_t *)w, (const uint8_t *)scales, global, (uint8_t *)records,
-      rows, k);
+  fit<<<unsigned((threads + 255) / 256), 256>>>((const uint8_t *)w,
+                                                (const uint8_t *)scales, global,
+                                                (uint8_t *)records, rows, k);
   CU(cudaGetLastError());
   return 0;
 }
 static size_t lowbit_operand_bytes(int columns, int k) {
-  return (columns + LB_COLUMNS - 1) / LB_COLUMNS * lowbit_set(k) * sizeof(uint4);
+  return (columns + LB_COLUMNS - 1) / LB_COLUMNS * lowbit_set(k) *
+         sizeof(uint4);
 }
-static void launch_lowbit_encode(const void *x, void *operands, int columns, int k) {
-  lowbit_encode<<<dim3((k + 255) / 256, (columns + LB_COLUMNS - 1) / LB_COLUMNS), 256>>>((const bf16 *)x, (uint4 *)operands, columns, k);
+static void launch_lowbit_encode(const void *x, void *operands, int columns,
+                                 int k) {
+  lowbit_encode<<<
+      dim3((k + 255) / 256, (columns + LB_COLUMNS - 1) / LB_COLUMNS), 256>>>(
+      (const bf16 *)x, (uint4 *)operands, columns, k);
 }
 extern "C" size_t dr_lowbit_operand_bytes(int columns, int k) {
   return lowbit_operand_bytes(columns, k);
@@ -352,8 +370,8 @@ extern "C" int dr_lowbit_multiply(int bits, const LowbitTerm *terms, int count,
   if (count < 1 || count > LB_TERMS || columns < 1 ||
       columns > 2 * LB_COLUMNS) {
     snprintf(error_text, sizeof(error_text),
-             "unsupported low-bit product of %d columns with %d copies", columns,
-             count);
+             "unsupported low-bit product of %d columns with %d copies",
+             columns, count);
     return -1;
   }
   for (int i = 0; i < count; i++)

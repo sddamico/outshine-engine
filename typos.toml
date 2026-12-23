@@ -1,0 +1,13 @@
+[default]
+# Base64, commits and numbers of the tests and documents
+extend-ignore-re = ['"(data|signature)":"[^"]+"', '\b[0-9a-f]{7}\b', '0x[0-9a-f]+u?']
+
+[default.extend-words]
+# Names in the kernels and benchmarks: `nd` range, `dout` and `fo` outputs, `ba` accumulator,
+# `ue` unsigned FP8. `flate2` is a crate
+ba = "ba"
+dout = "dout"
+flate = "flate"
+fo = "fo"
+nd = "nd"
+ue = "ue"

@@ -107,8 +107,8 @@ static float time_us(int warmup, int iters,
   CK(cudaEventSynchronize(b));
   float ms = 0.f;
   CK(cudaEventElapsedTime(&ms, a, b));
-  cudaEventDestroy(a);
-  cudaEventDestroy(b);
+  (void)cudaEventDestroy(a);
+  (void)cudaEventDestroy(b);
   return ms * 1e3f / iters;
 }
 
@@ -134,8 +134,8 @@ static void check_regime(Context *ctx, const char *label, int m, int k,
   GL(gl_pack_scales5(ds_raw, ds_pack, ds_bases, m, k));
 
   GL(gl_matmul4(ctx, dw, ds_swiz, dxp, dxs, dref, m, 1, k, alpha));
-  PackedMlp pm{(const unsigned *)dw, ds_pack, ds_bases,
-               (const unsigned *)ds_swiz, dgot, alpha};
+  PackedMlp pm{(const unsigned *)dw,      ds_pack, ds_bases,
+               (const unsigned *)ds_swiz, dgot,    alpha};
   GL(gl_matmul4_packed(&pm, dxp, dxs, m, k));
   CK(cudaDeviceSynchronize());
 
@@ -183,8 +183,8 @@ static void check_regime(Context *ctx, const char *label, int m, int k,
     for (int i = 0; i < m; i++) {
       fused_bad += (href[i] != hgot[i]) + (href2[i] != hgot2[i]);
     }
-    cudaFree(dref2);
-    cudaFree(dgot2);
+    (void)cudaFree(dref2);
+    (void)cudaFree(dgot2);
   }
 
   std::vector<unsigned> hpack(pbytes / 4);
@@ -192,21 +192,22 @@ static void check_regime(Context *ctx, const char *label, int m, int k,
   size_t sentinels = count_sentinels(hpack, m, k);
   size_t total_sw = size_t(m) * (k / 64);
 
-  printf("  check %-14s %5dx%-5d  single_bad=%d/%d  fused_bad=%d  tiled_bad=%d  "
-         "fallback=%.4f%% (%zu/%zu)\n",
-         label, m, k, bad, m, fused_bad, tiled_bad, 100.0 * sentinels / total_sw,
-         sentinels, total_sw);
+  printf(
+      "  check %-14s %5dx%-5d  single_bad=%d/%d  fused_bad=%d  tiled_bad=%d  "
+      "fallback=%.4f%% (%zu/%zu)\n",
+      label, m, k, bad, m, fused_bad, tiled_bad, 100.0 * sentinels / total_sw,
+      sentinels, total_sw);
   if (bad != 0 || fused_bad != 0 || tiled_bad != 0) {
     printf("FAIL: bitwise mismatch detected!\n");
     exit(1);
   }
 
-  cudaFree(ds_raw);
-  cudaFree(ds_swiz);
-  cudaFree(ds_pack);
-  cudaFree(ds_bases);
-  cudaFree(dref);
-  cudaFree(dgot);
+  (void)cudaFree(ds_raw);
+  (void)cudaFree(ds_swiz);
+  (void)cudaFree(ds_pack);
+  (void)cudaFree(ds_bases);
+  (void)cudaFree(dref);
+  (void)cudaFree(dgot);
 }
 
 // Alternate inputs without host synchronization. A consumer reading the
@@ -294,12 +295,11 @@ int main(int argc, char **argv) {
          "===\n",
          copies, reps);
 
-  for (int si = 0; si < 2; si++) {
-    const auto &s = shapes[si];
+  for (const auto &s : shapes) {
     size_t wbytes = size_t(s.m) * s.k / 2;
     size_t sbytes = size_t(s.m) * s.k / 16;
     size_t pbytes = size_t(s.m / 8) * (s.k / 64) * 20;
-    size_t bbytes = size_t(s.m);
+    auto bbytes = size_t(s.m);
 
     std::vector<uint8_t> hw(wbytes), hs_real(sbytes), hs_wide(sbytes),
         hs_narrow(sbytes), hs_ext(sbytes);
@@ -307,10 +307,12 @@ int main(int argc, char **argv) {
       b = uint8_t(rng());
     fill_realistic_scales(hs_real, s.m, s.k / 16, rng);
     for (auto &b : hs_wide)
-      b = uint8_t(rng() & 0x7Fu); // valid E4M3 codes 0..127 (0x7f included for raw byte test)
-    for (size_t i = 0; i < hs_wide.size(); i++)
-      if (hs_wide[i] == 127)
-        hs_wide[i] = 126;
+      b = uint8_t(
+          rng() &
+          0x7Fu); // valid E4M3 codes 0..127 (0x7f included for raw byte test)
+    for (unsigned char &i : hs_wide)
+      if (i == 127)
+        i = 126;
     for (auto &b : hs_narrow)
       b = uint8_t(88 + (rng() % 16));
     for (size_t i = 0; i < hs_ext.size(); i++)
@@ -377,14 +379,17 @@ int main(int argc, char **argv) {
     float us_pack = time_us(copies, iters, [&](int step) {
       int c = step % copies;
       PackedMlp pm{(const unsigned *)(dw + wbytes * c),
-                   ds_pack + (pbytes / 4) * c, ds_bases + bbytes * c,
-                   (const unsigned *)(ds_swiz + sbytes * c), dout0, alpha};
+                   ds_pack + (pbytes / 4) * c,
+                   ds_bases + bbytes * c,
+                   (const unsigned *)(ds_swiz + sbytes * c),
+                   dout0,
+                   alpha};
       GL(gl_matmul4_packed(&pm, dxp, dxs, s.m, s.k));
     });
 
     if (s.m == down_rows && s.k == down_width) {
-      PackedMlp pm{(const unsigned *)dw, ds_pack, ds_bases,
-                   (const unsigned *)ds_swiz, dout0, alpha};
+      PackedMlp pm{(const unsigned *)dw,      ds_pack, ds_bases,
+                   (const unsigned *)ds_swiz, dout0,   alpha};
       check_swiglu_down(pm, dx, dxp, dxs, input_scale);
     }
 
@@ -435,25 +440,28 @@ int main(int argc, char **argv) {
       float us_tiled = time_us(copies, iters, [&](int step) {
         int c = step % copies;
         PackedMlp pm{(const unsigned *)(dw + wbytes * c),
-                     ds_pack + (pbytes / 4) * c, ds_bases + bbytes * c,
-                     (const unsigned *)(ds_swiz + sbytes * c), dout0, alpha};
+                     ds_pack + (pbytes / 4) * c,
+                     ds_bases + bbytes * c,
+                     (const unsigned *)(ds_swiz + sbytes * c),
+                     dout0,
+                     alpha};
         GL(gl_tiled_down(&pm, (const unsigned *)dxp, (const unsigned *)dxs));
       });
-      printf("down tiled %6.2f us (%6.1f GB/s)  %.3fx vs packed5\n",
-             us_tiled, mb_pack / us_tiled * 1e3, us_pack / us_tiled);
+      printf("down tiled %6.2f us (%6.1f GB/s)  %.3fx vs packed5\n", us_tiled,
+             mb_pack / us_tiled * 1e3, us_pack / us_tiled);
       down_res = {us_base, us_pack, 0.f};
     }
 
-    cudaFree(dw);
-    cudaFree(ds_raw);
-    cudaFree(ds_swiz);
-    cudaFree(ds_pack);
-    cudaFree(ds_bases);
-    cudaFree(dx);
-    cudaFree(dxp);
-    cudaFree(dxs);
-    cudaFree(dout0);
-    cudaFree(dout1);
+    (void)cudaFree(dw);
+    (void)cudaFree(ds_raw);
+    (void)cudaFree(ds_swiz);
+    (void)cudaFree(ds_pack);
+    (void)cudaFree(ds_bases);
+    (void)cudaFree(dx);
+    (void)cudaFree(dxp);
+    (void)cudaFree(dxs);
+    (void)cudaFree(dout0);
+    (void)cudaFree(dout1);
   }
 
   float tot_base = 2.f * gate_up_res.base_us + down_res.base_us;

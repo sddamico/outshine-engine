@@ -1,5 +1,10 @@
+#![expect(
+    clippy::unused_self,
+    reason = "a `Gpu` proves that the CUDA context of the kernels exists"
+)]
+
 use crate::sampling::{Candidate, VERIFY_TOP_K};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -15,7 +20,7 @@ use kv_cache::HistoryCodes;
 pub use kv_cache::{Access, KvCache, PAGE_BYTES, PAGE_LAYERS, PAGE_TOKENS, PagePool, Pages};
 
 #[repr(C)]
-pub(crate) struct Projection {
+pub struct Projection {
     pub weight: *const c_void,
     pub scales: *const c_void,
     pub out: *mut c_void,
@@ -30,6 +35,7 @@ struct PackedMlp {
     out: *mut c_void,
     alpha: f32,
 }
+// `safe` are those that take no pointers.
 unsafe extern "C" {
     fn gl_project_attention(x: *const c_void, p: *const Projection) -> i32;
     fn gl_pack_scales5(
@@ -98,7 +104,7 @@ unsafe extern "C" {
         grid_w: i32,
         window: i32,
     ) -> i32;
-    fn gl_error() -> *const c_char;
+    safe fn gl_error() -> *const c_char;
     fn gl_init(ctx: *mut *mut c_void) -> i32;
     fn gl_destroy(ctx: *mut c_void);
     fn gl_alloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
@@ -109,7 +115,7 @@ unsafe extern "C" {
     fn gl_free_pinned(ptr: *mut c_void);
     fn gl_upload(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     fn gl_download(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    fn gl_sync() -> i32;
+    safe fn gl_sync() -> i32;
     fn gl_swizzle(src: *const c_void, dst: *mut c_void, rows: i32, blocks: i32) -> i32;
     fn gl_embed(
         w: *const c_void,
@@ -240,7 +246,7 @@ unsafe extern "C" {
         multiplier: f32,
         tree: *const TreeRows,
     ) -> i32;
-    fn gl_attention_workspace(qheads: i32) -> usize;
+    safe fn gl_attention_workspace(qheads: i32) -> usize;
     fn gl_decode_attention(
         q: *const c_void,
         k: *const c_void,
@@ -265,14 +271,13 @@ unsafe extern "C" {
         scales: *const c_void,
         out: *mut c_void,
         count: usize,
-        width: i32,
         mode: i32,
         global: f32,
     ) -> i32;
     fn gl_copy(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    fn gl_open_aside() -> i32;
+    safe fn gl_open_aside() -> i32;
     fn gl_copy_aside(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
-    fn gl_wait_aside() -> i32;
+    safe fn gl_wait_aside() -> i32;
     fn gl_embed_rows(
         w: *const c_void,
         scales: *const c_void,
@@ -345,8 +350,8 @@ unsafe extern "C" {
     ) -> i32;
     fn gl_argmax(
         ctx: *mut c_void,
-        logits: *const std::ffi::c_void,
-        id: *mut std::ffi::c_void,
+        logits: *const c_void,
+        id: *mut c_void,
         width: i32,
         slot: i32,
     ) -> i32;
@@ -388,30 +393,52 @@ unsafe extern "C" {
     fn gl_project_attention_rows(x: *const c_void, p: *const Projection, n: i32) -> i32;
     fn gl_gemm4_rows(p: *const Projection, x: *const c_void, m: i32, n: i32, k: i32) -> i32;
 }
+/// `n` as the kernels count. They must not get a number that wrapped.
+pub fn int(n: usize) -> Result<i32> {
+    i32::try_from(n).with_context(|| format!("{n} is more than the kernels can count"))
+}
+/// The first position of a pass and its rows. Kernels take positions modulo the slots
+/// of a ring, so one that wrapped would lie before the buffer.
+fn positions(pos: usize, rows: usize) -> Result<[i32; 2]> {
+    int(pos + rows)?;
+    Ok([int(pos)?, int(rows)?])
+}
+/// Bytes of the scales of `rows` x `k` NVFP4 values in the order that the FP4 Tensor
+/// Cores read, `scale_idx` in the kernels: blocks of 128 rows by four scales.
+const fn swizzled_bytes(rows: usize, k: usize) -> usize {
+    rows.next_multiple_of(128) * (k / 16).next_multiple_of(4)
+}
+/// `n` NVFP4 values as the checkpoint has them: two in a byte, and a scale for 16.
+pub fn fits_nvfp4(w: &Buffer, scales: &Buffer, n: usize) -> Result<()> {
+    ensure!(
+        w.bytes >= n.div_ceil(2) && scales.bytes >= n.div_ceil(16),
+        "invalid NVFP4 matrix"
+    );
+    Ok(())
+}
 /// Second terms start at a multiple of 128 rows, where a block of scales does.
 fn fits_terms(packed: &Buffer, scales: &Buffer, n: usize, k: usize) -> Result<()> {
-    let second = n.next_multiple_of(128);
+    let rows = n.next_multiple_of(128) + n;
     ensure!(
-        packed.bytes >= (second + n) * k / 2 && scales.bytes >= 2 * second * k / 16,
+        packed.bytes >= rows * k / 2 && scales.bytes >= swizzled_bytes(rows, k),
         "activation term buffers too small"
     );
     Ok(())
 }
 pub fn check(code: i32) -> Result<()> {
     if code != 0 {
-        bail!(
-            "{}",
-            unsafe { CStr::from_ptr(gl_error()) }.to_string_lossy()
-        );
+        // SAFETY: `snprintf` ended the text, which only calls from this thread change.
+        let text = unsafe { CStr::from_ptr(gl_error()) };
+        bail!("{}", text.to_string_lossy());
     }
     Ok(())
 }
-pub fn bf16(x: f32) -> u16 {
+pub const fn bf16(x: f32) -> u16 {
     let bits = x.to_bits();
     ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16
 }
 pub fn f32_bf16(x: u16) -> f32 {
-    f32::from_bits((x as u32) << 16)
+    f32::from_bits(u32::from(x) << 16)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -436,16 +463,16 @@ impl Buffer {
     pub(crate) fn allocate(bytes: usize, storage: Storage) -> Result<Self> {
         ensure!(bytes > 0, "empty GPU allocation");
         let mut p = std::ptr::null_mut();
-        check(unsafe {
-            match storage {
-                Storage::Device => gl_alloc(&mut p, bytes),
-                Storage::Mapped => gl_alloc_mapped(&mut p, bytes),
-                Storage::Pinned => gl_alloc_pinned(&mut p, bytes),
-            }
-        })?;
+        let alloc = match storage {
+            Storage::Device => gl_alloc,
+            Storage::Mapped => gl_alloc_mapped,
+            Storage::Pinned => gl_alloc_pinned,
+        };
+        // SAFETY: writes one pointer, to `p`.
+        check(unsafe { alloc(&raw mut p, bytes) })?;
         Ok(Self {
             storage,
-            ptr: NonNull::new(p).unwrap(),
+            ptr: NonNull::new(p).context("CUDA allocated nothing")?,
             bytes,
             _thread: PhantomData,
         })
@@ -473,15 +500,14 @@ impl Buffer {
         self.write_at(0, data)
     }
     pub fn write_at(&self, offset: usize, data: &[u8]) -> Result<()> {
-        ensure!(
-            offset + data.len() <= self.bytes,
-            "GPU upload exceeds buffer"
-        );
-        check(unsafe { gl_upload(self.p().byte_add(offset), data.as_ptr().cast(), data.len()) })
+        let to = self.bytes_at(offset, data.len())?;
+        // SAFETY: `to` has room for all of `data`, which CUDA has read on return.
+        check(unsafe { gl_upload(to, data.as_ptr().cast(), data.len()) })
     }
     pub fn read(&self, bytes: usize) -> Result<Vec<u8>> {
         ensure!(bytes <= self.bytes, "GPU read exceeds buffer");
         let mut data = vec![0; bytes];
+        // SAFETY: both hold `bytes` bytes, and the copy is done on return.
         check(unsafe { gl_download(data.as_mut_ptr().cast(), self.p(), bytes) })?;
         Ok(data)
     }
@@ -494,35 +520,54 @@ impl Buffer {
             .map(|c| f32_bf16(u16::from_le_bytes([c[0], c[1]])))
             .collect())
     }
-    pub(crate) fn byte_len(&self) -> usize {
+    pub(crate) const fn byte_len(&self) -> usize {
         self.bytes
     }
     /// Pinned memory. No copy may still be running.
     pub(crate) fn host(&self) -> &[u8] {
         assert!(matches!(self.storage, Storage::Pinned));
+        // SAFETY: host memory of that size, which lives as long as `self`. That no copy
+        // writes to it is up to the caller.
         unsafe { std::slice::from_raw_parts(self.p().cast(), self.bytes) }
     }
     pub(crate) fn host_mut(&mut self) -> &mut [u8] {
         assert!(matches!(self.storage, Storage::Pinned));
+        // SAFETY: as in `host`, and `&mut self` makes this the only reference.
         unsafe { std::slice::from_raw_parts_mut(self.p().cast(), self.bytes) }
     }
-    pub(crate) fn p(&self) -> *mut c_void {
+    pub(crate) const fn p(&self) -> *mut c_void {
         self.ptr.as_ptr()
     }
+    /// The first `n` elements of two bytes are there, and an `int` can count them, as
+    /// many kernels do.
     fn fits(&self, n: usize) -> Result<()> {
+        int(n)?;
         ensure!(n * 2 <= self.bytes, "GPU operation exceeds buffer");
         Ok(())
+    }
+    /// Where `n` elements from `first` on start, if they are there.
+    pub(crate) fn at(&self, first: usize, n: usize) -> Result<*mut c_void> {
+        self.bytes_at(first * 2, n * 2)
+    }
+    fn bytes_at(&self, offset: usize, len: usize) -> Result<*mut c_void> {
+        ensure!(
+            offset.checked_add(len).is_some_and(|end| end <= self.bytes),
+            "GPU operation exceeds buffer"
+        );
+        // SAFETY: stays in the allocation or right behind it.
+        Ok(unsafe { self.p().byte_add(offset) })
     }
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe {
-            match self.storage {
-                Storage::Device => gl_free(self.p()),
-                Storage::Mapped => gl_free_mapped(self.p()),
-                Storage::Pinned => gl_free_pinned(self.p()),
-            }
-        }
+        let free = match self.storage {
+            Storage::Device => gl_free,
+            Storage::Mapped => gl_free_mapped,
+            Storage::Pinned => gl_free_pinned,
+        };
+        // SAFETY: the counterpart of the call that allocated it. Each waits for the
+        // kernels that may still use the memory.
+        unsafe { free(self.p()) }
     }
 }
 fn ptr(x: Option<&Buffer>) -> *const c_void {
@@ -555,6 +600,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[derive(Clone, Copy)]
 pub enum UpPrefetch<'a> {
     BeforeAttention(&'a Buffer),
     BeforeMlp(&'a Buffer),
@@ -565,7 +611,7 @@ pub enum TiledDown {
     Radix15(Buffer),
 }
 impl TiledDown {
-    pub fn weights(&self) -> &Buffer {
+    pub const fn weights(&self) -> &Buffer {
         match self {
             Self::Plain(w) | Self::Radix15(w) => w,
         }
@@ -584,14 +630,15 @@ impl TiledDown {
 }
 
 /// Whether the MLP kernels that read tiles of 16 activation rows take `n` rows.
-pub fn is_tiled(n: usize) -> bool {
+pub const fn is_tiled(n: usize) -> bool {
     matches!(n, 16 | 32 | 48)
 }
 
 impl Gpu {
     pub fn free_bytes(&self) -> Result<usize> {
         let mut bytes = 0;
-        check(unsafe { gl_free_bytes(&mut bytes) })?;
+        // SAFETY: writes one `size_t`, to `bytes`.
+        check(unsafe { gl_free_bytes(&raw mut bytes) })?;
         Ok(bytes)
     }
 
@@ -601,6 +648,7 @@ impl Gpu {
             "invalid down pack buffers"
         );
         let out = Buffer::new(RadixWeights::PACKED)?;
+        // SAFETY: reads `RAW` bytes, writes `PACKED` and sets the flag of four.
         check(unsafe { gl_pack_down_radix15(w.p(), out.p(), invalid.p()) })?;
         Ok(TiledDown::Radix15(out))
     }
@@ -608,13 +656,24 @@ impl Gpu {
     pub fn tile_down(&self, w: &Buffer) -> Result<TiledDown> {
         ensure!(w.bytes == RadixWeights::RAW, "invalid down projection size");
         let out = Buffer::new(w.bytes)?;
+        // SAFETY: reads `RAW` bytes and writes as many.
         check(unsafe { gl_tile_down(w.p(), out.p()) })?;
         Ok(TiledDown::Plain(out))
     }
 }
+/// The scales of a matrix in five bits each: 20 bytes for eight rows of 64 values, and
+/// a base for each row.
 pub struct PackedScales {
     pub data: Buffer,
     pub bases: Buffer,
+}
+impl PackedScales {
+    const fn data_bytes(rows: usize, k: usize) -> usize {
+        (rows / 8) * (k / 64) * 20
+    }
+    const fn holds(&self, rows: usize, k: usize) -> bool {
+        self.data.bytes >= Self::data_bytes(rows, k) && self.bases.bytes >= rows
+    }
 }
 
 #[repr(C)]
@@ -654,13 +713,13 @@ impl NibbleScales {
     pub const K: usize = 6656;
     const SIDE_BYTES: usize = 64;
 
-    fn body_bytes(rows: usize) -> usize {
+    const fn body_bytes(rows: usize) -> usize {
         rows * (Self::K / 64) * 2
     }
-    fn side_bytes(rows: usize) -> usize {
+    const fn side_bytes(rows: usize) -> usize {
         rows / 8 * Self::SIDE_BYTES
     }
-    pub fn bytes(rows: usize) -> usize {
+    pub const fn bytes(rows: usize) -> usize {
         Self::body_bytes(rows) + Self::side_bytes(rows)
     }
 }
@@ -674,11 +733,11 @@ impl RadixWeights {
     const PACKED: usize = Self::RAW / 64 * 63;
     pub const BYTES: usize = 2 * Self::PACKED;
 
-    pub fn buffers(&self) -> [&Buffer; 2] {
+    pub const fn buffers(&self) -> [&Buffer; 2] {
         [&self.0[0], &self.0[1]]
     }
 
-    fn valid_prefetch(bytes: usize) -> bool {
+    const fn valid_prefetch(bytes: usize) -> bool {
         matches!(bytes, Self::RAW | Self::PACKED)
     }
 }
@@ -692,6 +751,7 @@ impl Gpu {
                 "invalid gate/up projection size"
             );
             let packed = Buffer::new(RadixWeights::PACKED)?;
+            // SAFETY: reads `RAW` bytes, writes `PACKED` and sets the flag of four.
             check(unsafe { gl_pack_radix15(w.p(), packed.p(), invalid.p()) })?;
             Ok(packed)
         });
@@ -704,12 +764,14 @@ impl Gpu {
             "invalid nibble scale rows {rows}"
         );
         ensure!(
-            swizzled.bytes >= rows.div_ceil(128) * 128 * (NibbleScales::K / 16),
+            swizzled.bytes >= swizzled_bytes(rows, NibbleScales::K),
             "NVFP4 scales exceed buffer"
         );
         let body = Buffer::new(NibbleScales::body_bytes(rows))?;
         let side = Buffer::new(NibbleScales::side_bytes(rows))?;
-        check(unsafe { gl_pack_nibble_scales(swizzled.p(), body.p(), side.p(), rows as _) })?;
+        // SAFETY: reads the swizzled scales of `rows` rows, checked above, and writes
+        // the two layouts, allocated for as many.
+        check(unsafe { gl_pack_nibble_scales(swizzled.p(), body.p(), side.p(), int(rows)?) })?;
         Ok(NibbleScales { rows, body, side })
     }
     /// Single-token gate and up products. Bit-identical to
@@ -724,7 +786,7 @@ impl Gpu {
         let k = NibbleScales::K;
         let rows = matrices[0].1.rows;
         ensure!(
-            x.bytes >= k / 2 && xs.bytes >= 128 * (k / 16),
+            x.bytes >= k / 2 && xs.bytes >= swizzled_bytes(1, k),
             "invalid FP4 activation buffers"
         );
         for (w, scales, swizzled, out, _) in &matrices {
@@ -732,7 +794,7 @@ impl Gpu {
             ensure!(
                 scales.rows == rows
                     && w.bytes >= rows * k / 2
-                    && swizzled.bytes >= rows.div_ceil(128) * 128 * (k / 16),
+                    && swizzled.bytes >= swizzled_bytes(rows, k),
                 "invalid nibble gate/up buffers"
             );
         }
@@ -749,9 +811,13 @@ impl Gpu {
             for (proj, weight) in projs.iter_mut().zip(pair.buffers()) {
                 proj.weight = weight.p();
             }
+            // SAFETY: reads two of each, as `projs` has: weights of a `RadixWeights`,
+            // which has `PACKED` bytes, and the rest as below.
             return check(unsafe { gl_mlp_gate_up_radix15(projs.as_ptr(), x.p(), xs.p()) });
         }
-        check(unsafe { gl_mlp_gate_up_nibble(projs.as_ptr(), x.p(), xs.p(), rows as _) })
+        // SAFETY: the loop checked both matrices for `rows` rows, for which their
+        // nibble scales were made. A row of `x` and its scales were checked before.
+        check(unsafe { gl_mlp_gate_up_nibble(projs.as_ptr(), x.p(), xs.p(), int(rows)?) })
     }
 }
 
@@ -795,14 +861,14 @@ impl CompressedHeadScales {
     pub const MIN_ROWS: usize = 32768;
     const EXCEPTION_BYTES: usize = 16;
 
-    fn word_bytes(rows: usize) -> usize {
+    const fn word_bytes(rows: usize) -> usize {
         rows * 32 * 8
     }
     /// Peak bytes while packing, before the exception table.
-    pub fn packing_bytes(rows: usize) -> usize {
+    pub const fn packing_bytes(rows: usize) -> usize {
         Self::word_bytes(rows) + (rows + 1) * 4
     }
-    pub fn bytes(&self) -> usize {
+    pub const fn bytes(&self) -> usize {
         self.words.bytes + self.table.bytes
     }
 }
@@ -816,13 +882,23 @@ impl Gpu {
         let words = Buffer::new(CompressedHeadScales::word_bytes(rows))?;
         let offsets = Buffer::new((rows + 1) * 4)?;
         let mut exceptions = 0u32;
+        // SAFETY: reads 416 scales a row, checked above, and writes the words and `rows
+        // + 1` counts, allocated for them, and one number.
         check(unsafe {
-            gl_pack_head_scales(raw.p(), words.p(), offsets.p(), rows as _, &mut exceptions)
+            gl_pack_head_scales(
+                raw.p(),
+                words.p(),
+                offsets.p(),
+                int(rows)?,
+                &raw mut exceptions,
+            )
         })?;
         let exception_lanes = exceptions as usize;
         let table = Buffer::new(exception_lanes.max(1) * CompressedHeadScales::EXCEPTION_BYTES)?;
+        // SAFETY: as above, and the table has an entry for each lane that the call
+        // before marked.
         check(unsafe {
-            gl_fill_head_exceptions(raw.p(), words.p(), offsets.p(), table.p(), rows as _)
+            gl_fill_head_exceptions(raw.p(), words.p(), offsets.p(), table.p(), int(rows)?)
         })?;
         Ok(CompressedHeadScales {
             rows,
@@ -845,6 +921,8 @@ impl Gpu {
         x.fits(k)?;
         out.fits(rows)?;
         ensure!(w.bytes >= rows * k / 2, "invalid NVFP4 head");
+        // SAFETY: the words and the table were made for `rows` rows. The weights, a row
+        // of `x` and the logits are checked above.
         check(unsafe {
             gl_head_f4e(
                 w.p(),
@@ -853,7 +931,7 @@ impl Gpu {
                 global,
                 x.p(),
                 out.p(),
-                rows as _,
+                int(rows)?,
             )
         })
     }
@@ -918,7 +996,7 @@ pub struct Ring {
     pub window: usize,
 }
 impl Ring {
-    fn valid(self) -> bool {
+    const fn valid(self) -> bool {
         self.window > 0 && self.window <= self.slots
     }
 }
@@ -938,6 +1016,16 @@ struct Profile {
     milliseconds: BTreeMap<&'static str, f64>,
 }
 
+/// The CUDA context. Its methods launch the kernels.
+///
+/// Each method checks that the buffers hold what its kernel touches. The `SAFETY`
+/// comments say what that is, and leave out what holds for all of them:
+/// - The pointers of a `Buffer` are aligned for any kernel, and its memory stays while
+///   the kernel runs, even if the buffer is dropped: freeing waits.
+/// - No shape reaches C wrapped, as `int` refuses it. `Buffer::fits` does the same for
+///   the products of a shape that kernels compute in an `int`.
+/// - C reads structs and arrays of the host before it returns, and reports shapes that it
+///   has no kernel for.
 pub struct Gpu {
     pub lookup_storage: Storage,
     ctx: NonNull<c_void>,
@@ -945,7 +1033,10 @@ pub struct Gpu {
     profile: RefCell<Option<Profile>>,
     _thread: PhantomData<Rc<()>>,
 }
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a method takes the buffers, shape and constants of its kernel"
+)]
 impl Gpu {
     pub fn matmul16_bias(
         &self,
@@ -961,6 +1052,7 @@ impl Gpu {
         x.fits(n * k)?;
         b.fits(m)?;
         out.fits(m * n)?;
+        // SAFETY: the checks are the four operands of an `m` x `n` product over `k`.
         check(unsafe {
             gl_matmul16_bias(
                 self.ctx.as_ptr(),
@@ -968,9 +1060,9 @@ impl Gpu {
                 x.p(),
                 b.p(),
                 out.p(),
-                m as _,
-                n as _,
-                k as _,
+                int(m)?,
+                int(n)?,
+                int(k)?,
             )
         })
     }
@@ -983,13 +1075,19 @@ impl Gpu {
         grid_w: usize,
     ) -> Result<()> {
         x.fits(tokens * heads * dim)?;
+        ensure!(
+            dim > 0 && dim.is_multiple_of(4) && grid_w > 0,
+            "invalid vision rotary shape"
+        );
+        // SAFETY: rotates `tokens` x `heads` x `dim` elements in place, in halves of
+        // `dim`.
         check(unsafe {
             gl_vision_rope(
                 x.p(),
-                tokens as _,
-                heads as _,
-                dim as _,
-                grid_w as _,
+                int(tokens)?,
+                int(heads)?,
+                int(dim)?,
+                int(grid_w)?,
                 10000.,
             )
         })
@@ -1013,8 +1111,12 @@ impl Gpu {
         for b in [q, k, v, out] {
             b.fits(tokens * heads * dim)?;
         }
+        // The C side takes `rows` queries at a time until none are left.
+        ensure!(rows > 0 && grid_w > 0, "invalid vision attention shape");
         ensure!(scores.bytes >= rows * tokens * 4, "score buffer too small");
         prob.fits(rows * tokens)?;
+        // SAFETY: `q`, `k`, `v` and `out` have `tokens` rows of `heads` x `dim`. A step
+        // writes the scores and weights of up to `rows` queries for all tokens.
         check(unsafe {
             gl_vision_attention(
                 self.ctx.as_ptr(),
@@ -1024,21 +1126,22 @@ impl Gpu {
                 out.p(),
                 scores.p(),
                 prob.p(),
-                rows as _,
-                tokens as _,
-                heads as _,
-                dim as _,
-                grid_w as _,
-                window as _,
+                int(rows)?,
+                int(tokens)?,
+                int(heads)?,
+                int(dim)?,
+                int(grid_w)?,
+                window.into(),
             )
         })
     }
     pub fn new() -> Result<Self> {
         let mut p = std::ptr::null_mut();
-        check(unsafe { gl_init(&mut p) })?;
+        // SAFETY: writes one pointer, to `p`.
+        check(unsafe { gl_init(&raw mut p) })?;
         Ok(Self {
             lookup_storage: Storage::Device,
-            ctx: NonNull::new(p).unwrap(),
+            ctx: NonNull::new(p).context("CUDA made no context")?,
             aside: Cell::new(Aside::Done),
             profile: RefCell::new(None),
             _thread: PhantomData,
@@ -1070,13 +1173,17 @@ impl Gpu {
         Ok(())
     }
     pub fn sync(&self) -> Result<()> {
-        check(unsafe { gl_sync() })
+        check(gl_sync())
     }
     pub fn swizzle(&self, src: &Buffer, rows: usize, k: usize) -> Result<Buffer> {
         ensure!(k.is_multiple_of(64), "NVFP4 K must be multiple of 64");
-        ensure!(src.bytes >= rows * k / 16, "NVFP4 scales exceed buffer");
-        let dst = Buffer::new(rows.div_ceil(128) * 128 * (k / 16))?;
-        check(unsafe { gl_swizzle(src.p(), dst.p(), rows as _, (k / 16) as _) })?;
+        ensure!(src.bytes >= rows * (k / 16), "NVFP4 scales exceed buffer");
+        // The kernel counts the scales in an `int`.
+        int(rows * (k / 16))?;
+        let dst = Buffer::new(swizzled_bytes(rows, k))?;
+        // SAFETY: reads `rows` x `k / 16` scales, checked above, and pads them to what
+        // `dst` was allocated for.
+        check(unsafe { gl_swizzle(src.p(), dst.p(), int(rows)?, int(k / 16)?) })?;
         Ok(dst)
     }
     pub fn pack_scales5(&self, src: &Buffer, rows: usize, k: usize) -> Result<PackedScales> {
@@ -1085,9 +1192,11 @@ impl Gpu {
             "invalid packed NVFP4 scale shape {rows}x{k}"
         );
         ensure!(src.bytes >= rows * (k / 16), "NVFP4 scales exceed buffer");
-        let data = Buffer::new((rows / 8) * (k / 64) * 20)?;
+        let data = Buffer::new(PackedScales::data_bytes(rows, k))?;
         let bases = Buffer::new(rows)?;
-        check(unsafe { gl_pack_scales5(src.p(), data.p(), bases.p(), rows as _, k as _) })?;
+        // SAFETY: reads `rows` x `k / 16` scales, checked above, and writes the two
+        // parts, allocated for as many.
+        check(unsafe { gl_pack_scales5(src.p(), data.p(), bases.p(), int(rows)?, int(k)?) })?;
         Ok(PackedScales { data, bases })
     }
     pub fn embed(
@@ -1099,12 +1208,10 @@ impl Gpu {
         token: usize,
         k: usize,
     ) -> Result<()> {
-        ensure!(
-            (token + 1) * k / 2 <= w.bytes && (token + 1) * k / 16 <= s.bytes,
-            "embedding token out of bounds"
-        );
+        fits_nvfp4(w, s, (token + 1) * k).context("embedding token out of bounds")?;
         out.fits(k)?;
-        check(unsafe { gl_embed(w.p(), s.p(), g, out.p(), token as _, k as _) })
+        // SAFETY: reads row `token` and writes `k` elements.
+        check(unsafe { gl_embed(w.p(), s.p(), g, out.p(), int(token)?, int(k)?) })
     }
     pub fn project_attention(
         &self,
@@ -1112,6 +1219,8 @@ impl Gpu {
         matrices: [(&Buffer, &Buffer, &Buffer, f32); 4],
     ) -> Result<()> {
         let p = attention_projections(x, matrices, 1)?;
+        // SAFETY: `attention_projections` checked all buffers for one row, and the
+        // kernel takes its fixed shapes.
         check(unsafe { gl_project_attention(x.p(), p.as_ptr()) })
     }
     /// `project_attention` for up to 16 rows.
@@ -1122,7 +1231,8 @@ impl Gpu {
         n: usize,
     ) -> Result<()> {
         let p = attention_projections(x, matrices, n)?;
-        check(unsafe { gl_project_attention_rows(x.p(), p.as_ptr(), n as _) })
+        // SAFETY: `attention_projections` checked all buffers for `n` rows.
+        check(unsafe { gl_project_attention_rows(x.p(), p.as_ptr(), int(n)?) })
     }
     /// Multiplies up to 16 rows by a packed W4A16 matrix.
     pub fn gemm4_rows(
@@ -1136,17 +1246,15 @@ impl Gpu {
     ) -> Result<()> {
         x.fits(n * k)?;
         out.fits(n * m)?;
-        ensure!(
-            w.bytes >= m * k / 2 && scales.bytes >= m * k / 16,
-            "invalid NVFP4 matrix"
-        );
+        fits_nvfp4(w, scales, m * k)?;
         let projection = Projection {
             weight: w.p(),
             scales: scales.p(),
             out: out.p(),
             global,
         };
-        check(unsafe { gl_gemm4_rows(&projection, x.p(), m as _, n as _, k as _) })
+        // SAFETY: the checks are the operands of an `m` x `n` product over `k`.
+        check(unsafe { gl_gemm4_rows(&raw const projection, x.p(), int(m)?, int(n)?, int(k)?) })
     }
     pub fn decode_output(
         &self,
@@ -1173,7 +1281,9 @@ impl Gpu {
             out: out.p(),
             global,
         };
-        check(unsafe { gl_decode_output(x.p(), &projection, up.p(), gate.p()) })
+        // SAFETY: the shape is fixed and checked above. The prefetch covers 56 MiB of
+        // `up` and of `gate`, less than either valid size.
+        check(unsafe { gl_decode_output(x.p(), &raw const projection, up.p(), gate.p()) })
     }
     pub fn gemv4(
         &self,
@@ -1187,11 +1297,9 @@ impl Gpu {
     ) -> Result<()> {
         x.fits(k)?;
         out.fits(m)?;
-        ensure!(
-            w.bytes >= m * k / 2 && s.bytes >= m * k / 16,
-            "invalid NVFP4 matrix"
-        );
-        check(unsafe { gl_gemv4(w.p(), s.p(), g, x.p(), out.p(), m as _, k as _) })
+        fits_nvfp4(w, s, m * k)?;
+        // SAFETY: the checks are the operands of a product of `m` x `k` with one row.
+        check(unsafe { gl_gemv4(w.p(), s.p(), g, x.p(), out.p(), int(m)?, int(k)?) })
     }
     pub fn quant4(
         &self,
@@ -1209,8 +1317,7 @@ impl Gpu {
             "invalid activation quantization"
         );
         ensure!(
-            packed.bytes >= n * k / 2
-                && s.bytes >= n.div_ceil(128) * 128 * (k / 16).div_ceil(4) * 4,
+            packed.bytes >= n * k / 2 && s.bytes >= swizzled_bytes(n, k),
             "activation buffers too small"
         );
         let (up, tiled_down) = if let Some((up, down)) = swiglu {
@@ -1219,6 +1326,8 @@ impl Gpu {
                 ensure!(n == 1 && k == 19968, "invalid tiled SwiGLU prefetch");
                 tile.validate()?;
                 if let TiledDown::Radix15(w) = tile {
+                    // SAFETY: one row of 19,968, for which the checks above hold, and
+                    // `validate` checked the size of the weights that it prefetches.
                     return check(unsafe {
                         gl_swiglu_radix15(x.p(), up.p(), packed.p(), s.p(), g, w.p())
                     });
@@ -1228,20 +1337,23 @@ impl Gpu {
         } else {
             (None, None)
         };
+        // SAFETY: reads `n` x `k` elements of `x` and `up`, writes as many codes and
+        // their swizzled scales. It prefetches `tiled_down` for the one row that
+        // `validate` was called for.
         check(unsafe {
             gl_quant4(
                 x.p(),
                 packed.p(),
                 s.p(),
-                n as _,
-                k as _,
+                int(n)?,
+                int(k)?,
                 g,
                 ptr(up),
                 ptr(tiled_down),
             )
         })
     }
-    /// Encodes rows, or their SwiGLU products with `up`, in the order in which
+    /// Encodes rows, or their `SwiGLU` products with `up`, in the order in which
     /// `mlp_gate_up_packed` and `mlp_down_rows` read several.
     pub fn quant4_tiled(
         &self,
@@ -1262,10 +1374,12 @@ impl Gpu {
             "invalid activation quantization"
         );
         ensure!(
-            packed.bytes >= n * k / 2 && s.bytes >= 128 * (k / 16).div_ceil(4) * 4,
+            packed.bytes >= n * k / 2 && s.bytes >= swizzled_bytes(n, k),
             "activation buffers too small"
         );
-        check(unsafe { gl_quant4_tiled(x.p(), ptr(up), packed.p(), s.p(), n as _, k as _, g) })
+        // SAFETY: reads `n` x `k` elements of `x` and `up`, writes as many codes, in
+        // whole tiles of 16 rows, and their swizzled scales.
+        check(unsafe { gl_quant4_tiled(x.p(), ptr(up), packed.p(), s.p(), int(n)?, int(k)?, g) })
     }
     /// Encodes each of `n` rows from row `first` on as two NVFP4 rows that add up to
     /// it, times a power of two whose inverse goes to `inverse`.
@@ -1279,11 +1393,12 @@ impl Gpu {
         n: usize,
         k: usize,
     ) -> Result<()> {
-        x.fits((first + n) * k)?;
+        let x = x.at(first * k, n * k)?;
         ensure!(inverse.bytes >= n * 4, "missing term scales");
         fits_terms(packed, scales, n, k)?;
-        let x = unsafe { x.p().byte_add(first * k * 2) };
-        check(unsafe { gl_quant4_terms(x, packed.p(), scales.p(), inverse.p(), n as _, k as _) })
+        // SAFETY: reads `n` rows from `x` on and writes `n` inverses and the rows that
+        // `fits_terms` counts.
+        check(unsafe { gl_quant4_terms(x, packed.p(), scales.p(), inverse.p(), int(n)?, int(k)?) })
     }
     /// Multiplies the `n` rows that `quant4_terms` encoded with NVFP4 matrices
     /// of `k` columns, given as weights, swizzled scales, global scale, rows and
@@ -1299,32 +1414,40 @@ impl Gpu {
     ) -> Result<()> {
         ensure!(inverse.bytes >= n * 4, "missing term scales");
         fits_terms(packed, scales, n, k)?;
-        for (w, s, _, rows, out) in m {
+        let mut counts = [0; N];
+        for ((w, s, _, rows, out), count) in m.into_iter().zip(&mut counts) {
             out.fits(rows * n)?;
+            // The kernel writes the products of eight rows at a time.
             ensure!(
-                w.bytes >= rows * k / 2 && s.bytes >= rows.next_multiple_of(128) * k / 16,
+                rows.is_multiple_of(8),
+                "term products need a multiple of 8 rows, not {rows}"
+            );
+            ensure!(
+                w.bytes >= rows * k / 2 && s.bytes >= swizzled_bytes(rows, k),
                 "invalid NVFP4 matrix"
             );
+            *count = int(rows)?;
         }
-        let w = m.map(|(w, ..)| w.p() as *const c_void);
-        let s = m.map(|(_, s, ..)| s.p() as *const c_void);
+        let w = m.map(|(w, ..)| w.p().cast_const());
+        let s = m.map(|(_, s, ..)| s.p().cast_const());
         let alpha = m.map(|(_, _, g, ..)| g);
-        let rows = m.map(|(.., rows, _)| rows as i32);
         let out = m.map(|(.., out)| out.p());
+        // SAFETY: the arrays have `N` entries, the number of parts. `fits_terms`
+        // checked the activations, and the loop the operands of each part.
         check(unsafe {
             gl_multiply_terms(
                 self.ctx.as_ptr(),
                 w.as_ptr(),
                 s.as_ptr(),
                 alpha.as_ptr(),
-                rows.as_ptr(),
+                counts.as_ptr(),
                 out.as_ptr(),
-                N as _,
+                int(N)?,
                 packed.p(),
                 scales.p(),
                 inverse.p(),
-                n as _,
-                k as _,
+                int(n)?,
+                int(k)?,
             )
         })
     }
@@ -1345,12 +1468,12 @@ impl Gpu {
             w.bytes >= m * k / 2 && x.bytes >= n * k / 2,
             "invalid FP4 matmul buffers"
         );
-        let stride = (k / 16).div_ceil(4) * 4;
         ensure!(
-            ws.bytes >= m.div_ceil(128) * 128 * stride
-                && xs.bytes >= n.div_ceil(128) * 128 * stride,
+            ws.bytes >= swizzled_bytes(m, k) && xs.bytes >= swizzled_bytes(n, k),
             "invalid FP4 scale buffers"
         );
+        // SAFETY: the checks are the operands of an `m` x `n` product over `k`, with
+        // scales padded as cuBLASLt reads them.
         check(unsafe {
             gl_matmul4(
                 self.ctx.as_ptr(),
@@ -1359,9 +1482,9 @@ impl Gpu {
                 x.p(),
                 xs.p(),
                 out.p(),
-                m as _,
-                n as _,
-                k as _,
+                int(m)?,
+                int(n)?,
+                int(k)?,
                 alpha,
             )
         })
@@ -1389,12 +1512,10 @@ impl Gpu {
             w.bytes >= m * k / 2 && x.bytes >= k / 2,
             "invalid FP4 matmul buffers"
         );
-        let stride = (k / 16).div_ceil(4) * 4;
         ensure!(
-            packed.data.bytes >= (m / 8) * (k / 64) * 20
-                && packed.bases.bytes >= m
-                && swizzled.bytes >= m.div_ceil(128) * 128 * stride
-                && xs.bytes >= 128 * stride,
+            packed.holds(m, k)
+                && swizzled.bytes >= swizzled_bytes(m, k)
+                && xs.bytes >= swizzled_bytes(1, k),
             "invalid packed FP4 scale buffers"
         );
         let proj = PackedMlp {
@@ -1420,9 +1541,12 @@ impl Gpu {
                 TiledDown::Plain(_) => gl_tiled_down,
                 TiledDown::Radix15(_) => gl_down_radix15,
             };
-            return check(unsafe { launch(&tiled_proj, x.p(), xs.p(), ptr(next_q)) });
+            // SAFETY: the shape is fixed and checked above, `tile` has the size of its
+            // layout, and the prefetch takes the first 9 MiB of a whole query matrix.
+            return check(unsafe { launch(&raw const tiled_proj, x.p(), xs.p(), ptr(next_q)) });
         }
-        check(unsafe { gl_matmul4_packed(&proj, x.p(), xs.p(), m as _, k as _) })
+        // SAFETY: the checks are the operands of a product of `m` x `k` with one row.
+        check(unsafe { gl_matmul4_packed(&raw const proj, x.p(), xs.p(), int(m)?, int(k)?) })
     }
     /// Multiplies rows from `quant4_tiled` by a down projection.
     pub fn mlp_down_rows(
@@ -1442,12 +1566,15 @@ impl Gpu {
         ensure!(
             is_tiled(n)
                 && w.bytes >= M * K / 2
-                && ws.bytes >= M * K / 16
+                && ws.bytes >= swizzled_bytes(M, K)
+                && packed.is_none_or(|p| p.holds(M, K))
                 && x.bytes >= n * K / 2
-                && xs.bytes >= 128 * K / 16,
+                && xs.bytes >= swizzled_bytes(n, K),
             "invalid tiled down shape or buffers"
         );
         let (deltas, bases) = packed.map(|p| (&p.data, &p.bases)).unzip();
+        // SAFETY: the checks are the operands of `n` rows by the `M` x `K` matrix.
+        // Without `packed` the kernel reads the scales in `ws` only.
         check(unsafe {
             gl_mlp_down_rows(
                 w.p(),
@@ -1457,7 +1584,7 @@ impl Gpu {
                 x.p(),
                 xs.p(),
                 out.p(),
-                n as _,
+                int(n)?,
                 alpha,
             )
         })
@@ -1475,18 +1602,16 @@ impl Gpu {
             m > 0 && m.is_multiple_of(8) && k > 0 && k.is_multiple_of(64),
             "invalid packed FP4 gate/up shape {m}x{n}x{k}"
         );
-        let stride = (k / 16).div_ceil(4) * 4;
         ensure!(
-            x.bytes >= n * k / 2 && xs.bytes >= n.div_ceil(128) * 128 * stride,
+            x.bytes >= n * k / 2 && xs.bytes >= swizzled_bytes(n, k),
             "invalid FP4 activation buffers"
         );
         for (w, packed, swizzled, out, _) in &matrices {
             out.fits(m * n)?;
             ensure!(
                 w.bytes >= m * k / 2
-                    && packed.data.bytes >= (m / 8) * (k / 64) * 20
-                    && packed.bases.bytes >= m
-                    && swizzled.bytes >= m.div_ceil(128) * 128 * stride,
+                    && packed.holds(m, k)
+                    && swizzled.bytes >= swizzled_bytes(m, k),
                 "invalid packed FP4 gate/up buffers"
             );
         }
@@ -1498,8 +1623,10 @@ impl Gpu {
             out: out.p(),
             alpha,
         });
+        // SAFETY: `projs` has the two matrices, whose operands the loop checked for `n`
+        // rows.
         check(unsafe {
-            gl_mlp_gate_up_packed(projs.as_ptr(), x.p(), xs.p(), m as _, n as _, k as _)
+            gl_mlp_gate_up_packed(projs.as_ptr(), x.p(), xs.p(), int(m)?, int(n)?, int(k)?)
         })
     }
     pub fn post_norm(
@@ -1531,12 +1658,15 @@ impl Gpu {
         if let Some(gain) = next_w {
             gain.fits(width)?;
             next.fits(rows * width)?;
+            // SAFETY: `rows` rows of 6,656 of `x`, `residual` and `next`, and one of
+            // either gain. The prefetch stays below 51 MiB of `up`, less than either
+            // valid size.
             return check(unsafe {
                 gl_residual_norm(
                     x.p(),
                     w.p(),
                     residual.p(),
-                    rows as _,
+                    int(rows)?,
                     eps,
                     gain.p(),
                     next.p(),
@@ -1546,7 +1676,8 @@ impl Gpu {
                 )
             });
         }
-        check(unsafe { gl_post_norm(x.p(), w.p(), residual.p(), rows as _, eps) })
+        // SAFETY: `rows` rows of 6,656 of `x` and `residual`, and one of `w`.
+        check(unsafe { gl_post_norm(x.p(), w.p(), residual.p(), int(rows)?, eps) })
     }
     pub fn norm(
         &self,
@@ -1567,14 +1698,16 @@ impl Gpu {
         if let Some(bias) = bias {
             bias.fits(width)?;
         }
+        // SAFETY: `rows` x `width` elements of `x` and `out`, and `width` of the gain
+        // and the bias where there is one.
         check(unsafe {
             gl_norm(
                 x.p(),
                 ptr(w),
                 ptr(bias),
                 out.p(),
-                rows as _,
-                width as _,
+                int(rows)?,
+                int(width)?,
                 eps,
                 mode,
             )
@@ -1594,7 +1727,8 @@ impl Gpu {
         if let Some(b) = b {
             b.fits(n)?;
         }
-        check(unsafe { gl_element(a.p(), ptr(b), out.p(), n as _, mode, scale) })
+        // SAFETY: `n` elements of each. Without `b` the kernel takes zeros.
+        check(unsafe { gl_element(a.p(), ptr(b), out.p(), int(n)?, mode, scale) })
     }
     /// Normalizes and rotates `rows` rows of a pass in place and
     /// appends their keys and values to the cache.
@@ -1624,6 +1758,10 @@ impl Gpu {
         v.fits(rows * kvh * dim)?;
         kc.fits(ring.slots * kvh * dim)?;
         vc.fits(ring.slots * kvh * dim)?;
+        let [pos, rows] = positions(pos, rows)?;
+        // SAFETY: `rows` rows of `q`, `k` and `v`, and rings of `ring.slots` rows, in
+        // which the kernel wraps positions. C has copied the tree on return, and
+        // refuses more rows than one describes.
         check(unsafe {
             gl_prepare_tree_qk(
                 q.p(),
@@ -1631,11 +1769,11 @@ impl Gpu {
                 v.p(),
                 kc.p(),
                 vc.p(),
-                rows as _,
-                qh as _,
-                kvh as _,
-                pos as _,
-                ring.slots as _,
+                rows,
+                int(qh)?,
+                int(kvh)?,
+                pos,
+                int(ring.slots)?,
                 eps,
                 theta,
                 multiplier,
@@ -1650,7 +1788,7 @@ impl Gpu {
         [q, k, v]: [&Buffer; 3],
         gate: &Buffer,
         out: &Buffer,
-        lanes: &[AttentionLane],
+        lanes: &[AttentionLane<'_>],
         (qh, kvh, dim): (usize, usize, usize),
         (eps, theta, multiplier): (f32, f32, f32),
     ) -> Result<()> {
@@ -1659,6 +1797,9 @@ impl Gpu {
             "unsupported attention dimensions"
         );
         let rows = lanes.iter().map(|l| l.rows).sum::<usize>();
+        // The partial sums of all lanes share the `CA_PARTIAL` bytes of the kernels,
+        // `CA_RECORD` for each head of a row.
+        ensure!(rows <= (128 << 20) / (32 * 520), "too many rows in a pass");
         for x in [q, gate, out] {
             x.fits(rows * qh * dim)?;
         }
@@ -1667,6 +1808,7 @@ impl Gpu {
         }
         let raw = lanes.iter().map(|l| {
             ensure!(l.cache.holds(l.pos, l.rows), "chunk exceeds KV ring");
+            let [pos, rows] = positions(l.pos, l.rows)?;
             let ring = l.cache.ring();
             let [kc, vc] = l.cache.buffers(Access::WriteFrom(l.pos));
             for x in [kc, vc] {
@@ -1677,13 +1819,17 @@ impl Gpu {
                 vc: vc.p(),
                 codes: l.cache.codes(),
                 tree: l.tree.map_or(std::ptr::null(), std::ptr::from_ref),
-                pos: l.pos as _,
-                rows: l.rows as _,
-                capacity: ring.slots as _,
-                window: ring.window as _,
+                pos,
+                rows,
+                capacity: int(ring.slots)?,
+                window: int(ring.window)?,
             })
         });
         let raw = raw.collect::<Result<Vec<_>>>()?;
+        // SAFETY: the lanes share `rows` rows of the five buffers, and each has the
+        // ring that was checked for it. C refuses more tiles than a cache has codes
+        // for, and `holds` more positions than it has pages for. The codes are in a
+        // `Cell`, so C may change them.
         check(unsafe {
             gl_lane_attention(
                 self.ctx.as_ptr(),
@@ -1693,15 +1839,17 @@ impl Gpu {
                 gate.p(),
                 out.p(),
                 raw.as_ptr(),
-                raw.len() as _,
+                int(raw.len())?,
                 eps,
                 theta,
                 multiplier,
             )
         })
     }
+    /// Bytes that `decode_attention` needs, more than a buffer can have for heads that
+    /// the kernels cannot count.
     pub fn attention_workspace(qh: usize) -> usize {
-        unsafe { gl_attention_workspace(qh as _) }
+        int(qh).map_or(usize::MAX, |qh| gl_attention_workspace(qh))
     }
     /// Single-token decode from the raw projections: prepares q and k,
     /// appends k and v to the cache ring and attends.
@@ -1739,6 +1887,9 @@ impl Gpu {
         let [kc, vc] = cache.buffers(Access::WriteFrom(pos));
         kc.fits(ring.slots * kvh * dim)?;
         vc.fits(ring.slots * kvh * dim)?;
+        let [pos, _] = positions(pos, 1)?;
+        // SAFETY: one row of each operand, rings of `ring.slots` rows, in which the
+        // kernel wraps positions, and the workspace that C asks for.
         check(unsafe {
             gl_decode_attention(
                 q.p(),
@@ -1749,12 +1900,12 @@ impl Gpu {
                 out.p(),
                 workspace.p(),
                 gate.p(),
-                pos as _,
-                ring.slots as _,
-                ring.window as _,
-                qh as _,
-                kvh as _,
-                dim as _,
+                pos,
+                int(ring.slots)?,
+                int(ring.window)?,
+                int(qh)?,
+                int(kvh)?,
+                int(dim)?,
                 eps,
                 theta,
                 multiplier,
@@ -1767,17 +1918,20 @@ impl Gpu {
         s: &Buffer,
         out: &Buffer,
         n: usize,
-        k: usize,
         mode: i32,
         g: f32,
     ) -> Result<()> {
         out.fits(n)?;
-        ensure!(
-            (mode == 0 && w.bytes >= n / 2 && s.bytes >= n / 16)
-                || (mode == 1 && w.bytes >= n && s.bytes >= n / 32),
-            "invalid quantized matrix buffers"
-        );
-        check(unsafe { gl_dequant(w.p(), s.p(), out.p(), n, k as _, mode, g) })
+        match mode {
+            0 => fits_nvfp4(w, s, n)?,
+            1 => ensure!(
+                w.bytes >= n && s.bytes >= n.div_ceil(32),
+                "invalid MXFP8 matrix"
+            ),
+            _ => bail!("unknown matrix format {mode}"),
+        }
+        // SAFETY: reads `n` values with their scales and writes `n` elements.
+        check(unsafe { gl_dequant(w.p(), s.p(), out.p(), n, mode, g) })
     }
     pub fn copy(
         &self,
@@ -1787,19 +1941,13 @@ impl Gpu {
         dst_offset: usize,
         n: usize,
     ) -> Result<()> {
-        src.fits(src_offset + n)?;
-        dst.fits(dst_offset + n)?;
-        check(unsafe {
-            gl_copy(
-                dst.p().byte_add(dst_offset * 2),
-                src.p().byte_add(src_offset * 2),
-                n * 2,
-            )
-        })
+        let (from, to) = (src.at(src_offset, n)?, dst.at(dst_offset, n)?);
+        // SAFETY: `at` checked `n` elements at both.
+        check(unsafe { gl_copy(to, from, n * 2) })
     }
     /// `copy_aside` copies what the work queued up to here leaves behind.
     pub fn open_aside(&self) -> Result<()> {
-        check(unsafe { gl_open_aside() })
+        check(gl_open_aside())
     }
     /// Copies on a second stream, next to the pass that is queued next. That one
     /// must not write to `src`; the passes after it wait, as `begin_pass` sees to.
@@ -1811,21 +1959,15 @@ impl Gpu {
         dst_offset: usize,
         n: usize,
     ) -> Result<()> {
-        src.fits(src_offset + n)?;
-        dst.fits(dst_offset + n)?;
+        let (from, to) = (src.at(src_offset, n)?, dst.at(dst_offset, n)?);
         self.aside.set(Aside::Queued);
-        check(unsafe {
-            gl_copy_aside(
-                dst.p().byte_add(dst_offset * 2),
-                src.p().byte_add(src_offset * 2),
-                n * 2,
-            )
-        })
+        // SAFETY: `at` checked `n` elements at both.
+        check(unsafe { gl_copy_aside(to, from, n * 2) })
     }
     /// Holds back all that is queued from here on until those copies are done.
     pub fn wait_aside(&self) -> Result<()> {
         if self.aside.replace(Aside::Done) != Aside::Done {
-            check(unsafe { gl_wait_aside() })?;
+            check(gl_wait_aside())?;
         }
         Ok(())
     }
@@ -1837,6 +1979,8 @@ impl Gpu {
         }
         Ok(())
     }
+    /// Embeds the ids in `tokens`, which must be below the rows of `w`: only the GPU
+    /// knows them, and it does not check them.
     pub fn embed_rows(
         &self,
         w: &Buffer,
@@ -1849,7 +1993,11 @@ impl Gpu {
     ) -> Result<()> {
         out.fits(rows * k)?;
         ensure!(tokens.bytes >= rows * 4, "token buffer too small");
-        check(unsafe { gl_embed_rows(w.p(), s.p(), g, out.p(), tokens.p(), rows as _, k as _) })
+        fits_nvfp4(w, s, k)?;
+        ensure!(s.bytes >= w.bytes / 8, "embedding rows without scales");
+        // SAFETY: reads `rows` ids and writes as many rows. That the ids are rows of
+        // `w` is up to the caller.
+        check(unsafe { gl_embed_rows(w.p(), s.p(), g, out.p(), tokens.p(), int(rows)?, int(k)?) })
     }
     /// Rotates `rows` rows from row `first` on, the first of them at `pos`.
     pub fn rope_rows(
@@ -1863,18 +2011,11 @@ impl Gpu {
         theta: f32,
         mult: f32,
     ) -> Result<()> {
-        x.fits((first + rows) * heads * dim)?;
-        check(unsafe {
-            gl_rope_rows(
-                x.p().byte_add(first * heads * dim * 2),
-                rows as _,
-                heads as _,
-                dim as _,
-                pos as _,
-                theta,
-                mult,
-            )
-        })
+        let x = x.at(first * heads * dim, rows * heads * dim)?;
+        let [pos, rows] = positions(pos, rows)?;
+        // SAFETY: rotates the `rows` x `heads` x `dim` elements that `at` checked, in
+        // place.
+        check(unsafe { gl_rope_rows(x, rows, int(heads)?, int(dim)?, pos, theta, mult) })
     }
     pub fn cache_rows(
         &self,
@@ -1892,16 +2033,19 @@ impl Gpu {
         kc.fits(cap * width)?;
         vc.fits(cap * width)?;
         ensure!(cap > 0, "empty cache");
+        let [pos, rows] = positions(pos, rows)?;
+        // SAFETY: `rows` rows of `k` and `v`, and rings of `cap` rows, in which the
+        // kernel wraps positions.
         check(unsafe {
             gl_cache_rows(
                 k.p(),
                 v.p(),
                 kc.p(),
                 vc.p(),
-                pos as _,
-                rows as _,
-                cap as _,
-                width as _,
+                pos,
+                rows,
+                int(cap)?,
+                int(width)?,
             )
         })
     }
@@ -1922,7 +2066,14 @@ impl Gpu {
         tree: Option<&TreeRows>,
     ) -> Result<()> {
         let ring = cache.ring();
-        ensure!(cache.is_paged() || ring.valid(), "invalid KV ring");
+        ensure!(
+            dim == 128 && kvh > 0 && qh >= kvh && qh.is_multiple_of(kvh),
+            "unsupported attention dimensions"
+        );
+        ensure!(
+            (cache.is_paged() || ring.valid()) && cache.holds(pos, rows),
+            "invalid KV ring"
+        );
         for x in [q, gate, out] {
             x.fits(rows * qh * dim)?;
         }
@@ -1931,6 +2082,10 @@ impl Gpu {
         let [kc, vc] = cache.buffers(Access::Read);
         kc.fits(ring.slots * kvh * dim)?;
         vc.fits(ring.slots * kvh * dim)?;
+        let [pos, rows] = positions(pos, rows)?;
+        // SAFETY: `rows` rows of the five buffers, and rings of `ring.slots` rows, in
+        // which the kernel wraps positions. `holds` checked that the cache has pages
+        // for them. The codes are in a `Cell`, so C may change them.
         check(unsafe {
             gl_tree_attention(
                 q.p(),
@@ -1939,13 +2094,13 @@ impl Gpu {
                 kc.p(),
                 vc.p(),
                 out.p(),
-                pos as _,
-                rows as _,
-                ring.slots as _,
-                ring.window as _,
-                qh as _,
-                kvh as _,
-                dim as _,
+                pos,
+                rows,
+                int(ring.slots)?,
+                int(ring.window)?,
+                int(qh)?,
+                int(kvh)?,
+                int(dim)?,
                 self.ctx.as_ptr(),
                 gate.p(),
                 tree.map_or(std::ptr::null(), std::ptr::from_ref),
@@ -1962,10 +2117,8 @@ impl Gpu {
         width: usize,
         kept: &[usize],
     ) -> Result<()> {
-        ensure!(
-            kept.is_sorted_by(|a, b| a < b) && kept.iter().zip(0..).all(|(&row, i)| row >= i),
-            "kept rows must ascend"
-        );
+        ensure!(kept.is_sorted_by(|a, b| a < b), "kept rows must ascend");
+        let [pos, _] = positions(pos, kept.last().map_or(0, |row| row + 1))?;
         for (buffer, slots) in buffers {
             ensure!(
                 kept.iter().all(|row| row < slots),
@@ -1974,17 +2127,23 @@ impl Gpu {
             buffer.fits(slots * width)?;
         }
         let pointers: Vec<_> = buffers.iter().map(|(b, _)| b.p()).collect();
-        let slots: Vec<_> = buffers.iter().map(|&(_, slots)| slots as i32).collect();
-        let kept: Vec<_> = kept.iter().map(|&row| row as u8).collect();
+        let slots = buffers.iter().map(|&(_, slots)| int(slots));
+        let slots = slots.collect::<Result<Vec<_>>>()?;
+        let kept = kept.iter().map(|&row| u8::try_from(row));
+        let kept = kept
+            .collect::<Result<Vec<_>, _>>()
+            .context("kept row outside a pass")?;
+        // SAFETY: the arrays have an entry for each buffer and each kept row. The
+        // kernel wraps rows in the slots that were checked for each buffer.
         check(unsafe {
             gl_keep_rows(
                 pointers.as_ptr(),
                 slots.as_ptr(),
-                buffers.len() as _,
-                pos as _,
-                width as _,
+                int(buffers.len())?,
+                pos,
+                int(width)?,
                 kept.as_ptr(),
-                kept.len() as _,
+                int(kept.len())?,
             )
         })
     }
@@ -1997,19 +2156,21 @@ impl Gpu {
     ) -> Result<()> {
         logits.fits(width)?;
         ensure!(id.bytes >= 4, "token buffer too small");
+        // SAFETY: reads `width` logits and writes one id. The slot is one of two.
         check(unsafe {
             gl_argmax(
                 self.ctx.as_ptr(),
                 logits.p(),
                 id.p(),
-                width as _,
-                (step % 2) as _,
+                int(width)?,
+                int(step % 2)?,
             )
         })
     }
     pub fn wait_argmax(&self, step: usize, width: usize) -> Result<u32> {
         let mut token = 0;
-        check(unsafe { gl_wait_argmax(self.ctx.as_ptr(), (step % 2) as _, &mut token) })?;
+        // SAFETY: writes one id, to `token`. The slot is one of two.
+        check(unsafe { gl_wait_argmax(self.ctx.as_ptr(), int(step % 2)?, &raw mut token) })?;
         ensure!((token as usize) < width, "invalid greedy token");
         Ok(token)
     }
@@ -2021,12 +2182,14 @@ impl Gpu {
     ) -> Result<Vec<[Candidate; VERIFY_TOP_K]>> {
         logits.fits(rows * vocab)?;
         let mut ranked = vec![[Candidate::default(); VERIFY_TOP_K]; rows];
+        // SAFETY: reads `rows` x `vocab` logits. C has written 64 candidates a row on
+        // return, which `ranked` has room for.
         check(unsafe {
             gl_top64(
                 self.ctx.as_ptr(),
                 logits.p(),
-                vocab as _,
-                rows as _,
+                int(vocab)?,
+                int(rows)?,
                 ranked.as_mut_ptr().cast(),
             )
         })?;
@@ -2052,24 +2215,12 @@ impl Gpu {
         first: usize,
         n: usize,
     ) -> Result<()> {
-        x.fits((first + n) * k)?;
+        let x = x.at(first * k, n * k)?;
         logits.fits(n * m)?;
-        ensure!(
-            w.bytes >= m * k / 2 && s.bytes >= m * k / 16,
-            "invalid NVFP4 matrix"
-        );
-        check(unsafe {
-            gl_head_rows(
-                w.p(),
-                s.p(),
-                g,
-                x.p().byte_add(first * k * 2),
-                logits.p(),
-                m as _,
-                k as _,
-                n as _,
-            )
-        })
+        fits_nvfp4(w, s, m * k)?;
+        // SAFETY: `n` rows of `x` from there on, the `m` x `k` matrix, and `n` rows of
+        // `m` logits.
+        check(unsafe { gl_head_rows(w.p(), s.p(), g, x, logits.p(), int(m)?, int(k)?, int(n)?) })
     }
     /// Copies `rows` runs of `n` elements between buffers whose rows are
     /// `src_stride` and `dst_stride` elements apart.
@@ -2088,18 +2239,10 @@ impl Gpu {
             rows > 0 && n <= src_stride && n <= dst_stride,
             "invalid strided copy"
         );
-        src.fits(src_offset + (rows - 1) * src_stride + n)?;
-        dst.fits(dst_offset + (rows - 1) * dst_stride + n)?;
-        check(unsafe {
-            gl_copy_strided(
-                dst.p().byte_add(dst_offset * 2),
-                dst_stride * 2,
-                src.p().byte_add(src_offset * 2),
-                src_stride * 2,
-                n * 2,
-                rows,
-            )
-        })
+        let from = src.at(src_offset, (rows - 1) * src_stride + n)?;
+        let to = dst.at(dst_offset, (rows - 1) * dst_stride + n)?;
+        // SAFETY: `at` checked both from the first run to the end of the last.
+        check(unsafe { gl_copy_strided(to, dst_stride * 2, from, src_stride * 2, n * 2, rows) })
     }
     pub fn matmul16(
         &self,
@@ -2113,15 +2256,16 @@ impl Gpu {
         w.fits(m * k)?;
         x.fits(n * k)?;
         out.fits(m * n)?;
+        // SAFETY: the checks are the operands of an `m` x `n` product over `k`.
         check(unsafe {
             gl_matmul16(
                 self.ctx.as_ptr(),
                 w.p(),
                 x.p(),
                 out.p(),
-                m as _,
-                n as _,
-                k as _,
+                int(m)?,
+                int(n)?,
+                int(k)?,
             )
         })
     }
@@ -2149,6 +2293,7 @@ fn attention_projections(
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
+        // SAFETY: from `gl_init`, and nothing uses it after this.
         unsafe { gl_destroy(self.ctx.as_ptr()) }
     }
 }
@@ -2156,10 +2301,12 @@ impl Drop for Gpu {
 pub fn self_test() -> Result<()> {
     let gpu = Gpu::new()?;
     let (m, n, k) = (256, 16, 128);
-    let weights: Vec<u8> = (0..m * k / 2)
-        .map(|i| ((i % 16) | ((i / 13 % 16) << 4)) as u8)
-        .collect();
-    let scales: Vec<u8> = (0..m * k / 16).map(|i| 0x28 + (i % 24) as u8).collect();
+    let weights = (0..m * k / 2)
+        .map(|i| u8::try_from((i % 16) | ((i / 13 % 16) << 4)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let scales = (0..m * k / 16)
+        .map(|i| u8::try_from(0x28 + i % 24))
+        .collect::<Result<Vec<_>, _>>()?;
     let w = Buffer::upload(&weights)?;
     let s = Buffer::upload(&scales)?;
     let sw = gpu.swizzle(&s, m, k)?;
@@ -2181,11 +2328,11 @@ pub fn self_test() -> Result<()> {
     };
     let f8 = |v: u8| {
         let exp = (v >> 3) & 15;
-        let mant = (v & 7) as f32;
+        let mant = f32::from(v & 7);
         if exp == 0 {
             mant * 2f32.powi(-9)
         } else {
-            (1. + mant / 8.) * 2f32.powi(exp as i32 - 7)
+            (1. + mant / 8.) * 2f32.powi(i32::from(exp) - 7)
         }
     };
     let mut worst = 0f32;

@@ -6,7 +6,7 @@
 
 use super::{Conversation, PAGE};
 use crate::messages::GeneratedCalls;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -20,11 +20,11 @@ use std::{
 };
 
 /// Raise it when keys and values of the same layout get another meaning.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// Length and checksum of the index.
 const END: usize = 12;
 
-pub(crate) struct CacheFile {
+pub struct CacheFile {
     path: PathBuf,
     /// All that the keys and values depend on besides the tokens.
     key: String,
@@ -52,7 +52,7 @@ impl CacheFile {
     pub(super) fn new(
         path: &Path,
         checkpoints: &[&Path],
-        layout: Vec<(usize, usize)>,
+        layout: &[(usize, usize)],
     ) -> Result<Self> {
         let mut files = Vec::new();
         for entry in checkpoints.iter().map(fs::read_dir) {
@@ -123,7 +123,7 @@ impl CacheFile {
         let (length, checksum) = bytes.split_at(8);
         let length = u64::from_le_bytes(length.try_into()?);
         let start = end.checked_sub(length).context("the file has no index")?;
-        let mut index = vec![0; length as usize];
+        let mut index = vec![0; usize::try_from(length)?];
         file.read_exact_at(&mut index, start)?;
         ensure!(
             crc32fast::hash(&index).to_le_bytes() == checksum,
@@ -149,9 +149,13 @@ impl CacheFile {
 impl Stored {
     /// Fills `pages` on several threads, as one takes 6.5 s for 8 GiB and four 2.4.
     pub fn read<'a>(&self, pages: impl Iterator<Item = &'a mut [u8]>) -> Result<()> {
+        #[expect(
+            clippy::needless_collect,
+            reason = "threads share the list, and `pages` can't be sent to them"
+        )]
         let pages: Vec<_> = pages.zip(&self.checksums).enumerate().collect();
         let pages = Mutex::new(pages.into_iter());
-        let next = || pages.lock().unwrap().next();
+        let next = || pages.lock().ok()?.next();
         let read = || -> Result<()> {
             while let Some((page, (bytes, checksum))) = next() {
                 self.file.read_exact_at(bytes, (page * PAGE) as u64)?;
@@ -164,7 +168,10 @@ impl Stored {
         };
         thread::scope(|scope| {
             let readers = [(); 4].map(|()| scope.spawn(read));
-            readers.into_iter().try_for_each(|r| r.join().unwrap())
+            readers.into_iter().try_for_each(|reader| {
+                let read = reader.join();
+                read.unwrap_or_else(|_| bail!("a reader panicked"))
+            })
         })
     }
 }
@@ -181,7 +188,7 @@ mod tests {
         fs::create_dir_all(&checkpoint)?;
         fs::write(checkpoint.join("model.safetensors"), "weights")?;
         let path = root.join("cache");
-        let setup = |slots| CacheFile::new(&path, &[&checkpoint], vec![(slots, 2)]);
+        let setup = |slots| CacheFile::new(&path, &[&checkpoint], &[(slots, 2)]);
 
         let pages = [vec![1; PAGE], vec![2; PAGE]];
         let conversation: Conversation<usize> = serde_json::from_value(json!({
@@ -207,7 +214,7 @@ mod tests {
             serde_json::to_string(&calls)?
         );
         stored.read(read.iter_mut().map(Vec::as_mut_slice))?;
-        assert!(read == pages);
+        assert_eq!(read, pages);
 
         assert!(setup(32)?.open().is_err(), "another layout");
         fs::write(checkpoint.join("model.safetensors"), "others!")?;

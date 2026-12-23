@@ -25,7 +25,7 @@ impl TextConfig {
 
 mod dflash;
 mod sequence;
-pub(crate) use dflash::TAPS;
+pub use dflash::TAPS;
 pub use dflash::{Draws, VERIFY_ROWS};
 pub use sequence::Sequence;
 
@@ -51,7 +51,6 @@ pub struct TextConfig {
 #[derive(Deserialize)]
 pub struct Config {
     pub text_config: TextConfig,
-    pub vision_config: serde_json::Value,
 }
 
 pub struct Matrix {
@@ -65,7 +64,7 @@ pub struct Matrix {
     pub cols: usize,
     pub format: Format,
 }
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Nvfp4,
     Mxfp8,
@@ -87,21 +86,14 @@ impl Matrix {
         };
         let cols = info.shape[1] * if format == Format::Nvfp4 { 2 } else { 1 };
         let weight = Buffer::upload_in(&ck.read(&format!("{name}.weight"))?, storage)?;
-        let scales = if format != Format::Bf16 {
-            Some(Buffer::upload_in(
-                &ck.read(&format!(
-                    "{name}.{}",
-                    if format == Format::Nvfp4 {
-                        "weight_scale"
-                    } else {
-                        "weight_scale_inv"
-                    }
-                ))?,
-                storage,
-            )?)
-        } else {
-            None
+        let scales = match format {
+            Format::Nvfp4 => Some("weight_scale"),
+            Format::Mxfp8 => Some("weight_scale_inv"),
+            Format::Bf16 => None,
         };
+        let scales = scales
+            .map(|scales| Buffer::upload_in(&ck.read(&format!("{name}.{scales}"))?, storage))
+            .transpose()?;
         let global = if format == Format::Nvfp4 {
             ck.scalar(&format!("{name}.weight_scale_2"))?
         } else {
@@ -116,7 +108,8 @@ impl Matrix {
         let swizzled = if input_scale.is_some()
             || (format == Format::Nvfp4 && attention && gpu.lookup_storage == Storage::Device)
         {
-            Some(gpu.swizzle(scales.as_ref().unwrap(), rows, cols)?)
+            let scales = scales.as_ref().context("an input scale without NVFP4")?;
+            Some(gpu.swizzle(scales, rows, cols)?)
         } else {
             None
         };
@@ -124,7 +117,8 @@ impl Matrix {
             && input_scale.is_some()
             && matches!((rows, cols), (19968, 6656) | (6656, 19968))
         {
-            Some(gpu.pack_scales5(scales.as_ref().unwrap(), rows, cols)?)
+            let scales = scales.as_ref().context("an input scale without NVFP4")?;
+            Some(gpu.pack_scales5(scales, rows, cols)?)
         } else {
             None
         };
@@ -141,6 +135,15 @@ impl Matrix {
             format,
         })
     }
+    /// The scales of a W4A16 or MXFP8 matrix, as the checkpoint stores them.
+    pub fn scales(&self) -> Result<&Buffer> {
+        self.scales.as_ref().context("the matrix has no scales")
+    }
+    /// The scales in the order that the tiled products read.
+    pub fn swizzled(&self) -> Result<&Buffer> {
+        let scales = self.swizzled.as_ref();
+        scales.context("the matrix has no swizzled scales")
+    }
     pub fn forward(&self, gpu: &Gpu, x: &Buffer, out: &Buffer, scratch: &Scratch) -> Result<()> {
         if let Some(input) = self.input_scale {
             gpu.quant4(
@@ -154,7 +157,7 @@ impl Matrix {
             )?;
             gpu.matmul4(
                 &self.weight,
-                self.swizzled.as_ref().unwrap(),
+                self.swizzled()?,
                 &scratch.packed,
                 &scratch.scales,
                 out,
@@ -167,7 +170,7 @@ impl Matrix {
             match self.format {
                 Format::Nvfp4 => gpu.gemv4(
                     &self.weight,
-                    self.scales.as_ref().unwrap(),
+                    self.scales()?,
                     self.global,
                     x,
                     out,
@@ -204,7 +207,7 @@ impl Matrix {
             )?;
             return gpu.matmul4(
                 &self.weight,
-                self.swizzled.as_ref().unwrap(),
+                self.swizzled()?,
                 &scratch.packed,
                 &scratch.scales,
                 out,
@@ -218,7 +221,7 @@ impl Matrix {
             return gpu.gemm4_rows(
                 x,
                 &self.weight,
-                self.scales.as_ref().unwrap(),
+                self.scales()?,
                 self.global,
                 out,
                 [self.rows, n, self.cols],
@@ -240,7 +243,7 @@ impl Matrix {
         self.swizzled = Some(gpu.swizzle(scales, self.rows, self.cols)?);
         Ok(self)
     }
-    fn multiplies_terms(&self, n: usize) -> bool {
+    const fn multiplies_terms(&self, n: usize) -> bool {
         n > 16 && self.input_scale.is_none() && self.swizzled.is_some()
     }
     fn multiplies_packed(&self, n: usize) -> bool {
@@ -255,11 +258,10 @@ impl Matrix {
         ensure!(self.format != Format::Bf16, "matrix is already dense");
         gpu.dequant(
             &self.weight,
-            self.scales.as_ref().unwrap(),
+            self.scales()?,
             out,
             self.rows * self.cols,
-            self.cols,
-            if self.format == Format::Nvfp4 { 0 } else { 1 },
+            i32::from(self.format != Format::Nvfp4),
             self.global,
         )
     }
@@ -290,6 +292,46 @@ struct Layer {
     post_ffn_norm: Buffer,
 }
 impl Layer {
+    fn load(ck: &mut Checkpoint, gpu: &Gpu, i: usize) -> Result<Self> {
+        let base = format!("model.language_model.layers.{i}");
+        let q = Matrix::load(ck, gpu, &format!("{base}.self_attn.q_proj"))?;
+        let k = Matrix::load(ck, gpu, &format!("{base}.self_attn.k_proj"))?;
+        let v = Matrix::load(ck, gpu, &format!("{base}.self_attn.v_proj"))?;
+        let gate = Matrix::load(ck, gpu, &format!("{base}.self_attn.gate_proj"))?;
+        let o = Matrix::load(ck, gpu, &format!("{base}.self_attn.o_proj"))?;
+        let up = Matrix::load(ck, gpu, &format!("{base}.mlp.up_proj"))?;
+        let mlp_gate = Matrix::load(ck, gpu, &format!("{base}.mlp.gate_proj"))?;
+        ensure!(
+            up.input_scale.is_some()
+                && up.input_scale == mlp_gate.input_scale
+                && up.rows == mlp_gate.rows
+                && up.cols == mlp_gate.cols,
+            "expected shared NVFP4 gate and up activation scale at layer {i}"
+        );
+        let down = Matrix::load(ck, gpu, &format!("{base}.mlp.down_proj"))?;
+        let input_norm = vector(ck, &format!("{base}.input_layernorm.weight"))?;
+        let post_attn_norm = vector(ck, &format!("{base}.post_attention_layernorm.weight"))?;
+        let pre_ffn_norm = vector(ck, &format!("{base}.pre_feedforward_layernorm.weight"))?;
+        let post_ffn_norm = vector(ck, &format!("{base}.post_feedforward_layernorm.weight"))?;
+
+        Ok(Self {
+            q,
+            k,
+            v,
+            gate,
+            o,
+            up,
+            mlp_gate,
+            down,
+            tiled_down: None,
+            gate_up_nibble: None,
+            gate_up_radix: None,
+            input_norm,
+            post_attn_norm,
+            pre_ffn_norm,
+            post_ffn_norm,
+        })
+    }
     fn down(
         &self,
         gpu: &Gpu,
@@ -316,7 +358,7 @@ impl Layer {
             gpu.mark("swiglu")?;
             return gpu.mlp_down_rows(
                 &m.weight,
-                m.swizzled.as_ref().unwrap(),
+                m.swizzled()?,
                 m.packed_scales.as_ref(),
                 &scratch.packed,
                 &scratch.scales,
@@ -343,7 +385,7 @@ impl Layer {
                 self.tiled_down.as_ref(),
                 next_q,
                 packed,
-                m.swizzled.as_ref().unwrap(),
+                m.swizzled()?,
                 &scratch.packed,
                 &scratch.scales,
                 out,
@@ -354,7 +396,7 @@ impl Layer {
         }
         gpu.matmul4(
             &m.weight,
-            m.swizzled.as_ref().unwrap(),
+            m.swizzled()?,
             &scratch.packed,
             &scratch.scales,
             out,
@@ -373,7 +415,7 @@ impl Layer {
         rows: usize,
         scratch: &Scratch,
     ) -> Result<()> {
-        let input = self.up.input_scale.unwrap();
+        let input = self.up.input_scale.context("expected an NVFP4 matrix")?;
         let packed_scales = self
             .up
             .packed_scales
@@ -409,14 +451,14 @@ impl Layer {
                     (
                         &self.up.weight,
                         up_nibble,
-                        self.up.swizzled.as_ref().unwrap(),
+                        self.up.swizzled()?,
                         up,
                         self.up.global * input,
                     ),
                     (
                         &self.mlp_gate.weight,
                         gate_nibble,
-                        self.mlp_gate.swizzled.as_ref().unwrap(),
+                        self.mlp_gate.swizzled()?,
                         gate,
                         self.mlp_gate.global * input,
                     ),
@@ -432,14 +474,14 @@ impl Layer {
                     (
                         &self.up.weight,
                         up_packed,
-                        self.up.swizzled.as_ref().unwrap(),
+                        self.up.swizzled()?,
                         up,
                         self.up.global * input,
                     ),
                     (
                         &self.mlp_gate.weight,
                         gate_packed,
-                        self.mlp_gate.swizzled.as_ref().unwrap(),
+                        self.mlp_gate.swizzled()?,
                         gate,
                         self.mlp_gate.global * input,
                     ),
@@ -454,7 +496,7 @@ impl Layer {
         for (matrix, out) in [(&self.up, up), (&self.mlp_gate, gate)] {
             gpu.matmul4(
                 &matrix.weight,
-                matrix.swizzled.as_ref().unwrap(),
+                matrix.swizzled()?,
                 &scratch.packed,
                 &scratch.scales,
                 out,
@@ -486,6 +528,33 @@ struct Activations {
     logits: Buffer,
     greedy_id: Buffer,
     scratch: Scratch,
+}
+impl Activations {
+    fn new(c: &TextConfig) -> Result<Self> {
+        let hidden = c.hidden_size;
+        let inter = c.intermediate_size;
+        let attn = c.num_attention_heads * c.head_dim;
+        let kv = c.num_key_value_heads * c.head_dim;
+        Ok(Self {
+            x: Buffer::zeros(hidden)?,
+            normalized: Buffer::zeros(hidden)?,
+            q: Buffer::zeros(attn)?,
+            k: Buffer::zeros(kv)?,
+            v: Buffer::zeros(kv)?,
+            gate: Buffer::zeros(attn)?,
+            attn: Buffer::zeros(attn)?,
+            attn_partials: Buffer::new(Gpu::attention_workspace(c.num_attention_heads))?,
+            projected: Buffer::zeros(hidden)?,
+            up: Buffer::zeros(inter)?,
+            mlp_gate: Buffer::zeros(inter)?,
+            logits: Buffer::zeros(c.vocab_size)?,
+            greedy_id: Buffer::new(4)?,
+            scratch: Scratch {
+                packed: Buffer::new(inter / 2)?,
+                scales: Buffer::new(128 * (inter / 16))?,
+            },
+        })
+    }
 }
 /// Activations for a chunk of prompt rows processed together.
 struct Chunk {
@@ -554,8 +623,13 @@ impl Chunk {
         terms.multiply(gpu, m, n)
     }
 }
+fn try_map<T, U, const N: usize>(items: [T; N], f: impl FnMut(T) -> Result<U>) -> Result<[U; N]> {
+    let items: Vec<U> = items.into_iter().map(f).collect::<Result<_>>()?;
+    items.try_into().ok().context("a list changed its length")
+}
+
 /// Buffers for BF16 rows encoded as two NVFP4 terms.
-pub(crate) struct Terms<'a> {
+pub struct Terms<'a> {
     packed: &'a Buffer,
     scales: &'a Buffer,
     inverse: &'a Buffer,
@@ -573,13 +647,13 @@ impl Terms<'_> {
         n: usize,
     ) -> Result<()> {
         let cols = m[0].0.cols;
-        let parts = m.map(|(m, out)| {
-            let scales = m.swizzled.as_ref().unwrap();
-            (&m.weight, scales, m.global, m.rows, out)
-        });
+        let parts = try_map(m, |(m, out)| {
+            Ok((&m.weight, m.swizzled()?, m.global, m.rows, out))
+        })?;
         gpu.multiply_terms(parts, self.packed, self.scales, self.inverse, n, cols)
     }
 }
+#[derive(Clone, Copy)]
 enum StepToken {
     Known(u32),
     Selected,
@@ -606,7 +680,7 @@ const DECODE_CACHE_HEADROOM: usize = 1 << 30;
 /// Free VRAM that conversations and the low-bit copies of the head leave. The
 /// vision encoder takes 1.7 GiB, its workspace for the largest image 1.1 GiB
 /// and that of long prompts 192 MiB. With what CUDA adds, 3.5 GiB were measured.
-pub(crate) const MEDIA_HEADROOM: usize = 9 << 29;
+pub const MEDIA_HEADROOM: usize = 9 << 29;
 /// Negative log-likelihood of `next[i]` and the likeliest token for each row
 /// `i` of `width` raw logits.
 fn score_rows(
@@ -638,9 +712,9 @@ fn score_rows(
             .map(|(logits, &next)| scope.spawn(move || row(logits, next)))
             .collect::<Vec<_>>()
             .into_iter()
-            .map(|worker| worker.join().expect("scoring thread"))
-            .collect()
-    });
+            .map(|worker| worker.join().ok().context("a scoring thread panicked"))
+            .collect::<Result<_>>()
+    })?;
     ensure!(
         scores.iter().all(|(nll, _)| nll.is_finite()),
         "non-finite score"
@@ -701,15 +775,15 @@ impl Model {
         for layer in &mut self.layers {
             layer.tiled_down = Some(self.gpu.pack_down_radix15(&layer.down.weight, &invalid)?);
         }
-        if invalid.read(4)? != [0; 4] {
-            for layer in &mut self.layers {
-                layer.tiled_down = None;
-                layer.tiled_down = Some(self.gpu.tile_down(&layer.down.weight)?);
-            }
-            tracing::info!(bytes, "cached tiled decode weights");
-        } else {
+        if invalid.read(4)? == [0; 4] {
             tracing::info!(bytes = bytes / 64 * 63, "cached radix-15 down weights");
+            return Ok(());
         }
+        for layer in &mut self.layers {
+            layer.tiled_down = None;
+            layer.tiled_down = Some(self.gpu.tile_down(&layer.down.weight)?);
+        }
+        tracing::info!(bytes, "cached tiled decode weights");
         Ok(())
     }
 
@@ -724,11 +798,10 @@ impl Model {
             return Ok(());
         }
         for layer in &mut self.layers {
-            let [up, gate] = [&layer.up, &layer.mlp_gate].map(|m| {
-                self.gpu
-                    .pack_nibble_scales(m.swizzled.as_ref().unwrap(), m.rows)
-            });
-            layer.gate_up_nibble = Some([up?, gate?]);
+            let scales = try_map([&layer.up, &layer.mlp_gate], |m| {
+                self.gpu.pack_nibble_scales(m.swizzled()?, m.rows)
+            })?;
+            layer.gate_up_nibble = Some(scales);
         }
         tracing::info!(bytes, "cached nibble gate/up scales");
         Ok(())
@@ -839,54 +912,16 @@ impl Model {
         let ring_slots = max_context.min(c.sliding_window + slack);
         let mut ck = Checkpoint::open(root)?;
         let embed = Matrix::load_in(&mut ck, &gpu, "model.language_model.embed_tokens", storage)?;
+        ensure!(
+            embed.rows >= c.vocab_size && embed.cols == c.hidden_size,
+            "the token embedding is smaller than the vocabulary"
+        );
         let head = Matrix::load(&mut ck, &gpu, "lm_head")?;
         let final_norm = vector(&mut ck, "model.language_model.norm.weight")?;
 
         let mut layers = Vec::new();
         for i in 0..c.num_hidden_layers {
-            let base = format!("model.language_model.layers.{i}");
-            let q = Matrix::load(&mut ck, &gpu, &format!("{base}.self_attn.q_proj"))?;
-            let k = Matrix::load(&mut ck, &gpu, &format!("{base}.self_attn.k_proj"))?;
-            let v = Matrix::load(&mut ck, &gpu, &format!("{base}.self_attn.v_proj"))?;
-            let gate = Matrix::load(&mut ck, &gpu, &format!("{base}.self_attn.gate_proj"))?;
-            let o = Matrix::load(&mut ck, &gpu, &format!("{base}.self_attn.o_proj"))?;
-            let up = Matrix::load(&mut ck, &gpu, &format!("{base}.mlp.up_proj"))?;
-            let mlp_gate = Matrix::load(&mut ck, &gpu, &format!("{base}.mlp.gate_proj"))?;
-            ensure!(
-                up.input_scale.is_some()
-                    && up.input_scale == mlp_gate.input_scale
-                    && up.rows == mlp_gate.rows
-                    && up.cols == mlp_gate.cols,
-                "expected shared NVFP4 gate and up activation scale at layer {i}"
-            );
-            let down = Matrix::load(&mut ck, &gpu, &format!("{base}.mlp.down_proj"))?;
-            let input_norm = vector(&mut ck, &format!("{base}.input_layernorm.weight"))?;
-            let post_attn_norm =
-                vector(&mut ck, &format!("{base}.post_attention_layernorm.weight"))?;
-            let pre_ffn_norm =
-                vector(&mut ck, &format!("{base}.pre_feedforward_layernorm.weight"))?;
-            let post_ffn_norm = vector(
-                &mut ck,
-                &format!("{base}.post_feedforward_layernorm.weight"),
-            )?;
-
-            layers.push(Layer {
-                q,
-                k,
-                v,
-                gate,
-                o,
-                up,
-                mlp_gate,
-                down,
-                tiled_down: None,
-                gate_up_nibble: None,
-                gate_up_radix: None,
-                input_norm,
-                post_attn_norm,
-                pre_ffn_norm,
-                post_ffn_norm,
-            });
+            layers.push(Layer::load(&mut ck, &gpu, i)?);
             if (i + 1) % 8 == 0 {
                 tracing::info!(
                     loaded = i + 1,
@@ -896,29 +931,7 @@ impl Model {
             }
         }
 
-        let hidden = c.hidden_size;
-        let inter = c.intermediate_size;
-        let attn = c.num_attention_heads * c.head_dim;
-        let kv = c.num_key_value_heads * c.head_dim;
-        let a = Activations {
-            x: Buffer::zeros(hidden)?,
-            normalized: Buffer::zeros(hidden)?,
-            q: Buffer::zeros(attn)?,
-            k: Buffer::zeros(kv)?,
-            v: Buffer::zeros(kv)?,
-            gate: Buffer::zeros(attn)?,
-            attn: Buffer::zeros(attn)?,
-            attn_partials: Buffer::new(Gpu::attention_workspace(c.num_attention_heads))?,
-            projected: Buffer::zeros(hidden)?,
-            up: Buffer::zeros(inter)?,
-            mlp_gate: Buffer::zeros(inter)?,
-            logits: Buffer::zeros(c.vocab_size)?,
-            greedy_id: Buffer::new(4)?,
-            scratch: Scratch {
-                packed: Buffer::new(inter / 2)?,
-                scales: Buffer::new(128 * (inter / 16))?,
-            },
-        };
+        let a = Activations::new(&c)?;
         ensure!(prefill_chunk > 0, "prefill chunk must be positive");
         let chunk = if prefill_chunk > 1 {
             let dense = layers
@@ -949,7 +962,7 @@ impl Model {
         })
     }
     pub fn step(
-        &mut self,
+        &self,
         s: &mut Sequence,
         token: u32,
         feature: Option<&[f32]>,
@@ -962,8 +975,9 @@ impl Model {
         self.forward_token(s, StepToken::Known(token), feature)?;
         logits.then(|| self.logits()).transpose()
     }
+    #[expect(clippy::too_many_lines, reason = "one pass, in the order it runs")]
     fn forward_token(
-        &mut self,
+        &self,
         s: &mut Sequence,
         token: StepToken,
         feature: Option<&[f32]>,
@@ -984,7 +998,7 @@ impl Model {
                     .collect::<Vec<_>>(),
             )?;
         } else {
-            let scales = self.embed.scales.as_ref().unwrap();
+            let scales = self.embed.scales()?;
             match token {
                 StepToken::Known(id) => g.embed(
                     &self.embed.weight,
@@ -1019,8 +1033,10 @@ impl Model {
         for (i, (l, kv)) in self.layers.iter().zip(&s.caches).enumerate() {
             g.project_attention(
                 &a.normalized,
-                [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)]
-                    .map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), out, m.global)),
+                try_map(
+                    [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)],
+                    |(m, out)| Ok((&m.weight, m.scales()?, out, m.global)),
+                )?,
             )?;
             let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
             let (eps, theta, scale) = (c.rms_norm_eps, c.layer_rope_theta[i], c.qk_scale_factor);
@@ -1123,18 +1139,13 @@ impl Model {
             c.rms_norm_eps,
             0,
         )?;
-        match &self.compressed_head {
-            Some(scales) => g.head_f4e(
-                &self.head.weight,
-                scales,
-                self.head.global,
-                &a.normalized,
-                &a.logits,
-            ),
-            None => self.head.forward(g, &a.normalized, &a.logits, &a.scratch),
+        let head = &self.head;
+        if let Some(scales) = &self.compressed_head {
+            return g.head_f4e(&head.weight, scales, head.global, &a.normalized, &a.logits);
         }
+        head.forward(g, &a.normalized, &a.logits, &a.scratch)
     }
-    fn queue_greedy(&mut self, s: &mut Sequence, token: StepToken, step: usize) -> Result<()> {
+    fn queue_greedy(&self, s: &mut Sequence, token: StepToken, step: usize) -> Result<()> {
         self.forward_token(s, token, None)?;
         self.project_logits()?;
         self.gpu.queue_argmax(
@@ -1195,6 +1206,9 @@ impl Model {
     ) -> Result<Vec<f32>> {
         self.prefill_observed(s, ids, media, cancelled, |_, _, _| Ok(()))
     }
+    fn chunk(&self) -> Result<&Chunk> {
+        self.chunk.as_ref().context("no batched passes")
+    }
     /// Most tokens of a prompt that one pass reads.
     pub(crate) fn pass_rows(&self) -> usize {
         self.chunk.as_ref().map_or(1, |c| c.rows)
@@ -1207,7 +1221,7 @@ impl Model {
         ids: &[u32],
         media: &[Option<&[f32]>],
         cancelled: impl Fn() -> bool,
-        mut observe: impl FnMut(&Model, &Sequence, usize) -> Result<()>,
+        mut observe: impl FnMut(&Self, &Sequence, usize) -> Result<()>,
     ) -> Result<Vec<f32>> {
         ensure!(!ids.is_empty(), "empty prompt");
         ensure!(media.len() == ids.len(), "media does not match prompt");
@@ -1260,14 +1274,14 @@ impl Model {
     ) -> Result<Vec<(f64, usize)>> {
         const ROWS: usize = 64;
         let c = self.config.clone();
-        let rows = self.chunk.as_ref().context("scoring needs batches")?.rows;
+        let rows = self.chunk()?.rows;
         let gathered = Buffer::zeros(ROWS * c.hidden_size)?;
         let logits = Buffer::new(ROWS * self.head.rows * 4)?;
         let mut scores = Vec::new();
         for (index, tokens) in ids[..ids.len() - 1].chunks(rows).enumerate() {
             let base = index * rows;
             self.read(s, tokens, &vec![None; tokens.len()])?;
-            let chunk = self.chunk.as_ref().unwrap();
+            let chunk = self.chunk()?;
             self.gpu.norm(
                 &chunk.x,
                 Some(&self.final_norm),
@@ -1306,12 +1320,13 @@ impl Model {
         Ok(scores)
     }
     /// One batched pass over the rows of all `parts`, one after the other.
-    fn forward(&mut self, parts: &mut [Part]) -> Result<()> {
+    #[expect(clippy::too_many_lines, reason = "one pass, in the order it runs")]
+    fn forward(&mut self, parts: &mut [Part<'_>]) -> Result<()> {
         for p in parts.iter_mut() {
             p.sequence.reserve(p.sequence.position + p.ids.len())?;
         }
         let c = &self.config;
-        let a = self.chunk.as_ref().context("no batched passes")?;
+        let a = self.chunk()?;
         let g = &self.gpu;
         let ids: Vec<u32> = parts.iter().flat_map(|p| p.ids).copied().collect();
         let media = parts.iter().flat_map(|p| p.media.iter().zip(p.first_row..));
@@ -1329,7 +1344,7 @@ impl Model {
             .write(&ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<_>>())?;
         g.embed_rows(
             &self.embed.weight,
-            self.embed.scales.as_ref().unwrap(),
+            self.embed.scales()?,
             self.embed.global,
             &a.x,
             &a.tokens,
@@ -1365,7 +1380,7 @@ impl Model {
             if qkvg.iter().all(|(m, _)| m.multiplies_packed(n)) {
                 g.project_attention_rows(
                     &a.normalized,
-                    qkvg.map(|(m, out)| (&m.weight, m.scales.as_ref().unwrap(), out, m.global)),
+                    try_map(qkvg, |(m, out)| Ok((&m.weight, m.scales()?, out, m.global)))?,
                     n,
                 )?;
             } else if qkvg.iter().all(|(m, _)| m.multiplies_terms(n)) {

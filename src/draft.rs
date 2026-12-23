@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5 DFlash2 drafter.
+//! Muse Glimmer 1.5 `DFlash2` drafter.
 //!
 //! The drafter fills in a block of `block_size` rows (the anchor token followed
 //! by mask tokens) in one bidirectional pass through five decoder layers. Its
@@ -20,9 +20,9 @@ use crate::sampling::Sampler;
 use crate::{
     cache::Rows,
     checkpoint::Checkpoint,
-    gpu::{Buffer, Gpu, Projection, TreeRows, check},
+    gpu::{Buffer, Gpu, Projection, TreeRows, check, fits_nvfp4, int},
     lowbit::{HeadCopy, Lowbit, ScreenedHead},
-    model::{Format, Matrix, Model, VERIFY_ROWS},
+    model::{Format, Matrix, Model, TextConfig, VERIFY_ROWS},
     speculative::{BLOCK, Tree},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -30,6 +30,7 @@ use lattice::Lattice;
 use serde::Deserialize;
 use std::{ffi::c_void, fs::File, path::Path};
 
+// `safe` are those that only compute a size.
 unsafe extern "C" {
     fn dr_kv(p: *const Projection, count: i32, x: *const c_void, n: i32) -> i32;
     fn dr_gemm4(
@@ -51,7 +52,7 @@ unsafe extern "C" {
         rows: i32,
         side: i32,
     ) -> i32;
-    fn dr_attention_workspace(kvheads: i32, window: i32, rows: i32) -> usize;
+    safe fn dr_attention_workspace(kvheads: i32, window: i32, rows: i32) -> usize;
     fn dr_attention(
         q: *const c_void,
         k: *const c_void,
@@ -81,9 +82,9 @@ unsafe extern "C" {
         anchor: i32,
         transitions: *mut c_void,
     ) -> i32;
-    fn dr_screen_workspace(columns: i32) -> usize;
+    safe fn dr_screen_workspace(columns: i32) -> usize;
     fn dr_screen_topk(
-        head: *const ScreenedHead,
+        head: *const ScreenedHead<'_>,
         x: *const c_void,
         columns: i32,
         top_k: i32,
@@ -108,7 +109,8 @@ struct Config {
     sliding_window: usize,
     is_causal: bool,
     layer_types: Vec<String>,
-    dflash_config: DFlashConfig,
+    #[serde(rename = "dflash_config")]
+    dflash: DFlashConfig,
 }
 #[derive(Deserialize)]
 struct RopeConfig {
@@ -131,6 +133,42 @@ struct DFlashConfig {
 const HEAD_BITS: i32 = 1;
 const MLP_BITS: i32 = 3;
 const PROJECTION_BITS: i32 = 4;
+
+impl Config {
+    /// Only the shapes that the kernels are written for, and that fit the target.
+    fn check(&self, target: &TextConfig) -> Result<()> {
+        let d = &self.dflash;
+        let hidden = self.hidden_size;
+        ensure!(
+            hidden == 6656
+                && hidden == target.hidden_size
+                && d.target_layer_ids == crate::model::TAPS
+                && self.vocab_size == target.vocab_size
+                && self.num_hidden_layers == 5
+                && self.num_attention_heads == 32
+                && self.num_key_value_heads == 8
+                && self.sliding_window == 2048
+                && d.conv_group_size == 16
+                && d.conv_kernel_size == 2
+                && d.selector_rank == 256
+                && self.head_dim == 128
+                && !self.is_causal
+                && self.layer_types.len() == self.num_hidden_layers
+                && self.layer_types.iter().all(|t| t == "sliding_attention")
+                && d.block_size == BLOCK
+                && d.selector_top_k == 16
+                && hidden.is_multiple_of(d.conv_group_size)
+                && (d.target_layer_ids.len() * hidden).is_multiple_of(64)
+                && self.num_attention_heads * d.block_size <= 64 * self.num_key_value_heads,
+            "unsupported DFlash2 drafter configuration"
+        );
+        ensure!(
+            (d.mask_token_id as usize) < target.vocab_size,
+            "mask token outside the target vocabulary"
+        );
+        Ok(())
+    }
+}
 
 /// Grouped dynamic convolution: `base` is [2 sides, taps, hidden] and the
 /// projection yields per-row deltas [2 sides, taps, groups].
@@ -189,6 +227,43 @@ struct Block {
     /// `[BLOCK, top_k]`, their scores and what each adds after every candidate of the
     /// step before, `[BLOCK, top_k, top_k]`.
     lattices: Buffer,
+}
+impl Block {
+    /// `head_rows` is what the target's head has.
+    fn new(c: &Config, head_rows: usize) -> Result<Self> {
+        let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let (hidden, inter) = (c.hidden_size, c.intermediate_size);
+        let d = &c.dflash;
+        let (taps, groups) = (d.conv_kernel_size, hidden / d.conv_group_size);
+        let rows = PASS_BLOCKS * BLOCK;
+        let top_k = d.selector_top_k;
+        let (heads, window) = (int(kvh)?, int(c.sliding_window)?);
+        let attn_workspace = dr_attention_workspace(heads, window, int(BLOCK)?);
+        let screen_workspace = dr_screen_workspace(int(rows)?);
+        Ok(Self {
+            tokens: Buffer::new(rows * 4)?,
+            x: Buffer::zeros(rows * hidden)?,
+            normalized: Buffer::zeros(rows * hidden)?,
+            convolved: Buffer::zeros(rows * hidden)?,
+            coeff: Buffer::zeros(rows * 2 * taps * groups)?,
+            q: Buffer::zeros(rows * qh * dim)?,
+            k: Buffer::zeros(rows * kvh * dim)?,
+            v: Buffer::zeros(rows * kvh * dim)?,
+            attn: Buffer::zeros(rows * qh * dim)?,
+            attn_workspace: Buffer::new(attn_workspace)?,
+            projected: Buffer::zeros(rows * hidden)?,
+            gate: Buffer::zeros(rows * inter)?,
+            up: Buffer::zeros(rows * inter)?,
+            product: Buffer::zeros(rows * inter)?,
+            operands: Buffer::new(Lowbit::operand_bytes(rows, inter))?,
+            screen_scores: Buffer::new(rows * head_rows * 4)?,
+            screen_workspace: Buffer::new(screen_workspace)?,
+            top_ids: Buffer::new(rows * top_k * 4)?,
+            top_scores: Buffer::new(rows * top_k * 4)?,
+            selector_hidden: Buffer::zeros(rows * d.selector_rank)?,
+            lattices: Buffer::new(LANES * BLOCK * top_k * (2 + top_k) * 4)?,
+        })
+    }
 }
 /// The last emitted token of a conversation, whose drafts it needs.
 pub struct Anchor<'a> {
@@ -301,70 +376,107 @@ fn matrix(
     Ok(m)
 }
 
-fn projection(m: &Matrix, out: &Buffer) -> Projection {
-    Projection {
+/// A W4A16 matrix and where its product with `n` BF16 rows goes.
+fn projection(m: &Matrix, out: &Buffer, n: usize) -> Result<Projection> {
+    let scales = m.scales()?;
+    ensure!(
+        m.format == Format::Nvfp4 && m.input_scale.is_none(),
+        "expected a W4A16 matrix"
+    );
+    fits_nvfp4(&m.weight, scales, m.rows * m.cols)?;
+    Ok(Projection {
         weight: m.weight.p(),
-        scales: m.scales.as_ref().unwrap().p(),
+        scales: scales.p(),
         global: m.global,
-        out: out.p(),
+        out: out.at(0, n * m.rows)?,
+    })
+}
+
+impl Layer {
+    fn load(ck: &mut Checkpoint, g: &Gpu, c: &Config, i: usize) -> Result<Self> {
+        let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let (hidden, inter) = (c.hidden_size, c.intermediate_size);
+        let d = &c.dflash;
+        let (taps, groups) = (d.conv_kernel_size, hidden / d.conv_group_size);
+        let base = format!("layers.{i}");
+        let mut conv = |name: &str| -> Result<Conv> {
+            Ok(Conv {
+                base: vector(
+                    ck,
+                    &format!("{base}.{name}.base_kernel"),
+                    &[2, taps, hidden],
+                )?,
+                projection: Lowbit::fit(
+                    &matrix(
+                        ck,
+                        g,
+                        &format!("{base}.{name}.kernel_projection"),
+                        Format::Bf16,
+                        2 * taps * groups,
+                        hidden,
+                    )?,
+                    PROJECTION_BITS,
+                )?,
+            })
+        };
+        let attn_conv = conv("attention_conv")?;
+        let mlp_conv = conv("mlp_conv")?;
+        let mut nvfp4 = |name: &str, rows: usize, cols: usize| {
+            matrix(ck, g, &format!("{base}.{name}"), Format::Nvfp4, rows, cols)
+        };
+        let context_k = nvfp4("self_attn.k_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
+        let context_v = nvfp4("self_attn.v_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
+        let mut copy = |name: &str, bits, rows, cols| Lowbit::fit(&nvfp4(name, rows, cols)?, bits);
+        let q = copy("self_attn.q_proj", PROJECTION_BITS, qh * dim, hidden)?;
+        let o = copy("self_attn.o_proj", PROJECTION_BITS, hidden, qh * dim)?;
+        let gate = copy("mlp.gate_proj", MLP_BITS, inter, hidden)?;
+        let up = copy("mlp.up_proj", MLP_BITS, inter, hidden)?;
+        let down = copy("mlp.down_proj", MLP_BITS, hidden, inter)?;
+        Ok(Self {
+            input_norm: vector(ck, &format!("{base}.input_layernorm.weight"), &[hidden])?,
+            post_attn_norm: vector(
+                ck,
+                &format!("{base}.post_attention_layernorm.weight"),
+                &[hidden],
+            )?,
+            attn_conv,
+            mlp_conv,
+            q,
+            k: Lowbit::fit(&context_k, PROJECTION_BITS)?,
+            v: Lowbit::fit(&context_v, PROJECTION_BITS)?,
+            o,
+            context_k,
+            context_v,
+            q_norm: vector(ck, &format!("{base}.self_attn.q_norm.weight"), &[dim])?,
+            k_norm: vector(ck, &format!("{base}.self_attn.k_norm.weight"), &[dim])?,
+            gate,
+            up,
+            down,
+        })
     }
 }
 
-/// FP32 W4A16 product of up to 64 rows.
-pub(crate) fn gemm4_float(m: &Matrix, x: &Buffer, out: &Buffer, n: usize) -> Result<()> {
-    ensure!(
-        m.format == Format::Nvfp4
-            && m.input_scale.is_none()
-            && x.byte_len() >= n * m.cols * 2
-            && out.byte_len() >= n * m.rows * 4,
-        "invalid scoring GEMM"
-    );
-    let p = projection(m, out);
-    check(unsafe {
-        dr_gemm4(
-            p.weight,
-            p.scales,
-            p.global,
-            x.p(),
-            p.out,
-            m.rows as _,
-            n as _,
-            m.cols as _,
-            1,
-        )
-    })
+/// FP32 product of `n` BF16 rows with a W4A16 matrix.
+pub fn gemm4_float(m: &Matrix, x: &Buffer, out: &Buffer, n: usize) -> Result<()> {
+    // A float takes the room of two BF16 values.
+    let p = projection(m, out, 2 * n)?;
+    let x = x.at(0, n * m.cols)?;
+    let (rows, n, cols) = (int(m.rows)?, int(n)?, int(m.cols)?);
+    // SAFETY: `projection` checked the matrix and the output, `at` the rows of `x`.
+    check(unsafe { dr_gemm4(p.weight, p.scales, p.global, x, p.out, rows, n, cols, 1) })
+}
+
+fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
+    bytes.as_chunks().0.iter().copied().map(word).collect()
 }
 
 impl Draft {
     pub fn load(root: &Path, model: &Model) -> Result<Self> {
         let c: Config = serde_json::from_reader(File::open(root.join("config.json"))?)
             .context("reading DFlash2 config")?;
-        let d = &c.dflash_config;
+        let d = &c.dflash;
         let hidden = c.hidden_size;
-        ensure!(
-            hidden == 6656
-                && hidden == model.config.hidden_size
-                && d.target_layer_ids == crate::model::TAPS
-                && c.vocab_size == model.config.vocab_size
-                && c.num_hidden_layers == 5
-                && c.num_attention_heads == 32
-                && c.num_key_value_heads == 8
-                && c.sliding_window == 2048
-                && d.conv_group_size == 16
-                && d.conv_kernel_size == 2
-                && d.selector_rank == 256
-                && c.head_dim == 128
-                && !c.is_causal
-                && c.layer_types.len() == c.num_hidden_layers
-                && c.layer_types.iter().all(|t| t == "sliding_attention")
-                && d.block_size == BLOCK
-                && d.selector_top_k == 16
-                && hidden.is_multiple_of(d.conv_group_size)
-                && (d.target_layer_ids.len() * hidden).is_multiple_of(64)
-                && c.num_attention_heads * d.block_size <= 64 * c.num_key_value_heads,
-            "unsupported DFlash2 drafter configuration"
-        );
-        let groups = hidden / d.conv_group_size;
+        c.check(&model.config)?;
         let head = &model.head;
         ensure!(
             head.format == Format::Nvfp4
@@ -375,10 +487,6 @@ impl Draft {
             "DFlash2 needs the target's W4A16 token embedding and output head"
         );
         let vocab = c.vocab_size.min(head.rows);
-        ensure!(
-            (d.mask_token_id as usize) < model.config.vocab_size,
-            "mask token outside the target vocabulary"
-        );
         let g = &model.gpu;
         let mut ck = Checkpoint::open(root)?;
         let features = d.target_layer_ids.len() * hidden;
@@ -405,115 +513,18 @@ impl Draft {
         };
         let predecessor = codebook("candidate_selector.predecessor_codebook")?;
         let successor = codebook("candidate_selector.successor_codebook")?;
-        let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
-        let inter = c.intermediate_size;
-        let taps = d.conv_kernel_size;
         let capacity = model.ring_slots.max(c.sliding_window);
         let mut layers = Vec::new();
         for i in 0..c.num_hidden_layers {
-            let base = format!("layers.{i}");
-            let mut conv = |name: &str| -> Result<Conv> {
-                Ok(Conv {
-                    base: vector(
-                        &mut ck,
-                        &format!("{base}.{name}.base_kernel"),
-                        &[2, taps, hidden],
-                    )?,
-                    projection: Lowbit::fit(
-                        &matrix(
-                            &mut ck,
-                            g,
-                            &format!("{base}.{name}.kernel_projection"),
-                            Format::Bf16,
-                            2 * taps * groups,
-                            hidden,
-                        )?,
-                        PROJECTION_BITS,
-                    )?,
-                })
-            };
-            let attn_conv = conv("attention_conv")?;
-            let mlp_conv = conv("mlp_conv")?;
-            let mut nvfp4 = |name: &str, rows: usize, cols: usize| {
-                matrix(
-                    &mut ck,
-                    g,
-                    &format!("{base}.{name}"),
-                    Format::Nvfp4,
-                    rows,
-                    cols,
-                )
-            };
-            let context_k =
-                nvfp4("self_attn.k_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
-            let context_v =
-                nvfp4("self_attn.v_proj", kvh * dim, hidden)?.with_swizzled_scales(g)?;
-            let mut copy =
-                |name: &str, bits, rows, cols| Lowbit::fit(&nvfp4(name, rows, cols)?, bits);
-            let q = copy("self_attn.q_proj", PROJECTION_BITS, qh * dim, hidden)?;
-            let o = copy("self_attn.o_proj", PROJECTION_BITS, hidden, qh * dim)?;
-            let gate = copy("mlp.gate_proj", MLP_BITS, inter, hidden)?;
-            let up = copy("mlp.up_proj", MLP_BITS, inter, hidden)?;
-            let down = copy("mlp.down_proj", MLP_BITS, hidden, inter)?;
-            layers.push(Layer {
-                input_norm: vector(
-                    &mut ck,
-                    &format!("{base}.input_layernorm.weight"),
-                    &[hidden],
-                )?,
-                post_attn_norm: vector(
-                    &mut ck,
-                    &format!("{base}.post_attention_layernorm.weight"),
-                    &[hidden],
-                )?,
-                attn_conv,
-                mlp_conv,
-                q,
-                k: Lowbit::fit(&context_k, PROJECTION_BITS)?,
-                v: Lowbit::fit(&context_v, PROJECTION_BITS)?,
-                o,
-                context_k,
-                context_v,
-                q_norm: vector(&mut ck, &format!("{base}.self_attn.q_norm.weight"), &[dim])?,
-                k_norm: vector(&mut ck, &format!("{base}.self_attn.k_norm.weight"), &[dim])?,
-                gate,
-                up,
-                down,
-            });
+            layers.push(Layer::load(&mut ck, g, &c, i)?);
         }
-        let rows = PASS_BLOCKS * BLOCK;
-        let top_k = d.selector_top_k;
-        let block = Block {
-            tokens: Buffer::new(rows * 4)?,
-            x: Buffer::zeros(rows * hidden)?,
-            normalized: Buffer::zeros(rows * hidden)?,
-            convolved: Buffer::zeros(rows * hidden)?,
-            coeff: Buffer::zeros(rows * 2 * taps * groups)?,
-            q: Buffer::zeros(rows * qh * dim)?,
-            k: Buffer::zeros(rows * kvh * dim)?,
-            v: Buffer::zeros(rows * kvh * dim)?,
-            attn: Buffer::zeros(rows * qh * dim)?,
-            attn_workspace: Buffer::new(unsafe {
-                dr_attention_workspace(kvh as _, c.sliding_window as _, BLOCK as _)
-            })?,
-            projected: Buffer::zeros(rows * hidden)?,
-            gate: Buffer::zeros(rows * inter)?,
-            up: Buffer::zeros(rows * inter)?,
-            product: Buffer::zeros(rows * inter)?,
-            operands: Buffer::new(Lowbit::operand_bytes(rows, inter))?,
-            screen_scores: Buffer::new(rows * head.rows * 4)?,
-            screen_workspace: Buffer::new(unsafe { dr_screen_workspace(rows as _) })?,
-            top_ids: Buffer::new(rows * top_k * 4)?,
-            top_scores: Buffer::new(rows * top_k * 4)?,
-            selector_hidden: Buffer::zeros(rows * d.selector_rank)?,
-            lattices: Buffer::new(LANES * BLOCK * top_k * (2 + top_k) * 4)?,
-        };
+        let block = Block::new(&c, head.rows)?;
         let rows = BLOCK;
         let context = ContextRows {
             hidden: Buffer::zeros(rows * hidden)?,
             kv: (0..layers.len())
                 .map(|_| {
-                    let size = rows * kvh * dim;
+                    let size = rows * c.num_key_value_heads * c.head_dim;
                     Ok((Buffer::zeros(size)?, Buffer::zeros(size)?))
                 })
                 .collect::<Result<_>>()?,
@@ -522,7 +533,7 @@ impl Draft {
         tracing::info!(
             layers = layers.len(),
             block = BLOCK,
-            top_k,
+            top_k = d.selector_top_k,
             "DFlash2 drafter loaded"
         );
         Ok(Self {
@@ -587,11 +598,11 @@ impl Draft {
         let g = &model.gpu;
         let hidden = c.hidden_size;
         let (kvh, dim) = (c.num_key_value_heads, c.head_dim);
-        let d = &c.dflash_config;
+        let d = &c.dflash;
         let width = self.fc.cols;
-        let (features, available) = model.draft_features();
+        let (features, available) = model.draft_features()?;
         ensure!(
-            first_row + rows <= available && features.byte_len() >= available * width * 2,
+            first_row + rows <= available,
             "observed rows exceed the target features"
         );
         let normalize = |x: &Buffer| {
@@ -622,7 +633,7 @@ impl Draft {
             g.cache_rows(k, v, kc, vc, start, rows, self.capacity, kvh * dim)
         };
         if rows > d.block_size {
-            let t = model.idle();
+            let t = model.idle()?;
             t.terms.encode(g, features, first_row, rows, width)?;
             t.terms.multiply(g, [(&self.fc, t.hidden)], rows)?;
             normalize(t.hidden)?;
@@ -634,19 +645,27 @@ impl Draft {
             }
         } else {
             let t = &self.context;
-            let features = unsafe { Buffer::p(features).byte_add(first_row * width * 2) };
-            self.nvfp4(&self.fc, features, &t.hidden, rows)?;
+            let features = features.at(first_row * width, rows * width)?;
+            let fc = projection(&self.fc, &t.hidden, rows)?;
+            let (n, count) = (int(rows)?, int(2 * self.layers.len())?);
+            let (m, k) = (int(self.fc.rows)?, int(width)?);
+            // SAFETY: `projection` checked the matrix and the output, `at` the rows of
+            // features.
+            check(unsafe {
+                dr_gemm4(
+                    fc.weight, fc.scales, fc.global, features, fc.out, m, n, k, 0,
+                )
+            })?;
             normalize(&t.hidden)?;
-            let matrices: [Projection; 10] = std::array::from_fn(|i| {
-                let l = &self.layers[i / 2];
-                let (k, v) = &t.kv[i / 2];
-                if i % 2 == 0 {
-                    projection(&l.context_k, k)
-                } else {
-                    projection(&l.context_v, v)
-                }
-            });
-            check(unsafe { dr_kv(matrices.as_ptr(), 10, Buffer::p(&t.hidden), rows as _) })?;
+            let layers = self.layers.iter().zip(&t.kv);
+            let matrices = layers.flat_map(|(l, (k, v))| [(&l.context_k, k), (&l.context_v, v)]);
+            let matrices: Vec<_> = matrices
+                .map(|(m, out)| projection(m, out, rows))
+                .collect::<Result<_>>()?;
+            let hidden = t.hidden.at(0, rows * hidden)?;
+            // SAFETY: `load` made all these matrices for rows of `hidden` and for the 1,024
+            // outputs that the kernel writes. `projection` and `at` checked the buffers.
+            check(unsafe { dr_kv(matrices.as_ptr(), count, hidden, n) })?;
             let layers = self.layers.iter().zip(&context.kv);
             for (layer, (k, v)) in layers.zip(&t.kv) {
                 store(layer, k, v)?;
@@ -673,17 +692,14 @@ impl Draft {
     }
     /// Drafts a tree of continuations of each anchor. The trees fit the context limit
     /// and lean to the tokens that the noise of the samplers' next draws favors.
-    pub fn propose(&self, model: &Model, anchors: &[Anchor]) -> Result<Vec<Tree>> {
+    pub fn propose(&self, model: &Model, anchors: &[Anchor<'_>]) -> Result<Vec<Tree>> {
         ensure!(anchors.len() <= LANES, "too many draft trees");
-        let top_k = self.config.dflash_config.selector_top_k;
+        let top_k = self.config.dflash.selector_top_k;
         for (i, anchors) in anchors.chunks(PASS_BLOCKS).enumerate() {
             self.fill_blocks(model, anchors, i * PASS_BLOCKS)?;
         }
         let (listed, size) = (BLOCK * top_k, BLOCK * top_k * (2 + top_k));
         let read = self.block.lattices.read(anchors.len() * size * 4)?;
-        fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
-            bytes.as_chunks().0.iter().copied().map(word).collect()
-        }
         let lattices = anchors.iter().zip(read.chunks_exact(size * 4));
         let trees = lattices.map(|(anchor, lattice)| {
             // The tree fills its part of a verify pass, which must fit the context.
@@ -709,7 +725,7 @@ impl Draft {
     }
     /// One pass over the blocks of up to `PASS_BLOCKS` anchors, whose lattices go to
     /// `lattices` from number `first` on.
-    fn fill_blocks(&self, model: &Model, anchors: &[Anchor], first: usize) -> Result<()> {
+    fn fill_blocks(&self, model: &Model, anchors: &[Anchor<'_>], first: usize) -> Result<()> {
         for Anchor {
             context, position, ..
         } in anchors
@@ -721,14 +737,13 @@ impl Draft {
             );
         }
         let c = &self.config;
-        let d = &c.dflash_config;
+        let d = &c.dflash;
         let rows = anchors.len() * BLOCK;
         let g = &model.gpu;
         let b = &self.block;
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
         let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let eps = c.rms_norm_eps;
-        let theta = c.rope_parameters.rope_theta;
         let ids: Vec<u8> = anchors
             .iter()
             .flat_map(|a| {
@@ -740,14 +755,13 @@ impl Draft {
         let embed = &model.embed;
         g.embed_rows(
             &embed.weight,
-            embed.scales.as_ref().unwrap(),
+            embed.scales()?,
             embed.global,
             &b.x,
             &b.tokens,
             rows,
             hidden,
         )?;
-        let p = Buffer::p;
         for (i, l) in self.layers.iter().enumerate() {
             g.norm(
                 &b.x,
@@ -768,30 +782,7 @@ impl Draft {
             g.norm(&b.q, Some(&l.q_norm), None, &b.q, rows * qh, dim, eps, 0)?;
             g.norm(&b.k, Some(&l.k_norm), None, &b.k, rows * kvh, dim, eps, 0)?;
             for (block, anchor) in anchors.iter().enumerate() {
-                let (row, pos) = (block * BLOCK, anchor.position);
-                let [kc, vc] = &anchor.context.kv[i];
-                g.rope_rows(&b.q, row, BLOCK, qh, dim, pos, theta, 1.)?;
-                g.rope_rows(&b.k, row, BLOCK, kvh, dim, pos, theta, 1.)?;
-                let at = |x: &Buffer, heads: usize| unsafe { p(x).byte_add(row * heads * dim * 2) };
-                check(unsafe {
-                    dr_attention(
-                        at(&b.q, qh),
-                        at(&b.k, kvh),
-                        at(&b.v, kvh),
-                        p(kc),
-                        p(vc),
-                        at(&b.attn, qh),
-                        p(&b.attn_workspace),
-                        pos as _,
-                        BLOCK as _,
-                        self.capacity as _,
-                        c.sliding_window as _,
-                        anchor.context.first as _,
-                        qh as _,
-                        kvh as _,
-                        dim as _,
-                    )
-                })?;
+                self.attend(g, block * BLOCK, anchor, i)?;
             }
             self.multiply(&b.attn, [(&l.o, &b.projected)], rows)?;
             self.conv_out(&l.attn_conv, &b.projected, rows)?;
@@ -821,6 +812,45 @@ impl Draft {
             eps,
             0,
         )?;
+        self.select(model, anchors, first)
+    }
+
+    /// Attention of the block of `anchor`, whose rows start at `row`, in layer `i`.
+    fn attend(&self, g: &Gpu, row: usize, anchor: &Anchor<'_>, i: usize) -> Result<()> {
+        let c = &self.config;
+        let b = &self.block;
+        let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let theta = c.rope_parameters.rope_theta;
+        let pos = anchor.position;
+        g.rope_rows(&b.q, row, BLOCK, qh, dim, pos, theta, 1.)?;
+        g.rope_rows(&b.k, row, BLOCK, kvh, dim, pos, theta, 1.)?;
+        let rows = |x: &Buffer, heads| x.at(row * heads * dim, BLOCK * heads * dim);
+        let (q, out) = (rows(&b.q, qh)?, rows(&b.attn, qh)?);
+        let (k, v) = (rows(&b.k, kvh)?, rows(&b.v, kvh)?);
+        let [kc, vc] = &anchor.context.kv[i];
+        let ring = self.capacity * kvh * dim;
+        let (kc, vc) = (kc.at(0, ring)?, vc.at(0, ring)?);
+        let (pos, rows, capacity) = (int(pos)?, int(BLOCK)?, int(self.capacity)?);
+        let (window, low) = (int(c.sliding_window)?, int(anchor.context.first)?);
+        let (qh, kvh, dim) = (int(qh)?, int(kvh)?, int(dim)?);
+        let workspace = b.attn_workspace.p();
+        // SAFETY: `at` checked the rows of the block and both rings. The workspace was made
+        // for these heads, this window and as many rows.
+        check(unsafe {
+            dr_attention(
+                q, k, v, kc, vc, out, workspace, pos, rows, capacity, window, low, qh, kvh, dim,
+            )
+        })
+    }
+
+    /// Lists the candidates for every row and scores each after each of the step before.
+    fn select(&self, model: &Model, anchors: &[Anchor<'_>], first: usize) -> Result<()> {
+        let c = &self.config;
+        let d = &c.dflash;
+        let b = &self.block;
+        let g = &model.gpu;
+        let hidden = c.hidden_size;
+        let rows = anchors.len() * BLOCK;
         let (top_k, rank) = (d.selector_top_k, d.selector_rank);
         g.matmul16(
             &self.selector_projection.weight,
@@ -832,41 +862,60 @@ impl Draft {
         )?;
         // A block's first row is the anchor; the others predict the drafted tokens.
         // The rows from the first block's second on are listed in one go.
-        let drafted = unsafe { p(&b.normalized).byte_add(hidden * 2) };
-        let screened = ScreenedHead::new(&model.head, self.head_screen.as_ref(), self.vocab);
-        let (scores, ids) = (&b.top_scores, &b.top_ids);
+        let listed = rows - 1;
+        let drafted = b.normalized.at(hidden, listed * hidden)?;
+        let screened = ScreenedHead::new(&model.head, self.head_screen.as_ref(), self.vocab)?;
+        // A score and an id take the room of two BF16 values.
+        let all = b.screen_scores.at(0, 2 * listed * model.head.rows)?;
+        let scores = b.top_scores.at(0, 2 * listed * top_k)?;
+        let ids = b.top_ids.at(0, 2 * listed * top_k)?;
+        let (columns, keep) = (int(listed)?, int(top_k)?);
+        let workspace = b.screen_workspace.p();
+        // SAFETY: `at` checked the rows and the outputs. The workspace was made for the
+        // rows of `PASS_BLOCKS` blocks, which `b.normalized` holds at most.
         check(unsafe {
             dr_screen_topk(
-                &screened,
+                &raw const screened,
                 drafted,
-                (rows - 1) as _,
-                top_k as _,
-                p(&b.screen_scores),
-                p(&b.screen_workspace),
-                p(scores),
-                p(ids),
+                columns,
+                keep,
+                all,
+                workspace,
+                scores,
+                ids,
             )
         })?;
         let (listed, steps) = (BLOCK * top_k, BLOCK - 1);
+        let codebook = c.vocab_size * rank;
+        let predecessor = self.predecessor.at(0, codebook)?;
+        let successor = self.successor.at(0, codebook)?;
         for (block, anchor) in anchors.iter().enumerate() {
             let row = block * BLOCK;
             // Counted in values of two bytes, as buffers are.
             let lattice = (first + block) * listed * (2 + top_k) * 2;
             let (from, len) = (row * top_k * 2, steps * top_k * 2);
-            g.copy(ids, from, &b.lattices, lattice, len)?;
-            g.copy(scores, from, &b.lattices, lattice + listed * 2, len)?;
+            g.copy(&b.top_ids, from, &b.lattices, lattice, len)?;
+            g.copy(&b.top_scores, from, &b.lattices, lattice + listed * 2, len)?;
+            let hidden = b.selector_hidden.at((row + 1) * rank, steps * rank)?;
+            let candidates = b.top_ids.at(from, len)?;
+            let transitions = b.lattices.at(lattice + listed * 4, len * top_k)?;
+            let (vocab, rank) = (int(c.vocab_size)?, int(rank)?);
+            let (top_k, steps) = (int(top_k)?, int(steps)?);
+            let anchor = i32::try_from(anchor.token)?;
+            // SAFETY: `at` checked every operand. The kernel keeps candidates and the
+            // anchor within the codebooks.
             check(unsafe {
                 dr_transitions(
-                    p(&self.predecessor),
-                    p(&self.successor),
-                    c.vocab_size as _,
-                    rank as _,
-                    p(&b.selector_hidden).byte_add((row + 1) * rank * 2),
-                    p(ids).byte_add(from * 2),
-                    top_k as _,
-                    steps as _,
-                    anchor.token as _,
-                    p(&b.lattices).byte_add((lattice + listed * 4) * 2),
+                    predecessor,
+                    successor,
+                    vocab,
+                    rank,
+                    hidden,
+                    candidates,
+                    top_k,
+                    steps,
+                    anchor,
+                    transitions,
                 )
             })?;
         }
@@ -881,32 +930,6 @@ impl Draft {
         n: usize,
     ) -> Result<()> {
         Lowbit::multiply(copies, x, &self.block.operands, n)
-    }
-
-    /// W4A16 product of `n` BF16 rows at `x` into `out`.
-    fn nvfp4(&self, m: &Matrix, x: *mut c_void, out: &Buffer, n: usize) -> Result<()> {
-        ensure!(
-            m.format == Format::Nvfp4 && m.input_scale.is_none(),
-            "draft GEMM requires W4A16 weights"
-        );
-        ensure!(
-            out.byte_len() >= n * m.rows * 2,
-            "draft GEMM output exceeds buffer"
-        );
-        let scales = m.scales.as_ref().unwrap();
-        check(unsafe {
-            dr_gemm4(
-                Buffer::p(&m.weight),
-                Buffer::p(scales),
-                m.global,
-                x,
-                Buffer::p(out),
-                m.rows as _,
-                n as _,
-                m.cols as _,
-                0,
-            )
-        })
     }
 
     /// Projects the convolution deltas from `x` and convolves it into
@@ -927,17 +950,14 @@ impl Draft {
         rows: usize,
         side: i32,
     ) -> Result<()> {
-        let p = Buffer::p;
-        check(unsafe {
-            dr_conv(
-                p(x),
-                p(&self.block.coeff),
-                p(&conv.base),
-                p(out),
-                rows as _,
-                side,
-            )
-        })
+        let c = &self.config;
+        let d = &c.dflash;
+        let (n, taps) = (rows * c.hidden_size, 2 * d.conv_kernel_size);
+        let coeff = self.block.coeff.at(0, taps * n / d.conv_group_size)?;
+        let base = conv.base.at(0, taps * c.hidden_size)?;
+        let (x, out, rows) = (x.at(0, n)?, out.at(0, n)?, int(rows)?);
+        // SAFETY: `at` checked the rows, the deltas and the kernel of both sides.
+        check(unsafe { dr_conv(x, coeff, base, out, rows, side) })
     }
 }
 
@@ -971,8 +991,8 @@ mod tests {
     #[ignore = "requires both checkpoints and exclusive GPU access"]
     fn a_prompt_chunk_fills_the_context_as_single_blocks_do() -> Result<()> {
         let (mut model, draft, mut s, mut c) = load()?;
-        let block = draft.config.dflash_config.block_size;
-        let ids: Vec<u32> = (1000..1000 + CHUNK as u32).collect();
+        let block = draft.config.dflash.block_size;
+        let ids: Vec<u32> = (1000..).take(CHUNK).collect();
         model.prefill(&mut s, &ids, &vec![None; CHUNK], || false)?;
 
         let mut first_rows = |rows: usize| -> Result<Vec<Vec<f32>>> {
@@ -1003,14 +1023,14 @@ mod tests {
         const ROUNDS: [(usize, usize); 3] = [(32, 32), (32, 20), (16, 16)];
         let (mut model, draft, mut s, mut c) = load()?;
         let kept: usize = ROUNDS.iter().map(|round| round.1).sum();
-        let ids: Vec<u32> = (1000..(1000 + PROMPT + kept) as u32).collect();
+        let ids: Vec<u32> = (1000..).take(PROMPT + kept).collect();
         let read = |model: &mut Model, s: &mut Sequence, c: &mut Context, ids: &[u32]| {
             let observe = |m: &Model, s: &Sequence, rows| draft.observe(c, m, s.position, 0, rows);
             model.prefill_observed(s, ids, &vec![None; ids.len()], || false, observe)
         };
         // The context of the kept rows, which it then clears.
         let context = |c: &Context| -> Result<Vec<Vec<f32>>> {
-            let rows = |r: Rows| {
+            let rows = |r: Rows<'_>| {
                 let (first, all) = (PROMPT * r.width, ids.len() * r.width);
                 let rows = r.buffer.to_floats(all)?.split_off(first);
                 r.buffer.write_at(first * 2, &vec![0; rows.len() * 2])?;
@@ -1065,7 +1085,7 @@ mod tests {
             contexts.push((c, tokens, ids[tokens - 1]));
         }
         let sampler = Sampler::new(0., 1., 1, 1);
-        let anchors = |order: &[usize]| -> Vec<Anchor> {
+        let anchors = |order: &[usize]| -> Vec<Anchor<'_>> {
             let anchor = |&i: &usize| {
                 let (context, position, token) = &contexts[i];
                 Anchor {
@@ -1099,7 +1119,7 @@ mod tests {
         const PROMPT: usize = 96;
         const ANCHORS: usize = 240;
         let (mut model, mut draft, mut s, mut c) = load()?;
-        let block = draft.config.dflash_config.block_size;
+        let block = draft.config.dflash.block_size;
         let prompt = crate::prompt::Prompt::load(Path::new("models/Muse-Glimmer-1.5-30B-NVFP4"))?;
         draft.screen_head(&model)?;
         let mut screen = draft.head_screen.take();

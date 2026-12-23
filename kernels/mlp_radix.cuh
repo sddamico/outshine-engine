@@ -101,7 +101,7 @@ __global__ void __launch_bounds__(nibble::Warps * 32, 4)
   auto scale = [&](int i) {
     return __ldcs(m.body + (block * Steps + i) * 8 + row);
   };
-  auto swz = m.swizzled + scale_idx(abs_row, 0, Blocks) / 4;
+  const auto *swz = m.swizzled + scale_idx(abs_row, 0, Blocks) / 4;
   auto w = load(warp);
   auto u = scale(warp);
   await_prerequisites();

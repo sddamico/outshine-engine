@@ -8,8 +8,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
+
+type Arg = str | Path
 
 ROOT = Path(__file__).resolve().parents[1]
 UNIT_TEST = """import unittest
@@ -28,7 +32,7 @@ TASK = (
 
 
 @contextmanager
-def bridge(socket, port):
+def bridge(socket: Path, port: int) -> Generator[None]:
     # Only the local Messages endpoint is reachable from the private network.
     with subprocess.Popen(
         ["socat", "-d0", f"UNIX-LISTEN:{socket},fork", f"TCP4:127.0.0.1:{port}"]
@@ -47,13 +51,13 @@ def bridge(socket, port):
             proxy.terminate()
 
 
-def sandbox(root, cli, fff=None):
+def sandbox(root: Path, cli: Path, fff: Path | None = None) -> list[Arg]:
     # fmt: off
     return [
         "bwrap", "--die-with-parent", "--new-session", "--unshare-all",
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",  # noqa: S108 - a mount inside the sandbox
         "--bind", root / "work", "/work", "--chdir", "/work",
         "--bind", root / "home", "/home/test",
         "--ro-bind", cli, "/opt/claude",
@@ -64,7 +68,9 @@ def sandbox(root, cli, fff=None):
     # fmt: on
 
 
-def run(box, *args, input_text=None, timeout=180):
+def run(
+    box: Sequence[Arg], *args: str, input_text: str | None = None, timeout: float = 180
+) -> subprocess.CompletedProcess[str]:
     env = {
         "PATH": "/opt:/usr/bin:/bin",
         "HOME": "/home/test",
@@ -88,9 +94,16 @@ def run(box, *args, input_text=None, timeout=180):
     )
 
 
-def ask(box, prompt, session=None, *, minimum_input=0, fff=False):
+def ask(
+    box: Sequence[Arg],
+    prompt: str,
+    session: str | None = None,
+    *,
+    minimum_input: int = 0,
+    fff: bool = False,
+) -> tuple[str, str, list[str]]:
     allowed = "ToolSearch,Read,Edit,Bash(python3 -m unittest -v)"
-    servers = []
+    servers: list[str] = []
     if fff:
         box = [*box, "env", "ENABLE_TOOL_SEARCH=true"]
         allowed = "ToolSearch,mcp__fff__grep"
@@ -99,7 +112,8 @@ def ask(box, prompt, session=None, *, minimum_input=0, fff=False):
     # fmt: off
     result = run(
         box, "bash", "-c",
-        'socat TCP4-LISTEN:8001,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/api & exec outshine-code claude "$@"',
+        "socat TCP4-LISTEN:8001,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/api & "
+        'exec outshine-code claude "$@"',
         "client", "-p", "--strict-mcp-config", *servers, "--setting-sources", "",
         "--max-turns", "8",
         "--allowedTools", allowed,
@@ -121,8 +135,8 @@ def ask(box, prompt, session=None, *, minimum_input=0, fff=False):
     assert stops[-1] == "end_turn", stops
     inputs = [e["message"]["usage"]["input_tokens"] for e in stream if e["type"] == "message_start"]
     assert min(inputs) >= minimum_input, inputs
-    calls = {}
-    results = {}
+    calls: dict[str, str] = {}
+    results: dict[str, Any] = {}
     for event in events:
         if event["type"] not in ("assistant", "user"):
             continue
@@ -134,7 +148,7 @@ def ask(box, prompt, session=None, *, minimum_input=0, fff=False):
                 results[block["tool_use_id"]] = block["content"]
     assert calls.keys() == results.keys(), (calls.keys(), results.keys())
     assert ("tool_use" in stops) == bool(calls), stops
-    report = {
+    report: dict[str, Any] = {
         "ms": result["duration_ms"],
         "input_tokens": inputs,
         "stops": stops,
@@ -146,13 +160,13 @@ def ask(box, prompt, session=None, *, minimum_input=0, fff=False):
     return result["session_id"], report["answer"], list(calls.values())
 
 
-def client_args(parser):
+def client_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8001")))
     parser.add_argument("--claude", type=Path, help="path to the native Claude Code binary")
     args = parser.parse_args()
     cli = args.claude or Path.home() / ".local/bin/claude"
-    if not args.claude and not cli.exists() and shutil.which("claude"):
-        cli = Path(shutil.which("claude"))
+    if not args.claude and not cli.exists() and (found := shutil.which("claude")):
+        cli = Path(found)
     if not cli.is_file():
         parser.error("provide a native Claude Code binary with --claude")
 
@@ -160,12 +174,12 @@ def client_args(parser):
     return args
 
 
-def page_table(start, count):
+def page_table(start: int, count: int) -> str:
     # Each entry costs 14 Glimmer tokens. The page numbers never overlap the queried definitions.
     return "".join(f"const PAGE_{i}: u64 = {i * 4096};\n" for i in range(start, start + count))
 
 
-def long_context(box, work, *, native):
+def long_context(box: Sequence[Arg], work: Path, *, native: bool) -> None:
     # Send the snapshot on stdin so even the longest prompt fits through execve.
     revision = "9928cc9"
     files = subprocess.check_output(
@@ -178,7 +192,9 @@ def long_context(box, work, *, native):
         parts.extend(["File pages_a.rs", page_table(100_000, entries)])
     for path in files:
         parts.append(f"File {path}")
-        parts.append(subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT, text=True))
+        parts.append(
+            subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT, text=True)
+        )
     if native:
         parts.extend(["File pages_b.rs", page_table(100_000 + entries, entries)])
     parts.append(
@@ -193,7 +209,8 @@ def long_context(box, work, *, native):
         box,
         "python3",
         "-c",
-        "import limits; assert limits.attention_max_atomic_heads == 256 and limits.steps_per_stage == 13",
+        "import limits; "
+        "assert limits.attention_max_atomic_heads == 256 and limits.steps_per_stage == 13",
     ).check_returncode()
     _, answer, calls = ask(
         box,
@@ -205,12 +222,18 @@ def long_context(box, work, *, native):
     assert not calls and answer.strip().replace(",", "") == str(1 << 30), answer
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", action="store_true", help="also test Read with artifacts/shapes.png")
-    parser.add_argument("--fff", action="store_true", help="also load and call the installed fff-mcp")
+    parser.add_argument(
+        "--image", action="store_true", help="also test Read with artifacts/shapes.png"
+    )
+    parser.add_argument(
+        "--fff", action="store_true", help="also load and call the installed fff-mcp"
+    )
     length = parser.add_mutually_exclusive_group()
-    length.add_argument("--long", action="store_true", help="also edit from a pinned source snapshot")
+    length.add_argument(
+        "--long", action="store_true", help="also edit from a pinned source snapshot"
+    )
     length.add_argument(
         "--native", action="store_true", help="pad the snapshot past one million input tokens"
     )
@@ -239,7 +262,8 @@ def main():
             assert test.returncode == 0 and "test_square" in test.stderr, test.stderr
             _, original, calls = ask(
                 box,
-                "Without using tools, reply with just the exact original return statement before your change.",
+                "Without using tools, reply with just the exact original return statement "
+                "before your change.",
                 session,
             )
             assert "return n + n" in original and not calls, original
@@ -253,7 +277,8 @@ def main():
             if args.image:
                 _, answer, calls = ask(
                     box,
-                    "Read shapes.png with the Read tool, name the shapes and their colors. No other tools.",
+                    "Read shapes.png with the Read tool, name the shapes and their colors. "
+                    "No other tools.",
                     session,
                 )
                 assert (
@@ -266,12 +291,16 @@ def main():
                 run(box, "git", "add", "config.rs").check_returncode()
                 _, answer, calls = ask(
                     box,
-                    "Find the value of CACHE_ROWS in this project. Load mcp__fff__grep with ToolSearch "
-                    "using select:mcp__fff__grep, then call it with output_mode set to content. "
+                    "Find the value of CACHE_ROWS in this project. Load mcp__fff__grep with "
+                    "ToolSearch using select:mcp__fff__grep, then call it with output_mode set to "
+                    "content. "
                     "No other tools. Reply with the number only.",
                     fff=True,
                 )
-                assert calls == ["ToolSearch", "mcp__fff__grep"] and "72223" in answer, (calls, answer)
+                assert calls == ["ToolSearch", "mcp__fff__grep"] and "72223" in answer, (
+                    calls,
+                    answer,
+                )
             if args.long or args.native:
                 long_context(box, work, native=args.native)
 

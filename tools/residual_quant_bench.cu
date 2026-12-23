@@ -5,7 +5,8 @@
 //
 // Build and run:
 //   /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a \
-//     --default-stream per-thread tools/residual_quant_bench.cu -lcublasLt -lcublas -o artifacts/residual_quant_bench
+//     --default-stream per-thread tools/residual_quant_bench.cu -lcublasLt
+//     -lcublas -o artifacts/residual_quant_bench
 //   ./artifacts/residual_quant_bench [reps] [graph_launches]
 #include "../kernels/engine.cu"
 #include <cstdlib>
@@ -25,7 +26,8 @@
   } while (0)
 
 constexpr int W = 6656;
-// Built with per-thread default stream so the gl_* entry points can be captured.
+// Built with per-thread default stream so the gl_* entry points can be
+// captured.
 static cudaStream_t stream = cudaStreamPerThread;
 
 template <typename... Params, typename... Args>
@@ -73,7 +75,8 @@ static bool same(const void *a, const void *b, size_t bytes) {
 // Norm variants: same signature as residual_norm_v2.
 struct Norm {
   std::string name;
-  std::function<void(const bf16 *, const bf16 *, bf16 *, const bf16 *, bf16 *)> run;
+  std::function<void(const bf16 *, const bf16 *, bf16 *, const bf16 *, bf16 *)>
+      run;
 };
 // Quant variants for one row: x, packed, scales, width, global.
 struct Quant {
@@ -93,12 +96,12 @@ static std::vector<Norm> norms() {
       {"v2 preload<128>",
        [](auto x, auto w, auto y, auto nw, auto n) {
          launch(false, residual_norm_v2<true>, 1, 128, x, w, y, eps, nw, n,
-                next_eps);
+                next_eps, nullptr);
        }},
       {"v2 plain<128>",
        [](auto x, auto w, auto y, auto nw, auto n) {
          launch(false, residual_norm_v2<false>, 1, 128, x, w, y, eps, nw, n,
-                next_eps);
+                next_eps, nullptr);
        }},
   };
 }
@@ -115,8 +118,8 @@ template <int Lanes> static Quant lanes(int block, bool pdl) {
 static std::vector<Quant> quants() {
   std::vector<Quant> q = {
       {"quant4 t256 (old)", [](auto x, auto p, auto s, int width, float g) {
-         launch(false, quant4, (width / 16 + 255) / 256, 256, x, p, s, 1,
-                width, g);
+         launch(false, quant4, (width / 16 + 255) / 256, 256, x, p, s, 1, width,
+                g);
        }}};
   for (bool pdl : {false, true})
     for (int block : {64, 128, 256}) {
@@ -127,7 +130,9 @@ static std::vector<Quant> quants() {
   return q;
 }
 
-static size_t scale_bytes(int width) { return 128 * ((width / 16 + 3) / 4 * 4); }
+static size_t scale_bytes(int width) {
+  return 128 * ((width / 16 + 3) / 4 * 4);
+}
 
 static float time_graph(const std::function<void()> &body, int reps,
                         int launches) {
@@ -268,8 +273,10 @@ int main(int argc, char **argv) {
 
   // Timing. Inputs are L2 resident, as in decode.
   std::mt19937 rng(11);
-  bf16 *x = upload(random_bf16(W, rng, 1.f)), *w = upload(random_bf16(W, rng, 0.3f));
-  bf16 *nw = upload(random_bf16(W, rng, 0.3f)), *y = upload(random_bf16(W, rng, 4.f));
+  bf16 *x = upload(random_bf16(W, rng, 1.f)),
+       *w = upload(random_bf16(W, rng, 0.3f));
+  bf16 *nw = upload(random_bf16(W, rng, 0.3f)),
+       *y = upload(random_bf16(W, rng, 4.f));
   bf16 *n;
   uint8_t *p, *s;
   CK(cudaMalloc(&n, W * 2));
@@ -282,7 +289,8 @@ int main(int argc, char **argv) {
   printf("%-24s %8s\n", "norm alone", "us");
   std::vector<float> norm_us;
   for (auto &v : ns) {
-    norm_us.push_back(time_graph([&] { v.run(x, w, y, nw, n); }, reps, launches));
+    norm_us.push_back(
+        time_graph([&] { v.run(x, w, y, nw, n); }, reps, launches));
     printf("%-24s %8.3f\n", v.name.c_str(), norm_us.back());
   }
   printf("\n%-24s %8s %8s %10s\n", "quant (6656)", "alone", "pair", "pair-old");

@@ -47,7 +47,7 @@ impl Checkpoint {
                 len <= 100_000_000 && len + 8 <= size,
                 "invalid safetensors header length"
             );
-            let mut data = vec![0; len as usize];
+            let mut data = vec![0; usize::try_from(len)?];
             file.read_exact(&mut data)?;
             let mut header: serde_json::Value = serde_json::from_slice(&data)?;
             header
@@ -103,11 +103,11 @@ impl Checkpoint {
             .index
             .get(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        let shard = self.shards.get_mut(shard).unwrap();
+        let shard = self.shards.get_mut(shard).context("missing shard")?;
         let t = shard.tensors.get(name).context("missing tensor in shard")?;
         let [start, end] = t.data_offsets;
         ensure!(shard.base + end <= shard.size, "truncated tensor");
-        let mut data = vec![0; (end - start) as usize];
+        let mut data = vec![0; usize::try_from(end - start)?];
         shard.file.seek(SeekFrom::Start(shard.base + start))?;
         shard.file.read_exact(&mut data)?;
         Ok(data)
@@ -115,8 +115,8 @@ impl Checkpoint {
     pub fn scalar(&mut self, name: &str) -> Result<f32> {
         ensure!(self.info(name)?.dtype == "F32", "expected float scalar");
         let data = self.read(name)?;
-        ensure!(data.len() == 4, "expected scalar {name}");
-        let x = f32::from_le_bytes(data.try_into().unwrap());
+        let data = data.as_slice().try_into();
+        let x = f32::from_le_bytes(data.with_context(|| format!("expected scalar {name}"))?);
         ensure!(x.is_finite() && x > 0., "invalid quantization scale {name}");
         Ok(x)
     }

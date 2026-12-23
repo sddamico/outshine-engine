@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2329 # `start` calls the functions
+# Runs every check that needs no GPU: linters, builds of the kernels and benchmarks, and
+# unit tests. `mise install` gets the linters. Set PYTHON to one that has PyTorch.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python=$(command -v "${PYTHON:-python3}")
+nvcc=/opt/cuda/bin/nvcc
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+
+shopt -s globstar
+kernels=(kernels/*)
+benches=(tools/*.cu)
+scripts=(tools/*.sh docs/**/*.sh tools/outshine-code)
+
+rust() {
+  cargo fmt --check
+  cargo clippy --locked --all-targets -- -D warnings
+  cargo test --locked
+}
+dependencies() {
+  cargo deny check
+  cargo machete
+}
+spelling() { typos; }
+cuda_format() { clang-format --dry-run --Werror "${kernels[@]}" "${benches[@]}"; }
+cuda_lint() {
+  local cuda=(-x cuda --cuda-path=/opt/cuda --cuda-host-only -std=c++17
+    -Wno-unknown-cuda-version -isystem /opt/cuda/include/cccl -isystem /opt/cuda/include)
+  clang-tidy --quiet "$1" -- "${cuda[@]}"
+}
+cuda_build() {
+  # -Wcomment objects to the build commands at the top of the benchmarks, and
+  # -Wunused-parameter to a header of CUDA. clang-tidy checks ours.
+  "$nvcc" -std=c++17 -Xcicc -O0 -Xptxas -O0 -gencode arch=compute_120a,code=sm_120a \
+    -Werror all-warnings \
+    -Xcompiler -Wall,-Wextra,-Wshadow,-Wno-comment,-Wno-unused-parameter,-Werror \
+    -c "$1" -o "$logs/$(basename "$1").o"
+}
+python_lint() {
+  ruff check .
+  ruff format --check .
+  basedpyright --pythonpath "$python"
+  "$python" -m unittest tests/test_benchmark.py
+}
+shell_lint() {
+  shellcheck "${scripts[@]}"
+  shfmt -i 2 -ci -d "${scripts[@]}"
+}
+
+names=()
+pids=()
+start() {
+  local name=$1
+  shift
+  # A subshell of its own, so that `set -e` stops a check at its first failure.
+  (
+    set -e
+    "$@"
+  ) >"$logs/$name" 2>&1 &
+  names+=("$name")
+  pids+=($!)
+}
+start rust rust
+start dependencies dependencies
+start spelling spelling
+start python python_lint
+start shell shell_lint
+start cuda-format cuda_format
+for file in kernels/engine.cu "${benches[@]}"; do
+  start "lint-$(basename "$file")" cuda_lint "$file"
+  start "build-$(basename "$file")" cuda_build "$file"
+done
+
+failed=0
+for i in "${!pids[@]}"; do
+  if wait "${pids[i]}"; then
+    echo "ok      ${names[i]}"
+  else
+    failed=1
+    echo "FAILED  ${names[i]}"
+    sed 's/^/    /' "$logs/${names[i]}"
+  fi
+done
+exit "$failed"

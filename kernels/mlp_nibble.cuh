@@ -29,7 +29,7 @@ constexpr int Low = 6, MaxBase = 240;
 static_assert(Words <= 32 && Capacity <= 255);
 
 __host__ __device__ constexpr unsigned escape_nibble(int d) {
-  return d >= -Low && d < 0 ? unsigned(d + Low)
+  return d >= -Low && d < 0        ? unsigned(d + Low)
          : d >= 15 && d < 30 - Low ? unsigned(d - 15 + Low)
                                    : 15u;
 }
@@ -106,10 +106,9 @@ struct NibbleMlp {
 
 // One weight step in flight beyond the current MMA, with the same weight
 // sector exchange as mlp_mma_p5_accum_d2.
-__device__ __forceinline__ void mlp_mma_n4_accum(int blk, const NibbleMlp &m,
-                                                 const unsigned *__restrict__ x,
-                                                 const unsigned *__restrict__ xs,
-                                                 float &a, float &b) {
+__device__ __forceinline__ void
+mlp_mma_n4_accum(int blk, const NibbleMlp &m, const unsigned *__restrict__ x,
+                 const unsigned *__restrict__ xs, float &a, float &b) {
   using namespace nibble;
   int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   int row = lane >> 2, col = lane & 3;
@@ -232,7 +231,7 @@ __global__ void __launch_bounds__(128)
   }
   __syncthreads();
   if (t == 0) {
-    auto bytes = reinterpret_cast<uint8_t *>(record);
+    auto *bytes = reinterpret_cast<uint8_t *>(record);
     for (int r = 0; r < 8; r++)
       bytes[r] = uint8_t(base[r]);
     int total = 0;
@@ -272,9 +271,8 @@ extern "C" int gl_pack_nibble_scales(const void *swizzled, void *body,
              rows);
     return -1;
   }
-  pack_nibble_scales<<<rows / 8, 128>>>((const uint8_t *)swizzled,
-                                        (unsigned short *)body,
-                                        (unsigned *)side);
+  pack_nibble_scales<<<rows / 8, 128>>>(
+      (const uint8_t *)swizzled, (unsigned short *)body, (unsigned *)side);
   CU(cudaGetLastError());
   return 0;
 }

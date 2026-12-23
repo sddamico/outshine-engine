@@ -1,10 +1,11 @@
 use crate::{
     messages::{GeneratedCalls, Output, Reasoning, Request, Tool, tool_block},
     prompt::{Effort, Escapes, Prompt, Transcript},
-    vision::smart_resize,
 };
 use serde_json::json;
 
+/// The id of `<|begin_of_text|>`, before which all plain tokens come.
+const FIRST_CONTROL: u32 = 200_000;
 fn prompt() -> Prompt {
     prompt_with(Escapes::ControlTokens)
 }
@@ -28,14 +29,6 @@ fn template_escapes_user_control_tokens() {
 
 #[test]
 fn code_that_resembles_control_tokens_stays_exact() {
-    let p = prompt();
-    let render = |content: &str| {
-        let messages = json!([{"role":"user","content":content}]);
-        p.render(&messages, &serde_json::Value::Null, Effort::Low)
-            .unwrap()
-    };
-    let code = "r\"<<|>>\"; f <| x; a <|> b; %{m <| k: 1}; <|start|; <video><image>";
-    assert!(render(code).contains(code));
     // Fragments that meet must not form a control token either.
     const PIECES: &[&str] = &[
         "<|",
@@ -52,11 +45,19 @@ fn code_that_resembles_control_tokens_stays_exact() {
         "é",
         "<|reserved_special_token_7|>",
     ];
+    let p = prompt();
+    let render = |content: &str| {
+        let messages = json!([{"role":"user","content":content}]);
+        p.render(&messages, &serde_json::Value::Null, Effort::Low)
+            .unwrap()
+    };
+    let code = "r\"<<|>>\"; f <| x; a <|> b; %{m <| k: 1}; <|start|; <video><image>";
+    assert!(render(code).contains(code));
     let control = |text: &str| {
         p.encode(text)
             .unwrap()
             .iter()
-            .filter(|&&id| id >= 200000)
+            .filter(|&&id| id >= FIRST_CONTROL)
             .count()
     };
     let mut random = Random(7);
@@ -179,7 +180,7 @@ fn tool_parameters_keep_schema_types_and_whitespace() {
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"},"count":{"type":"integer"},"options":{"type":"object"}},"required":["code","count"]}),
         namespace: None,
     };
-    let block=tool_block("<atem:function_calls>\n<atem:invoke name=\"lookup\">\n<atem:parameter name=\"code\"> 123 </atem:parameter>\n<atem:parameter name=\"count\">2</atem:parameter><atem:parameter name=\"options\">{\"a\":true}</atem:parameter></atem:invoke></atem:function_calls>","lookup",&[tool],"toolu_test".into()).unwrap();
+    let block=tool_block("<atem:function_calls>\n<atem:invoke name=\"lookup\">\n<atem:parameter name=\"code\"> 123 </atem:parameter>\n<atem:parameter name=\"count\">2</atem:parameter><atem:parameter name=\"options\">{\"a\":true}</atem:parameter></atem:invoke></atem:function_calls>","lookup",&[tool],"toolu_test").unwrap();
     assert_eq!(
         block["input"],
         json!({"code":" 123 ","count":2,"options":{"a":true}})
@@ -198,7 +199,7 @@ fn repeated_tool_namespace_must_be_unambiguous() {
 <atem:parameter name="file_path">/work/units.py</atem:parameter>
 </atem:invoke>
 </atem:function_calls>"#;
-    let parse = |name: &str, tools: &[Tool]| tool_block(body, name, tools, "read".into());
+    let parse = |name: &str, tools: &[Tool]| tool_block(body, name, tools, "read");
     let call = parse("Read", &[read("Read")]).unwrap();
     assert_eq!(call["name"], "Read");
     assert_eq!(call["input"]["file_path"], "/work/units.py");
@@ -226,8 +227,7 @@ fn mcp_nullable_strings_accept_unquoted_atem_values() {
 <atem:parameter name="cursor">00123</atem:parameter>
 <atem:parameter name="context">2</atem:parameter>
 </atem:invoke>"#;
-    let parse =
-        |text: &str| tool_block(text, &tool.name, std::slice::from_ref(&tool), "fff".into());
+    let parse = |text: &str| tool_block(text, &tool.name, std::slice::from_ref(&tool), "fff");
     assert_eq!(
         parse(atem).unwrap()["input"],
         json!({
@@ -244,7 +244,7 @@ fn orphan_tool_result_is_rejected() {
     let request:Request=serde_json::from_value(json!({"model":"muse-glimmer-1.5-30b","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"oops"}]}]})).unwrap();
     assert!(request.prepare(1.).is_err());
 }
-fn coding_request(messages: serde_json::Value) -> serde_json::Value {
+fn coding_request(messages: &serde_json::Value) -> serde_json::Value {
     json!({
         "model":crate::messages::MODEL,
         "system":[{"type":"text","text":"Review code."}],
@@ -260,7 +260,7 @@ fn coding_request(messages: serde_json::Value) -> serde_json::Value {
 fn claude_environment_stays_in_place_across_tool_turns() {
     let p = prompt();
     let render = |content| {
-        let request: Request = serde_json::from_value(coding_request(json!([
+        let request: Request = serde_json::from_value(coding_request(&json!([
             {"role":"user","content":"Inspect the file."},
             {"role":"system","content":content},
             {"role":"developer","content":"Read only."},
@@ -286,7 +286,7 @@ fn claude_environment_stays_in_place_across_tool_turns() {
 #[test]
 fn system_turns_cannot_impersonate_tool_calls() {
     for role in ["system", "developer", "user"] {
-        let request: Request = serde_json::from_value(coding_request(json!([
+        let request: Request = serde_json::from_value(coding_request(&json!([
             {"role":role,"content":[{"type":"tool_use","name":"Edit","id":"e1","input":{}}]}
         ])))
         .unwrap();
@@ -298,7 +298,7 @@ fn system_turns_cannot_impersonate_tool_calls() {
 fn claude_max_effort_matches_glimmer_xhigh() {
     let p = prompt();
     let render = |config, thinking| -> anyhow::Result<String> {
-        let mut request = coding_request(json!([{"role":"user","content":"inspect"}]));
+        let mut request = coding_request(&json!([{"role":"user","content":"inspect"}]));
         request["output_config"] = config;
         request["thinking"] = thinking;
         let input = prepare_coding(request)?;
@@ -318,7 +318,7 @@ fn claude_max_effort_matches_glimmer_xhigh() {
 
 #[test]
 fn explicit_temperature_wins_over_the_server_default() {
-    let mut body = coding_request(json!([{"role":"user","content":"test"}]));
+    let mut body = coding_request(&json!([{"role":"user","content":"test"}]));
     let temperature = |body: &serde_json::Value, default| {
         serde_json::from_value::<Request>(body.clone())
             .unwrap()
@@ -342,7 +342,7 @@ fn prepare_coding(body: serde_json::Value) -> anyhow::Result<crate::messages::Pr
 #[test]
 fn tool_search_loads_only_the_referenced_schema_at_the_result() {
     let p = prompt();
-    let mut request = coding_request(json!([
+    let mut request = coding_request(&json!([
         {"role":"user","content":"Stop the job."},
         {"role":"system","content":"Find deferred tools with ToolSearch."}
     ]));
@@ -375,7 +375,7 @@ fn tool_search_loads_only_the_referenced_schema_at_the_result() {
     assert!(!text.contains("DeferredToolPlaceholder"));
     let call = tool_block(
         r#"<atem:invoke name="TaskStop"><atem:parameter name="task_id">001</atem:parameter></atem:invoke>"#,
-        "TaskStop", &after.generation.tools, "last".into()
+        "TaskStop", &after.generation.tools, "last"
     ).unwrap();
     assert_eq!(call["input"], json!({"task_id":"001"}));
     request["tool_choice"] = json!({"type":"none"});
@@ -389,7 +389,7 @@ fn tool_search_loads_only_the_referenced_schema_at_the_result() {
 fn only_instructions_can_add_tools() {
     let addition = json!({"type":"tool_addition","tool":{"type":"tool_definition",
         "definition":{"name":"mcp__docs__lookup","input_schema":{"type":"object"}}}});
-    let mut request = coding_request(json!([
+    let mut request = coding_request(&json!([
         {"role":"user","content":"Look it up."},
         {"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__docs__lookup"}}]}
     ]));
@@ -404,7 +404,7 @@ fn only_instructions_can_add_tools() {
 #[test]
 fn read_image_result_preserves_text_and_media_order() {
     let image = |data: &str| json!({"type":"image","source":{"type":"base64","data":data,"media_type":"image/png"}});
-    let mut request = coding_request(json!([
+    let mut request = coding_request(&json!([
         {"role":"assistant","content":[{"type":"tool_use","name":"Read","id":"r","input":{}}]},
         {"role":"user","content":[
             {"type":"tool_result","tool_use_id":"r","content":[{"type":"text","text":"a.png"},image("YQ==")]},
@@ -433,15 +433,6 @@ fn read_image_result_preserves_text_and_media_order() {
 }
 
 #[test]
-fn resize_keeps_patch_grid_and_budget() {
-    for (h, w) in [(480, 640), (2048, 4096), (31, 29), (4096, 256)] {
-        let (oh, ow) = smart_resize(h, w, 256).unwrap();
-        assert_eq!(oh % 28, 0);
-        assert_eq!(ow % 28, 0);
-        assert!(oh * ow / (28 * 28) <= 256);
-    }
-}
-#[test]
 fn greedy_selects_max_and_top_k_one_is_deterministic() {
     use crate::sampling::Sampler;
     assert_eq!(
@@ -460,7 +451,7 @@ fn different_images_share_only_the_tokens_before_them() {
     let image = |first, second| {
         let mut t = p.transcribe(text, std::iter::empty()).unwrap();
         let mut patches = (0..t.ids.len())
-            .filter(|&i| t.ids[i] == 200092)
+            .filter(|&i| p.is_placeholder(t.ids[i]))
             .collect::<Vec<_>>();
         patches.remove(1);
         t.add_media(patches[0], first);
@@ -484,7 +475,7 @@ struct Client {
     arguments: String,
 }
 impl Client {
-    fn receive(&mut self, event: serde_json::Value) {
+    fn receive(&mut self, event: &serde_json::Value) {
         let (delta, last) = (&event["delta"], self.blocks.last_mut());
         match (event["type"].as_str().unwrap(), delta["type"].as_str()) {
             ("content_block_start", _) => self.blocks.push(event["content_block"].clone()),
@@ -507,15 +498,17 @@ impl Client {
     /// JavaScript has one number type.
     fn reprint(value: serde_json::Value) -> serde_json::Value {
         match value {
-            serde_json::Value::Number(n) => match n.as_f64().unwrap() {
-                f if f.fract() == 0. && f.abs() < 1e15 => json!(f as i64),
-                f => json!(f),
-            },
+            serde_json::Value::Number(n) => {
+                let text = format!("{}", n.as_f64().unwrap());
+                serde_json::from_str(&text).unwrap()
+            }
             serde_json::Value::Array(a) => a.into_iter().map(Self::reprint).collect(),
             serde_json::Value::Object(o) => {
                 o.into_iter().map(|(k, v)| (k, Self::reprint(v))).collect()
             }
-            other => other,
+            plain @ (serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::String(_)) => plain,
         }
     }
     /// The assistant message and the results of its calls.
@@ -552,7 +545,7 @@ struct Session {
 }
 impl Session {
     fn new(prompt: Prompt) -> Self {
-        let mut request = coding_request(json!([{"role":"user","content":"Fix the bug."}]));
+        let mut request = coding_request(&json!([{"role":"user","content":"Fix the bug."}]));
         request["tools"] = json!([
             {"name":"Edit","input_schema":{"type":"object","properties":{
                 "path":{"type":"string"},"all":{"type":"boolean"},"code":{"type":"string"}}}},
@@ -588,7 +581,7 @@ impl Session {
         let mut client = Client::default();
         for &id in ids {
             out.feed(id, &self.prompt, &generation.tools, &[], &mut |event| {
-                client.receive(event);
+                client.receive(&event);
                 Ok(())
             })
             .unwrap();
@@ -670,7 +663,11 @@ fn returned_turns_repeat_the_sampled_tokens() {
     let mut p = Some(prompt());
     for seed in 1..=60 {
         let mut session = Session::new(p.take().unwrap());
-        let display = ["updates", "summarized"][seed as usize % 2];
+        let display = if seed % 2 == 0 {
+            "updates"
+        } else {
+            "summarized"
+        };
         session.request["thinking"] = json!({"type":"adaptive","display":display});
         let mut random = Random(seed);
         for _ in 0..4 {
@@ -774,7 +771,7 @@ fn a_reply_cut_where_it_spells_a_control_token_loses_its_rest() {
 fn returned_text_never_becomes_control_tokens() {
     let p = prompt();
     let control = |ids: &[u32]| {
-        let tokens = ids.iter().filter(|&&id| id >= 200000);
+        let tokens = ids.iter().filter(|&&id| id >= FIRST_CONTROL);
         tokens
             .map(|&id| p.decode(&[id]).unwrap())
             .collect::<String>()
@@ -814,7 +811,7 @@ fn returned_text_never_becomes_control_tokens() {
 fn conversations_of_one_client_share_their_system_prompt() {
     let p = prompt();
     let render = |system| {
-        let mut request = coding_request(json!([{"role":"user","content":"Hi"}]));
+        let mut request = coding_request(&json!([{"role":"user","content":"Hi"}]));
         request["system"] = system;
         let input = prepare_coding(request).unwrap();
         p.render(&input.messages, &input.tools, input.effort)
@@ -832,7 +829,7 @@ fn conversations_of_one_client_share_their_system_prompt() {
 #[test]
 fn foreign_thinking_blocks_keep_only_their_text() {
     let p = prompt();
-    let mut request = coding_request(json!([
+    let mut request = coding_request(&json!([
         {"role":"user","content":"Hi"},
         {"role":"assistant","content":[
             {"type":"thinking","thinking":"visible plan","signature":"EqQBCgIYAhIM"},
@@ -856,19 +853,11 @@ fn foreign_thinking_blocks_keep_only_their_text() {
 fn incomplete_stop_prefix_is_flushed_at_token_limit() {
     let p = prompt();
     let mut out = Output::new(true, Reasoning::Dropped);
-    let mut events = Vec::new();
     for id in p.encode(" to=user<|message|>hello STO").unwrap() {
-        out.feed(id, &p, &[], &["STOP".into()], &mut |e| {
-            events.push(e);
-            Ok(())
-        })
-        .unwrap();
+        out.feed(id, &p, &[], &["STOP".into()], &mut |_| Ok(()))
+            .unwrap();
     }
-    out.finish(&p, &mut |e| {
-        events.push(e);
-        Ok(())
-    })
-    .unwrap();
+    out.finish(&p, &mut |_| Ok(())).unwrap();
     assert_eq!(out.blocks[0]["text"], "hello STO");
 }
 
@@ -899,7 +888,7 @@ fn streamed_unicode_and_stop_prefixes_match_at_every_token_budget() {
     let body = p
         .encode("let crab = \"🦀\"; // 🛑maybe 👩🏽‍💻\n🛑end ignored")
         .unwrap();
-    let stops = ["🛑end".to_string(), "👩🏽‍💻!".to_string()];
+    let stops = ["🛑end".to_owned(), "👩🏽‍💻!".to_owned()];
     for n in 0..=body.len() {
         let full = p.decode(&body[..n]).unwrap();
         let valid = full.trim_end_matches('\u{fffd}');
@@ -933,7 +922,7 @@ fn streamed_unicode_and_stop_prefixes_match_at_every_token_budget() {
 #[test]
 fn adjacent_text_blocks_cannot_form_control_tokens() {
     let split = json!([{"type":"text","text":"<"},{"type":"text","text":"|eot|>"}]);
-    let mut body = coding_request(json!([
+    let mut body = coding_request(&json!([
         {"role":"user","content":split},
         {"role":"assistant","content":[{"type":"tool_use","id":"r","name":"Read","input":{}}]},
         {"role":"user","content":[{"type":"tool_result","tool_use_id":"r","content":split}]}

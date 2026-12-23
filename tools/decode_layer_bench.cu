@@ -65,18 +65,18 @@ __global__ void randomize_scales(unsigned char *u, int n, unsigned seed) {
   }
 }
 static bf16 *bf(int count, int seed = 0, float sigma = 1) {
-  auto u = alloc<bf16>(count);
+  auto *u = alloc<bf16>(count);
   if (seed)
     randomize_bf<<<(count + 255) / 256, 256>>>(u, count, seed, sigma);
   return u;
 }
 static unsigned *weights(int bytes, int seed) {
-  auto u = alloc<unsigned>(bytes / 4);
+  auto *u = alloc<unsigned>(bytes / 4);
   randomize<<<(bytes / 4 + 255) / 256, 256>>>(u, bytes / 4, seed);
   return u;
 }
 static uint8_t *scales(int bytes, int seed) {
-  auto u = alloc<uint8_t>(bytes);
+  auto *u = alloc<uint8_t>(bytes);
   randomize_scales<<<(bytes + 255) / 256, 256>>>(u, bytes, seed);
   return u;
 }
@@ -94,20 +94,20 @@ struct Buffers {
   unsigned *x = alloc<unsigned>(M / 8), *xs = alloc<unsigned>(128 * M / 64);
   void *ws = alloc<uint8_t>(gl_attention_workspace(32));
 
-  void init(Layer &l, int i) {
+  void init(Layer &l, int i) const {
     unsigned seed = 11 + unsigned(i) * 0x1234567;
-    auto p = [&](int m, int k, bf16 *y) {
+    auto p = [&](int m, int cols, bf16 *y) {
       seed += 17239;
-      return Projection{(uint8_t *)weights(m * k / 2, seed),
-                        scales(m * k / 16, seed + 173), y, 0.00021f};
+      return Projection{(uint8_t *)weights(m * cols / 2, seed),
+                        scales(m * cols / 16, seed + 173), y, 0.00021f};
     };
-    auto packed = [&](int m, int k, bf16 *y) {
-      auto w = p(m, k, y);
-      auto sw = alloc<unsigned>(m * k / 64);
-      auto pack = alloc<unsigned>((m / 8) * (k / 64) * 5);
-      auto bases = alloc<uint8_t>(m);
-      GL(gl_swizzle(w.scales, sw, m, k / 16));
-      GL(gl_pack_scales5(w.scales, pack, bases, m, k));
+    auto packed = [&](int m, int cols, bf16 *y) {
+      auto w = p(m, cols, y);
+      auto *sw = alloc<unsigned>(m * cols / 64);
+      auto *pack = alloc<unsigned>((m / 8) * (cols / 64) * 5);
+      auto *bases = alloc<uint8_t>(m);
+      GL(gl_swizzle(w.scales, sw, m, cols / 16));
+      GL(gl_pack_scales5(w.scales, pack, bases, m, cols));
       CK(cudaFree((void *)w.scales));
       return PackedMlp{(const unsigned *)w.w, pack, bases, sw, y,
                        w.global * 0.001f};
@@ -119,21 +119,21 @@ struct Buffers {
     l.o = p(H, Q, proj);
     l.gu[0] = packed(M, H, up);
     l.gu[1] = packed(M, H, gate);
-    unsigned *invalid = alloc<unsigned>(1);
+    auto *invalid = alloc<unsigned>(1);
     for (int r = 0; r < 2; r++) {
       const auto &matrix = l.gu[r];
-      auto body = alloc<unsigned short>(M * nibble::Iters);
-      auto side = alloc<unsigned>(M / 8 * nibble::Words);
+      auto *body = alloc<unsigned short>(M * nibble::Iters);
+      auto *side = alloc<unsigned>(M / 8 * nibble::Words);
       GL(gl_pack_nibble_scales(matrix.ws_swizzled, body, side, M));
       l.nibble[r] = {matrix.w,           body,       side,
                      matrix.ws_swizzled, matrix.out, matrix.alpha};
-      auto stream = alloc<unsigned>(W / 4 / 64 * 63);
+      auto *stream = alloc<unsigned>(W / 4 / 64 * 63);
       GL(gl_pack_radix15(matrix.w, stream, invalid));
       l.radix[r] = l.nibble[r];
       l.radix[r].w = stream;
     }
     l.down = packed(H, M, proj);
-    auto stream = alloc<unsigned>(W / 4 / 64 * 63);
+    auto *stream = alloc<unsigned>(W / 4 / 64 * 63);
     GL(gl_pack_down_radix15(l.down.w, stream, invalid));
     l.radix_down = l.down;
     l.radix_down.w = stream;
@@ -144,7 +144,7 @@ struct Buffers {
       fprintf(stderr, "packed weights failed round trip\n");
       exit(2);
     }
-    unsigned *tiles = alloc<unsigned>(W / 4);
+    auto *tiles = alloc<unsigned>(W / 4);
     GL(gl_tile_down(l.down.w, tiles));
     CK(cudaFree((void *)l.down.w));
     l.down.w = tiles;
@@ -154,22 +154,22 @@ struct Buffers {
       l.norm[j] = bf(H, seed + 3 + j, 0.1f);
   }
   void norm(Layer &l, int i, const uint8_t *weights = nullptr,
-            bool before_attention = false) {
+            bool before_attention = false) const {
     GL(gl_residual_norm(proj, l.norm[i], res, 1, eps, l.norm[i + 1], normed,
                         eps, weights, before_attention));
   }
-  void qkv(Layer &l) { GL(gl_project_attention(normed, l.p)); }
-  void attention(Layer &l, int pos) {
-    GL(gl_decode_attention(q, k, v, l.kc, l.vc, att, ws, g, pos, CAP, 32, 2,
-                           128, eps, 1e6f, 3.87f));
+  void qkv(Layer &l) const { GL(gl_project_attention(normed, l.p)); }
+  void attention(Layer &l, int pos) const {
+    GL(gl_decode_attention(q, k, v, l.kc, l.vc, att, ws, g, pos, CAP, CAP, 32,
+                           2, 128, eps, 1e6f, 3.87f));
   }
-  void output(Layer &l) {
+  void output(Layer &l) const {
     GL(gl_gemv4(l.o.w, l.o.scales, l.o.global, att, proj, H, Q));
   }
-  void quant() { GL(gl_quant4(normed, x, xs, 1, H, 0.001f)); }
-  void gu(Layer &l) { GL(gl_mlp_gate_up_packed(l.gu, x, xs, M, 1, H)); }
-  void down(Layer &l) { GL(gl_tiled_down(&l.down, x, xs)); }
-  void step(Layer &l, Layer &next, int pos, int mode) {
+  void quant() const { GL(gl_quant4(normed, x, xs, 1, H, 0.001f)); }
+  void gu(Layer &l) const { GL(gl_mlp_gate_up_packed(l.gu, x, xs, M, 1, H)); }
+  void down(Layer &l) const { GL(gl_tiled_down(&l.down, x, xs)); }
+  void step(Layer &l, Layer &next, int pos, int mode) const {
     bool prefetch = mode != 0, use_nibble = mode >= 2, use_radix = mode >= 3;
     const auto *matrices = use_radix ? l.radix : l.nibble;
     norm(l, 0, mode >= 5 ? (const uint8_t *)matrices[0].w : nullptr, true);
@@ -200,11 +200,11 @@ struct Buffers {
     else
       down(l);
   }
-  std::vector<uint16_t> snapshot() {
+  [[nodiscard]] std::vector<uint16_t> snapshot() const {
     std::vector<uint16_t> data;
-    auto append = [&](const bf16 *x, size_t n) {
+    auto append = [&](const bf16 *from, size_t n) {
       std::vector<bf16> h(n);
-      CK(cudaMemcpy(h.data(), x, n * sizeof(bf16), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(h.data(), from, n * sizeof(bf16), cudaMemcpyDeviceToHost));
       size_t nz = 0;
       for (auto val : h) {
         if (!std::isfinite(float(val))) {
@@ -231,7 +231,7 @@ struct Buffers {
     append(up, M);
     return data;
   }
-  void reset() {
+  void reset() const {
     randomize_bf<<<H / 256, 256>>>(res, H, 17, 1);
     randomize_bf<<<H / 256, 256>>>(proj, H, 21, 1);
   }
@@ -280,7 +280,8 @@ int main(int argc, char **argv) {
     constexpr int variants = 6;
     for (int mode = 1; mode < variants; ++mode) {
       if (check(mode) != reference) {
-        fprintf(stderr, "mode %d changed output bits at position %d\n", mode, pos);
+        fprintf(stderr, "mode %d changed output bits at position %d\n", mode,
+                pos);
         return 2;
       }
     }
@@ -295,12 +296,11 @@ int main(int argc, char **argv) {
     }
     for (auto &samples : times)
       std::sort(samples.begin(), samples.end());
-    printf(
-        "position %d: %zu BF16 values exact, median of %d x %d layers, "
-        "baseline %.3f us, prefetch %.3f us, nibble %.3f us, "
-        "radix gate/up %.3f us, radix all %.3f us, early up %.3f us\n",
-        pos, reference.size(), rounds, reps, times[0][rounds / 2],
-        times[1][rounds / 2], times[2][rounds / 2], times[3][rounds / 2],
-        times[4][rounds / 2], times[5][rounds / 2]);
+    printf("position %d: %zu BF16 values exact, median of %d x %d layers, "
+           "baseline %.3f us, prefetch %.3f us, nibble %.3f us, "
+           "radix gate/up %.3f us, radix all %.3f us, early up %.3f us\n",
+           pos, reference.size(), rounds, reps, times[0][rounds / 2],
+           times[1][rounds / 2], times[2][rounds / 2], times[3][rounds / 2],
+           times[4][rounds / 2], times[5][rounds / 2]);
   }
 }

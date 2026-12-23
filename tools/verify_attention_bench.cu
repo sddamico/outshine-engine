@@ -57,8 +57,8 @@ __global__ void __launch_bounds__(REF_THREADS)
   int head = kh * group + r % group, query = pos + token;
   bool active = token < rows;
   float maximum = -INFINITY, denom = 0, acc[32];
-  for (int i = 0; i < 32; i++)
-    acc[i] = 0;
+  for (float &i : acc)
+    i = 0;
   int last = pos + min(first + tokens, rows) - 1;
   int begin = max(0, pos + first - capacity + 1);
   if constexpr (Split) {
@@ -125,12 +125,12 @@ __global__ void __launch_bounds__(REF_THREADS)
     sum += __shfl_xor_sync(0xffffffff, sum, 2);
     denom = denom * old + sum;
     maximum = next;
-    for (int i = 0; i < 32; i++)
-      acc[i] *= old;
+    for (float &i : acc)
+      i *= old;
     __syncwarp();
     for (int j = 0; j < REF_KEYS; j++) {
       float weight = ss[r * REF_SPAD + j];
-      const __nv_bfloat162 *value = (const __nv_bfloat162 *)(vs + j * REF_PAD);
+      const auto *value = (const __nv_bfloat162 *)(vs + j * REF_PAD);
       for (int i = 0; i < 16; i++) {
         float2 pair = __bfloat1622float2(value[part + 4 * i]);
         acc[2 * i] += weight * pair.x;
@@ -147,11 +147,11 @@ __global__ void __launch_bounds__(REF_THREADS)
       ml[index * 2] = maximum * 1.4426950408889634f;
       ml[index * 2 + 1] = denom;
     }
-    auto dst = (float2 *)(partial + index * REF_DIM);
+    auto *dst = (float2 *)(partial + index * REF_DIM);
     for (int i = 0; i < 16; ++i)
       dst[part + 4 * i] = make_float2(acc[2 * i], acc[2 * i + 1]);
   } else if (active) {
-    __nv_bfloat162 *o =
+    auto *o =
         (__nv_bfloat162 *)(out + (size_t(token) * qheads + head) * REF_DIM);
     for (int i = 0; i < 16; i++)
       o[part + 4 * i] =
@@ -183,7 +183,8 @@ static void run_reference(const Inputs &in, const Outputs &o, int pos, int rows,
     reference_attention<true><<<dim3(blocks, KVHEADS, splits), REF_THREADS>>>(
         in.q, in.k, in.v, in.kc, in.vc, o.out, pos, rows, capacity, QHEADS,
         KVHEADS, ml, partial);
-    attention_combine<<<rows * QHEADS, DIM>>>(ml, partial, o.out, splits, in.gate);
+    attention_combine<<<rows * QHEADS, DIM>>>(ml, partial, o.out, splits,
+                                              in.gate);
   } else {
     reference_attention<false><<<dim3(blocks, KVHEADS), REF_THREADS>>>(
         in.q, in.k, in.v, in.kc, in.vc, o.out, pos, rows, capacity, QHEADS,
@@ -199,7 +200,7 @@ static void run_candidate(Context *ctx, const Inputs &in, const Outputs &o,
     void *saved = ctx->workspace;
     ctx->workspace = o.workspace;
     if (gl_prefill_attention(in.q, in.k, in.v, in.kc, in.vc, o.out, pos, rows,
-                             capacity, QHEADS, KVHEADS, DIM, ctx,
+                             capacity, capacity, QHEADS, KVHEADS, DIM, ctx,
                              split ? in.gate : nullptr)) {
       printf("gl_prefill_attention: %s\n", gl_error());
       exit(1);
@@ -210,14 +211,17 @@ static void run_candidate(Context *ctx, const Inputs &in, const Outputs &o,
   int blocks = (rows + 3) / 4, splits = split_count(pos, capacity);
   if (rows <= 16 && splits > 1) {
     float *ml = o.workspace, *partial = ml + size_t(rows) * QHEADS * splits * 2;
-    launch_prefill_attention<true>(
-        dim3(blocks, KVHEADS, splits), divisions, in.q, in.k, in.v, in.kc,
-        in.vc, o.out, pos, rows, capacity, QHEADS, KVHEADS, ml, partial);
-    attention_combine<<<rows * QHEADS, DIM>>>(ml, partial, o.out, splits, in.gate);
+    launch_prefill_attention<true>(dim3(blocks, KVHEADS, splits), divisions,
+                                   in.q, in.k, in.v, in.kc, in.vc, o.out, pos,
+                                   rows, capacity, capacity, QHEADS, KVHEADS,
+                                   ml, partial, ChunkTree{});
+    attention_combine<<<rows * QHEADS, DIM>>>(ml, partial, o.out, splits,
+                                              in.gate);
   } else {
-    launch_prefill_attention<false>(
-        dim3(blocks, KVHEADS), divisions, in.q, in.k, in.v, in.kc, in.vc, o.out,
-        pos, rows, capacity, QHEADS, KVHEADS, nullptr, nullptr);
+    launch_prefill_attention<false>(dim3(blocks, KVHEADS), divisions, in.q,
+                                    in.k, in.v, in.kc, in.vc, o.out, pos, rows,
+                                    capacity, capacity, QHEADS, KVHEADS,
+                                    nullptr, nullptr, ChunkTree{});
   }
 }
 

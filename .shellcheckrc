@@ -1,0 +1,5 @@
+enable=all
+external-sources=true
+source-path=SCRIPTDIR
+# Braces around every variable: `$name` reads the same without them, and quoting is still checked.
+disable=SC2250

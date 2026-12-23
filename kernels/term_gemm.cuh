@@ -8,7 +8,8 @@
 // products as much as the Tensor Cores do.
 #include <cuda.h>
 
-constexpr int TG_COLUMNS = 128, TG_BYTES = TG_COLUMNS / 2; // of a row in a stage
+constexpr int TG_COLUMNS = 128,
+              TG_BYTES = TG_COLUMNS / 2;  // of a row in a stage
 constexpr int TG_SCALES = 8 * TG_COLUMNS; // scale bytes of 128 rows in a stage
 constexpr int TG_SMEM = 99 * 1024;        // the most a kernel can ask for
 constexpr int TG_PARTS = 4;
@@ -24,7 +25,8 @@ struct alignas(128) TermGemm {
 };
 
 // Two warps side by side cover `Rows` weight rows each, and `TokenWarps` such
-// pairs 16 * `Tokens` tokens each. `Splits` such groups take the stages in turn.
+// pairs 16 * `Tokens` tokens each. `Splits` such groups take the stages in
+// turn.
 template <int TokenWarps, int Tokens, int Rows, int Splits> struct TermTile {
   static constexpr int tokens = TokenWarps * Tokens * 16, rows = 2 * Rows;
   static constexpr int warps = 2 * TokenWarps, threads = 32 * warps * Splits;
@@ -57,24 +59,27 @@ __device__ __forceinline__ void tg_copy_tile(void *dst, const CUtensorMap *map,
                                              int column, int row,
                                              unsigned barrier) {
   asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile."
-               "mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-               :: "r"(shared_address(dst)), "l"(map), "r"(column), "r"(row),
-                  "r"(barrier) : "memory");
+               "mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
+                   shared_address(dst)),
+               "l"(map), "r"(column), "r"(row), "r"(barrier)
+               : "memory");
 }
 // Loads 16 bytes from `byte` on of eight rows, undoing the 64-byte swizzle.
 __device__ __forceinline__ void tg_load(unsigned (&r)[4], const uint8_t *tile,
                                         int row, int byte) {
   const uint8_t *p =
       tile + row * TG_BYTES + ((byte / 16) ^ ((row >> 1) & 3)) * 16;
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(shared_address(p)) : "memory");
+  asm volatile(
+      "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+      : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+      : "r"(shared_address(p))
+      : "memory");
 }
 // The scales of 64 columns. `row` counts from the first of the tile's blocks.
-__device__ __forceinline__ unsigned tg_scales(const uint8_t (*blocks)[TG_SCALES],
-                                              int row, int half) {
+__device__ __forceinline__ unsigned
+tg_scales(const uint8_t (*blocks)[TG_SCALES], int row, int segment) {
   return *reinterpret_cast<const unsigned *>(
-      blocks[row / 128] + half * 512 + row % 32 * 16 + row % 128 / 32 * 4);
+      blocks[row / 128] + segment * 512 + row % 32 * 16 + row % 128 / 32 * 4);
 }
 // The lanes of a quad hold the scales of two A tiles or of four B tiles, of
 // which the product takes A tile `pair` and B tile `lane`.
@@ -104,9 +109,9 @@ __device__ __forceinline__ TermOrigin tg_origin(const TermGemm &p, int tile) {
 // Fill `step` of the ring is stage `k` of a tile. Starts the copies of its
 // weights.
 template <class Tile>
-__device__ __forceinline__ void tg_fill_weights(const TermGemm &p,
-                                                typename Tile::Shared &shared,
-                                                TermOrigin at, int k, int step) {
+__device__ __forceinline__ void
+tg_fill_weights(const TermGemm &p, typename Tile::Shared &shared, TermOrigin at,
+                int k, int step) {
   auto &to = shared.stage[step % Tile::stages];
   const unsigned barrier = shared.ring.barrier(step);
   const size_t block_bytes = size_t(8) * p.columns;
@@ -192,7 +197,7 @@ __global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
       const auto &stage = shared.stage[step % stages];
       shared.ring.wait(step);
 #pragma unroll
-      for (int half = 0; half < 2 && live; half++) {
+      for (int segment = 0; segment < 2 && live; segment++) {
         unsigned a[2][Tokens][4], sa[2][(Tokens + 1) / 2];
 #pragma unroll
         for (int t = 0; t < 2; t++) {
@@ -200,15 +205,15 @@ __global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
           for (int m = 0; m < Tokens; m++)
             tg_load(a[t][m], stage.x[t],
                     first_token + 16 * m + lane % 8 + lane / 8 % 2 * 8,
-                    half * 32 + lane / 16 * 16);
+                    segment * 32 + lane / 16 * 16);
 #pragma unroll
           for (int m = 0; m < Tokens; m += 2)
-            sa[t][m / 2] = tg_scales(
-                &stage.xs[t],
-                at.token % 128 + first_token +
-                    16 * min(m + lane % 4 / 2, Tokens - 1) + lane % 2 * 8 +
-                    lane / 4,
-                half);
+            sa[t][m / 2] =
+                tg_scales(&stage.xs[t],
+                          at.token % 128 + first_token +
+                              16 * min(m + lane % 4 / 2, Tokens - 1) +
+                              lane % 2 * 8 + lane / 4,
+                          segment);
         }
         // Weights are loaded one group of two B tiles before their products,
         // so that the Tensor Cores do not wait for them.
@@ -219,9 +224,9 @@ __global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
             sb[g / 2 % 2] = tg_scales(
                 stage.ws[side],
                 row % 128 + 8 * min(2 * g + lane % 4, columns - 1) + lane / 4,
-                half);
+                segment);
           tg_load(b[g % 2], stage.w[side], 16 * g + lane % 8 + lane / 16 * 8,
-                  half * 32 + lane / 8 % 2 * 16);
+                  segment * 32 + lane / 8 % 2 * 16);
         };
         load(0);
 #pragma unroll
@@ -269,7 +274,7 @@ __global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
       // The sums of the last tile have been read.
       __syncthreads();
       if (split)
-        exchange([&](float *mine, int m, int n, int i) {
+        exchange([&](const float *mine, int m, int n, int i) {
           sum(split - 1, m, n, i) = {mine[0], mine[1]};
         });
       __syncthreads();
@@ -311,13 +316,13 @@ static int tg_map(CUtensorMap *map, const void *data, int columns, int rows,
   // The driver's function, without linking against the driver.
   static void *encode;
   if (!encode)
-    CU(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &encode, 12000,
-                                        cudaEnableDefault));
-  const CUresult e = reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(encode)(
-      map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void *>(data), size,
-      stride, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
-      CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    CU(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &encode,
+                                        12000, cudaEnableDefault));
+  const CUresult e = reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(
+      encode)(map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void *>(data),
+              size, stride, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
+              CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (e == CUDA_SUCCESS)
     return 0;
   snprintf(error_text, sizeof(error_text), "tensor map of %d x %d: error %d",
@@ -344,14 +349,15 @@ static int launch_term_gemm(TermGemm p, const void *x, const void *const *w,
   static const cudaError_t sized = cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   CU(sized);
-  if (tg_map(&p.x, x, p.columns, second_terms(p.tokens) + p.tokens, Tile::tokens))
+  if (tg_map(&p.x, x, p.columns, second_terms(p.tokens) + p.tokens,
+             Tile::tokens))
     return -1;
   for (int i = 0; i < p.parts; i++)
     if (tg_map(&p.w[i], w[i], p.columns, p.rows[i], Rows))
       return -1;
   p.tiles = tg_tiles(p, Tile::tokens, Tile::rows);
-  CU(launch_kernel(kernel, dim3(std::min(p.tiles, sms)), dim3(Tile::threads), smem,
-                   true, p));
+  CU(launch_kernel(kernel, dim3(std::min(p.tiles, sms)), dim3(Tile::threads),
+                   smem, true, p));
   return 0;
 }
 template <int TokenWarps, int Tokens, int Rows, int Splits = 1>
@@ -389,10 +395,10 @@ extern "C" int gl_multiply_terms(Context *c, const void *const *w,
     p.ws[i] = (const uint8_t *)ws[i], p.out[i] = (bf16 *)out[i];
     p.alpha[i] = alpha[i], p.rows[i] = rows[i];
   }
-  const auto best = std::min_element(
-      std::begin(term_shapes), std::end(term_shapes),
-      [&](const TermShape &a, const TermShape &b) {
-        return tg_cost(p, a, c->sms) < tg_cost(p, b, c->sms);
-      });
+  const auto *const best =
+      std::min_element(std::begin(term_shapes), std::end(term_shapes),
+                       [&](const TermShape &a, const TermShape &b) {
+                         return tg_cost(p, a, c->sms) < tg_cost(p, b, c->sms);
+                       });
   return best->launch(p, x, w, c->sms);
 }

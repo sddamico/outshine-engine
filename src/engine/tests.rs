@@ -38,6 +38,10 @@ fn source(skip: usize, lines: usize) -> String {
     let source = include_str!("../../kernels/engine.cu").lines();
     source.skip(skip).take(lines).collect::<Vec<_>>().join("\n")
 }
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the calls pass text that they just made"
+)]
 fn request(system: String, content: Value) -> Value {
     json!({
         "model":messages::MODEL,"system":system,"max_tokens":400,"output_config":{"effort":"low"},
@@ -75,7 +79,7 @@ impl Engine {
     /// Puts a request for `prompt` on a seat, which has yet to read it.
     fn seat(&mut self, prompt: &Transcript, speculative: bool) -> usize {
         let known = self.seats.iter().flat_map(|seat| &seat.features);
-        let features = if prompt.ids.iter().any(|&id| is_placeholder(id)) {
+        let features = if prompt.ids.iter().any(|&id| self.prompt.is_placeholder(id)) {
             known.take(1).cloned().collect()
         } else {
             Vec::new()
@@ -244,9 +248,11 @@ fn cancelled_prompts_continue_where_they_stopped() {
 #[ignore = "requires both checkpoints and exclusive GPU access"]
 fn images_return_from_host_memory() {
     let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbImage::from_fn(224, 224, |x, y| image::Rgb([x as u8, y as u8, 90]))
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
+    image::RgbImage::from_fn(224, 112, |x, y| {
+        image::Rgb([x, y, 90].map(|c| u8::try_from(c).unwrap()))
+    })
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
     let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
     let mut engine = engine(4 << 30);
     let mut question = request(
@@ -258,7 +264,12 @@ fn images_return_from_host_memory() {
         ]),
     );
     let prompt = engine.align(&mut question);
-    assert!(prompt.ids.contains(&IMAGE));
+    assert!(
+        prompt
+            .ids
+            .iter()
+            .any(|&id| engine.prompt.is_placeholder(id))
+    );
     let (_, logits, drafts) = engine.results(&prompt);
     let displacing = engine.prompt(&other());
     engine.results(&displacing);
@@ -343,14 +354,14 @@ fn a_conversation_continues_after_a_restart() {
     let window = tokens + 1 - engine.model.config.sliding_window..tokens;
     let expected = kv(&engine, window.clone());
     let expected_codes = codes(&engine, tokens);
-    assert!(!expected_codes.is_empty());
+    assert_ne!(expected_codes.len(), 0);
 
     engine.restart();
     let (reused, restored, restored_drafts) = engine.results(&prompt);
     assert_eq!(reused, tokens - 1);
     assert!(restored == logits, "logits differ after the restart");
     assert_eq!(restored_drafts, drafts);
-    assert!(codes(&engine, tokens) == expected_codes);
+    assert_eq!(codes(&engine, tokens), expected_codes);
     let read = kv(&engine, window);
     for (i, (kept, read)) in expected.iter().zip(read).enumerate() {
         assert!(*kept == read, "buffer {i} differs after the restart");

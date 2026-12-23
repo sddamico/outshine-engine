@@ -1,0 +1,4 @@
+BasedOnStyle: LLVM
+Standard: c++17
+# A kernel header uses what the ones included before it define.
+SortIncludes: Never

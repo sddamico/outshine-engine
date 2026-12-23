@@ -1,7 +1,7 @@
 //! The keys and values of a layer, and the bytes that batched attention reads in
 //! their place.
 
-use super::{Buffer, Ring, gl_history_codes};
+use super::{Buffer, Ring, gl_history_codes, int};
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::{Cell, RefCell},
@@ -65,7 +65,7 @@ impl PagePool {
     }
     fn take(&self) -> Option<Page> {
         let index = self.free.borrow_mut().pop()?;
-        let free = self.free.clone();
+        let free = Rc::clone(&self.free);
         Some(Page { index, free })
     }
 }
@@ -100,7 +100,7 @@ impl Pages {
     pub fn release(&mut self, tokens: usize) {
         self.held.truncate(tokens.div_ceil(PAGE_TOKENS));
     }
-    pub fn held(&self) -> usize {
+    pub const fn held(&self) -> usize {
         self.held.len()
     }
     /// The buffer of all pages, and where the page of positions `PAGE_TOKENS * i`
@@ -150,12 +150,18 @@ enum Tiles {
     },
     Paged {
         _tiles: Rc<Buffer>,
-        _table: Rc<[Cell<u16>]>,
+        table: Rc<[Cell<u16>]>,
     },
 }
 struct KeptCodes {
     state: Cell<HistoryCodes>,
     tiles: Tiles,
+}
+
+/// A position as the kernels count. Codes end long before those that no `int` holds, so
+/// the last one stands for them.
+fn position(tokens: usize) -> i32 {
+    i32::try_from(tokens).unwrap_or(i32::MAX)
 }
 
 /// The buffers are private to this file, so nothing can write to them without
@@ -184,7 +190,10 @@ impl KvCache {
     pub fn sliding(ring: Ring, width: usize, rows: usize) -> Result<Self> {
         let mut codes = HistoryCodes::EMPTY;
         let positions = (ring.window + rows).min(ring.slots);
-        let tiles = Buffer::new(unsafe { gl_history_codes(&mut codes, positions as _) })?;
+        let positions = int(positions)?;
+        // SAFETY: writes one `HistoryCodes`, declared here as in C.
+        let bytes = unsafe { gl_history_codes(&raw mut codes, positions) };
+        let tiles = Buffer::new(bytes)?;
         codes.layout.tiles = tiles.p();
         let codes = KeptCodes {
             state: Cell::new(codes),
@@ -195,17 +204,12 @@ impl KvCache {
     /// The cache of global layer `layer`, counted among those.
     pub fn paged(ring: Ring, width: usize, pages: &Pages, layer: usize) -> Result<Self> {
         ensure!(layer < PAGE_LAYERS, "a page has no room for the layer");
+        let share = KINDS * PAGE_TILES * TILE_BYTES;
         let layout = TilePages {
-            tiles: unsafe {
-                pages
-                    .pool
-                    .tiles
-                    .p()
-                    .byte_add(layer * KINDS * PAGE_TILES * TILE_BYTES)
-            },
-            slots: (pages.table.len() * PAGE_TILES) as _,
-            page_slots: PAGE_TILES as _,
-            stride: (PAGE_BYTES / TILE_BYTES) as _,
+            tiles: pages.pool.tiles.bytes_at(layer * share, share)?,
+            slots: int(pages.table.len() * PAGE_TILES)?,
+            page_slots: int(PAGE_TILES)?,
+            stride: int(PAGE_BYTES / TILE_BYTES)?,
         };
         let codes = KeptCodes {
             state: Cell::new(HistoryCodes {
@@ -214,44 +218,49 @@ impl KvCache {
                 ..HistoryCodes::EMPTY
             }),
             tiles: Tiles::Paged {
-                _tiles: pages.pool.tiles.clone(),
-                _table: pages.table.clone(),
+                _tiles: Rc::clone(&pages.pool.tiles),
+                table: Rc::clone(&pages.table),
             },
         };
         Self::new(ring, width, codes)
     }
-    pub fn is_paged(&self) -> bool {
+    pub const fn is_paged(&self) -> bool {
         matches!(self.codes.tiles, Tiles::Paged { .. })
     }
-    /// A pass over `rows` tokens from `pos` on finds all that it reads.
+    /// A pass over `rows` tokens from `pos` on finds all that it reads, and the page
+    /// table, of which C reads the pages up to its last row, goes that far.
     pub(super) fn holds(&self, pos: usize, rows: usize) -> bool {
         let Ring { slots, window } = self.ring;
-        let read = if self.is_paged() { TILE } else { window };
-        pos + rows <= slots || read + rows <= slots
+        let end = pos + rows;
+        let (read, listed) = match &self.codes.tiles {
+            Tiles::Paged { table, .. } => (TILE, end <= table.len() * PAGE_TOKENS),
+            Tiles::Own { .. } => (window, true),
+        };
+        listed && (end <= slots || read + rows <= slots)
     }
     /// End of the positions that have codes.
     pub fn coded(&self) -> usize {
-        self.codes.state.get().end as usize
+        usize::try_from(self.codes.state.get().end).unwrap_or(0)
     }
     /// The pages hold the codes of the first `tokens` positions.
     pub fn set_coded(&self, tokens: usize) {
         let mut state = self.codes.state.get();
-        (state.first, state.end) = (0, tokens as i32);
+        (state.first, state.end) = (0, position(tokens));
         self.codes.state.set(state);
     }
-    pub fn ring(&self) -> Ring {
+    pub const fn ring(&self) -> Ring {
         self.ring
     }
     pub fn buffers(&self, access: Access) -> [&Buffer; 2] {
-        if let Access::WriteFrom(position) = access {
+        if let Access::WriteFrom(first) = access {
             let mut state = self.codes.state.get();
-            state.end = state.end.min(position as i32);
+            state.end = state.end.min(position(first));
             self.codes.state.set(state);
         }
         [&self.keys, &self.values]
     }
     /// For the attention kernels, which move the ends.
-    pub(super) fn codes(&self) -> *mut HistoryCodes {
+    pub(super) const fn codes(&self) -> *mut HistoryCodes {
         self.codes.state.as_ptr()
     }
 }

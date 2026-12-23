@@ -258,7 +258,7 @@ alone raised it from 108.02 to 108.54 and from 106.82 to 107.20 tok/s.
 Adding radix-15 weights to the new prefetch schedule raised it from
 108.67 to 109.10 and from 107.30 to 107.69 tok/s.
 
-The [layer benchmark](tools/decode_layer_bench.cu) at `dadc1d9` matched
+The [layer benchmark](../tools/decode_layer_bench.cu) at `dadc1d9` matched
 72,704 BF16 values per position for all four paths. Seven rounds of 128
 layers gave 165.69 → 164.99 µs and 168.11 → 167.57 µs when adding radix-15
 to four-bit scales. All 202,048 head logits matched on checkpoint weights.
@@ -326,7 +326,7 @@ matrix. A separate ABBA BAAB run with 12 measured requests per length
 per build improved ordinary decode from 107.18 to 107.74 and from
 105.93 to 106.30 tok/s.
 
-The [layer benchmark](tools/decode_layer_bench.cu) matched all 72,704
+The [layer benchmark](../tools/decode_layer_bench.cu) matched all 72,704
 BF16 values at each position after 32 steps. With both prefetches,
 median time fell from 171.11 to 167.73 µs at position 152 and from
 173.22 to 169.55 µs at 536 over seven rounds of 128 timed layer calls.
@@ -386,7 +386,7 @@ Each warp reads four full 32-byte sectors per instruction and exchanges
 words between lanes eight apart to restore tensor core operand order.
 The checkpoint layout and accumulation order are unchanged.
 
-The [MLP benchmark](tools/mlp_scale_bench.cu) now times the tiled down
+The [MLP benchmark](../tools/mlp_scale_bench.cu) now times the tiled down
 projection separately. Splitting each tile into two contiguous halves
 slowed it from 44.84–44.85 to 45.04–45.07 µs in the paired trials with
 the selected gate/up mapping. The down layout stayed unchanged.
@@ -442,7 +442,7 @@ The difference is small relative to individual request variation.
 
 For a contiguous cache, each stream in a fused split reads at most
 eight tokens. The unrolled path keeps the original token order.
-The [attention benchmark](tools/decode_attention_bench.cu) with
+The [attention benchmark](../tools/decode_attention_bench.cu) with
 `--rotate 152 536` cycles eight projection weight sets and runs the
 fused residual norm. The chain took 35.66 and 37.81 µs per layer.
 All 1,046 comparisons passed. An alternative that preloaded the entire
@@ -543,7 +543,7 @@ winner for ties. On 1,024 randomized blocks with GPU-resident codebooks,
 the original took 56.5–61.9 µs per block and the parallel walk took
 7.9–8.9 µs. Mapped codebooks retain the serial walk to limit PCIe reads.
 
-The [top-k benchmark](tools/draft_topk_bench.cu) took 24.84 µs versus
+The top-k benchmark took 24.84 µs versus
 30.79 µs for 15 rows of 202,048 logits, matching every segment and
 merged value and index. Output convolution now rounds to BF16 before
 adding the residual in the same kernel. The pair dropped from 4.57–5.24
@@ -580,7 +580,7 @@ threshold, missing by 2.84 ms.
 | Count 536 | 656.56 ms | 589.91 ms | 593.74 ms | 9.57% |
 | CSV to JSON 619 | 605.56 ms | 536.10 ms | 538.29 ms | 11.11% |
 
-The [CUDA benchmark](tools/mlp_scale_bench.cu) alternates two inputs
+The [CUDA benchmark](../tools/mlp_scale_bench.cu) alternates two inputs
 over 128 consecutive SwiGLU and down-projection launches. It compares
 851,968 BF16 values against synchronized row-major projections.
 Reinstating the original overlapping loads failed at trial 1, row 0.

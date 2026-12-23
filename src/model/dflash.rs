@@ -1,18 +1,19 @@
-//! Target side of DFlash speculative decoding: tap capture for the draft and
+//! Target side of `DFlash` speculative decoding: tap capture for the draft and
 //! batched verification of a draft tree, keeping the rows on the walked path.
 
 use super::{Model, Part, Sequence, Terms, TextConfig};
-use crate::gpu::{Access, Buffer, Gpu, TreeRows, check};
+use crate::gpu::{Access, Buffer, Gpu, TreeRows, check, int};
 use crate::lowbit::{HeadCopy, ScreenedHead};
 use crate::sampling::{Candidate, Ranked, Sampler, VERIFY_TOP_K};
 use crate::speculative::{Tree, Walk};
 use anyhow::{Context, Result, ensure};
 use std::ffi::c_void;
 
+// `safe` are those that only compute a size.
 unsafe extern "C" {
-    fn gl_screen_workspace(columns: i32) -> usize;
+    safe fn gl_screen_workspace(columns: i32) -> usize;
     fn gl_screen_top64(
-        head: *const ScreenedHead,
+        head: *const ScreenedHead<'_>,
         x: *const c_void,
         columns: i32,
         error: f32,
@@ -22,9 +23,9 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// Decoder layers whose post-residual output feeds the DFlash2 draft, from the
+/// Decoder layers whose post-residual output feeds the `DFlash2` draft, from the
 /// assistant checkpoint's `dflash_config.target_layer_ids`.
-pub(crate) const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
+pub const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
 /// Most rows of a verify pass, the anchor tokens included. A tree that branches
 /// takes at most `TreeRows::ROWS` of them.
 pub const VERIFY_ROWS: usize = 128;
@@ -118,7 +119,7 @@ impl Target {
     }
 }
 
-pub(crate) struct Idle<'a> {
+pub struct Idle<'a> {
     pub hidden: &'a Buffer,
     pub k: &'a Buffer,
     pub v: &'a Buffer,
@@ -139,11 +140,7 @@ impl Model {
             return Ok(());
         }
         check_layers(&self.config)?;
-        let rows = self
-            .chunk
-            .as_ref()
-            .map(|c| c.rows)
-            .context("DFlash requires batched prefill")?;
+        let rows = self.chunk()?.rows;
         ensure!(
             rows >= VERIFY_ROWS,
             "DFlash requires a prefill chunk of at least {VERIFY_ROWS} rows"
@@ -165,16 +162,19 @@ impl Model {
 
     /// Target hidden taps `[rows, TAPS, hidden]` from the last batched forward
     /// pass, with the number of rows that pass processed.
-    pub fn draft_features(&self) -> (&Buffer, usize) {
-        let d = self.dflash.as_ref().expect("DFlash not enabled");
-        (&d.features, d.rows)
+    pub fn draft_features(&self) -> Result<(&Buffer, usize)> {
+        let d = self.dflash()?;
+        Ok((&d.features, d.rows))
+    }
+    fn dflash(&self) -> Result<&Target> {
+        self.dflash.as_ref().context("DFlash not enabled")
     }
 
     /// Buffers of the batched pass that nothing reads once it is done, for the
     /// drafter's projections of a whole chunk of features.
-    pub(crate) fn idle(&self) -> Idle<'_> {
-        let a = self.chunk.as_ref().expect("DFlash not enabled");
-        Idle {
+    pub(crate) fn idle(&self) -> Result<Idle<'_>> {
+        let a = self.chunk()?;
+        Ok(Idle {
             hidden: &a.projected,
             k: &a.q,
             v: &a.gate,
@@ -183,7 +183,7 @@ impl Model {
                 scales: &a.mlp_gate,
                 inverse: &a.inverse,
             },
-        }
+        })
     }
 
     /// Fits the low-bit copy of the head that `verify_sampled` ranks tokens
@@ -192,7 +192,8 @@ impl Model {
     pub fn screen_head(&mut self) -> Result<()> {
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
         if let Some(copy) = HeadCopy::fit(&self.gpu, &self.head, HEAD_BITS)? {
-            let workspace = Buffer::new(unsafe { gl_screen_workspace(VERIFY_ROWS as _) })?;
+            let rows = int(VERIFY_ROWS)?;
+            let workspace = Buffer::new(gl_screen_workspace(rows))?;
             d.screen = Some(Screen { copy, workspace });
         }
         Ok(())
@@ -232,9 +233,10 @@ impl Model {
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
         d.pending.clear();
         self.forward(&mut parts)?;
+        let d = self.dflash.as_mut().context("DFlash not enabled")?;
+        d.pending = pending;
         let c = &self.config;
-        let chunk = self.chunk.as_ref().unwrap();
-        self.dflash.as_mut().unwrap().pending = pending;
+        let chunk = self.chunk()?;
         self.gpu.norm(
             &chunk.x,
             Some(&self.final_norm),
@@ -250,12 +252,12 @@ impl Model {
     /// Logits of `n` rows of the last pass from row `first` on.
     fn verify_logits(&self, first: usize, n: usize) -> Result<()> {
         let c = &self.config;
-        let d = self.dflash.as_ref().unwrap();
+        let d = self.dflash()?;
         self.gpu.head_rows(
             &self.head.weight,
-            self.head.scales.as_ref().unwrap(),
+            self.head.scales()?,
             self.head.global,
-            &self.chunk.as_ref().unwrap().normalized,
+            &self.chunk()?.normalized,
             &d.logits,
             [c.vocab_size, c.hidden_size],
             first,
@@ -265,17 +267,17 @@ impl Model {
 
     /// Scores every row of all trees in one pass and walks each by the target's own
     /// draws.
-    pub fn verify_sampled(&mut self, parts: &mut [Draws]) -> Result<Vec<Walk>> {
+    pub fn verify_sampled(&mut self, parts: &mut [Draws<'_>]) -> Result<Vec<Walk>> {
         let trees = parts.iter_mut().map(|p| (&mut *p.sequence, p.tree));
         let n = self.verify_hidden(trees)?;
-        let screen = self.dflash.as_ref().unwrap().screen.as_ref();
+        let screen = self.dflash()?.screen.as_ref();
         let screened = screen.map(|s| self.screened(s, n)).transpose()?;
         let ranked = match screened {
             Some(_) => Vec::new(),
             None => self.ranked(0, n)?,
         };
         let mut first = 0;
-        let walk = |p: &mut Draws| {
+        let walk = |p: &mut Draws<'_>| {
             let row = |row| match &screened {
                 Some(rows) => rows.get(first + row, &self.config),
                 None => Ok(ranked[first + row]),
@@ -292,7 +294,7 @@ impl Model {
     /// `first` on, with their capped logits.
     fn ranked(&self, first: usize, n: usize) -> Result<Vec<Ranked>> {
         self.verify_logits(first, n)?;
-        let logits = &self.dflash.as_ref().unwrap().logits;
+        let logits = &self.dflash()?.logits;
         let rows = self.gpu.top64(logits, self.config.vocab_size, n)?;
         let capped = |c: Candidate| Candidate {
             logit: self.config.softcap(c.logit),
@@ -303,18 +305,26 @@ impl Model {
 
     /// Ranks tokens after the first `n` rows of the last pass by the head's copy.
     fn screened(&self, screen: &Screen, n: usize) -> Result<Screened> {
-        let d = self.dflash.as_ref().unwrap();
-        let head = ScreenedHead::new(&self.head, Some(&screen.copy), self.config.vocab_size);
+        let d = self.dflash()?;
+        ensure!(n <= VERIFY_ROWS, "more rows than a verify pass has");
+        let head = ScreenedHead::new(&self.head, Some(&screen.copy), self.config.vocab_size)?;
+        let normalized = self.chunk()?.normalized.at(0, n * self.head.cols)?;
+        // Floats for the 32 rows that the kernel takes at a time.
+        let scores = d.logits.at(0, 2 * 32 * self.head.rows)?;
+        let (columns, workspace) = (int(n)?, screen.workspace.p());
         let mut rows = Screened(vec![0; n * (2 * VERIFY_TOP_K + 1)]);
+        let host = rows.0.as_mut_ptr().cast();
+        // SAFETY: `at` checked the rows and the scores. The workspace was made for
+        // `VERIFY_ROWS` rows, and the host gets 64 logits, 64 ids and a limit for each.
         check(unsafe {
             gl_screen_top64(
-                &head,
-                self.chunk.as_ref().unwrap().normalized.p(),
-                n as _,
+                &raw const head,
+                normalized,
+                columns,
                 HEAD_ERROR,
-                d.logits.p(),
-                screen.workspace.p(),
-                rows.0.as_mut_ptr().cast(),
+                scores,
+                workspace,
+                host,
             )
         })?;
         Ok(rows)
@@ -348,12 +358,7 @@ impl Model {
             self.verify_hidden([(&mut *s, &Tree::chain(ids[first], &next[..n - 1]))])?;
             self.verify_logits(0, n)?;
             let c = &self.config;
-            let logits = self
-                .dflash
-                .as_ref()
-                .unwrap()
-                .logits
-                .to_floats(n * c.vocab_size)?;
+            let logits = self.dflash()?.logits.to_floats(n * c.vocab_size)?;
             scores.extend(super::score_rows(c, &logits, c.vocab_size, next)?);
             self.keep(s, 0, &(0..n).collect::<Vec<_>>())?;
         }
@@ -365,6 +370,7 @@ impl Model {
     /// whose place in the pass this returns. The other rows only overwrote keys that
     /// had already left the window.
     pub fn keep(&mut self, s: &mut Sequence, part: usize, path: &[usize]) -> Result<usize> {
+        let chunk = self.chunk()?.rows;
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
         let p = d.pending.get_mut(part).and_then(Option::take);
         let p = p.context("keep without verify")?;
@@ -379,7 +385,6 @@ impl Model {
             let rings: Vec<_> = rings.map(|r| (r.buffer, r.slots)).collect();
             let width = c.num_key_value_heads * c.head_dim;
             self.gpu.keep_rows(&rings, p.start, width, path)?;
-            let chunk = self.chunk.as_ref().unwrap().rows;
             let taps = TAPS.len() * c.hidden_size;
             self.gpu
                 .keep_rows(&[(&d.features, chunk)], p.first_row, taps, path)?;
@@ -436,7 +441,7 @@ mod tests {
         rows: &[[Candidate; VERIFY_TOP_K]],
     ) -> Result<Walk> {
         let ranked = |row: usize| Ok(rows[row].into());
-        sampler.walk(tree, ranked, |_| unreachable!("the rows are exact"))
+        sampler.walk(tree, ranked, |_| anyhow::bail!("the rows are exact"))
     }
 
     fn chain(tokens: &[u32]) -> Tree {
@@ -451,7 +456,7 @@ mod tests {
     fn sampled_verify_matches_full_vocabulary_draws() -> Result<()> {
         let (mut m, mut s) = model();
         let ids = prompt();
-        let new = || Sampler::new(1., 0.95, 64, 0x8ebbc34a88231d65);
+        let new = || Sampler::new(1., 0.95, 64, 0x8ebb_c34a_8823_1d65);
         let width = m.config.vocab_size;
         for n in [1, 7, 12, 16, 17, 32, COPIED] {
             let tokens = &ids[..n];
@@ -502,7 +507,7 @@ mod tests {
         (0..2100u32).map(|i| 1000 + i * 7919 % 50000).collect()
     }
     fn features(m: &Model) -> Vec<f32> {
-        let (buffer, rows) = m.draft_features();
+        let (buffer, rows) = m.draft_features().unwrap();
         buffer
             .to_floats(rows * TAPS.len() * m.config.hidden_size)
             .unwrap()
@@ -520,7 +525,7 @@ mod tests {
             &vec![None; ids.len()],
             || false,
             |m, s, rows| {
-                assert_eq!(m.draft_features().1, rows);
+                assert_eq!(m.draft_features()?.1, rows);
                 let f = features(m);
                 let hidden = m.config.hidden_size;
                 assert!(f.iter().all(|v| v.is_finite()));
@@ -889,7 +894,7 @@ mod tests {
         let prompt = Prompt::load(Path::new(&root))?;
         let question = format!(
             "{}\n\nExplain step by step what this code does and how you would test it.",
-            &include_str!("../../kernels/engine.cu")[..40000]
+            include_str!("../../kernels/engine.cu").split_at(40_000).0
         );
         let ids = prompt.encode(&prompt.render(
             &serde_json::json!([{"role": "user", "content": question}]),
@@ -897,7 +902,7 @@ mod tests {
             Effort::High,
         )?)?;
         let media = vec![None; ids.len()];
-        let (mut m, mut s) = model_of(196608);
+        let (mut m, mut s) = model_of(196_608);
         let draft = Draft::load(Path::new(&format!("{root}-assistant")), &m)?;
         let mut context = draft.context()?;
         let logits = m.prefill_observed(
@@ -907,7 +912,7 @@ mod tests {
             || false,
             |m, s, rows| draft.observe_prompt(&mut context, m, s.position, rows, ids.len()),
         )?;
-        let new = || Sampler::new(1., 0.95, 64, 0x9e3779b97f4a7c15);
+        let new = || Sampler::new(1., 0.95, 64, 0x9e37_79b9_7f4a_7c15);
         let mut sampler = new();
         let mut tokens = vec![sampler.sample(&logits)?];
         // What the token after each one was drawn from.

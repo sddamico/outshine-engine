@@ -16,7 +16,7 @@ use crate::{
     slot::Slot,
 };
 use anyhow::{Context, Result, ensure};
-pub(crate) use file::CacheFile;
+pub use file::CacheFile;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ops::Range, path::Path, rc::Rc};
 
@@ -28,7 +28,7 @@ const PAGE: usize = PAGE_BYTES;
 const MARGIN: usize = 1024;
 
 /// A KV buffer whose slots are reused in turn, `width` elements each.
-pub(crate) struct Rows<'a> {
+pub struct Rows<'a> {
     pub buffer: &'a Buffer,
     pub slots: usize,
     pub width: usize,
@@ -68,7 +68,7 @@ struct RingRows<'a> {
 }
 impl<'a> RingRows<'a> {
     fn new(slot: &'a Slot, access: Access, tokens: Range<usize>) -> Self {
-        let context = slot.context.iter().flat_map(|c| c.ring_kv());
+        let context = slot.context.iter().flat_map(super::draft::Context::ring_kv);
         let rings = slot.sequence.ring_kv(access).chain(context).collect();
         Self { rings, tokens }
     }
@@ -147,10 +147,10 @@ struct Conversation<Page = Rc<Buffer>> {
     used: u64,
 }
 impl<Page> Conversation<Page> {
-    fn position(&self) -> usize {
+    const fn position(&self) -> usize {
         self.transcript.ids.len()
     }
-    fn can_resume(&self, position: usize, window: usize) -> bool {
+    const fn can_resume(&self, position: usize, window: usize) -> bool {
         (position + 1).saturating_sub(window) >= self.first
     }
     fn with_pages<T>(&self, mut page: impl FnMut(&Page) -> T) -> Conversation<T> {
@@ -175,7 +175,7 @@ struct Move {
     next: Range<usize>,
 }
 
-pub(crate) struct HostCache {
+pub struct HostCache {
     pin: fn() -> Result<Buffer>,
     conversations: Vec<Conversation>,
     spare: Vec<Rc<Buffer>>,
@@ -232,11 +232,11 @@ impl HostCache {
     /// `checkpoints`. They come from slots like `slot`.
     pub fn file(path: &Path, checkpoints: &[&Path], slot: &Slot) -> Result<CacheFile> {
         let rings = RingRows::new(slot, Access::Read, 0..0).rings;
-        let layout = rings.iter().map(|r| (r.slots, r.width)).collect();
-        CacheFile::new(path, checkpoints, layout)
+        let layout: Vec<_> = rings.iter().map(|r| (r.slots, r.width)).collect();
+        CacheFile::new(path, checkpoints, &layout)
     }
     /// Writes all conversations to `file`, with the tool calls they contain.
-    pub fn store(&mut self, gpu: &Gpu, file: &CacheFile, calls: &GeneratedCalls) -> Result<()> {
+    pub fn store(&self, gpu: &Gpu, file: &CacheFile, calls: &GeneratedCalls) -> Result<()> {
         if self.conversations.is_empty() {
             return Ok(());
         }
@@ -245,7 +245,7 @@ impl HostCache {
         let mut numbers = HashMap::new();
         let mut number = |page: &Rc<Buffer>| {
             *numbers.entry(Rc::as_ptr(page)).or_insert_with(|| {
-                pages.push(page.clone());
+                pages.push(Rc::clone(page));
                 pages.len() - 1
             })
         };
@@ -271,7 +271,7 @@ impl HostCache {
         let pages: Vec<_> = pages.into_iter().map(Rc::new).collect();
         let conversations = stored.conversations.iter();
         self.conversations = conversations
-            .map(|c| c.with_pages(|&n| pages[n].clone()))
+            .map(|c| c.with_pages(|&n| Rc::clone(&pages[n])))
             .collect();
         self.clock = self.conversations.iter().map(|c| c.used).max().unwrap_or(0);
         self.allocated = count;
@@ -361,9 +361,10 @@ impl HostCache {
         next: usize,
     ) {
         let started = self.start_save(model, slot, transcript, shared, next);
-        let saved = started.and_then(|started| match started {
-            Some(started) => self.finish_save(&model.gpu, slot, started),
-            None => Ok(()),
+        let saved = started.and_then(|started| {
+            started.map_or(Ok(()), |started| {
+                self.finish_save(&model.gpu, slot, started)
+            })
         });
         if let Err(error) = saved {
             tracing::warn!(%error, "conversation not saved to host memory");
@@ -589,7 +590,7 @@ mod tests {
         }
         /// Runs the model up to the end of `t` and returns the logits and
         /// drafts there.
-        fn run(&mut self, t: &Transcript) -> Result<(Vec<f32>, crate::speculative::Tree)> {
+        fn run(&mut self, t: &Transcript) -> Result<(Vec<f32>, Tree)> {
             let Slot {
                 sequence,
                 context,
@@ -629,7 +630,7 @@ mod tests {
             let drafts: Vec<u32> = (1000..1031).collect();
             let (model, sequence) = (&mut self.model, &mut self.slot.sequence);
             model.verify(sequence, &Tree::chain(999, &drafts))?;
-            let (taps, rows) = model.draft_features();
+            let (taps, rows) = model.draft_features()?;
             let bytes = rows * TAPS.len() * model.config.hidden_size * 2;
             let taps = taps.read(bytes)?;
             model.keep(sequence, 0, &[])?;
@@ -645,6 +646,7 @@ mod tests {
     #[test]
     #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
     fn history_codes_follow_every_write_to_the_kv_cache() -> Result<()> {
+        const TILE: usize = 128;
         let mut rig = Rig::load(512)?;
         let mut stale = Vec::new();
         let mut check = |rig: &mut Rig, write: &'static str| -> Result<()> {
@@ -655,7 +657,6 @@ mod tests {
             }
             Ok(())
         };
-        const TILE: usize = 128;
         let long = rig.text(0, 71 * TILE - 3)?;
         rig.run(&long)?;
         check(&mut rig, "prompt")?;
@@ -666,8 +667,8 @@ mod tests {
         rig.slot.sequence.position = long.ids.len();
 
         let mut tree = Tree::new(6000);
-        for row in 1..16 {
-            tree.push(row / 2, 6000 + row as u32);
+        for (row, token) in (1..16).zip(6001..) {
+            tree.push(row / 2, token);
         }
         rig.model.verify(&mut rig.slot.sequence, &tree)?;
         rig.model
@@ -714,6 +715,7 @@ mod tests {
     #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
     fn a_copy_that_outlasts_a_pass_holds_the_next_one_back() -> Result<()> {
         const BATCH: usize = 512;
+        const STALL: usize = 1 << 30;
         let mut rig = Rig::load(BATCH)?;
         let mut cache = HostCache::new(4 << 30);
         let kept = rig.text(0, 2 * BATCH + 1)?;
@@ -721,7 +723,6 @@ mod tests {
         let started = cache.start_save(&rig.model, &rig.slot, kept.clone(), false, 0)?;
         // 8 GiB take the time of several passes, and the save queues up behind.
         // Few copies, as a full queue would make the CPU wait for them.
-        const STALL: usize = 1 << 30;
         let source = Buffer::zeros(STALL / 2)?;
         let host = Buffer::allocate(STALL, Storage::Pinned)?;
         for _ in 0..8 {
@@ -806,7 +807,7 @@ mod tests {
         let mut cache = HostCache::new(1 << 30);
         rig.keep(&mut cache, &opening, true);
         let alone = cache.allocated;
-        let branch = |ids: std::ops::Range<u32>| {
+        let branch = |ids: Range<u32>| {
             let mut t = opening.clone();
             t.ids.extend(ids);
             t

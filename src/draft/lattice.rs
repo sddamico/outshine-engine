@@ -1,4 +1,4 @@
-//! The draft tree grown over a DFlash2 block's candidate lattice.
+//! The draft tree grown over a `DFlash2` block's candidate lattice.
 
 use crate::speculative::Tree;
 use std::{cell::OnceCell, cmp::Ordering, collections::BinaryHeap};
@@ -50,7 +50,7 @@ impl PartialEq for Offer {
 impl Eq for Offer {}
 
 impl Lattice<'_> {
-    fn steps(&self) -> usize {
+    const fn steps(&self) -> usize {
         self.candidates.len() / self.top_k
     }
 
@@ -133,10 +133,10 @@ mod tests {
 
     /// Every path through the lattice with its probability.
     fn paths(
-        l: &Lattice,
+        l: &Lattice<'_>,
         step: usize,
         previous: usize,
-        path: Vec<u32>,
+        path: &[u32],
         p: f32,
     ) -> Vec<(Vec<u32>, f32)> {
         if step == l.steps() {
@@ -149,9 +149,9 @@ mod tests {
             .enumerate()
         {
             let token = l.candidates[step * l.top_k + c];
-            let path = [&path[..], &[token]].concat();
-            all.push((path.clone(), p * q));
-            all.extend(paths(l, step + 1, c, path, p * q));
+            let path = [path, &[token]].concat();
+            all.extend(paths(l, step + 1, c, &path, p * q));
+            all.push((path, p * q));
         }
         all
     }
@@ -168,7 +168,7 @@ mod tests {
             ],
             top_k: 3,
         };
-        let mut ranked = paths(&lattice, 0, 0, Vec::new(), 1.);
+        let mut ranked = paths(&lattice, 0, 0, &[], 1.);
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         for rows in [1, 2, 5, 9, 40] {
             let tree = lattice.grow(0, rows, QUIET);

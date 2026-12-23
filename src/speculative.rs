@@ -1,4 +1,4 @@
-//! DFlash2 keeps drafted tokens only while they match the target's own
+//! `DFlash2` keeps drafted tokens only while they match the target's own
 //! draws. The drafter proposes a tree of continuations of the anchor; the
 //! target scores every row in one pass and its draws pick the path. The first
 //! draw the tree did not draft becomes the next anchor.
@@ -23,7 +23,7 @@ const LONGEST: usize = BLOCK + LONG_EXTENSION;
 
 /// Drafted continuations of an anchor, in verification order: row 0 is the
 /// anchor and every later row follows its parent, which precedes it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tree {
     tokens: Vec<u32>,
     parents: Vec<usize>,
@@ -31,7 +31,7 @@ pub struct Tree {
 
 /// The rows the target's draws passed through, anchor first, and the draw
 /// that left the tree.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Walk {
     pub path: Vec<usize>,
     pub next: u32,
@@ -56,10 +56,10 @@ impl Tree {
         self.parents.push(parent);
         self.rows() - 1
     }
-    pub fn rows(&self) -> usize {
+    pub const fn rows(&self) -> usize {
         self.tokens.len()
     }
-    pub fn drafts(&self) -> usize {
+    pub const fn drafts(&self) -> usize {
         self.rows() - 1
     }
     pub fn tokens(&self) -> &[u32] {
@@ -113,13 +113,16 @@ impl Tree {
     /// the drafts that match it.
     pub fn walk(&self, mut next: impl FnMut(usize) -> Result<u32>) -> Result<Walk> {
         let mut path = vec![0];
+        let mut row = 0;
         loop {
-            let row = *path.last().unwrap();
             let token = next(row)?;
             let child =
                 (row + 1..self.rows()).find(|&r| self.parents[r] == row && self.tokens[r] == token);
             match child {
-                Some(child) => path.push(child),
+                Some(child) => {
+                    path.push(child);
+                    row = child;
+                }
                 None => return Ok(Walk { path, next: token }),
             }
         }
@@ -145,7 +148,7 @@ impl Stats {
     pub fn tokens_per_verify(&self) -> f64 {
         (self.accepted + self.verifies) as f64 / self.verifies.max(1) as f64
     }
-    pub fn add(&mut self, other: &Stats) {
+    pub fn add(&mut self, other: &Self) {
         self.verifies += other.verifies;
         self.drafted += other.drafted;
         self.accepted += other.accepted;
@@ -183,13 +186,13 @@ impl Reply {
             stats: Stats::default(),
         }
     }
-    pub fn anchor(&self) -> u32 {
+    pub const fn anchor(&self) -> u32 {
         self.anchor
     }
     pub fn into_text(self) -> Text {
         self.text
     }
-    pub fn remaining(&self) -> usize {
+    pub const fn remaining(&self) -> usize {
         self.max_tokens - self.tokens
     }
     /// Passes `token` on to `feed`, which reports whether the turn is done. It
@@ -269,7 +272,11 @@ pub struct Lane<'a> {
 /// and the drafter's contexts then hold the walked rows, which `Reply::advance`
 /// has yet to emit. The context limit must leave room for every reply's budget, as
 /// drafts are only cut to that.
-pub fn round(model: &mut Model, drafter: &Draft, lanes: &mut [Lane]) -> Result<Vec<(Round, Walk)>> {
+pub fn round(
+    model: &mut Model,
+    drafter: &Draft,
+    lanes: &mut [Lane<'_>],
+) -> Result<Vec<(Round, Walk)>> {
     let started = Instant::now();
     let rows = LONGEST.min(VERIFY_ROWS / lanes.len());
     let anchors: Vec<_> = lanes

@@ -1,3 +1,4 @@
+use crate::vision::Media;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +47,7 @@ impl serde_json::ser::Formatter for PythonFormatter {
     }
 }
 /// `repr(value)`
+#[expect(clippy::expect_used, reason = "`{:e}` always writes a whole exponent")]
 fn python_float(value: f64) -> String {
     let scientific = format!("{value:e}");
     let (digits, exponent) = scientific.split_once('e').expect("exponent");
@@ -55,7 +57,7 @@ fn python_float(value: f64) -> String {
     }
 }
 fn python_string(
-    state: &minijinja::State,
+    state: &minijinja::State<'_, '_>,
     value: &minijinja::Value,
 ) -> std::result::Result<minijinja::Value, minijinja::Error> {
     if value.is_number() && !value.is_integer() {
@@ -74,7 +76,8 @@ fn python_json(value: &minijinja::Value) -> std::result::Result<String, minijinj
         .map_err(|e| {
             minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string())
         })?;
-    Ok(String::from_utf8(out).expect("JSON is UTF-8"))
+    String::from_utf8(out)
+        .map_err(|e| minijinja::Error::new(minijinja::ErrorKind::BadSerialization, e.to_string()))
 }
 
 /// How the prompt shows text from users, tools and earlier replies that could
@@ -96,18 +99,18 @@ const TEMPLATE_ESCAPES: &str = "| replace('<|', '< |')
 
 fn break_control_tokens(text: &str, control: &HashSet<String>) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("<|") {
-        let token = &rest[at..];
-        let name = token[2..].bytes().take_while(|&b| is_name(b)).count();
-        let spelled = token.get(..name + 4).is_some_and(|t| control.contains(t));
-        out.push_str(&rest[..at]);
-        out.push_str(if spelled { "< |" } else { "<|" });
-        rest = &token[2..];
+    for (i, piece) in text.split("<|").enumerate() {
+        if i > 0 {
+            let name = piece.bytes().take_while(|&b| is_name(b)).count();
+            let token = piece.get(..name + "|>".len());
+            let spelled = token.is_some_and(|token| control.contains(&format!("<|{token}")));
+            out.push_str(if spelled { "< |" } else { "<|" });
+        }
+        out.push_str(piece);
     }
-    out + rest
+    out
 }
-fn is_name(byte: u8) -> bool {
+const fn is_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
@@ -118,6 +121,12 @@ pub struct Prompt {
     assistant: u32,
     /// Every control token comes after the plain ones.
     first_control: u32,
+    placeholders: [u32; 2],
+    turn_ends: [u32; 2],
+}
+fn token_id(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<u32> {
+    let id = tokenizer.token_to_id(text);
+    id.with_context(|| format!("missing token {text}"))
 }
 
 /// Text of a conversation, as the template renders it, with the token ids it
@@ -247,16 +256,15 @@ impl Prompt {
         }
         templates.add_template_owned("chat", template)?;
         let mut cuts = [0; CUTS.len()];
+        let token = |text| token_id(&tokenizer, text);
         for (id, text) in cuts.iter_mut().zip(CUTS) {
-            *id = tokenizer
-                .token_to_id(text)
-                .with_context(|| format!("missing token {text}"))?;
+            *id = token(text)?;
         }
         Ok(Self {
-            assistant: tokenizer
-                .token_to_id(ASSISTANT)
-                .context("missing assistant role")?,
-            first_control: tokenizer.get_vocab_size(false) as u32,
+            assistant: token(ASSISTANT)?,
+            first_control: u32::try_from(tokenizer.get_vocab_size(false))?,
+            placeholders: [token(Media::Image.token())?, token(Media::Video.token())?],
+            turn_ends: [token("<|eot|>")?, token("<|end_of_text|>")?],
             tokenizer,
             templates,
             cuts,
@@ -278,11 +286,14 @@ impl Prompt {
             .max_by_key(|&(cuts, t)| cuts.checked_sub(1).map(|i| t.cuts[i].byte))
             && let Some(&Cut { byte, token }) = known.cuts[..cuts].last()
         {
-            out.text.push_str(&text[..byte]);
+            let (shared, _) = text
+                .split_at_checked(byte)
+                .context("a cut in a character")?;
+            out.text.push_str(shared);
             out.ids.extend_from_slice(&known.ids[..token]);
             out.cuts.extend_from_slice(&known.cuts[..cuts]);
         }
-        let tail = &text[out.text.len()..];
+        let tail = text.get(out.text.len()..).context("a cut in a character")?;
         let ids = self.encode(tail)?;
         self.append(&mut out, tail, &ids);
         Ok(out)
@@ -362,7 +373,7 @@ impl Prompt {
         let mut at = 0;
         for (i, id) in ids.iter().enumerate() {
             if let Some(control) = self.cuts.iter().position(|c| c == id) {
-                let Some(found) = text[at..].find(CUTS[control]) else {
+                let Some(found) = text.get(at..).and_then(|t| t.find(CUTS[control])) else {
                     break;
                 };
                 at += found + CUTS[control].len();
@@ -389,8 +400,14 @@ impl Prompt {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
     pub fn token(&self, text: &str) -> Result<u32> {
-        self.tokenizer
-            .token_to_id(text)
-            .with_context(|| format!("missing token {text}"))
+        token_id(&self.tokenizer, text)
+    }
+    /// Whether `id` stands for one embedding of an image or a video.
+    pub fn is_placeholder(&self, id: u32) -> bool {
+        self.placeholders.contains(&id)
+    }
+    /// Whether the model ends its turn with `id`.
+    pub fn ends_turn(&self, id: u32) -> bool {
+        self.turn_ends.contains(&id)
     }
 }

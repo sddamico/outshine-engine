@@ -206,16 +206,17 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
   for (int r = 0; r < ROWS; r++) {
     rr[r] = min(row0 + r, rows - 1);
-    wr[r] = reinterpret_cast<const uint32_t *>(w + size_t(rr[r]) * (Width / 2)) +
-            lane;
+    wr[r] =
+        reinterpret_cast<const uint32_t *>(w + size_t(rr[r]) * (Width / 2)) +
+        lane;
   }
   const uint4 *xr = reinterpret_cast<const uint4 *>(x) + lane;
   float acc[ROWS][8];
 #pragma unroll
-  for (int r = 0; r < ROWS; r++)
+  for (auto &row : acc)
 #pragma unroll
-    for (int k = 0; k < 8; k++)
-      acc[r][k] = 0.0f;
+    for (auto &sum : row)
+      sum = 0.0f;
 
   uint32_t cur_w0[ROWS], cur_w1[ROWS];
 #pragma unroll
@@ -279,7 +280,7 @@ extern "C" int gl_pack_head_scales(const void *raw, void *words, void *counts,
              rows);
     return -1;
   }
-  auto offsets = static_cast<unsigned *>(counts);
+  auto *offsets = static_cast<unsigned *>(counts);
   pack_head_f4e<<<(rows + 7) / 8, 256>>>(static_cast<const uint8_t *>(raw),
                                          static_cast<uint2 *>(words), offsets,
                                          rows);

@@ -1,20 +1,38 @@
 """Exercise visible answers, the sliding-window boundary, and decode stopping."""
+
 import json
 import time
 import urllib.request
+from typing import Any
+
+type Json = dict[str, Any]
 
 
-def generate(prompt, **options):
-    body = dict(model="muse-glimmer-1.5-30b", messages=[dict(role="user", content=prompt)],
-                temperature=0, output_config={"effort": "low"}, max_tokens=256)
+def generate(prompt: str, **options: object) -> tuple[str, Json]:
+    body: Json = {
+        "model": "muse-glimmer-1.5-30b",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "output_config": {"effort": "low"},
+        "max_tokens": 256,
+    }
     body.update(options)
-    request = urllib.request.Request("http://127.0.0.1:8001/v1/messages",
-                                     json.dumps(body).encode(), {"Content-Type": "application/json"})
+    request = urllib.request.Request(
+        "http://127.0.0.1:8001/v1/messages",
+        json.dumps(body).encode(),
+        {"Content-Type": "application/json"},
+    )
     start = time.monotonic()
     with urllib.request.urlopen(request, timeout=120) as response:
         result = json.load(response)
     text = "".join(block["text"] for block in result["content"] if block["type"] == "text")
-    print(round(time.monotonic() - start, 3), result["usage"], result["stop_reason"], text[:80], flush=True)
+    print(
+        round(time.monotonic() - start, 3),
+        result["usage"],
+        result["stop_reason"],
+        text[:80],
+        flush=True,
+    )
     return text.strip(), result
 
 

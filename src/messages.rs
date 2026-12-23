@@ -1,4 +1,7 @@
-use crate::prompt::{Effort, Generated, Prompt};
+use crate::{
+    prompt::{Effort, Generated, Prompt},
+    vision::Media,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -83,7 +86,7 @@ pub enum Reasoning {
     Shown,
 }
 impl Thinking {
-    fn reasoning(&self) -> Reasoning {
+    const fn reasoning(&self) -> Reasoning {
         match (&self.r#type, &self.display) {
             (ThinkingType::Disabled, _) => Reasoning::Dropped,
             (_, Some(ThinkingDisplay::Omitted | ThinkingDisplay::Updates)) => Reasoning::Signed,
@@ -156,7 +159,7 @@ pub enum Block {
         #[serde(default)]
         signature: String,
     },
-    RedactedThinking {},
+    RedactedThinking,
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -197,7 +200,7 @@ pub struct Namespace {
 pub struct Prepared {
     pub messages: Value,
     pub tools: Value,
-    pub media: Vec<(bool, Source)>,
+    pub media: Vec<(Media, Source)>,
     pub effort: Effort,
     pub generation: Generation,
 }
@@ -354,30 +357,28 @@ fn append_text(parts: &mut Vec<PromptPart>, text: String) {
     }
 }
 
-fn media_part(media: &mut Vec<(bool, Source)>, source: Source, video: bool) -> Result<PromptPart> {
+fn media_part(media: &mut Vec<(Media, Source)>, source: Source, kind: Media) -> Result<PromptPart> {
     ensure!(source.r#type == "base64", "media source must use base64");
+    let (types, part): (&[_], _) = match kind {
+        Media::Image => (
+            &["image/png", "image/jpeg", "image/webp", "image/gif"],
+            PromptPart::Image,
+        ),
+        Media::Video => (&["video/mp4"], PromptPart::Video),
+    };
     ensure!(
-        if video {
-            source.media_type == "video/mp4"
-        } else {
-            ["image/png", "image/jpeg", "image/webp", "image/gif"]
-                .contains(&source.media_type.as_str())
-        },
+        types.contains(&source.media_type.as_str()),
         "unsupported media type"
     );
-    media.push((video, source));
-    Ok(if video {
-        PromptPart::Video
-    } else {
-        PromptPart::Image
-    })
+    media.push((kind, source));
+    Ok(part)
 }
 
 fn tool_result(
     result: Option<Content<ResultPart>>,
     is_error: bool,
     tools: &mut Tools,
-    media: &mut Vec<(bool, Source)>,
+    media: &mut Vec<(Media, Source)>,
 ) -> Result<Vec<PromptPart>> {
     let mut body = Vec::new();
     if is_error {
@@ -391,7 +392,7 @@ fn tool_result(
     for part in parts {
         match part {
             ResultPart::Text { text } => append_text(&mut body, text),
-            ResultPart::Image { source } => body.push(media_part(media, source, false)?),
+            ResultPart::Image { source } => body.push(media_part(media, source, Media::Image)?),
             ResultPart::ToolReference { tool_name } => {
                 append_text(&mut body, tools.load(&tool_name)?.search_result());
             }
@@ -491,7 +492,7 @@ fn assistant_turn(
                 (!reasoning.is_empty())
                     .then(|| json!({"role":Role::Assistant,"reasoning_content":reasoning}))
             }
-            Block::RedactedThinking {} => None,
+            Block::RedactedThinking => None,
             Block::ToolUse { id, name, input } => {
                 ensure!(valid_name(&name) && input.is_object(), "invalid tool_use");
                 ensure!(
@@ -502,17 +503,99 @@ fn assistant_turn(
                     {"id":id,"type":"function","function":{"name":name,"arguments":input}}
                 ]}))
             }
-            _ => bail!("assistant messages take text, thinking and tool_use"),
+            Block::Image { .. }
+            | Block::Video { .. }
+            | Block::ToolResult { .. }
+            | Block::ToolAddition { .. } => {
+                bail!("assistant messages take text, thinking and tool_use")
+            }
         })
     };
     blocks.into_iter().enumerate().map(message).collect()
 }
+/// The turns of a request as the chat template takes them.
+struct Conversation {
+    messages: Vec<Value>,
+    media: Vec<(Media, Source)>,
+    /// Names of the tools whose calls have no result yet, by the call's id.
+    calls: BTreeMap<String, String>,
+    tools: Tools,
+}
+impl Conversation {
+    fn add(&mut self, message: Message) -> Result<()> {
+        let role = message.role;
+        let blocks = match message.content {
+            Content::Text(text) => vec![Block::Text { text }],
+            Content::Blocks(blocks) => blocks,
+        };
+        if role == Role::Assistant {
+            let turn = assistant_turn(blocks, &mut self.calls)?;
+            self.messages.extend(turn.into_iter().flatten());
+            return Ok(());
+        }
+        let mut content = Vec::new();
+        for block in blocks {
+            match block {
+                Block::Text { text }
+                    if role == Role::System && text.starts_with(BILLING_HEADER) =>
+                {
+                    if let Some((_, instructions)) = text.split_once('\n') {
+                        append_text(&mut content, instructions.into());
+                    }
+                }
+                Block::Text { text } => append_text(&mut content, text),
+                Block::Image { source } => {
+                    content.push(self.media_part(role, source, Media::Image)?);
+                }
+                Block::Video { source } => {
+                    content.push(self.media_part(role, source, Media::Video)?);
+                }
+                Block::ToolAddition { tool } => {
+                    ensure!(
+                        matches!(role, Role::System | Role::Developer),
+                        "tool_addition requires a system or developer message"
+                    );
+                    append_text(&mut content, self.tools.announce(tool)?);
+                }
+                Block::ToolResult {
+                    tool_use_id,
+                    content: result,
+                    is_error,
+                } => {
+                    ensure!(role == Role::User, "tool_result requires user role");
+                    let name = self
+                        .calls
+                        .remove(&tool_use_id)
+                        .context("tool_result has no preceding tool_use")?;
+                    self.push(role, &std::mem::take(&mut content));
+                    let body = tool_result(result, is_error, &mut self.tools, &mut self.media)?;
+                    self.messages.push(json!({
+                        "role":"tool","tool_call_id":tool_use_id,"name":name,"content":body
+                    }));
+                }
+                Block::ToolUse { .. } | Block::Thinking { .. } | Block::RedactedThinking => {
+                    bail!("tool_use and thinking require assistant role")
+                }
+            }
+        }
+        self.push(role, &content);
+        Ok(())
+    }
+    fn media_part(&mut self, role: Role, source: Source, kind: Media) -> Result<PromptPart> {
+        ensure!(role == Role::User, "media requires a user message");
+        media_part(&mut self.media, source, kind)
+    }
+    fn push(&mut self, role: Role, content: &[PromptPart]) {
+        if !content.is_empty() {
+            self.messages.push(json!({"role":role,"content":content}));
+        }
+    }
+}
 impl Request {
-    pub fn prepare(self, default_temperature: f32) -> Result<Prepared> {
+    fn validate(&self) -> Result<()> {
         ensure!(self.model == MODEL, "unknown model; use {MODEL}");
         ensure!(!self.messages.is_empty(), "messages cannot be empty");
         ensure!(self.max_tokens != Some(0), "max_tokens must be positive");
-        let temperature = validate_temperature(self.temperature.unwrap_or(default_temperature))?;
         ensure!(
             self.top_p
                 .is_none_or(|p| p.is_finite() && p > 0. && p <= 1.),
@@ -523,99 +606,52 @@ impl Request {
             self.stop_sequences.iter().all(|s| !s.is_empty()),
             "stop sequences cannot be empty"
         );
-        let choice = self.tool_choice["type"].as_str().unwrap_or("auto");
-        ensure!(
-            ["auto", "none"].contains(&choice),
-            "tool_choice currently supports auto and none"
-        );
+        Ok(())
+    }
+    /// How much to think, which without an effort depends on whether to think at all.
+    fn effort(&self) -> Effort {
+        let asked = self.output_config.as_ref().and_then(|c| c.effort);
+        asked.unwrap_or_else(|| match &self.thinking {
+            Some(t) if t.r#type == ThinkingType::Disabled => Effort::Low,
+            _ => Effort::XHigh,
+        })
+    }
+    pub fn prepare(self, default_temperature: f32) -> Result<Prepared> {
+        self.validate()?;
+        let temperature = validate_temperature(self.temperature.unwrap_or(default_temperature))?;
+        let tools_allowed = match self.tool_choice["type"].as_str() {
+            None | Some("auto") => true,
+            Some("none") => false,
+            Some(_) => bail!("tool_choice currently supports auto and none"),
+        };
         let reasoning = self
             .thinking
             .as_ref()
             .map_or(Reasoning::Dropped, Thinking::reasoning);
-        let effort = self
-            .output_config
-            .and_then(|cfg| cfg.effort)
-            .unwrap_or_else(|| {
-                if matches!(&self.thinking, Some(t) if t.r#type == ThinkingType::Disabled) {
-                    Effort::Low
-                } else {
-                    Effort::XHigh
-                }
-            });
-        let mut tools = Tools::new(self.tools)?;
-        let mut messages = Vec::new();
-        let mut media = Vec::new();
-        let mut calls = BTreeMap::<String, String>::new();
+        let effort = self.effort();
+        let mut conversation = Conversation {
+            messages: Vec::new(),
+            media: Vec::new(),
+            calls: BTreeMap::new(),
+            tools: Tools::new(self.tools)?,
+        };
         let system = self.system.into_iter().map(|content| Message {
             role: Role::System,
             content,
         });
         for message in system.chain(self.messages) {
-            let blocks = match message.content {
-                Content::Text(text) => vec![Block::Text { text }],
-                Content::Blocks(b) => b,
-            };
-            if message.role == Role::Assistant {
-                messages.extend(assistant_turn(blocks, &mut calls)?.into_iter().flatten());
-                continue;
-            }
-            let mut content = Vec::new();
-            for block in blocks {
-                let video = matches!(&block, Block::Video { .. });
-                match block {
-                    Block::Text { text }
-                        if message.role == Role::System && text.starts_with(BILLING_HEADER) =>
-                    {
-                        if let Some((_, instructions)) = text.split_once('\n') {
-                            append_text(&mut content, instructions.into());
-                        }
-                    }
-                    Block::Text { text } => append_text(&mut content, text),
-                    Block::Image { source } | Block::Video { source } => {
-                        ensure!(message.role == Role::User, "media requires a user message");
-                        content.push(media_part(&mut media, source, video)?);
-                    }
-                    Block::ToolAddition { tool } => {
-                        ensure!(
-                            matches!(message.role, Role::System | Role::Developer),
-                            "tool_addition requires a system or developer message"
-                        );
-                        append_text(&mut content, tools.announce(tool)?);
-                    }
-                    Block::ToolResult {
-                        tool_use_id,
-                        content: result,
-                        is_error,
-                    } => {
-                        ensure!(message.role == Role::User, "tool_result requires user role");
-                        let name = calls
-                            .remove(&tool_use_id)
-                            .context("tool_result has no preceding tool_use")?;
-                        if !content.is_empty() {
-                            messages.push(
-                                json!({"role":"user","content":std::mem::take(&mut content)}),
-                            );
-                        }
-                        let body = tool_result(result, is_error, &mut tools, &mut media)?;
-                        messages.push(json!({"role":"tool","tool_call_id":tool_use_id,"name":name,"content":body}));
-                    }
-                    Block::ToolUse { .. } | Block::Thinking { .. } | Block::RedactedThinking {} => {
-                        bail!("tool_use and thinking require assistant role")
-                    }
-                }
-            }
-            if !content.is_empty() {
-                messages.push(json!({"role":message.role,"content":content}));
-            }
+            conversation.add(message)?;
         }
+        let tools = conversation.tools;
+        let (definitions, available) = if tools_allowed {
+            (tools.definitions(), tools.available)
+        } else {
+            (Value::Null, Vec::new())
+        };
         Ok(Prepared {
-            messages: Value::Array(messages),
-            tools: if choice == "none" {
-                Value::Null
-            } else {
-                tools.definitions()
-            },
-            media,
+            messages: Value::Array(conversation.messages),
+            tools: definitions,
+            media: conversation.media,
             effort,
             generation: Generation {
                 stream: self.stream,
@@ -625,11 +661,7 @@ impl Request {
                 top_k: self.top_k.unwrap_or(64),
                 stop_sequences: self.stop_sequences,
                 reasoning,
-                tools: if choice == "none" {
-                    Vec::new()
-                } else {
-                    tools.available
-                },
+                tools: available,
             },
         })
     }
@@ -638,15 +670,12 @@ impl Request {
 fn atem_parameter(schema: &Value, raw: &str) -> serde_json::Result<Value> {
     // ATEM leaves strings unquoted, including nullable MCP parameters.
     let kind = &schema["type"];
-    let string = match kind.as_array() {
-        None => kind == "string",
-        Some(types) => {
-            types.iter().any(|t| t == "string")
-                && types
-                    .iter()
-                    .all(|t| t == "string" || (t == "null" && raw != "null"))
-        }
-    };
+    let string = kind.as_array().map_or(kind == "string", |types| {
+        types.iter().any(|t| t == "string")
+            && types
+                .iter()
+                .all(|t| t == "string" || (t == "null" && raw != "null"))
+    });
     if string {
         Ok(Value::String(raw.into()))
     } else {
@@ -654,7 +683,7 @@ fn atem_parameter(schema: &Value, raw: &str) -> serde_json::Result<Value> {
     }
 }
 
-pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: String) -> Result<Value> {
+pub fn tool_block(body: &str, recipient: &str, tools: &[Tool], id: &str) -> Result<Value> {
     let tool = tools
         .iter()
         .find(|t| t.name == recipient)
@@ -719,7 +748,7 @@ pub struct Output {
     opened: bool,
 }
 impl Output {
-    pub fn new(stream: bool, reasoning: Reasoning) -> Self {
+    pub const fn new(stream: bool, reasoning: Reasoning) -> Self {
         Self {
             stream,
             reasoning,
@@ -764,17 +793,17 @@ impl Output {
             self.opened = false;
             return Ok(false);
         }
-        let end = id == p.token("<|eom|>")? || id == p.token("<|eot|>")? || id == 200001;
-        if self.recipient.is_none() {
-            if end {
-                return Ok(id != p.token("<|eom|>")?);
+        let turn_ends = p.ends_turn(id);
+        let end = turn_ends || id == p.token("<|eom|>")?;
+        let Some(recipient) = self.recipient.as_deref() else {
+            if !end {
+                self.header.push_str(&p.decode(&[id])?);
             }
-            self.header.push_str(&p.decode(&[id])?);
-            return Ok(false);
-        }
-        let recipient = self.recipient.as_deref().unwrap();
+            return Ok(turn_ends);
+        };
         let private = recipient == "self";
-        if !end && !(private && self.reasoning == Reasoning::Dropped) {
+        let dropped = private && self.reasoning == Reasoning::Dropped;
+        if !end && !dropped {
             self.body.push(id);
         }
         if private {
@@ -791,7 +820,7 @@ impl Output {
                 &p.decode(&self.body)?,
                 recipient,
                 tools,
-                format!("toolu_{}", next_id()),
+                &format!("toolu_{}", next_id()),
             )?;
             emit(
                 json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}}),
@@ -804,7 +833,7 @@ impl Output {
         }
         if end || self.stop.is_some() {
             // The client never gets dropped reasoning or text after a stop.
-            if self.stop.is_none() && !(private && self.reasoning == Reasoning::Dropped) {
+            if self.stop.is_none() && !dropped {
                 let block = self.opened.then(|| self.blocks.len() - 1);
                 self.finished.push((self.ids.len(), block));
             }
@@ -812,7 +841,7 @@ impl Output {
             self.recipient = None;
             self.header.clear();
         }
-        Ok(self.stop.is_some() || id == p.token("<|eot|>")? || id == 200001)
+        Ok(self.stop.is_some() || turn_ends)
     }
     /// The finished messages as they will read once the client returns them.
     pub fn finished(&self, p: &Prompt) -> Result<Vec<Generated>> {
@@ -821,9 +850,7 @@ impl Output {
         let mut texts = p.render_turn(&turn)?;
         let finished = self.finished.iter().map(|&(end, block)| Generated {
             end,
-            text: block
-                .map(|i| std::mem::take(&mut texts[i]))
-                .unwrap_or_default(),
+            text: block.map_or_default(|i| std::mem::take(&mut texts[i])),
         });
         Ok(finished.collect())
     }
@@ -834,7 +861,8 @@ impl Output {
         if !self.body.is_empty() {
             let decoded = p.decode(&self.body)?;
             let valid = decoded.trim_end_matches('\u{fffd}');
-            self.pending.push_str(&valid[self.decoded_bytes..]);
+            let new = valid.get(self.decoded_bytes..);
+            self.pending.push_str(new.context("the text changed")?);
             if valid.len() == decoded.len() || end {
                 self.body.clear();
                 self.decoded_bytes = 0;
@@ -909,11 +937,13 @@ impl Output {
             self.stop = Some(s.clone());
         } else if !end && !stops.is_empty() {
             // Withhold any suffix that could still complete a stop sequence.
-            for (i, _) in self.pending.char_indices() {
-                if stops.iter().any(|s| s.starts_with(&self.pending[i..])) {
-                    until = i;
-                    break;
-                }
+            let suffixes = self
+                .pending
+                .char_indices()
+                .map(|(i, _)| self.pending.split_at(i));
+            let mut held = suffixes.filter(|(_, tail)| stops.iter().any(|s| s.starts_with(tail)));
+            if let Some((ready, _)) = held.next() {
+                until = ready.len();
             }
         }
         if until == 0 {
@@ -923,7 +953,7 @@ impl Output {
         let Value::String(text) = &mut self.blocks[index]["text"] else {
             anyhow::bail!("expected an open text block");
         };
-        let delta = &self.pending[..until];
+        let (delta, _) = self.pending.split_at(until);
         text.push_str(delta);
         emit(
             json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":delta}}),
@@ -942,7 +972,7 @@ impl Output {
         match self.recipient.as_deref() {
             Some("self") => self.flush_reasoning(p, true, emit)?,
             Some("user" | "commentary") if self.stop.is_none() => {
-                self.flush_text(p, &[], true, emit)?
+                self.flush_text(p, &[], true, emit)?;
             }
             _ => {}
         }

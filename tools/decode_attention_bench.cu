@@ -44,7 +44,7 @@ __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
   bool query = head < qh;
   int offset = query ? (row * qh + head) * 128 : (row * kvh + head - qh) * 128;
   bf16 *x = (query ? q : k) + offset;
-  float a = float(x[j]);
+  auto a = float(x[j]);
   float r = rsqrtf(sum_block(a * a) / 128 + eps);
   __shared__ float normalized[128];
   // Both roundings are visible to the rotary embedding.
@@ -57,7 +57,8 @@ __global__ void prepare_qk(bf16 *q, bf16 *k, const bf16 *v, bf16 *kc, bf16 *vc,
     dst = kc + slot;
   }
   if (j < 64) {
-    float angle = theta > 0 ? (pos + row) * powf(theta, -float(2 * j) / 128) : 0;
+    float angle =
+        theta > 0 ? (pos + row) * powf(theta, -float(2 * j) / 128) : 0;
     float co = float(bf16(cosf(angle))), si = float(bf16(sinf(angle)));
     float lo = normalized[j], hi = normalized[j + 64];
     dst[j] = bf16(lo * co - hi * si);
@@ -72,10 +73,11 @@ __device__ void load16(const bf16 *p, float *out) {
   for (int i = 0; i < 16; i++)
     out[i] = float(h[i]);
 }
-__device__ inline bf16 gated_attention_ref(bf16 x, const bf16 *gate, int offset) {
+__device__ inline bf16 gated_attention_ref(bf16 x, const bf16 *gate,
+                                           int offset) {
   if (!gate)
     return x;
-  return bf16(float(x) * float(bf16(1.f / (1.f + expf(-float(gate[offset]))))));
+  return {float(x) * float(bf16(1.f / (1.f + expf(-float(gate[offset])))))};
 }
 __global__ void __launch_bounds__(128)
     attention_split(const bf16 *q, const bf16 *kc, const bf16 *vc, bf16 *out,
@@ -92,8 +94,8 @@ __global__ void __launch_bounds__(128)
   load16(q + head * dim + part * 16, query);
   float scale = rsqrtf(float(dim)) * 1.4426950408889634f;
 #pragma unroll
-  for (int i = 0; i < 16; i++)
-    query[i] *= scale;
+  for (float &i : query)
+    i *= scale;
   int first = split * plan.chunk, last = min(plan.tokens, first + plan.chunk);
   for (int i = first + stream; i < last; i += attention_streams) {
     size_t row = size_t((plan.start + i) % capacity) * kvheads * dim +
@@ -124,8 +126,8 @@ __global__ void __launch_bounds__(128)
   __syncthreads();
   int d = threadIdx.x;
   float block_m = -INFINITY;
-  for (int s = 0; s < attention_streams; s++)
-    block_m = fmaxf(block_m, stream_m[s]);
+  for (float s : stream_m)
+    block_m = fmaxf(block_m, s);
   float block_l = 0, block_acc = 0;
   for (int s = 0; s < attention_streams; s++) {
     // Streams past the end of a short range saw no tokens.
@@ -134,7 +136,8 @@ __global__ void __launch_bounds__(128)
     block_acc += stream_acc[s][d] * w;
   }
   if (gridDim.y == 1) {
-    out[head * dim + d] = gated_attention_ref(bf16(block_acc / block_l), gate, head * dim + d);
+    out[head * dim + d] =
+        gated_attention_ref(bf16(block_acc / block_l), gate, head * dim + d);
     return;
   }
   size_t index = size_t(head) * gridDim.y + split;
@@ -171,7 +174,7 @@ __global__ void project_attention(const bf16 *x, Projection q, Projection gate,
   int blocks = small ? 128 : 2048;
   Projection p = small ? (block < 4224 ? k : v) : (block < 2048 ? q : gate);
   gemv4_rows_warp<1, 26, 2>(block % blocks, p.w, p.scales, p.global * 0x1p36f,
-                             x, p.out, blocks * 2);
+                            x, p.out, blocks * 2);
 }
 } // namespace ref
 
@@ -184,8 +187,8 @@ struct Step {
 
 static void run_ref(const Step &s) {
   ref::prepare_qk<<<dim3(s.qh + s.kvh, 1), 128>>>(
-      s.q, s.k, s.v, s.kc, s.vc, s.qh, s.kvh, s.pos, s.capacity, s.eps,
-      s.theta, s.multiplier);
+      s.q, s.k, s.v, s.kc, s.vc, s.qh, s.kvh, s.pos, s.capacity, s.eps, s.theta,
+      s.multiplier);
   AttentionPlan plan = attention_plan(s.pos, s.capacity);
   float *partial_ml = (float *)s.workspace,
         *partial_acc = partial_ml + size_t(s.qh) * plan.splits * 2;
@@ -199,8 +202,8 @@ static void run_ref(const Step &s) {
 
 static DecodeAttention args_of(const Step &s) {
   return decode_attention_args(s.q, s.k, s.v, s.kc, s.vc, s.out, s.workspace,
-                               s.gate, s.pos, s.capacity, s.qh, s.kvh, s.eps,
-                               s.theta, s.multiplier);
+                               s.gate, s.pos, s.capacity, s.capacity, s.qh,
+                               s.kvh, s.eps, s.theta, s.multiplier);
 }
 
 struct Variant {
@@ -213,7 +216,7 @@ template <int G, int MAX_G, int MAX_FUSED, int PF>
 static Variant fused(const char *name) {
   return {name, [](const Step &s, bool overlap) {
             CK((launch_attention<G, MAX_G, MAX_FUSED, PF, true>(args_of(s),
-                                                                 overlap)));
+                                                                overlap)));
           }};
 }
 
@@ -223,8 +226,9 @@ static std::vector<Variant> variants() {
       {"engine",
        [](const Step &s, bool) {
          GL(gl_decode_attention(s.q, s.k, s.v, s.kc, s.vc, s.out, s.workspace,
-                                s.gate, s.pos, s.capacity, s.qh, s.kvh,
-                                attention_dim, s.eps, s.theta, s.multiplier));
+                                s.gate, s.pos, s.capacity, s.capacity, s.qh,
+                                s.kvh, attention_dim, s.eps, s.theta,
+                                s.multiplier));
        }},
       // c13194a's prepare_qk followed by the attention-only fused kernel.
       {"sep_fused",
@@ -232,7 +236,7 @@ static std::vector<Variant> variants() {
          ref::prepare_qk<<<dim3(s.qh + s.kvh, 1), 128>>>(
              s.q, s.k, s.v, s.kc, s.vc, s.qh, s.kvh, s.pos, s.capacity, s.eps,
              s.theta, s.multiplier);
-         GL(gl_attention(s.q, s.kc, s.vc, s.out, s.workspace, s.pos,
+         GL(gl_attention(s.q, s.kc, s.vc, s.out, s.workspace, s.pos, s.capacity,
                          s.capacity, s.qh, s.kvh, attention_dim, s.gate));
        }},
       fused<1, 1, 7, 0>("g1_pf0"),
@@ -331,26 +335,26 @@ int main(int argc, char **argv) {
     float q_scale, theta;
   };
   std::vector<Case> cases = {
-      {0, 5, 32, 2, 1.f, 1e6f},       {4, 5, 32, 2, 1.f, 1e6f},
-      {5, 5, 32, 2, 1.f, 1e4f},       {11, 5, 32, 2, 1.f, 1e6f},
-      {100, 17, 32, 2, 1.f, 1e6f},    {0, SLIDING, 32, 2, 1.f, 1e6f},
-      {1, SLIDING, 32, 2, 1.f, 1e6f}, {7, SLIDING, 32, 2, 1.f, 0.f},
-      {15, SLIDING, 32, 2, 1.f, 1e6f}, {16, SLIDING, 32, 2, 1.f, 1e6f},
-      {127, SLIDING, 32, 2, 1.f, 1e6f}, {128, SLIDING, 32, 2, 1.f, 1e6f},
-      {152, SLIDING, 32, 2, 1.f, 1e6f}, {255, SLIDING, 32, 2, 1.f, 1e4f},
-      {256, SLIDING, 32, 2, 1.f, 1e6f}, {300, SLIDING, 32, 2, 3.f, 1e6f},
-      {383, SLIDING, 32, 2, 1.f, 1e6f}, {384, SLIDING, 32, 2, 1.f, 1e6f},
-      {511, SLIDING, 32, 2, 1.f, 1e6f}, {512, SLIDING, 32, 2, 1.f, 1e6f},
-      {536, SLIDING, 32, 2, 1.f, 1e6f}, {600, SLIDING, 32, 2, 1.f, 0.f},
-      {640, SLIDING, 32, 2, 1.f, 1e6f}, {767, SLIDING, 32, 2, 1.f, 1e6f},
-      {768, SLIDING, 32, 2, 1.f, 1e6f}, {1023, SLIDING, 32, 2, 1.f, 1e6f},
+      {0, 5, 32, 2, 1.f, 1e6f},          {4, 5, 32, 2, 1.f, 1e6f},
+      {5, 5, 32, 2, 1.f, 1e4f},          {11, 5, 32, 2, 1.f, 1e6f},
+      {100, 17, 32, 2, 1.f, 1e6f},       {0, SLIDING, 32, 2, 1.f, 1e6f},
+      {1, SLIDING, 32, 2, 1.f, 1e6f},    {7, SLIDING, 32, 2, 1.f, 0.f},
+      {15, SLIDING, 32, 2, 1.f, 1e6f},   {16, SLIDING, 32, 2, 1.f, 1e6f},
+      {127, SLIDING, 32, 2, 1.f, 1e6f},  {128, SLIDING, 32, 2, 1.f, 1e6f},
+      {152, SLIDING, 32, 2, 1.f, 1e6f},  {255, SLIDING, 32, 2, 1.f, 1e4f},
+      {256, SLIDING, 32, 2, 1.f, 1e6f},  {300, SLIDING, 32, 2, 3.f, 1e6f},
+      {383, SLIDING, 32, 2, 1.f, 1e6f},  {384, SLIDING, 32, 2, 1.f, 1e6f},
+      {511, SLIDING, 32, 2, 1.f, 1e6f},  {512, SLIDING, 32, 2, 1.f, 1e6f},
+      {536, SLIDING, 32, 2, 1.f, 1e6f},  {600, SLIDING, 32, 2, 1.f, 0.f},
+      {640, SLIDING, 32, 2, 1.f, 1e6f},  {767, SLIDING, 32, 2, 1.f, 1e6f},
+      {768, SLIDING, 32, 2, 1.f, 1e6f},  {1023, SLIDING, 32, 2, 1.f, 1e6f},
       {1024, SLIDING, 32, 2, 1.f, 1e6f}, {2047, SLIDING, 32, 2, 1.f, 1e6f},
       {2048, SLIDING, 32, 2, 1.f, 1e6f}, {2049, SLIDING, 32, 2, 1.f, 1e6f},
       {3001, SLIDING, 32, 2, 3.f, 1e6f}, {8191, FULL, 32, 2, 1.f, 1e6f},
-      {9500, FULL, 32, 2, 1.f, 1e6f}, {40000, MAX_CAP, 16, 2, 3.f, 1e6f},
-      {536, SLIDING, 16, 2, 1.f, 1e6f}, {536, SLIDING, 32, 4, 1.f, 1e6f},
-      {536, SLIDING, 32, 8, 1.f, 1e6f}, {536, SLIDING, 32, 32, 1.f, 1e6f},
-      {536, SLIDING, 6, 2, 1.f, 1e6f},  {200, SLIDING, 6, 2, 1.f, 1e6f},
+      {9500, FULL, 32, 2, 1.f, 1e6f},    {40000, MAX_CAP, 16, 2, 3.f, 1e6f},
+      {536, SLIDING, 16, 2, 1.f, 1e6f},  {536, SLIDING, 32, 4, 1.f, 1e6f},
+      {536, SLIDING, 32, 8, 1.f, 1e6f},  {536, SLIDING, 32, 32, 1.f, 1e6f},
+      {536, SLIDING, 6, 2, 1.f, 1e6f},   {200, SLIDING, 6, 2, 1.f, 1e6f},
   };
   constexpr float eps = 1e-6f, multiplier = 3.87f;
 
@@ -364,8 +368,9 @@ int main(int argc, char **argv) {
     CK(cudaMemcpy(vc[i], vc0, ring, cudaMemcpyDeviceToDevice));
     CK(cudaMemset(out[i], i ? 0x55 : 0xaa, qn * 2));
     CK(cudaMemset(ws[i], i ? 0x55 : 0xaa, ws_bytes));
-    return Step{q[i], k[i], v[i], kc[i], vc[i], out[i], (bf16 *)g, ws[i],
-                c.pos, c.capacity, c.qh, c.kvh, eps, c.theta, multiplier};
+    return Step{q[i],   k[i],      v[i],  kc[i],   vc[i],
+                out[i], (bf16 *)g, ws[i], c.pos,   c.capacity,
+                c.qh,   c.kvh,     eps,   c.theta, multiplier};
   };
 
   int failures = 0, checks = 0;
@@ -390,8 +395,8 @@ int main(int argc, char **argv) {
           failures++;
           printf("MISMATCH %-10s pos=%d cap=%d qh=%d kvh=%d theta=%g gated=%d "
                  "out=%s kc=%s vc=%s\n",
-                 vars[vi].name.c_str(), c.pos, c.capacity, c.qh, c.kvh,
-                 c.theta, gated, o ? "ok" : "DIFF", kk ? "ok" : "DIFF",
+                 vars[vi].name.c_str(), c.pos, c.capacity, c.qh, c.kvh, c.theta,
+                 gated, o ? "ok" : "DIFF", kk ? "ok" : "DIFF",
                  vv ? "ok" : "DIFF");
         }
       }
@@ -422,8 +427,8 @@ int main(int argc, char **argv) {
       }
     }
   }
-  printf("Bitwise verification: %d/%d checks %s\n\n", checks - failures,
-         checks, failures ? "FAILED" : "passed");
+  printf("Bitwise verification: %d/%d checks %s\n\n", checks - failures, checks,
+         failures ? "FAILED" : "passed");
 
   // Model decode shape: 32 query heads over 2 KV heads, gated.
   constexpr int QH = 32, KVH = 2, HIDDEN = 6656;
@@ -543,8 +548,8 @@ int main(int argc, char **argv) {
   for (int pos : positions) {
     int cap = pos < SLIDING ? SLIDING : FULL;
     AttentionPlan plan = attention_plan(pos, cap);
-    Step s{q[1], k[1], v[1], kc[1], vc[1], out[1], gate, ws[1], pos, cap,
-           QH, KVH, eps, 1e6f, multiplier};
+    Step s{q[1], k[1], v[1], kc[1], vc[1], out[1], gate,      ws[1],
+           pos,  cap,  QH,   KVH,   eps,   1e6f,   multiplier};
     CK(cudaMemcpy(q[1], q0, size_t(QH) * attention_dim * 2,
                   cudaMemcpyDeviceToDevice));
     printf("pos=%d splits=%d chunk=%d\n", pos, plan.splits, plan.chunk);
@@ -562,20 +567,21 @@ int main(int argc, char **argv) {
         best_eff = eff;
         best = name;
       }
-      printf("  %-12s %7.2f %7.2f %7.2f %7.2f\n", name.c_str(), a, cl, ch,
-             eff);
+      printf("  %-12s %7.2f %7.2f %7.2f %7.2f\n", name.c_str(), a, cl, ch, eff);
     };
     for (const Variant &var : vars) {
       bool engine = var.name == "engine", ref_path = var.name == "ref";
-      row(var.name, [&] { var.run(s, false); },
+      row(
+          var.name, [&] { var.run(s, false); },
           [&] {
             post_norm();
             project(!ref_path);
-            var.run(s, !ref_path && !engine ? true : false);
+            var.run(s, !ref_path && !engine);
             output();
           });
     }
-    row("engine_norel", [&] { vars[1].run(s, false); },
+    row(
+        "engine_norel", [&] { vars[1].run(s, false); },
         [&] {
           post_norm();
           project(false);

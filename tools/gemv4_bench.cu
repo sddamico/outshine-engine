@@ -1,6 +1,7 @@
 // Times gl_gemv4 against the generic gemv4 kernel on the model's W4A16 shapes
 // and checks the outputs are bit-identical.
-// nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a tools/gemv4_bench.cu -lcublasLt -lcublas \
+// nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a
+// tools/gemv4_bench.cu -lcublasLt -lcublas \
 //   -o gemv4_bench && ./gemv4_bench
 #include "../kernels/engine.cu"
 #include <cstdlib>
@@ -76,7 +77,7 @@ int main(int argc, char **argv) {
     auto launch = [&](int v, int c) {
       const uint8_t *w = dw + wbytes * c, *sc = ds + sbytes * c;
       if (v == 0)
-        gemv4<<<s.rows, 256>>>(w, sc, global, dx, dout[0], s.rows, s.width);
+        gemv4<<<s.rows, 256>>>(w, sc, global, dx, dout[0], s.width);
       else if (gl_gemv4(w, sc, global, dx, dout[1], s.rows, s.width))
         printf("%s\n", gl_error()), exit(1);
     };
@@ -90,20 +91,20 @@ int main(int argc, char **argv) {
     for (int r = 0; r < s.rows; r++)
       mismatches += got[r] != ref[r];
     cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
     float us[2];
     for (int v = 0; v < 2; v++) {
       int n = std::max(50, reps * s.copies);
       for (int i = 0; i < s.copies; i++)
         launch(v, i);
-      cudaEventRecord(a);
+      CK(cudaEventRecord(a));
       for (int i = 0; i < n; i++)
         launch(v, i % s.copies);
-      cudaEventRecord(b);
+      CK(cudaEventRecord(b));
       CK(cudaEventSynchronize(b));
       float ms;
-      cudaEventElapsedTime(&ms, a, b);
+      CK(cudaEventElapsedTime(&ms, a, b));
       us[v] = ms * 1e3f / n;
     }
     double mb = (wbytes + sbytes) / 1e6;
@@ -111,10 +112,10 @@ int main(int argc, char **argv) {
            "(%6.1f GB/s)  %.2fx  bit mismatches %d/%d\n",
            s.name, s.rows, s.width, us[0], mb / us[0] * 1e3, us[1],
            mb / us[1] * 1e3, us[0] / us[1], mismatches, s.rows);
-    cudaFree(dw);
-    cudaFree(ds);
-    cudaFree(dx);
-    for (auto o : dout)
-      cudaFree(o);
+    (void)cudaFree(dw);
+    (void)cudaFree(ds);
+    (void)cudaFree(dx);
+    for (auto *o : dout)
+      (void)cudaFree(o);
   }
 }

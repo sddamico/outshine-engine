@@ -30,8 +30,8 @@ struct App {
     jobs: mpsc::SyncSender<Job>,
     default_temperature: f32,
 }
-fn error(status: StatusCode, message: impl ToString) -> Response {
-    (status,Json(json!({"type":"error","error":{"type":if status==StatusCode::BAD_REQUEST{"invalid_request_error"}else{"api_error"},"message":message.to_string()}}))).into_response()
+fn error(status: StatusCode, message: &str) -> Response {
+    (status,Json(json!({"type":"error","error":{"type":if status==StatusCode::BAD_REQUEST{"invalid_request_error"}else{"api_error"},"message":message}}))).into_response()
 }
 
 /// Returns the events of the request once the engine has accepted it.
@@ -59,17 +59,17 @@ async fn enqueue(
     }
     match ready_rx.await {
         Ok(Ok(())) => Ok(rx),
-        Ok(Err(e)) => Err(Box::new(error(StatusCode::BAD_REQUEST, e))),
+        Ok(Err(e)) => Err(Box::new(error(StatusCode::BAD_REQUEST, &e))),
         Err(_) => Err(Box::new(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "inference worker unavailable",
         ))),
     }
 }
-fn sse(event: Value) -> std::result::Result<Event, Infallible> {
-    Ok(Event::default()
+fn sse(event: &Value) -> Event {
+    Event::default()
         .event(event["type"].as_str().unwrap_or("error"))
-        .data(event.to_string()))
+        .data(event.to_string())
 }
 async fn submit(
     app: App,
@@ -78,11 +78,11 @@ async fn submit(
 ) -> Response {
     let request = match payload {
         Ok(Json(r)) => r,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.body_text()),
     };
     let prepared = match request.prepare(app.default_temperature) {
         Ok(p) => p,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     let stream = prepared.generation.stream && !count_only;
     let mut rx = match enqueue(&app, prepared, count_only).await {
@@ -90,7 +90,8 @@ async fn submit(
         Err(refused) => return *refused,
     };
     if stream {
-        return Sse::new(UnboundedReceiverStream::new(rx).map(sse))
+        let events = UnboundedReceiverStream::new(rx).map(|event| Ok::<_, Infallible>(sse(&event)));
+        return Sse::new(events)
             .keep_alive(KeepAlive::default())
             .into_response();
     }
@@ -109,14 +110,15 @@ async fn submit(
             _ => {}
         }
     }
-    response
-        .map(|r| Json(r).into_response())
-        .unwrap_or_else(|| {
+    response.map_or_else(
+        || {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "inference ended without a result",
             )
-        })
+        },
+        |r| Json(r).into_response(),
+    )
 }
 async fn messages(
     State(app): State<App>,
@@ -130,7 +132,7 @@ async fn responses(
 ) -> Response {
     let request = match payload {
         Ok(Json(r)) => r,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.body_text()),
     };
     let stream = request.stream;
     let translated = request.translate().and_then(|(request, translator)| {
@@ -138,15 +140,17 @@ async fn responses(
     });
     let (prepared, mut translator) = match translated {
         Ok(t) => t,
-        Err(e) => return error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     };
     let mut rx = match enqueue(&app, prepared, false).await {
         Ok(rx) => rx,
         Err(refused) => return *refused,
     };
     if stream {
-        let events = UnboundedReceiverStream::new(rx)
-            .flat_map(move |event| stream::iter(translator.events(&event)).map(sse));
+        let events = UnboundedReceiverStream::new(rx).flat_map(move |event| {
+            let events = translator.events(&event);
+            stream::iter(events).map(|event| Ok::<_, Infallible>(sse(&event)))
+        });
         return Sse::new(events)
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -170,7 +174,7 @@ async fn count(
 ) -> Response {
     let mut payload = match payload {
         Ok(Json(v)) => v,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.body_text()),
     };
     let Some(object) = payload.as_object_mut() else {
         return error(StatusCode::BAD_REQUEST, "request must be an object");
@@ -178,7 +182,7 @@ async fn count(
     object.insert("max_tokens".into(), json!(1));
     match serde_json::from_value(payload) {
         Ok(request) => submit(app, Ok(Json(request)), true).await,
-        Err(e) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::BAD_REQUEST, &e.to_string()),
     }
 }
 
@@ -227,10 +231,12 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     } = settings;
     let engine = std::thread::spawn(move || match Engine::load(&settings) {
         Ok(engine) => {
-            let _ = startup_tx.send(Ok(()));
-            engine.run(&rx);
+            if startup_tx.send(Ok(())).is_ok() {
+                engine.run(&rx);
+            }
         }
         Err(e) => {
+            // Only a server that already stopped does not listen.
             let _ = startup_tx.send(Err(format!("{e:#}")));
         }
     });

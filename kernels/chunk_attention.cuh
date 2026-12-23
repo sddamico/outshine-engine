@@ -1,11 +1,11 @@
 // Causal attention for prompt chunks, with both products on INT8 Tensor Cores,
 // which multiply four times as fast as BF16's.
 //
-// chunk_codes first turns the keys and values a chunk reads into signed bytes, each
-// against its own largest magnitude, laid out as the MMAs load them. A layer with
-// HistoryCodes keeps them for later passes, which encode only what is new. The
-// BF16 ring of a layer may then be shorter than its window: a pass reads it from
-// the tile on that holds the first new position.
+// chunk_codes first turns the keys and values a chunk reads into signed bytes,
+// each against its own largest magnitude, laid out as the MMAs load them. A
+// layer with HistoryCodes keeps them for later passes, which encode only what
+// is new. The BF16 ring of a layer may then be shorter than its window: a pass
+// reads it from the tile on that holds the first new position.
 //
 // A chunk_attention block serves one KV head and CA_WARPS consecutive tokens.
 // Warp w holds the 16 grouped heads of token w as the 16 rows of its MMAs, so
@@ -15,10 +15,11 @@
 // the scales of their values, become unsigned bytes against the row's largest
 // one in that tile, so keys far below the global maximum keep their precision.
 //
-// Key tiles are divided over `splits` blocks to fill the GPU's SMs, and a history
-// whose codes do not fit CA_CODES over several launches. Each block publishes a
-// maximum, a weight sum and a value sum per row, and attention_combine folds
-// them. Rows whose sums do not fit CA_PARTIAL take turns.
+// Key tiles are divided over `splits` blocks to fill the GPU's SMs, and a
+// history whose codes do not fit CA_CODES over several launches. Each block
+// publishes a maximum, a weight sum and a value sum per row, and
+// attention_combine folds them. Rows whose sums do not fit CA_PARTIAL take
+// turns.
 constexpr int CA_DIM = 128, CA_HEADS = 16, CA_KV_HEADS = 2, CA_KEYS = 128;
 constexpr int CA_WARPS = 8, CA_THREADS = CA_WARPS * 32;
 constexpr int CA_STAGES = 4;
@@ -37,15 +38,15 @@ struct TilePages {
   ChunkTile *tiles; // [page][KV head][keys, values][slot in the page]
   int slots, page_slots;
   int stride; // tiles from one page to the next
-  __host__ __device__ __forceinline__ size_t offset(int kind, int t,
-                                                    const uint16_t *pages) const {
+  __host__ __device__ __forceinline__ size_t
+  offset(int kind, int t, const uint16_t *pages) const {
     const int slot = t % slots;
     return size_t(pages[slot / page_slots]) * stride + kind * page_slots +
            slot % page_slots;
   }
 };
-// The kept codes of a layer cover positions `first` to `end`. Whoever overwrites
-// one of these in the cache moves `end` back to it.
+// The kept codes of a layer cover positions `first` to `end`. Whoever
+// overwrites one of these in the cache moves `end` back to it.
 struct HistoryCodes {
   TilePages layout;
   int first, end;
@@ -58,9 +59,9 @@ struct ChunkAttention {
   uint16_t pages[CA_PAGES];
   float *ml, *partial;
   int pos, rows;
-  int first_row; // of this launch
-  int capacity; // slots of the KV ring
-  int window;   // newest keys a query may read, itself included
+  int first_row;              // of this launch
+  int capacity;               // slots of the KV ring
+  int window;                 // newest keys a query may read, itself included
   int first_tile, tile_count; // those of this launch
   int splits, first_split, records; // records of a row over all launches
   ChunkTree tree;
@@ -69,7 +70,8 @@ struct ChunkAttention {
 constexpr int CA_LANES = 4;
 struct ChunkLanes {
   ChunkAttention lane[CA_LANES];
-  int first[CA_LANES]; // row, tile or block of each lane, as the kernel counts them
+  int first[CA_LANES]; // row, tile or block of each lane, as the kernel counts
+                       // them
   __device__ __forceinline__ int of(int i) const {
     return (i >= first[1]) + (i >= first[2]) + (i >= first[3]);
   }
@@ -90,7 +92,8 @@ __device__ __forceinline__ void ca_load(uint32_t (&r)[4], unsigned address) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
                "{%0, %1, %2, %3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(address) : "memory");
+               : "r"(address)
+               : "memory");
 }
 __device__ __forceinline__ void ca_mma_s8(int (&c)[4], const uint32_t (&a)[4],
                                           uint32_t b0, uint32_t b1) {
@@ -112,8 +115,8 @@ __device__ __forceinline__ void ca_mma_u8(int (&c)[4], const uint32_t (&a)[4],
 __device__ __forceinline__ uint32_t ca_code(float x, float scale) {
   return __float_as_uint(__fmaf_rn(x, scale, 12582912.f));
 }
-__device__ __forceinline__ uint32_t ca_bytes(uint32_t a, uint32_t b,
-                                             uint32_t c, uint32_t d) {
+__device__ __forceinline__ uint32_t ca_bytes(uint32_t a, uint32_t b, uint32_t c,
+                                             uint32_t d) {
   return __byte_perm(__byte_perm(a, b, 0x0040), __byte_perm(c, d, 0x0040),
                      0x5410);
 }
@@ -137,8 +140,9 @@ __device__ __forceinline__ float ca_largest(const float (&x)[4]) {
                fmaxf(fabsf(x[2]), fabsf(x[3])));
 }
 
-// Encodes the keys or values of one KV head, as `kind` counts them. A warp encodes the
-// four keys of one MMA column group, a lane four dimensions of each.
+// Encodes the keys or values of one KV head, as `kind` counts them. A warp
+// encodes the four keys of one MMA column group, a lane four dimensions of
+// each.
 template <int Warps>
 __device__ __forceinline__ void encode_tile(const ChunkAttention &a, int index,
                                             int kind) {
@@ -156,8 +160,9 @@ __device__ __forceinline__ void encode_tile(const ChunkAttention &a, int index,
       const int key = ca_key(group / 4, group % 4, i), t = base + key;
       float x[4] = {0, 0, 0, 0};
       if (t < end) {
-        const bf16 *row = t < a.pos ? cache + size_t(t % a.capacity) * 2 * CA_DIM
-                                    : chunk + size_t(t - a.pos) * 2 * CA_DIM;
+        const bf16 *row = t < a.pos
+                              ? cache + size_t(t % a.capacity) * 2 * CA_DIM
+                              : chunk + size_t(t - a.pos) * 2 * CA_DIM;
         ca_read(x, row + kh * CA_DIM + 4 * lane);
       }
       const float top = ca_top(ca_largest(x), 32);
@@ -198,7 +203,8 @@ __global__ void __launch_bounds__(Warps * 32)
   encode_tile<Warps>(a, a.first_tile + blockIdx.x - l.first[i], blockIdx.y);
 }
 
-// Tile t of a block has its keys in step 2t of the ring and its values in 2t + 1.
+// Tile t of a block has its keys in step 2t of the ring and its values in 2t
+// + 1.
 struct ChunkShared {
   ChunkTile tiles[CA_STAGES];
   BulkRing<CA_STAGES> ring;
@@ -270,8 +276,8 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
                    ca_code(x[b][2], scale), ca_code(x[b][3], scale));
     // Turns a product of codes and key scales into a score in units of log2,
     // divided by sqrt(CA_DIM). Not zero, for the sake of an infinite maximum.
-    qs[h] = fmaxf(top, 1e-30f) *
-            (0.08838834764831845f * 1.4426950408889634f / 127);
+    qs[h] =
+        fmaxf(top, 1e-30f) * (0.08838834764831845f * 1.4426950408889634f / 127);
   }
 
   constexpr int key_tiles = CA_KEYS / 8, dim_tiles = CA_DIM / 8;
@@ -281,10 +287,10 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
   float sum[2] = {0, 0};
   float acc[dim_tiles][4];
 #pragma unroll
-  for (int n = 0; n < dim_tiles; n++)
+  for (auto &row : acc)
 #pragma unroll
-    for (int i = 0; i < 4; i++)
-      acc[n][i] = 0;
+    for (auto &sum : row)
+      sum = 0;
 
   for (int step = 0; step < steps; step += 2) {
     const int base = (begin + step / 2) * CA_KEYS;
@@ -333,10 +339,10 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
     }
     float top[2] = {-INFINITY, -INFINITY};
 #pragma unroll
-    for (int n = 0; n < key_tiles; n++)
+    for (auto &pair : s)
 #pragma unroll
       for (int i = 0; i < 4; i++)
-        top[i / 2] = fmaxf(top[i / 2], s[n][i]);
+        top[i / 2] = fmaxf(top[i / 2], pair[i]);
     float keep[2], largest[2] = {0, 0};
 #pragma unroll
     for (int h = 0; h < 2; h++) {
@@ -423,7 +429,8 @@ __global__ void __launch_bounds__(CA_THREADS)
 __global__ void __launch_bounds__(CA_THREADS)
     lane_attention(const __grid_constant__ ChunkLanes l) {
   const int i = l.of(blockIdx.x);
-  attend_chunk<true>(l.lane[i], blockIdx.x - l.first[i], blockIdx.y, blockIdx.z);
+  attend_chunk<true>(l.lane[i], blockIdx.x - l.first[i], blockIdx.y,
+                     blockIdx.z);
 }
 
 // The fewest splits that leave few SMs idle in the last round of blocks.
@@ -440,21 +447,23 @@ static int chunk_attention_splits(int blocks, int tiles, int limit, int sms) {
   return best;
 }
 
-// Moves the ends of `codes` past a pass that reads `tiles` tiles from tile `first`
-// on. Returns the first of them to encode.
+// Moves the ends of `codes` past a pass that reads `tiles` tiles from tile
+// `first` on. Returns the first of them to encode.
 static int extend_codes(HistoryCodes &codes, int end, int first, int tiles) {
   const int begin = first * CA_KEYS;
   if (begin < codes.first || begin > codes.end)
     codes.first = codes.end = begin;
   const int missing = codes.end / CA_KEYS;
   codes.end = end;
-  codes.first = std::max(codes.first, (first + tiles - codes.layout.slots) * CA_KEYS);
+  codes.first =
+      std::max(codes.first, (first + tiles - codes.layout.slots) * CA_KEYS);
   return missing;
 }
 
 static cudaError_t chunk_workspace(Context *c) {
-  return c->chunk_workspace ? cudaSuccess
-                            : cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL);
+  return c->chunk_workspace
+             ? cudaSuccess
+             : cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL);
 }
 // Has `a` read the kept codes, up to tile `last`.
 static void read_codes(ChunkAttention &a, const HistoryCodes &codes, int last) {
@@ -479,7 +488,8 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
   if (auto e = chunk_workspace(c))
     return e;
   constexpr int smem = sizeof(ChunkShared);
-  const auto attend = a.tree.on ? chunk_attention<true> : chunk_attention<false>;
+  const auto attend =
+      a.tree.on ? chunk_attention<true> : chunk_attention<false>;
   if (auto e = cudaFuncSetAttribute(
           attend, cudaFuncAttributeMaxDynamicSharedMemorySize, smem))
     return e;
@@ -531,8 +541,8 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
   return cudaGetLastError();
 }
 
-// Attention of several conversations in the launches of one. `lanes` hold the queries,
-// keys, values and cache of each and count their rows from 0.
+// Attention of several conversations in the launches of one. `lanes` hold the
+// queries, keys, values and cache of each and count their rows from 0.
 static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
                                          HistoryCodes *const *codes, bf16 *out,
                                          const bf16 *gate) {
@@ -551,7 +561,8 @@ static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
     ChunkAttention &a = l.lane[i];
     a.first_tile = std::max(0, a.pos - a.window + 1) / CA_KEYS;
     a.tile_count = (a.pos + a.rows - 1) / CA_KEYS - a.first_tile + 1;
-    const int from = extend_codes(*codes[i], a.pos + a.rows, a.first_tile, a.tile_count);
+    const int from =
+        extend_codes(*codes[i], a.pos + a.rows, a.first_tile, a.tile_count);
     read_codes(a, *codes[i], a.first_tile + a.tile_count - 1);
     ChunkAttention &fresh = coded.lane[i] = a;
     fresh.first_tile = std::max(a.first_tile, from);
@@ -568,14 +579,16 @@ static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
     lane_codes<CA_WARPS><<<tiles, CA_THREADS>>>(coded);
 
   const int heads = rows * row_heads;
-  const int splits = chunk_attention_splits(
-      blocks * CA_KV_HEADS, read, int(CA_PARTIAL / (heads * CA_RECORD)), c->sms);
-  auto ml = (float *)((char *)c->chunk_workspace + CA_CODES);
+  const int splits =
+      chunk_attention_splits(blocks * CA_KV_HEADS, read,
+                             int(CA_PARTIAL / (heads * CA_RECORD)), c->sms);
+  auto *ml = (float *)((char *)c->chunk_workspace + CA_CODES);
   float *partial = ml + size_t(heads) * splits * 2;
   for (int i = 0, record = 0; i < count; i++) {
     ChunkAttention &a = l.lane[i];
     a.splits = a.records = splits;
-    a.ml = ml + size_t(record) * 2, a.partial = partial + size_t(record) * CA_DIM;
+    a.ml = ml + size_t(record) * 2,
+    a.partial = partial + size_t(record) * CA_DIM;
     record += a.rows * row_heads * splits;
   }
   lane_attention<<<dim3(blocks, CA_KV_HEADS, splits), CA_THREADS, smem>>>(l);
@@ -584,14 +597,14 @@ static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
 }
 
 // `prepare_qk` for the rows of every lane.
-__global__ void lane_qk(const __grid_constant__ ChunkLanes l, float eps, float theta,
-                        float multiplier) {
+__global__ void lane_qk(const __grid_constant__ ChunkLanes l, float eps,
+                        float theta, float multiplier) {
   const int i = l.of(blockIdx.y);
   const ChunkAttention &a = l.lane[i];
   prepare_head(blockIdx.y - l.first[i], blockIdx.x, const_cast<bf16 *>(a.q),
                const_cast<bf16 *>(a.k), a.v, const_cast<bf16 *>(a.kc),
-               const_cast<bf16 *>(a.vc), CA_KV_HEADS * CA_HEADS, CA_KV_HEADS, a.pos,
-               a.capacity, eps, theta, multiplier, a.tree);
+               const_cast<bf16 *>(a.vc), CA_KV_HEADS * CA_HEADS, CA_KV_HEADS,
+               a.pos, a.capacity, eps, theta, multiplier, a.tree);
 }
 // A conversation's part of a verify pass, as the engine declares it.
 struct AttentionLane {
@@ -600,12 +613,13 @@ struct AttentionLane {
   const void *tree; // null for a chain
   int pos, rows, capacity, window;
 };
-// Prepares the queries and keys of several conversations, appends to their caches and
-// attends, in as many launches as one takes. The rows of the lanes follow each other.
+// Prepares the queries and keys of several conversations, appends to their
+// caches and attends, in as many launches as one takes. The rows of the lanes
+// follow each other.
 extern "C" int gl_lane_attention(Context *c, void *q, void *k, const void *v,
                                  const void *gate, void *out,
-                                 const AttentionLane *lanes, int count, float eps,
-                                 float theta, float multiplier) {
+                                 const AttentionLane *lanes, int count,
+                                 float eps, float theta, float multiplier) {
   ChunkLanes l{};
   HistoryCodes *codes[CA_LANES];
   bool fits = count > 0 && count <= CA_LANES;
@@ -627,15 +641,18 @@ extern "C" int gl_lane_attention(Context *c, void *q, void *k, const void *v,
     rows += from.rows;
     const int oldest = std::max(0, from.pos - from.window + 1) / CA_KEYS;
     fits = from.rows > 0 && (!from.tree || from.rows <= TREE_ROWS) &&
-           (from.pos + from.rows - 1) / CA_KEYS - oldest < from.codes->layout.slots;
+           (from.pos + from.rows - 1) / CA_KEYS - oldest <
+               from.codes->layout.slots;
   }
   if (!fits) {
-    snprintf(error_text, sizeof(error_text), "unsupported lanes of a verify pass");
+    snprintf(error_text, sizeof(error_text),
+             "unsupported lanes of a verify pass");
     return -1;
   }
-  lane_qk<<<dim3(CA_KV_HEADS * CA_HEADS + CA_KV_HEADS, rows), 128>>>(l, eps, theta,
-                                                                    multiplier);
+  lane_qk<<<dim3(CA_KV_HEADS * CA_HEADS + CA_KV_HEADS, rows), 128>>>(
+      l, eps, theta, multiplier);
   CU(cudaGetLastError());
-  CU(launch_lane_attention(c, l, count, codes, (bf16 *)out, (const bf16 *)gate));
+  CU(launch_lane_attention(c, l, count, codes, (bf16 *)out,
+                           (const bf16 *)gate));
   return 0;
 }

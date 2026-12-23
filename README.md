@@ -294,7 +294,7 @@ Video is an explicit Glimmer extension, because the Anthropic Messages schema ha
 {"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"<base64>"}}
 ```
 
-Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. Image preprocessing allows up to 4,096 merged tokens; video uses at most 256 per frame group. Inputs are bounded by the 64 MiB HTTP body limit and the context budget.
+Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. An image takes up to 4,096 tokens of 28 × 28 pixels. A pair of frames takes up to 256 of 56 × 56 pixels, as Glimmer 1.5 averages every 2 × 2 patches of a video. Inputs are bounded by the 64 MiB HTTP body limit and the context budget.
 
 Tool choice supports `auto` and `none`. Forced tool choice returns an error. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools.
 
@@ -317,12 +317,14 @@ To use it from Codex, set `wire_api` to `responses` and `base_url` to `http://12
 See [docs/results.md](docs/results.md) for measurements and transcripts, and [docs/comparison](docs/comparison/README.md) for the scripts and raw data behind the comparison with other engines. Core checks:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --release
+mise install # the linters
+PYTHON=~/.venv/bin/python tools/check.sh
+cargo build --release
 ./target/release/outshine-engine inspect models/Muse-Glimmer-1.5-30B-NVFP4
 ./target/release/outshine-engine self-test
 ```
+
+`tools/check.sh` runs everything that needs no GPU: Clippy, rustfmt and the unit tests, clang-tidy, clang-format and nvcc with warnings as errors for the kernels and benchmarks, Ruff and basedpyright, ShellCheck and shfmt, `cargo deny`, `cargo machete` and `typos`. The rules are strict and any finding fails the run. A rule that is off has its reason next to it, in `Cargo.toml`, `.clang-tidy`, `pyproject.toml`, `.shellcheckrc` or `deny.toml`. An exception in the code needs a reason too. It needs clang-tidy and clang-format from the system, and a Python with PyTorch in `PYTHON`.
 
 With the server running, prepare the fixtures using Python with Pillow installed, then exercise the API:
 
@@ -340,7 +342,7 @@ cargo test --release --locked -- --ignored --test-threads=1
 
 Performance is measured with `tests/benchmark.py` against a running server and compared between commits; see [docs/benchmarking.md](docs/benchmarking.md) and the [optimization ledger](docs/optimization-ledger.md).
 
-The numerical reference tests require PyTorch, NumPy, Pillow, and safetensors. They compare CUDA outputs against independent eager calculations, including sliding-cache wraparound and full/window vision attention. `tests/vision_reference.py` compares the entire image encoder on `artifacts/shapes.png` against the native `vision` command output.
+The numerical reference tests require PyTorch, NumPy, Pillow, and safetensors. They compare CUDA outputs against independent eager calculations, including sliding-cache wraparound and full/window vision attention. `tests/vision_reference.py` compares the entire encoder against what the `vision` and `video` commands saved for the fixtures.
 
 ```sh
 mkdir -p artifacts
@@ -348,7 +350,9 @@ mkdir -p artifacts
 python3 tests/kernels.py
 python3 tests/head_scales.py
 ./target/release/outshine-engine vision models/Muse-Glimmer-1.5-30B-NVFP4 artifacts/shapes.png
-python3 tests/vision_reference.py
+python3 tests/vision_reference.py image
+./target/release/outshine-engine video models/Muse-Glimmer-1.5-30B-NVFP4 artifacts/moving-ball.mp4
+python3 tests/vision_reference.py video
 ```
 
 ## Sources

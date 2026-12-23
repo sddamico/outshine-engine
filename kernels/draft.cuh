@@ -14,13 +14,14 @@ struct DraftKv {
 
 template <int WM, int MR, bool N8, typename Out,
           bool Unroll2 = (WM != 2 || MR != 2)>
-__global__ void __launch_bounds__(WM * 128,
-                                  WM <= 1 ? 8 : (WM <= 2 ? 4 : (WM <= 4 ? 2 : 1)))
+__global__ void
+__launch_bounds__(WM * 128, WM <= 1 ? 8 : (WM <= 2 ? 4 : (WM <= 4 ? 2 : 1)))
     draft_gemm4_reg(const uint8_t *__restrict__ w,
                     const uint8_t *__restrict__ scales, float global,
                     const bf16 *__restrict__ x, Out *__restrict__ out, int m,
                     int n, int k) {
-  w4a16_tile<WM, MR, N8 ? 8 : 16, Out, Unroll2>(blockIdx.x, w, scales, global, x, out, m, n, k);
+  w4a16_tile<WM, MR, N8 ? 8 : 16, Out, Unroll2>(blockIdx.x, w, scales, global,
+                                                x, out, m, n, k);
 }
 
 template <bool N8>
@@ -28,7 +29,7 @@ __global__ void __launch_bounds__(128, 8)
     draft_kv(const __grid_constant__ DraftKv kv, const bf16 *x, int n) {
   const auto &p = kv.matrices[blockIdx.y];
   w4a16_tile<1, 1, N8 ? 8 : 16, bf16>(blockIdx.x, p.w, p.scales, p.global, x,
-                                   p.out, 1024, n, 6656);
+                                      p.out, 1024, n, 6656);
 }
 
 template <int WM, int MR, bool N8, typename Out>
@@ -85,7 +86,7 @@ __global__ void __launch_bounds__(DG_WARPS * 32)
           s1 = fp8(scales[idx / 16 + 1]) * global;
     // Store eight BF16 elements at once. Scalar writes here send the whole
     // warp to just two shared-memory banks.
-    const uint32_t *words = (const uint32_t *)&packed;
+    const auto *words = (const uint32_t *)&packed;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       float s = i < 2 ? s0 : s1;
@@ -102,8 +103,9 @@ __global__ void __launch_bounds__(DG_WARPS * 32)
 #pragma unroll
     for (int t = 0; t < NT; t++) {
       int nrow = n0 + t * 16 + row;
-      uint4 *dst = (uint4 *)(shared.tiles.x[warp][t] + row * DG_STRIDE + half * 32);
-      const uint4 *src = (const uint4 *)(x + size_t(nrow) * k + k0 + half * 32);
+      auto *dst =
+          (uint4 *)(shared.tiles.x[warp][t] + row * DG_STRIDE + half * 32);
+      const auto *src = (const uint4 *)(x + size_t(nrow) * k + k0 + half * 32);
 #pragma unroll
       for (int i = 0; i < 4; i++)
         dst[i] = nrow < n ? src[i] : make_uint4(0, 0, 0, 0);
@@ -148,9 +150,9 @@ extern "C" int dr_gemm4(const void *w, const void *scales, float global,
              k);
     return -1;
   }
-  auto u8 = (const uint8_t *)w;
-  auto s8 = (const uint8_t *)scales;
-  auto xb = (const bf16 *)x;
+  const auto *u8 = (const uint8_t *)w;
+  const auto *s8 = (const uint8_t *)scales;
+  const auto *xb = (const bf16 *)x;
   if (n <= 8) {
     if (float_out)
       dispatch_draft_gemm4_reg<true, float>(u8, s8, global, xb, (float *)out, m,
@@ -196,8 +198,9 @@ extern "C" int dr_kv(const Projection *p, int count, const void *x, int n) {
 }
 
 // Grouped dynamic convolution along the block. Tap t mixes in the row t
-// positions earlier in the same block of 16, weighted by the shared base kernel plus
-// the row's projected per-group delta; taps before the block start add nothing.
+// positions earlier in the same block of 16, weighted by the shared base kernel
+// plus the row's projected per-group delta; taps before the block start add
+// nothing.
 template <bool Residual>
 __global__ void draft_conv(const bf16 *x, const bf16 *coeff, const bf16 *base,
                            bf16 *out) {
@@ -216,8 +219,8 @@ __global__ void draft_conv(const bf16 *x, const bf16 *coeff, const bf16 *base,
 extern "C" int dr_conv(const void *x, const void *coeff, const void *base,
                        void *out, int rows, int side) {
   auto kernel = side ? draft_conv<true> : draft_conv<false>;
-  kernel<<<dim3(6656 / 256, rows), 256>>>(
-      (const bf16 *)x, (const bf16 *)coeff, (const bf16 *)base, (bf16 *)out);
+  kernel<<<dim3(6656 / 256, rows), 256>>>((const bf16 *)x, (const bf16 *)coeff,
+                                          (const bf16 *)base, (bf16 *)out);
   CU(cudaGetLastError());
   return 0;
 }
@@ -230,12 +233,13 @@ constexpr int DA_SPLITS = 32;
 static int draft_attention_splits(int keys) {
   return std::min(DA_SPLITS, (keys + PA_KEYS - 1) / PA_KEYS);
 }
-// Scores of the candidates of every step after each candidate of the step before,
-// or after the anchor at the first: `transitions[step][previous][candidate]` is
-// `sum_r P[previous][r] h[step][r] S[candidate][r]`, with `P h` a BF16 product as
-// in the reference selector. A block takes a step, a thread one pair.
+// Scores of the candidates of every step after each candidate of the step
+// before, or after the anchor at the first:
+// `transitions[step][previous][candidate]` is `sum_r P[previous][r] h[step][r]
+// S[candidate][r]`, with `P h` a BF16 product as in the reference selector. A
+// block takes a step, a thread one pair.
 constexpr int DS_RANK = 256, DS_TOP = 16;
-__global__ void __launch_bounds__(DS_TOP * DS_TOP)
+__global__ void __launch_bounds__(DS_TOP *DS_TOP)
     draft_transitions(const uint32_t *__restrict__ predecessor,
                       const uint32_t *__restrict__ successor, int vocab,
                       const uint32_t *__restrict__ hidden,
@@ -248,7 +252,8 @@ __global__ void __launch_bounds__(DS_TOP * DS_TOP)
   if (tid < words) {
     // Tokens past the codebooks share their last row.
     const auto value = [&](const uint32_t *codebook, int token) {
-      const uint32_t word = codebook[size_t(min(token, vocab - 1)) * words + tid];
+      const uint32_t word =
+          codebook[size_t(min(token, vocab - 1)) * words + tid];
       return __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 &>(word));
     };
     const uint32_t word = hidden[step * words + tid];
@@ -318,7 +323,7 @@ extern "C" int dr_attention(const void *q, const void *k, const void *v,
   }
   int splits =
       draft_attention_splits(pos + rows - std::max(low, pos - window + 1));
-  float *ml = (float *)workspace;
+  auto *ml = (float *)workspace;
   float *partial = ml + size_t(rows) * qheads * splits * 2;
   launch_prefill_attention<true>(
       dim3(1, kvheads, splits), 1, (const bf16 *)q, (const bf16 *)k,
