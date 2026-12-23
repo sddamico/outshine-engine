@@ -34,6 +34,36 @@ const VERIFY_ROWS: usize = 64;
 const HEAD_BITS: i32 = 3;
 const HEAD_ERROR: f32 = 0.08;
 
+/// The 64 logits of each row, their tokens and then the limit of each row, as
+/// the GPU leaves them.
+struct Screened(Vec<u32>);
+impl Screened {
+    /// Row `row` with its logits capped.
+    fn get(&self, row: usize, c: &TextConfig) -> Result<Ranked> {
+        let rows = self.0.len() / (2 * VERIFY_TOP_K + 1);
+        let (logits, rest) = self.0.split_at(rows * VERIFY_TOP_K);
+        let (ids, limits) = rest.split_at(rows * VERIFY_TOP_K);
+        let of_row = row * VERIFY_TOP_K..(row + 1) * VERIFY_TOP_K;
+        let logit = |bits: u32| {
+            let logit = f32::from_bits(bits);
+            ensure!(logit.is_finite(), "invalid verification logits");
+            Ok(c.softcap(logit))
+        };
+        let mut top = [Candidate::default(); VERIFY_TOP_K];
+        let given = logits[of_row.clone()].iter().zip(&ids[of_row]);
+        for (candidate, (&bits, &id)) in top.iter_mut().zip(given) {
+            *candidate = Candidate {
+                logit: logit(bits)?,
+                id,
+            };
+        }
+        Ok(Ranked {
+            top,
+            limit: logit(limits[row])?,
+        })
+    }
+}
+
 pub(super) struct Target {
     /// `[chunk rows, TAPS, hidden]` from the last batched forward pass.
     features: Buffer,
@@ -212,11 +242,17 @@ impl Model {
 
     pub fn verify_sampled(&mut self, tree: &Tree, sampler: &mut Sampler) -> Result<Walk> {
         self.verify_hidden(tree)?;
-        let rows = match &self.dflash.as_ref().unwrap().screen {
-            Some(screen) => self.screened(screen, tree.rows())?,
-            None => self.ranked(0, tree.rows())?,
-        };
-        sampler.walk(tree, &rows, |row| Ok(self.ranked(row, 1)?[0]))
+        let exact = |row| Ok(self.ranked(row, 1)?[0]);
+        match &self.dflash.as_ref().unwrap().screen {
+            Some(screen) => {
+                let rows = self.screened(screen, tree.rows())?;
+                sampler.walk(tree, |row| rows.get(row, &self.config), exact)
+            }
+            None => {
+                let rows = self.ranked(0, tree.rows())?;
+                sampler.walk(tree, |row| Ok(rows[row]), exact)
+            }
+        }
     }
 
     /// The likeliest next tokens after `n` rows of the last pass from row
@@ -232,13 +268,11 @@ impl Model {
         Ok(rows.iter().map(|row| row.map(capped).into()).collect())
     }
 
-    /// As `ranked`, of the first `n` rows and among the tokens that the
-    /// head's copy lists.
-    fn screened(&self, screen: &Screen, n: usize) -> Result<Vec<Ranked>> {
+    /// Ranks tokens after the first `n` rows of the last pass by the head's copy.
+    fn screened(&self, screen: &Screen, n: usize) -> Result<Screened> {
         let d = self.dflash.as_ref().unwrap();
-        let vocab = self.config.vocab_size;
-        let head = ScreenedHead::new(&self.head, Some(&screen.copy), vocab);
-        let mut host = vec![0u32; n * (2 * VERIFY_TOP_K + 1)];
+        let head = ScreenedHead::new(&self.head, Some(&screen.copy), self.config.vocab_size);
+        let mut rows = Screened(vec![0; n * (2 * VERIFY_TOP_K + 1)]);
         check(unsafe {
             gl_screen_top64(
                 &head,
@@ -247,36 +281,10 @@ impl Model {
                 HEAD_ERROR,
                 d.logits.p(),
                 screen.workspace.p(),
-                host.as_mut_ptr().cast(),
+                rows.0.as_mut_ptr().cast(),
             )
         })?;
-        let (logits, rest) = host.split_at(n * VERIFY_TOP_K);
-        let (ids, limits) = rest.split_at(n * VERIFY_TOP_K);
-        let logit = |bits: u32| {
-            let logit = f32::from_bits(bits);
-            ensure!(logit.is_finite(), "invalid verification logits");
-            Ok(self.config.softcap(logit))
-        };
-        let rows = logits
-            .as_chunks::<VERIFY_TOP_K>()
-            .0
-            .iter()
-            .zip(ids.as_chunks::<VERIFY_TOP_K>().0);
-        rows.zip(limits)
-            .map(|((logits, ids), &limit)| {
-                let mut top = [Candidate::default(); VERIFY_TOP_K];
-                for ((c, &bits), &id) in top.iter_mut().zip(logits).zip(ids) {
-                    *c = Candidate {
-                        logit: logit(bits)?,
-                        id,
-                    };
-                }
-                Ok(Ranked {
-                    top,
-                    limit: logit(limit)?,
-                })
-            })
-            .collect()
+        Ok(rows)
     }
 
     /// The target's greedy next token after each row of the tree.
@@ -284,7 +292,7 @@ impl Model {
     pub fn verify(&mut self, tree: &Tree) -> Result<Vec<u32>> {
         self.verify_hidden(tree)?;
         let greedy = |row| {
-            let walk = Sampler::new(0., 1., 1, 1).walk(&Tree::new(0), &[row], |_| Ok(row))?;
+            let walk = Sampler::new(0., 1., 1, 1).walk(&Tree::new(0), |_| Ok(row), |_| Ok(row))?;
             Ok(walk.next)
         };
         self.ranked(0, tree.rows())?
@@ -385,8 +393,8 @@ mod tests {
         tree: &Tree,
         rows: &[[Candidate; VERIFY_TOP_K]],
     ) -> Result<Walk> {
-        let rows: Vec<_> = rows.iter().map(|&row| row.into()).collect();
-        sampler.walk(tree, &rows, |_| unreachable!("the rows are exact"))
+        let ranked = |row: usize| Ok(rows[row].into());
+        sampler.walk(tree, ranked, |_| unreachable!("the rows are exact"))
     }
 
     fn chain(tokens: &[u32]) -> Tree {
@@ -680,6 +688,8 @@ mod tests {
             m.verify_hidden(&chain(pass))?;
             let screen = m.dflash.as_ref().unwrap().screen.as_ref();
             let rows = m.screened(screen.context("no room for the copy")?, COPIED)?;
+            let rows = (0..COPIED).map(|row| rows.get(row, &m.config));
+            let rows = rows.collect::<Result<Vec<_>>>()?;
             for (row, exact) in rows.iter().zip(m.ranked(0, COPIED)?) {
                 // The two sum in different orders, which may round to neighbours.
                 let step = |logit: f32| logit.abs() / 128.;
@@ -697,10 +707,14 @@ mod tests {
                 let mut sampler = Sampler::new(temperature, 0.95, 64, 1);
                 let opened = std::cell::Cell::new(0);
                 for row in &rows {
-                    sampler.walk(&Tree::new(0), &[*row], |_| {
-                        opened.set(opened.get() + 1);
-                        Ok(m.ranked(0, 1)?[0])
-                    })?;
+                    sampler.walk(
+                        &Tree::new(0),
+                        |_| Ok(*row),
+                        |_| {
+                            opened.set(opened.get() + 1);
+                            Ok(m.ranked(0, 1)?[0])
+                        },
+                    )?;
                 }
                 *open += opened.get();
             }

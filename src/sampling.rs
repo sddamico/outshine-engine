@@ -180,30 +180,26 @@ impl Sampler {
 
     /// Walks the tree by this sampler's draws from the target's rows. Each
     /// walked row is drawn once, in output order; other rows consume no draws.
-    /// `exact` ranks the whole vocabulary after a row whose draw `rows` leaves
-    /// open.
+    /// `ranked` ranks tokens after a row, `exact` the whole vocabulary where
+    /// that leaves the draw open.
     pub fn walk(
         &mut self,
         tree: &Tree,
-        rows: &[Ranked],
+        ranked: impl Fn(usize) -> Result<Ranked>,
         exact: impl Fn(usize) -> Result<Ranked>,
     ) -> Result<Walk> {
-        ensure!(
-            self.can_verify() && rows.len() == tree.rows(),
-            "invalid verification settings"
-        );
+        ensure!(self.can_verify(), "invalid verification settings");
         let top = if self.greedy() {
             VERIFY_TOP_K
         } else {
             self.top_k
         };
         let settle = |s: &Self, row: usize| {
-            if let Some(token) = s.settle(&rows[row].top[..top], rows[row].limit) {
-                return Ok(token);
+            let settled = |r: Ranked| s.settle(&r.top[..top], r.limit);
+            match settled(ranked(row)?) {
+                Some(token) => Ok(token),
+                None => settled(exact(row)?).context("empty sampling distribution"),
             }
-            let ranked = exact(row)?;
-            s.settle(&ranked.top[..top], ranked.limit)
-                .context("empty sampling distribution")
         };
         if self.greedy() {
             return tree.walk(|row| settle(self, row));
@@ -242,8 +238,7 @@ mod tests {
                 }
                 tree.push(*path.last().unwrap(), u32::MAX);
                 let mut sampler = new();
-                let rows = vec![Ranked::from(row); tree.rows()];
-                let walk = sampler.walk(&tree, &rows, |_| unreachable!())?;
+                let walk = sampler.walk(&tree, |_| Ok(row.into()), |_| unreachable!())?;
                 assert_eq!((walk.path, walk.next), (path, truth[n]));
                 assert_eq!(sampler.sample(&logits)?, truth[n + 1]);
             }

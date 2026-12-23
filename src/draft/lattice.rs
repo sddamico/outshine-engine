@@ -2,7 +2,7 @@
 
 use crate::gpu::{bf16, f32_bf16};
 use crate::speculative::Tree;
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::{cell::OnceCell, cmp::Ordering, collections::BinaryHeap};
 
 /// How sharply lattice scores are read as the probabilities of a step's
 /// candidates, and how much of the noise of the target's draw for that step
@@ -71,38 +71,68 @@ impl PartialEq for Offer {
 }
 impl Eq for Offer {}
 
+/// The candidates of a step before their predecessor is known.
+struct Step {
+    scores: Vec<f32>,
+    /// `rank` values of each.
+    successors: Vec<f32>,
+}
+
+/// Sums in lanes, which the compiler turns into vector instructions.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    const LANES: usize = 16;
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    let mut sums = [0.; LANES];
+    for (a, b) in a.iter().zip(b) {
+        for (sum, (a, b)) in sums.iter_mut().zip(a.iter().zip(b)) {
+            *sum += a * b;
+        }
+    }
+    let rest: f32 = a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum();
+    sums.iter().sum::<f32>() + rest
+}
+
 impl Lattice<'_> {
     fn steps(&self) -> usize {
         self.candidates.len() / self.top_k
     }
 
-    /// Probabilities that the target's draw for `step` takes each of its
+    /// What `step` adds to its candidates' scores whatever token comes before;
+    /// `noise` is what the target's draw for it adds to a token's logit.
+    fn step(&self, step: usize, noise: impl Fn(usize, u32) -> f32) -> Step {
+        let range = step * self.top_k..(step + 1) * self.top_k;
+        let candidates = &self.candidates[range.clone()];
+        let scores = candidates
+            .iter()
+            .zip(&self.unary[range])
+            .map(|(&token, unary)| SHARPNESS * unary + COUPLING * noise(step, token));
+        let mut successors = Vec::with_capacity(self.top_k * self.successor.rank);
+        for &token in candidates {
+            successors.extend(self.successor.row(token));
+        }
+        Step {
+            scores: scores.collect(),
+            successors,
+        }
+    }
+
+    /// Probabilities that the target's draw for step `at` takes each of its
     /// candidates after token `previous`. Candidate `c` scores
     /// `unary[c] + sum_r P[previous][r] h[r] S[c][r]`, with `P h` a BF16
-    /// product as in the reference selector; `noise` is what that draw adds
-    /// to a token's logit.
-    fn follow(&self, step: usize, previous: u32, noise: impl Fn(usize, u32) -> f32) -> Vec<f32> {
+    /// product as in the reference selector.
+    fn follow(&self, step: &Step, at: usize, previous: u32) -> Vec<f32> {
         let rank = self.predecessor.rank;
-        let hidden = &self.hidden[step * rank..][..rank];
+        let hidden = &self.hidden[at * rank..][..rank];
         let gate: Vec<f32> = self
             .predecessor
             .row(previous)
             .zip(hidden)
             .map(|(p, h)| f32_bf16(bf16(p * h)))
             .collect();
-        let range = step * self.top_k..(step + 1) * self.top_k;
-        let scores: Vec<f32> = self.candidates[range.clone()]
-            .iter()
-            .zip(&self.unary[range])
-            .map(|(&candidate, unary)| {
-                let transition: f32 = self
-                    .successor
-                    .row(candidate)
-                    .zip(&gate)
-                    .map(|(s, g)| s * g)
-                    .sum();
-                SHARPNESS * (unary + transition) + COUPLING * noise(step, candidate)
-            })
+        let successors = step.successors.chunks_exact(rank);
+        let scores: Vec<f32> = successors
+            .zip(&step.scores)
+            .map(|(successor, own)| own + SHARPNESS * dot(successor, &gate))
             .collect();
         let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let weights: Vec<f32> = scores.iter().map(|s| (s - top).exp()).collect();
@@ -119,13 +149,14 @@ impl Lattice<'_> {
         let mut tree = Tree::new(anchor);
         let mut open = BinaryHeap::new();
         let mut order = 0;
-        let mut offer = |open: &mut BinaryHeap<Offer>, parent, step, previous, path: f32| {
+        let steps: Vec<OnceCell<Step>> = (0..self.steps()).map(|_| OnceCell::new()).collect();
+        let mut offer = |open: &mut BinaryHeap<Offer>, parent, step: usize, previous, path: f32| {
             if step == self.steps() {
                 return;
             }
             let candidates = &self.candidates[step * self.top_k..];
-            for (&token, probability) in candidates.iter().zip(self.follow(step, previous, &noise))
-            {
+            let known = steps[step].get_or_init(|| self.step(step, &noise));
+            for (&token, probability) in candidates.iter().zip(self.follow(known, step, previous)) {
                 open.push(Offer {
                     probability: path * probability,
                     order,
@@ -180,7 +211,11 @@ mod tests {
             return Vec::new();
         }
         let mut all = Vec::new();
-        for (c, q) in l.follow(step, previous, QUIET).into_iter().enumerate() {
+        for (c, q) in l
+            .follow(&l.step(step, QUIET), step, previous)
+            .into_iter()
+            .enumerate()
+        {
             let token = l.candidates[step * l.top_k + c];
             let path = [&path[..], &[token]].concat();
             all.push((path.clone(), p * q));
