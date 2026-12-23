@@ -80,6 +80,7 @@ already read, in milliseconds:
 - `plain_ms`: the median decode step without drafts
 - `pass_ms`: the median verification pass by number of rows, from 1 to 64, with
   kept history codes if they fit
+- `tree_ms`: the same for draft trees of 16 to 32 rows
 - `round_ms`, `verify_ms`, `draft_ms` and `tokens_per_verify`: the means of 300
   tokens decoded with draft trees
 

@@ -2,7 +2,7 @@
 
 Outshine is a Rust inference engine and local Messages API for Muse Glimmer 1.5 on the RTX 5090. CUDA kernels execute the model directly; serving does not use Python, llama.cpp, vLLM, or a remote inference backend.
 
-On 160 turns recorded from Claude Code sessions it generates 541 tokens a second, against 409 for Infernix, 352 for Loopy and 260 for mengine on the same card. [Results](docs/results.md) has the other measurements, including the ones it loses.
+On 160 turns recorded from Claude Code sessions it generates 580 tokens a second, against 409 for Infernix, 352 for Loopy and 260 for mengine on the same card. [Results](docs/results.md) has the other measurements, including the ones it loses.
 
 By default the official ModelOpt checkpoint stays packed in GPU memory. Text MLPs use custom SM120a NVFP4 Tensor Core kernels for single-token decode and for up to 16 rows. Gate and up share one activation quantization pass. Single-token decode and 16-row gate/up share an extra 812 MB of five-bit scale deltas. Outliers use the original E4M3 scale, preserving all scale values exactly. Other batched MLP products use cuBLASLt. Attention projections and the output head use packed NVFP4/BF16 matrix-vector kernels. Vision loads its mixed NVFP4/MXFP8 weights and temporarily expands individual matrices for BF16 GEMM. The KV cache is BF16.
 
@@ -137,8 +137,8 @@ OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release
 
 The assistant supports greedy decoding and sampling with `top_k` up to 64. For
 higher values, sampling runs on the target alone. The five-layer drafter scores
-16 candidates for each of the next 15 tokens, and the host grows the 31
-likeliest paths into a tree of drafts. The drafter runs on copies of its
+16 candidates for each of the next 15 tokens and every pair of neighbors among
+them, and the host grows the 31 likeliest paths into a tree of drafts. The drafter runs on copies of its
 weights with 3 bits in the MLP and 4 elsewhere, fitted when it loads: they draft
 0.7% fewer accepted tokens and take 0.5 ms off a round. The candidates are the
 best of the 256 tokens that a 1-bit copy of the vocabulary head scores highest,
@@ -159,18 +159,18 @@ The 1-bit copy takes 200 MiB and the 3-bit one 521 MiB. Each is fitted if 6 GiB
 stay free after everything else is loaded, as at the default context; otherwise
 the head scores every token. The memory-saving modes never fit them. The host
 applies the model's soft cap, temperature and top-p to the requested top-k,
-breaking ties by ascending token ID, and walks the
-tree by its draws: a draw that was drafted after the current row moves to that
-row, and the first one that was not becomes the next anchor. The walked rows'
-keys and values then move to the front of the pass. Every token is therefore
+breaking ties by ascending token ID, and walks the tree by its draws: a draw that
+was drafted after the current row moves to that row, and the first one that was
+not becomes the next anchor. The walked rows' keys and values then move to the
+front of the pass. Every token is therefore
 drawn by the target's sampler from the target's logits after the tokens emitted
 before it, one random draw per token, whatever was drafted. A draw takes the
 token of the nucleus whose logit plus Gumbel noise is largest, which is a draw
 from the nucleus's probabilities. The noise is fixed by the seed, the number of
 the draw and the token, so the host adds it to the drafter's scores and the
-tree leans to the tokens the next draws favor. In coding sessions a tree yields
-4.0 tokens per pass where its greedy path alone yields 3.1, and 4.3 with the
-noise.
+tree leans to the tokens the next draws favor. In coding sessions trees of 16
+rows yielded 4.0 tokens per pass where their greedy path alone yielded 3.1, and
+4.3 with the noise. Trees of 32 rows yield 7% to 11% more than those.
 
 A tree that is one chain is all the drafter is sure of for its 15 tokens, and
 a round ends there however sure it is. Where the request's text and that chain
@@ -180,7 +180,7 @@ up to 32 rows. Of the latest 8 such places the one that shares most text is
 copied. Tool calls repeat their wrapping, paths and the lines they edit:
 replayed on the drafts of 19 recorded replies, copies save 8% of the rounds of
 their tool calls, which makes those 1.06 times as fast. A chunk of 32 rows
-takes 0.8 ms longer than one of 16 after 8K tokens and 1.1 ms after 64K. In
+takes 0.2 ms longer than one of 16 after 8K tokens and 0.5 ms after 64K. In
 reasoning 1 round in 134 copies, and the replay takes the same time.
 Where 64 tokens agree, as in a file written anew, the copy is 48 tokens long
 and the chunk has 64 rows, which take 2 ms longer than 32 after 8K tokens and

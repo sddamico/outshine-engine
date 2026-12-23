@@ -605,7 +605,7 @@ pub struct Model {
 /// Free VRAM that optional decode caches leave for lazy CUDA allocations
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
-/// Free VRAM that the history codes and the drafter's head screen leave. The
+/// Free VRAM that the history codes and the low-bit copies of the head leave. The
 /// vision encoder takes 1.7 GiB, its workspace for the largest image 2.2 GiB
 /// and that of long prompts 192 MiB.
 pub(crate) const MEDIA_HEADROOM: usize = 6 << 30;

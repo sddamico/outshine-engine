@@ -1,52 +1,61 @@
 # Results
 
-Validated on December 19–22, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
+Validated on December 19–23, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
 
-## Against Loopy, Infernix and mengine at `1f82e8e`
+## Against Loopy, Infernix and mengine at `1185016`
 
-Every server had the RTX 5090 to itself, on the same day. Coding turns are those
-of the next section. The 120 prompts are Loopy's, answered greedily with up to
-1,024 tokens; the edits and summaries among them ran again with up to 4,096.
+Every server had the RTX 5090 to itself. Infernix and mengine ran on December 22,
+this engine and Loopy's 120 prompts on December 23. Coding turns are those of the
+next section. The 120 prompts are Loopy's, answered greedily with up to 1,024
+tokens; the edits and summaries among them ran again with up to 4,096.
 [comparison](comparison/README.md) has the settings, scripts and raw data.
 
 | Measurement | Loopy | Infernix | mengine | Outshine |
 | --- | ---: | ---: | ---: | ---: |
-| Coding turns, greedy | 351.7 tok/s | 409.4 tok/s | 259.7 tok/s | **540.9 tok/s** |
-| Coding turns, sampled | | 379.2 tok/s | 217.5 tok/s | **500.5 tok/s** |
-| 120 prompts | **429.0 tok/s** | 405.2 tok/s | 239.1 tok/s | 423.9 tok/s |
-| of them, 80 chats | **375.7 tok/s** | 332.3 tok/s | 203.7 tok/s | 355.6 tok/s |
-| 20 code edits | 521.1 tok/s | **598.8 tok/s** | 285.5 tok/s | 532.7 tok/s |
-| 20 summaries | 671.5 tok/s | 861.4 tok/s | 469.4 tok/s | **864.9 tok/s** |
-| 20 code edits, 4,096 tokens | | 449.0 tok/s | | **465.4 tok/s** |
-| 20 summaries, 4,096 tokens | | 711.3 tok/s | | **760.8 tok/s** |
-| New prompt of 4K tokens | 725 ms | 254 ms | 424 ms | **243 ms** |
+| Coding turns, greedy | 351.7 tok/s | 409.4 tok/s | 259.7 tok/s | **579.8 tok/s** |
+| Coding turns, sampled | | 379.2 tok/s | 217.5 tok/s | **542.1 tok/s** |
+| 120 prompts | 433.3 tok/s | 405.2 tok/s | 239.1 tok/s | **465.0 tok/s** |
+| of them, 80 chats | 378.7 tok/s | 332.3 tok/s | 203.7 tok/s | **387.1 tok/s** |
+| 20 code edits | 528.4 tok/s | **598.8 tok/s** | 285.5 tok/s | 586.2 tok/s |
+| 20 summaries | 684.1 tok/s | 861.4 tok/s | 469.4 tok/s | **1021.2 tok/s** |
+| 20 code edits, 4,096 tokens | | 449.0 tok/s | | **496.3 tok/s** |
+| 20 summaries, 4,096 tokens | | 711.3 tok/s | | **867.5 tok/s** |
+| New prompt of 4K tokens | 725 ms | 254 ms | 424 ms | **240 ms** |
 | New prompt of 32K | 6.72 s | 2.30 s | 2.75 s | **2.05 s** |
-| New prompt of 131K | | 13.36 s | 17.31 s | **10.68 s** |
-| Turn of 390 tokens after 4K | 82.4 ms | 50.9 ms | 174 ms | **33.0 ms** |
-| Turn of 390 tokens after 32K | 126 ms | 64.5 ms | 98.6 ms | **36.6 ms** |
-| Turn of 390 tokens after 131K | | 114.2 ms | 189 ms | **52.1 ms** |
+| New prompt of 131K | | 13.36 s | 17.31 s | **10.67 s** |
+| Turn of 390 tokens after 4K | 82.4 ms | 50.9 ms | 174 ms | **32.7 ms** |
+| Turn of 390 tokens after 32K | 126 ms | 64.5 ms | 98.6 ms | **36.7 ms** |
+| Turn of 390 tokens after 131K | | 114.2 ms | 189 ms | **52.4 ms** |
 
-Turn by turn, greedy replies are 1.91 times as fast as Loopy's (95% 1.79–2.03),
-1.40 times Infernix's (1.34–1.46) and 2.39 times mengine's (2.26–2.52). Loopy
-leads on chats because it accepts more drafts a round. It falls behind on replies
-that copy from the conversation, such as tool calls and edits, and after long
-prompts. Its preset is tuned for a context of 8,192 tokens; the coding turns need
-77,824.
+Turn by turn, greedy replies are 2.05 times as fast as Loopy's (95% 1.92–2.19),
+1.47 times Infernix's (1.41–1.53) and 2.51 times mengine's (2.38–2.64); sampled
+ones 1.43 times Infernix's (1.35–1.54) and 2.54 times mengine's (2.35–2.74).
 
-- Loopy's coding turns and prompt times are the second of two runs, each followed
-  by one of this engine, which reached 545.5 and 547.5 tok/s. Other programs kept
-  the CPU busy, so all four ran at a higher CPU priority. Loopy's first run
-  reached 350.5
+- The lead over Loopy on chats is 2%. Both engines answered the 120 prompts
+  twice, by turns, and repeated their rates to within 0.1%
+- Loopy falls behind on replies that copy from the conversation, such as tool
+  calls and edits, and after long prompts. Its preset is tuned for a context of
+  8,192 tokens; the coding turns need 77,824
+- Loopy's coding turns and prompt times are the second of two runs on December
+  22. Its runs and those of this engine had a higher CPU priority than other
+  programs
 - Loopy ran Meta's INT4 GGUF, the others Meta's NVFP4 checkpoint. It decodes
   Glimmer only greedily, and the largest context tried was 77,824
 - Without a thinking budget, Infernix ends the reasoning of a reply of 1,024
   tokens after 768, so it writes more of the easily copied answers. The runs of
   4,096 tokens mostly avoid that
 
-All 27 GPU tests, 51 unit tests, the kernel tests, Clippy and formatting
-passed, and Claude Code read, edited and resumed a 145K-token session. The
-scores of 4,096 tokens of code equal those of `4bbdd06`. No coding benchmark
-has compared the quality of the engines' answers.
+At the default 262,144 tokens a conversation of 254,158 tokens was read in 27.2 s
+and came back from the host in 0.19 s. The largest image was answered correctly
+next to it, with 1,616 MiB of VRAM free at the lowest point.
+
+All 28 GPU tests, 52 unit tests, the kernel tests, Clippy and formatting
+passed, and Claude Code read, edited and resumed a 145K-token session. Against
+`3e56a05`, the mean negative log-likelihood of 4,096 tokens of code changed by
+−0.0059 ± 0.0034 in passes of 16 rows and −0.0000 ± 0.0032 in passes of 32. The
+target's tokens are now ranked by a low-bit copy of the head, whose error is
+bounded by measurement and not by proof; see [DFlash2](../README.md#dflash2). No
+coding benchmark has compared the quality of the engines' answers.
 
 ## Against Infernix at `4bbdd06`
 

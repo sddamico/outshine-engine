@@ -1,11 +1,11 @@
 # Comparison with other engines
 
 Scripts and raw data behind the first table of [results.md](../results.md), measured on
-December 22, 2026.
+December 22 and 23, 2026.
 
 | Engine | Commit | Weights | Speculation |
 | --- | --- | --- | --- |
-| Outshine | `1f82e8e` | Meta's NVFP4 | DFlash2, copies |
+| Outshine | `1185016` | Meta's NVFP4 | DFlash2, copies |
 | [Loopy](https://github.com/itsthecsguy/loopy) | `a0be70d` | Meta's INT4 GGUF | DFlash2, lookup; its RTX 5090 preset |
 | Infernix | `7cfd7cfae` | Meta's NVFP4, converted | DFlash2, n-grams |
 | [mengine](https://github.com/satellitedown/mengine) | `6cc0510` | Meta's NVFP4 | DFlash2, lookup |
@@ -49,7 +49,8 @@ Infernix ran with a chat template that differs from Meta's only in leaving code 
 
 `data/<measurement>/<engine>-<commit>.json` holds one row per reply: `tokens` generated,
 `seconds` until the client had the reply, and `first`, the seconds of the request for one token
-before it. A `-2` marks a second run. `edits` are the suite's edits and summaries with up to 4,096 tokens. `prompts` and
+before it. A `-2` or `-3` marks another run. `loopy-a0be70d-2` and `-3` of the suite alternated
+with the two of `outshine-1185016`. `edits` are the suite's edits and summaries with up to 4,096 tokens. `prompts` and
 `no-drafter` hold lists for each prompt length: seconds, prompt tokens and cached tokens, or
 tokens a second and tokens.
 
