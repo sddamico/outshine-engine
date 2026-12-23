@@ -77,6 +77,11 @@ fn host_cache() -> anyhow::Result<usize> {
     Ok(mebibytes << 20)
 }
 
+/// File that keeps the host cache from one run of the server to the next.
+fn cache_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("GLIMMER_CACHE_FILE").map(Into::into)
+}
+
 fn escapes() -> anyhow::Result<prompt::Escapes> {
     match std::env::var("GLIMMER_ESCAPES").as_deref() {
         Ok("control") | Err(std::env::VarError::NotPresent) => Ok(prompt::Escapes::ControlTokens),
@@ -142,6 +147,7 @@ fn main() -> anyhow::Result<()> {
                 temperature: default_temperature()?,
                 reasoning_guard: reasoning_guard()?,
                 host_cache: host_cache()?,
+                cache_file: cache_file(),
                 escapes: escapes()?,
             })
         }

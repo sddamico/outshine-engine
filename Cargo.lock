@@ -603,6 +603,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "crc32fast",
  "image",
  "minijinja",
  "minijinja-contrib",

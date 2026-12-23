@@ -197,6 +197,13 @@ replies the model generated.
   100K tokens take about 1.5 GiB
 - An interrupted reply, or one with a malformed tool call, stays cached up to its
   last token
+- `GLIMMER_CACHE_FILE` names a file that keeps all of this over a restart. The
+  server writes it when SIGTERM or SIGINT stops it, and reads it before it serves.
+  A crash loses what was cached since the last clean stop. The file is as large
+  as the host cache in use and holds the text of the conversations, so only its
+  owner can read it. A damaged file, or one from other checkpoints, another
+  context length or memory mode, or a larger `GLIMMER_HOST_CACHE_MIB`, is ignored
+  with a warning
 
 SIGTERM and SIGINT cut off running replies.
 - The template can spell a returned reply differently: it breaks control tokens in

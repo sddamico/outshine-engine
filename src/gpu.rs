@@ -483,6 +483,15 @@ impl Buffer {
     pub(crate) fn byte_len(&self) -> usize {
         self.bytes
     }
+    /// Pinned memory. No copy may still be running.
+    pub(crate) fn host(&self) -> &[u8] {
+        assert!(matches!(self.storage, Storage::Pinned));
+        unsafe { std::slice::from_raw_parts(self.p().cast(), self.bytes) }
+    }
+    pub(crate) fn host_mut(&mut self) -> &mut [u8] {
+        assert!(matches!(self.storage, Storage::Pinned));
+        unsafe { std::slice::from_raw_parts_mut(self.p().cast(), self.bytes) }
+    }
     pub(crate) fn p(&self) -> *mut c_void {
         self.ptr.as_ptr()
     }
