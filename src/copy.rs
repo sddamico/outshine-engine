@@ -10,9 +10,12 @@ const MATCH: usize = 8;
 const OCCURRENCES: usize = 8;
 /// Tokens compared between occurrences.
 const SHARED: usize = 64;
-/// The most drafts a copy adds to a round. With a whole block they fill the
-/// 32 rows a chain pass takes at one price, and fewer than half are accepted.
-pub const EXTENSION: usize = 16;
+/// The drafts a copy adds to a round. With a whole block they fill the 32 rows
+/// a chain pass takes at one price, and fewer than half are accepted.
+const EXTENSION: usize = 16;
+/// The drafts it adds once `SHARED` tokens agree, as in a file written anew:
+/// most are accepted, and 64 rows take 2 ms more than 32.
+pub const LONG_EXTENSION: usize = 48;
 
 /// The number of tokens up to the end of an occurrence.
 type End = NonZeroU32;
@@ -70,8 +73,9 @@ impl Text {
     }
 
     /// The tokens that followed the text and `drafts` where their end occurred
-    /// before, at most `EXTENSION`: of the latest occurrences, the one that
-    /// shares most tokens with them. Empty without an occurrence.
+    /// before, at most `EXTENSION`, or `LONG_EXTENSION` in a long copy: of the
+    /// latest occurrences, the one that shares most tokens with them. Empty
+    /// without an occurrence.
     pub fn after(&self, drafts: &[u32]) -> &[u32] {
         let text = self.tokens.len().min(SHARED.saturating_sub(drafts.len()));
         let end: Vec<u32> = self.tokens[self.tokens.len() - text..]
@@ -96,9 +100,15 @@ impl Text {
         .map(|end| end.get() as usize)
         .filter(|&end| end < self.tokens.len())
         .take(OCCURRENCES)
-        .max_by_key(|&end| (shared(end), end))
-        .map_or(&[], |end| {
-            &self.tokens[end..self.tokens.len().min(end + EXTENSION)]
+        .map(|end| (shared(end), end))
+        .max()
+        .map_or(&[], |(shared, end)| {
+            let most = if shared == SHARED {
+                LONG_EXTENSION
+            } else {
+                EXTENSION
+            };
+            &self.tokens[end..self.tokens.len().min(end + most)]
         })
     }
 }
@@ -156,6 +166,17 @@ mod tests {
         ]
         .concat();
         assert_eq!(text(&ids).after(&[])[0], 40);
+    }
+
+    #[test]
+    fn a_long_copy_reads_further() {
+        let file: Vec<u32> = (100..300).collect();
+        let after = |shared: usize| {
+            let ids = [&file[..], &[1], &file[60 - shared..60]].concat();
+            text(&ids).after(&file[60..64]).to_vec()
+        };
+        assert_eq!(after(59), file[64..80]);
+        assert_eq!(after(60), file[64..112]);
     }
 
     #[test]

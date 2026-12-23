@@ -269,8 +269,8 @@ mod tests {
     use crate::model::MemoryMode;
     use crate::sampling::Sampler;
 
-    /// Rows of a chain tree with its copy.
-    const COPIED: usize = TreeRows::ROWS + crate::copy::EXTENSION;
+    /// Rows of a chain tree with the longest copy.
+    const COPIED: usize = TreeRows::ROWS + crate::copy::LONG_EXTENSION;
 
     fn model() -> Model {
         model_of(4096)
@@ -304,7 +304,7 @@ mod tests {
         let ids = prompt();
         let new = || Sampler::new(1., 0.95, 64, 0x8ebbc34a88231d65);
         let width = m.config.vocab_size;
-        for n in [1, 7, 12, 16, 17, COPIED] {
+        for n in [1, 7, 12, 16, 17, 32, COPIED] {
             let tokens = &ids[..n];
             let greedy = m.verify(&chain(tokens))?;
             m.keep(&[])?;

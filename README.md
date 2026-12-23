@@ -171,6 +171,9 @@ replayed on the drafts of 19 recorded replies, copies save 8% of the rounds of
 their tool calls, which makes those 1.06 times as fast. A chunk of 32 rows
 takes 0.8 ms longer than one of 16 after 8K tokens and 1.1 ms after 64K. In
 reasoning 1 round in 134 copies, and the replay takes the same time.
+Where 64 tokens agree, as in a file written anew, the copy is 48 tokens long
+and the chunk has 64 rows, which take 2 ms longer than 32 after 8K tokens and
+2.5 ms after 64K.
 
 `GLIMMER_SEED` seeds the first request's sampler, and each later request's one
 higher. Logs report acceptance, tokens per verification and the copies drafted
