@@ -40,6 +40,7 @@ python3 compare.py infernix mine
 | `loopy.py` | The first two for Loopy, whose Messages route has no tools for Glimmer |
 | `compare.py` | The speed ratio of two engines over the same turns |
 
+[THIRD_PARTY.md](../../THIRD_PARTY.md) has the licenses of the projects that the recorded turns quote.
 `turns.jsonl.xz` holds the requests of the recorded turns, `turns-rendered.jsonl.xz` the same as
 the text the model reads. Two agent tasks, `termenv` and `sqlfmt`, were each solved four times.
 
@@ -56,5 +57,4 @@ conversation. `prompts` and
 `no-drafter` hold lists for each prompt length: seconds, prompt tokens and cached tokens, or
 tokens a second and tokens.
 
-`data/earlier-runs.tar.xz` has the results, server logs and validation logs of the builds in
-between. The [optimization ledger](../optimization-ledger.md) says what came of them.
+`data/earlier-runs.tar.xz` has the results and validation logs of the builds in between. The [optimization ledger](../optimization-ledger.md) says what came of them.

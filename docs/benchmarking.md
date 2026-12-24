@@ -169,7 +169,7 @@ requires a separate agent and grader.
 
 ## Native context retrieval with llama.cpp
 
-Use the same synthetic source prompt as the [Glimmer test](../README.md#native-context-on-a-32-gib-rtx-5090).
+Use the same synthetic source prompt as the [Glimmer test](serving.md#native-context-on-a-32-gib-rtx-5090).
 Run one server at a time on port 8012. Start with an empty slot. The
 following uses the local NVFP4 GGUF, DFlash2 and the desktop preset's
 per-layer cache types. The local llama.cpp build supports separate
@@ -223,19 +223,18 @@ extra VRAM.
 ./artifacts/mlp_scale_bench
 ```
 
-## Claude Code on the local Hard12 tasks
+## Claude Code on two Hard12 tasks
 
-Use [the coding server](../README.md#claude-code) with the native Claude
+Use [the coding server](serving.md#claude-code) with the native Claude
 Code executable, Python 3.11+, Docker and `socat`. The harness uses the
 `termenv-preserve-ansi-resets` and `sqlfmt-create-table-ddl-formatting` tasks
-from the local ctxctl copy of Hard12.
-It needs their exact Docker images already present. It never pulls images.
-The default dataset path is `~/.local/state/ctxctl/harbor-datasets/hard12`.
-Pass `--dataset PATH`, `--claude PATH` or `--port PORT` to change the paths or port.
+of Hard12, which is `ibragim-badertdinov/hard12` on Harbor Hub. `--dataset` names the
+directory of a copy. The harness never pulls Docker images, so pull those of the two tasks
+first. `--claude PATH` and `--port PORT` change where Claude Code and the server are.
 
 ```sh
-python3 tests/claude_harbor.py --effort high --turns 45 --output artifacts/hard12-high
-python3 tests/claude_harbor.py --effort medium --turns 45 --output artifacts/hard12-medium
+python3 tests/claude_harbor.py --dataset hard12 --effort high --turns 45 --output artifacts/hard12-high
+python3 tests/claude_harbor.py --dataset hard12 --effort medium --turns 45 --output artifacts/hard12-medium
 ```
 
 These commands use the running server's sampling defaults. Record the

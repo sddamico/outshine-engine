@@ -1,6 +1,6 @@
 # Results
 
-Validated on December 19–23, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in README.md. Tests use real checkpoint weights and GPU execution.
+Validated on December 19–23, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
 
 ## Against Loopy, Infernix and mengine at `1185016`
 
@@ -54,7 +54,7 @@ passed, and Claude Code read, edited and resumed a 145K-token session. Against
 `3e56a05`, the mean negative log-likelihood of 4,096 tokens of code changed by
 −0.0059 ± 0.0034 in passes of 16 rows and −0.0000 ± 0.0032 in passes of 32. The
 target's tokens are now ranked by a low-bit copy of the head, whose error is
-bounded by measurement and not by proof; see [DFlash2](../README.md#dflash2). No
+bounded by measurement and not by proof; see [DFlash2](design.md#speculative-decoding). No
 coding benchmark has compared the quality of the engines' answers.
 
 ## Several conversations at once
@@ -155,7 +155,7 @@ The last two rows are single end-to-end measurements on the same source
 snapshot before and after prompt caching. The client edited two constants
 correctly and retrieved `1073741824` without tools on resume.
 
-Replaying 34 fixed tool requests from the two ctxctl tasks took 21.06 s
+Replaying 34 fixed tool requests from the two Hard12 tasks took 21.06 s
 over HTTP. The server reused 504,832 of 568,177 input tokens and generated
 2,168 tokens. Across the seven short workloads all 5,373 reference IDs
 and 18 sets of draft counters matched. All 29 regular and nine GPU Rust
@@ -186,7 +186,7 @@ next embedding raised ordinary rates from 110.97 to 111.26 and 109.67 to
 111.47 and 109.84 to 110.44 in one process. All 9,472 IDs matched there.
 Caching lane-ordered verification weights cut the 16-row head with argmax
 from 1.134 to 0.854 ms and raised DFlash2 rates from 616.74 to 631.08 and
-300.20 to 304.59 tok/s. See [experiments 121–128](docs/optimization-ledger.md).
+300.20 to 304.59 tok/s. See [experiments 121–128](optimization-ledger.md).
 
 A separate replay matched all 5,373 reference IDs over 25 requests, including
 draft, verification and acceptance counts. All six layer paths agreed on
@@ -732,7 +732,7 @@ including streaming, tools, image and MP4 video input. All 17 unit tests,
 
 The baseline is the December 20 comparison recorded at `c13194a` below.
 Both columns use medians of six measured requests per workload. We used
-[the same prompts and scoring](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+[the same prompts and scoring](benchmarking.md#comparing-local-decode-against-llamacpp)
 with 8,192 context slots and one greedy request at a time. Each new pass
 used four fresh Glimmer servers, one at a time, with one discarded warmup
 per server. The second pass reversed the workload order. Decode counts
@@ -763,7 +763,7 @@ suites passed. CUDA sources are unchanged from `23f4874`.
 
 ### Fixed tool histories
 
-The [tool replay client](docs/benchmarking.md#multi-turn-tool-history)
+The [tool replay client](benchmarking.md#multi-turn-tool-history)
 appends recorded shell commands and results from the first live runs below.
 Each request generates up to 64 tokens. Both builds used a 131,072-token
 context, greedy DFlash2, 1,024-token chunks and the same recorded inputs.
@@ -787,13 +787,12 @@ the same reuse count in 22.05 s, including 11.73 s of prefill.
 
 ### Live coding
 
-Two tasks from the local ctxctl Harbor hard12 set used their original
+Two tasks of Hard12 used their original
 instructions, pinned Docker images and separate offline graders. A local
 Messages client gave Glimmer a shell inside each network-disabled
 container, up to 40 rounds, 8,192 output tokens per request, low effort
 and greedy DFlash2. The verifier applied the committed patch to a clean
-container. These runs evaluate a different agent from the Codex and
-ctxctl compaction experiment. No ctxctl hooks were enabled.
+container.
 
 | Task | Prefix reuse | Agent time | New tests passed | Existing tests passed | Reward |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -812,7 +811,7 @@ replays above to compare inference speeds.
 The `--long` comparison in `2674797` used the engine from `23f4874`.
 Each rate is the median of three 64-token greedy generations in tok/s
 after one 152-token warmup. All four modes had 8,192 context slots.
-[Benchmark commands and scoring](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+[Benchmark commands and scoring](benchmarking.md#comparing-local-decode-against-llamacpp)
 also describe how the GGUF and NVFP4 runs can generate different tokens.
 
 | Input tokens | Glimmer | llama.cpp | Glimmer DFlash2 | llama.cpp DFlash2 |
@@ -852,7 +851,7 @@ With `OUTSHINE_LOW_VRAM=1` and a 1,024-token chunk, the 47,057-token
 source test returned `256` in 9.88 s. A 47,080-token follow-up returned
 `64` in 0.53 s, reusing 46,080 tokens.
 
-The [native test](tests/native_context.py) repeated the three files from
+The [native test](../tests/native_context.py) repeated the three files from
 `9389c01` 22 times, inserted a single deployment record after copy five,
 then padded the prompt. The server rejected a budget exceeding 1,048,576
 by one token. The following requests ran on the implementation in
@@ -871,7 +870,7 @@ requires separate evaluation.
 
 ### Same million-token retrieval on llama.cpp
 
-The [llama.cpp replay](docs/benchmarking.md#native-context-retrieval-with-llamacpp)
+The [llama.cpp replay](benchmarking.md#native-context-retrieval-with-llamacpp)
 used build 13492 (`f405ec246`), the NVFP4 GGUF, DFlash2, 1,048,576 slots,
 Q4_1 global KV and FP16 sliding KV. Glimmer's run above used BF16 KV
 and the ModelOpt weights. Both used a 256-token output budget with
@@ -900,7 +899,7 @@ arithmetic. This left 514 extra tokens to process on the follow-up.
 
 The baseline is the December 20 comparison recorded at `c13194a` below.
 Both columns use medians of six measured requests per workload. We used
-[the same prompts and scoring](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+[the same prompts and scoring](benchmarking.md#comparing-local-decode-against-llamacpp)
 with 8,192 context slots and one greedy request at a time. Each new pass
 used four fresh Glimmer servers, one at a time, with one discarded warmup
 per server. The second pass reversed the workload order. Decode counts
@@ -948,14 +947,14 @@ passed streaming, tools and continuation, image, MP4, token-budget,
 retrieval and stop-sequence checks.
 
 Verification reuses the existing 812 MB of decode scale buffers. See the
-[optimization ledger](docs/optimization-ledger.md) for the kernel changes
+[optimization ledger](optimization-ledger.md) for the kernel changes
 and rejected variants.
 
 ## RTX 5090 improvements at `8fb1923`
 
 The baseline is the December 20 comparison recorded at `d279f36` below.
 Both columns use medians of six measured requests per workload. We used
-[the same prompts and scoring](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+[the same prompts and scoring](benchmarking.md#comparing-local-decode-against-llamacpp)
 with 8,192 context slots and one greedy request at a time. Each new pass
 used four fresh Glimmer servers, one at a time, with one discarded warmup
 per server. The second pass reversed the workload order. Decode counts
@@ -989,13 +988,13 @@ passed streaming, tools and continuation, image, MP4, token-budget,
 retrieval and stop-sequence checks.
 
 The extra decode scale buffers use 812 MB of VRAM. See the
-[optimization ledger](docs/optimization-ledger.md) for the kernel changes
+[optimization ledger](optimization-ledger.md) for the kernel changes
 and rejected variants.
 
 ## RTX 5090 comparison at e48071b
 
 On December 20, Glimmer led llama.cpp build 13492 (`f405ec246`) on all
-seven [comparison workloads](docs/benchmarking.md#comparing-local-decode-against-llamacpp)
+seven [comparison workloads](benchmarking.md#comparing-local-decode-against-llamacpp)
 in both server orders. One server held the GPU at a time. Each pass started
 fresh processes, discarded one warmup per invocation and measured three
 requests per prompt. The table pools the six measurements per server and
@@ -1022,7 +1021,7 @@ The comparison covers one greedy request at a time with 8192 context slots.
 The standalone CUDA 13.5 projection benchmark matched all 65,536 query/gate
 and 106,496 output BF16 elements. Verification attention produced identical
 outputs and split partials on 53 cases. See the
-[optimization ledger](docs/optimization-ledger.md) for rejected kernels.
+[optimization ledger](optimization-ledger.md) for rejected kernels.
 
 The release build, formatting, Clippy with warnings denied, 16 unit tests,
 four GPU checkpoint tests, CUDA self-test and PyTorch comparisons passed.
@@ -1054,7 +1053,7 @@ benchmark compared both the segment and final results byte for byte.
 
 ## Warp-level projections and verification at c7a2399
 
-Medians of three requests after warmup, using the [comparison script](docs/benchmarking.md#comparing-local-decode-against-llamacpp).
+Medians of three requests after warmup, using the [comparison script](benchmarking.md#comparing-local-decode-against-llamacpp).
 The llama.cpp decode figures are from the earlier run below. Both complete
 answer timings were measured again on December 20.
 
@@ -1111,7 +1110,7 @@ retrieval checks. The four full-model GPU tests passed.
 Median of three requests after a warmup, one server at a time. Both used
 8192 context slots and greedy decoding. The comparison uses the local
 ModelOpt export and llama.cpp build 13492 (`f405ec246`) with its NVFP4 GGUF.
-See [reproduction commands](docs/benchmarking.md#comparing-local-decode-against-llamacpp).
+See [reproduction commands](benchmarking.md#comparing-local-decode-against-llamacpp).
 
 | Workload | Glimmer | llama.cpp |
 | --- | ---: | ---: |
@@ -1131,7 +1130,7 @@ with floating-point reduction order.
 
 The 96-token benchmark at roughly 2312 input tokens increased from 76.1
 to 128.6 tok/s with DFlash2, using the server log convention below.
-The [ledger](docs/optimization-ledger.md) records the individual trials.
+The [ledger](optimization-ledger.md) records the individual trials.
 All 16 Rust unit tests, four GPU tests, 11 Python benchmark tests, Torch
 kernel comparisons and the CUDA self-test passed. Live checks with and without DFlash2
 covered arithmetic, streaming, tool calls and results, image and MP4
@@ -1180,7 +1179,7 @@ temperature zero and the same sequence of requests.
 | Video | 11.497 | 2.349 |
 
 The tool request reused 30 of 662 input tokens. Prefill fell from 27.44 s
-to 0.13 s. These are individual timings. See the [optimization ledger](docs/optimization-ledger.md)
+to 0.13 s. These are individual timings. See the [optimization ledger](optimization-ledger.md)
 for repeated measurements and the trial setup.
 
 `tests/greedy.py` checks output limits around a 16-token block boundary,

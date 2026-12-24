@@ -1,0 +1,23 @@
+Outshine
+Copyright 2026 Stephen D'Amico
+
+This product includes software adapted from these projects, all under the Apache License, Version 2.0,
+whose text is in LICENSE. The files named here were changed for Outshine.
+
+Infernix, by Ian Ranson and contributors
+https://github.com/Wallawalla47/Infernix
+Infernix grew from NInfer, by Neroued and contributors
+https://github.com/Neroued/ninfer
+  kernels/terms.cuh        the encoding of activations as two NVFP4 terms
+  kernels/term_gemm.cuh    tiled copies, the order of tiles
+  kernels/mlp_prefill.cuh  the split into warps that copy and warps that compute
+  kernels/bulk.cuh         the barriers around background copies
+  kernels/lowbit.cuh       the fit of low-bit copies of a matrix
+
+Hugging Face Transformers, Copyright 2026 the HuggingFace Team
+https://github.com/huggingface/transformers
+  src/vision.rs            the size an image is scaled to
+  src/video.rs             the frames taken from a video
+
+The recorded coding sessions in docs/comparison and tests/fixtures quote files of open source projects.
+THIRD_PARTY.md has their licenses.
