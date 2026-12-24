@@ -831,6 +831,8 @@ hidden = pos + some[:, None] < torch.arange(capacity, device=device)
 expected = attend((eight_bits(t.float()) for t in (q[some], *kv)), hidden)
 check_eight_bits(out[some], expected)
 check_eight_bits(gated[some], expected * gate[some].float().sigmoid())
+# Kept codes need no scratch memory, so one launch reads them all and adds in
+# another order.
 codes, tiles = history_codes(capacity)
 call(
     "gl_tree_attention",
@@ -850,7 +852,7 @@ call(
     None,
     C.byref(codes),
 )
-assert torch.equal(gated, out), "kept codes of a long history"
+check_eight_bits(gated[some], expected)
 del kv, expected, codes, tiles
 
 # Codes kept between passes must be those of the cache, through rewinds, writes that

@@ -9,20 +9,20 @@
 //
 // A chunk_attention block serves one KV head and CA_WARPS consecutive tokens.
 // Warp w holds the 16 grouped heads of token w as the 16 rows of its MMAs, so
-// every warp reads the same 128-key tiles. A ring holds tiles of keys and of
-// values in turn, so that warps need not wait for each other at every tile.
+// every warp reads the same 128-key tiles. A ring holds tiles, each with its
+// keys and values, so that warps need not wait for each other at every tile.
 // Softmax runs online in base 2 on the score fragments. A tile's weights, times
 // the scales of their values, become unsigned bytes against the row's largest
 // one in that tile, so keys far below the global maximum keep their precision.
 //
-// Key tiles are divided over `splits` blocks to fill the GPU's SMs, and a
-// history whose codes do not fit CA_CODES over several launches. Each block
-// publishes a maximum, a weight sum and a value sum per row, and
+// Key tiles are divided over `splits` blocks to fill the GPU's SMs. Without
+// kept codes, a history whose own do not fit CA_CODES takes several launches.
+// Each block publishes a maximum, a weight sum and a value sum per row, and
 // attention_combine folds them. Rows whose sums do not fit CA_PARTIAL take
 // turns.
 constexpr int CA_DIM = 128, CA_HEADS = 16, CA_KV_HEADS = 2, CA_KEYS = 128;
 constexpr int CA_WARPS = 8, CA_THREADS = CA_WARPS * 32;
-constexpr int CA_STAGES = 4;
+constexpr int CA_STAGES = 2;
 constexpr size_t CA_CODES = size_t(64) << 20, CA_PARTIAL = size_t(128) << 20;
 constexpr size_t CA_RECORD = (CA_DIM + 2) * sizeof(float);
 
@@ -203,10 +203,13 @@ __global__ void __launch_bounds__(Warps * 32)
   encode_tile<Warps>(a, a.first_tile + blockIdx.x - l.first[i], blockIdx.y);
 }
 
-// Tile t of a block has its keys in step 2t of the ring and its values in 2t
-// + 1.
+// One stage for both: waiting for keys and values apart takes twice the
+// refills, whose latency stalls the warps ahead.
+struct ChunkStage {
+  ChunkTile keys, values;
+};
 struct ChunkShared {
-  ChunkTile tiles[CA_STAGES];
+  ChunkStage stages[CA_STAGES];
   BulkRing<CA_STAGES> ring;
 };
 
@@ -233,13 +236,18 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
   const int begin = tile0 + split * count / a.splits;
   const int end = tile0 + (split + 1) * count / a.splits;
 
-  const int warps = min(CA_WARPS, a.rows - first), steps = 2 * (end - begin);
+  const int warps = min(CA_WARPS, a.rows - first), steps = end - begin;
   const auto fill = [&](int step) {
-    const int kind = 2 * kh + step % 2;
-    shared.ring.expect(step, sizeof(ChunkTile));
-    bulk_copy(&shared.tiles[step % CA_STAGES],
-              &a.tiles.tiles[a.tiles.offset(kind, begin + step / 2, a.pages)],
-              sizeof(ChunkTile), shared.ring.barrier(step));
+    ChunkStage &stage = shared.stages[step % CA_STAGES];
+    const unsigned barrier = shared.ring.barrier(step);
+    const auto copy = [&](ChunkTile &tile, int kind) {
+      bulk_copy(&tile,
+                &a.tiles.tiles[a.tiles.offset(kind, begin + step, a.pages)],
+                sizeof(ChunkTile), barrier);
+    };
+    shared.ring.expect(step, sizeof(ChunkStage));
+    copy(stage.keys, 2 * kh);
+    copy(stage.values, 2 * kh + 1);
   };
   const auto leave = [&](int step) {
     if (shared.ring.leave(step, warps) && step + CA_STAGES < steps)
@@ -292,18 +300,15 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
     for (auto &sum : row)
       sum = 0;
 
-  for (int step = 0; step < steps; step += 2) {
-    const int base = (begin + step / 2) * CA_KEYS;
-    const ChunkTile &keys = shared.tiles[step % CA_STAGES],
-                    &values = shared.tiles[(step + 1) % CA_STAGES];
+  for (int step = 0; step < steps; step++) {
+    const int base = (begin + step) * CA_KEYS;
+    const auto &[keys, values] = shared.stages[step % CA_STAGES];
     shared.ring.wait(step);
     if (base > query || base + CA_KEYS <= oldest) {
       leave(step);
-      shared.ring.wait(step + 1);
-      leave(step + 1);
       continue;
     }
-    float s[key_tiles][4];
+    float s[key_tiles][4], top[2] = {-INFINITY, -INFINITY};
 #pragma unroll
     for (int n = 0; n < key_tiles; n += 2) {
       int dot[2][4] = {};
@@ -320,13 +325,15 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
         const float2 ks = *reinterpret_cast<const float2 *>(
             &keys.scales[8 * (n + m) + 2 * part]);
 #pragma unroll
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 4; i++) {
           s[n + m][i] = float(dot[m][i]) * (i % 2 ? ks.y : ks.x);
+          top[i / 2] = fmaxf(top[i / 2], s[n + m][i]);
+        }
       }
     }
-    leave(step);
     const bool branches = tree && base + CA_KEYS > a.pos;
     if (base + CA_KEYS - 1 > query || base < oldest || branches) {
+      top[0] = top[1] = -INFINITY;
 #pragma unroll
       for (int n = 0; n < key_tiles; n++)
 #pragma unroll
@@ -335,14 +342,10 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
           if (t > query || t < oldest ||
               (branches && t >= a.pos && !(reads >> (t - a.pos) & 1)))
             s[n][i] = s[n][i + 2] = -INFINITY;
+          top[0] = fmaxf(top[0], s[n][i]);
+          top[1] = fmaxf(top[1], s[n][i + 2]);
         }
     }
-    float top[2] = {-INFINITY, -INFINITY};
-#pragma unroll
-    for (auto &pair : s)
-#pragma unroll
-      for (int i = 0; i < 4; i++)
-        top[i / 2] = fmaxf(top[i / 2], pair[i]);
     float keep[2], largest[2] = {0, 0};
 #pragma unroll
     for (int h = 0; h < 2; h++) {
@@ -352,7 +355,6 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
       maximum[h] = next;
       sum[h] *= keep[h];
     }
-    shared.ring.wait(step + 1);
 #pragma unroll
     for (int n = 0; n < key_tiles; n++) {
       const float2 vs =
@@ -400,7 +402,7 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
             __fmaf_rn(float(part_sum[i / 4][i % 4]), unit[i % 4 / 2],
                       acc[n + i / 4][i % 4] * keep[i % 4 / 2]);
     }
-    leave(step + 1);
+    leave(step);
   }
 #pragma unroll
   for (int h = 0; h < 2; h++) {
@@ -509,9 +511,11 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
           attend, cudaFuncAttributeMaxDynamicSharedMemorySize, smem))
     return e;
 
-  constexpr int longest = CA_CODES / (2 * CA_KV_HEADS * sizeof(ChunkTile));
+  constexpr int workspace = CA_CODES / (2 * CA_KV_HEADS * sizeof(ChunkTile));
   const int first = std::max(0, a.pos - a.window + 1) / CA_KEYS;
   const int tiles = (a.pos + a.rows - 1) / CA_KEYS - first + 1;
+  const bool kept = codes && tiles <= codes->layout.slots;
+  const int longest = kept ? tiles : workspace;
   const int launches = (tiles + longest - 1) / longest;
   // A block reads fewer tiles than the chunk once the window is full.
   const int read = std::min(a.pos + CA_WARPS, a.window) / CA_KEYS;
@@ -520,9 +524,12 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
       int(CA_PARTIAL / (row_heads * CA_RECORD * launches)) & -CA_WARPS;
   // Without kept codes every launch encodes its own tiles.
   HistoryCodes scratch{
-      {(ChunkTile *)c->chunk_workspace, longest, longest, 0}, 0, 0, nullptr};
+      {(ChunkTile *)c->chunk_workspace, workspace, workspace, 0},
+      0,
+      0,
+      nullptr};
   int missing = first;
-  if (codes && tiles <= codes->layout.slots) {
+  if (kept) {
     missing = extend_codes(*codes, a.pos + a.rows, first, tiles);
   } else {
     codes = &scratch;
