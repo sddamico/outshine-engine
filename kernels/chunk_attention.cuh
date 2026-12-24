@@ -23,7 +23,6 @@
 constexpr int CA_DIM = 128, CA_HEADS = 16, CA_KV_HEADS = 2, CA_KEYS = 128;
 constexpr int CA_WARPS = 8, CA_THREADS = CA_WARPS * 32;
 constexpr int CA_STAGES = 2;
-constexpr size_t CA_CODES = size_t(64) << 20, CA_PARTIAL = size_t(128) << 20;
 constexpr size_t CA_RECORD = (CA_DIM + 2) * sizeof(float);
 
 // Keys by [key][dimension] or values by [dimension][column], both swizzled.
@@ -462,11 +461,6 @@ static int extend_codes(HistoryCodes &codes, int end, int first, int tiles) {
   return missing;
 }
 
-static cudaError_t chunk_workspace(Context *c) {
-  return c->chunk_workspace
-             ? cudaSuccess
-             : cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL);
-}
 // Has `a` read the kept codes, up to tile `last`.
 static void read_codes(ChunkAttention &a, const HistoryCodes &codes, int last) {
   a.tiles = codes.layout;
@@ -502,8 +496,6 @@ static cudaError_t launch_history_codes(ChunkAttention a, HistoryCodes &codes,
 static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
                                           bf16 *out, const bf16 *gate,
                                           HistoryCodes *codes) {
-  if (auto e = chunk_workspace(c))
-    return e;
   constexpr int smem = sizeof(ChunkShared);
   const auto attend =
       a.tree.on ? chunk_attention<true> : chunk_attention<false>;
@@ -568,8 +560,6 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
 static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
                                          HistoryCodes *const *codes, bf16 *out,
                                          const bf16 *gate) {
-  if (auto e = chunk_workspace(c))
-    return e;
   constexpr int smem = sizeof(ChunkShared), row_heads = CA_KV_HEADS * CA_HEADS;
   if (auto e = cudaFuncSetAttribute(
           lane_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem))

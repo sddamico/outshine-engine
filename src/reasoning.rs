@@ -1,5 +1,6 @@
 //! Close a looping private Glimmer message, keeping the next recipient
-//! open so the model can still select a tool.
+//! open so the model can still select a tool. The measure of a loop and its
+//! thresholds are Strata's, as Infernix has them, on tokens instead of words.
 use crate::prompt::Prompt;
 use anyhow::Result;
 use std::collections::HashMap;

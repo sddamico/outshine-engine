@@ -5,8 +5,9 @@
 //
 // The target checks every drafted token, so a copy that streams fewer bytes
 // costs at most an accepted draft. The format (signed codes with a scale per
-// 64 weights) and its fit follow Infernix's screened head (Apache-2.0,
-// src/ops/screened_head); the 1-bit head is Loopy's idea.
+// 64 weights) and its fit are adapted from Infernix's screened head
+// (Apache-2.0, src/ops/screened_head), after Basalt's; the 1-bit head is
+// Loopy's idea.
 //
 // A record holds 64 weights of 16 rows as the A operands of two m16n8k32 INT8
 // MMAs: four registers j a lane and MMA, a code in each byte c. Codes of two

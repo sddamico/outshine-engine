@@ -140,7 +140,6 @@ impl HeadCopy {
     pub fn fit(gpu: &Gpu, head: &Matrix, bits: i32) -> Result<Option<Self>> {
         let bytes = Lowbit::bytes(head, bits)?;
         if gpu.free_bytes()? < bytes + MEDIA_HEADROOM {
-            tracing::info!(bits, bytes, "no room for a copy of the head");
             return Ok(None);
         }
         let copy = Lowbit::fit(head, bits)?;

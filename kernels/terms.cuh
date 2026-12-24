@@ -4,6 +4,9 @@
 //
 // A row is first scaled by a power of two that moves its largest magnitude to
 // [2^10, 2^11), so that the E4M3 group scales reach far below it.
+//
+// Adapted from Infernix's src/ops/linear/nvfp4/nvfp4_column_terms.cuh
+// (Apache-2.0).
 constexpr int TERM_THREADS = 256;
 
 // The row of the first second term. Scales are tiled in blocks of 128 rows.

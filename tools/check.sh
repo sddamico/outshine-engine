@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python=$(command -v "${PYTHON:-python3}")
-nvcc=/opt/cuda/bin/nvcc
+cuda=${CUDA_HOME:-/opt/cuda}
+nvcc=$cuda/bin/nvcc
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 
@@ -31,9 +32,9 @@ dependencies() {
 spelling() { typos; }
 cuda_format() { clang-format --dry-run --Werror "${kernels[@]}" "${benches[@]}"; }
 cuda_lint() {
-  local cuda=(-x cuda --cuda-path=/opt/cuda --cuda-host-only -std=c++17
-    -Wno-unknown-cuda-version -isystem /opt/cuda/include/cccl -isystem /opt/cuda/include)
-  clang-tidy --quiet "$1" -- "${cuda[@]}"
+  local flags=(-x cuda "--cuda-path=$cuda" --cuda-host-only -std=c++17
+    -Wno-unknown-cuda-version -isystem "$cuda/include/cccl" -isystem "$cuda/include")
+  clang-tidy --quiet "$1" -- "${flags[@]}"
 }
 cuda_build() {
   # -Wcomment objects to the build commands at the top of the benchmarks, and

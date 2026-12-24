@@ -27,7 +27,7 @@ fi
 
 integration() { "$python" -m pytest "$@"; }
 kernels() {
-  /opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a -Xcompiler -fPIC \
+  "${CUDA_HOME:-/opt/cuda}/bin/nvcc" -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a -Xcompiler -fPIC \
     -shared kernels/engine.cu -lcublasLt -lcublas -o artifacts/liboutshine_cuda.so
   "$python" tests/kernels.py
   "$python" tests/head_scales.py

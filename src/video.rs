@@ -2,10 +2,11 @@ use crate::{
     gpu::Gpu,
     vision::{Media, MediaFeatures, Vision, smart_resize},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use image::RgbImage;
 use std::{
     fmt::Write,
+    io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -14,6 +15,8 @@ use std::{
 /// Frames a video gives at most, and for each second.
 const MAX_FRAMES: usize = 600;
 const FRAMES_PER_SECOND: f64 = 2.;
+/// In seconds, for each program that reads a video.
+const TIME_LIMIT: &str = "30";
 
 struct Clip {
     dir: PathBuf,
@@ -92,15 +95,15 @@ pub fn encode(
 }
 
 fn probe(input: &Path) -> Result<Stream> {
-    let probed = Command::new("ffprobe")
+    let probed = limited("ffprobe")
         .args(["-v", "error", "-protocol_whitelist", "file,pipe"])
         .args(["-select_streams", "v:0", "-count_frames", "-show_entries"])
         .arg("stream=nb_read_frames,avg_frame_rate,width,height")
         .args(["-of", "json"])
         .arg(input)
-        .output()?;
+        .output();
     let metadata: serde_json::Value =
-        serde_json::from_slice(&succeeded(probed, "video probing")?.stdout)?;
+        serde_json::from_slice(&succeeded(probed, "ffprobe")?.stdout)?;
     let stream = &metadata["streams"][0];
     let text = |key: &str| {
         let value = stream[key].as_str();
@@ -128,7 +131,7 @@ fn probe(input: &Path) -> Result<Stream> {
 }
 
 /// The frames to encode, spread evenly over all of them. An even number, unless there is
-/// only one.
+/// only one. Ported from Transformers' `video_processing_muse_glimmer.py` (Apache-2.0).
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -147,7 +150,7 @@ fn sample(frames: usize, fps: f64) -> Vec<usize> {
 /// Writes the chosen frames as images of the given size.
 fn extract(clip: &Clip, frames: &[usize], height: u32, width: u32) -> Result<()> {
     let select = any_of(frames);
-    let decoded = Command::new("ffmpeg")
+    let decoded = limited("ffmpeg")
         .args(["-v", "error", "-nostdin"])
         .args(["-protocol_whitelist", "file,pipe", "-i"])
         .arg(clip.input())
@@ -158,17 +161,28 @@ fn extract(clip: &Clip, frames: &[usize], height: u32, width: u32) -> Result<()>
         .args(["-fps_mode", "passthrough", "-frames:v"])
         .arg(frames.len().to_string())
         .arg(clip.dir.join("frame-%04d.png"))
-        .output()?;
-    succeeded(decoded, "video decoding").map(drop)
+        .output();
+    succeeded(decoded, "ffmpeg").map(drop)
 }
 
-fn succeeded(output: Output, task: &str) -> Result<Output> {
-    ensure!(
-        output.status.success(),
-        "{task} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(output)
+/// Runs `program` for `TIME_LIMIT` at most, as all conversations wait for it.
+fn limited(program: &str) -> Command {
+    let mut command = Command::new("timeout");
+    command.args([TIME_LIMIT, program]);
+    command
+}
+fn succeeded(output: io::Result<Output>, program: &str) -> Result<Output> {
+    let output = output.context("cannot run timeout")?;
+    match output.status.code() {
+        Some(0) => Ok(output),
+        Some(124) => bail!("the video takes {program} more than {TIME_LIMIT} seconds"),
+        Some(126 | 127) => Err(io::Error::from(io::ErrorKind::NotFound))
+            .with_context(|| format!("cannot run {program}, which videos need")),
+        _ => bail!(
+            "{program} cannot read the video: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
 }
 
 /// An ffmpeg expression that holds for these frames. It nests, as ffmpeg takes no sum of

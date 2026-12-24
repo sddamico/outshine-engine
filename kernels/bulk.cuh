@@ -2,6 +2,10 @@
 // stage has a transaction barrier, which turns over with every fill, and a
 // count of the warps that are done with it. The last one to leave starts the
 // next fill, so warps may drift apart by as much as the ring holds.
+//
+// The barriers and their fences follow Infernix's src/ops/common/mbarrier.cuh
+// and src/ops/linear/nvfp4/nvfp4_a4_tma.cuh (Apache-2.0), which began in
+// NInfer.
 __device__ __forceinline__ unsigned shared_address(const void *p) {
   return unsigned(__cvta_generic_to_shared(p));
 }

@@ -54,10 +54,11 @@ impl PagePool {
         let free = (0..pages)
             .rev()
             .map(u16::try_from)
-            .collect::<Result<_, _>>();
+            .collect::<Result<_, _>>()
+            .context("too many pages")?;
         Ok(Self {
             tiles: Rc::new(Buffer::new(pages * PAGE_BYTES)?),
-            free: Rc::new(RefCell::new(free.context("too many pages")?)),
+            free: Rc::new(RefCell::new(free)),
         })
     }
     pub fn free(&self) -> usize {

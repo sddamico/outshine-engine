@@ -21,10 +21,11 @@ use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{convert::Infallible, future::ready, net::SocketAddr, sync::mpsc, thread::JoinHandle};
 use tokio::{
+    net::TcpSocket,
     signal::unix::{SignalKind, signal},
     sync::{mpsc as async_mpsc, oneshot},
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Clone)]
 struct App {
@@ -42,8 +43,8 @@ async fn enqueue(
     app: &App,
     prepared: messages::Prepared,
     count_only: bool,
-) -> std::result::Result<async_mpsc::UnboundedReceiver<Value>, Refusal> {
-    let (tx, rx) = async_mpsc::unbounded_channel();
+) -> std::result::Result<async_mpsc::Receiver<Value>, Refusal> {
+    let (tx, rx) = async_mpsc::channel(engine::EVENTS);
     let (ready_tx, ready_rx) = oneshot::channel();
     if app
         .jobs
@@ -62,7 +63,8 @@ async fn enqueue(
     }
     match ready_rx.await {
         Ok(Ok(())) => Ok(rx),
-        Ok(Err(e)) => Err((StatusCode::BAD_REQUEST, e)),
+        Ok(Err(engine::Refusal::Invalid(e))) => Err((StatusCode::BAD_REQUEST, e)),
+        Ok(Err(engine::Refusal::Failed(e))) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
         Err(_) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "inference worker unavailable".into(),
@@ -93,7 +95,7 @@ async fn submit(
         Err((status, message)) => return error(status, &message),
     };
     if stream {
-        let events = UnboundedReceiverStream::new(rx).map(|event| Ok::<_, Infallible>(sse(&event)));
+        let events = ReceiverStream::new(rx).map(|event| Ok::<_, Infallible>(sse(&event)));
         return Sse::new(events)
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -150,7 +152,7 @@ async fn responses(
         Err((status, message)) => return error(status, &message),
     };
     if stream {
-        let events = UnboundedReceiverStream::new(rx).flat_map(move |event| {
+        let events = ReceiverStream::new(rx).flat_map(move |event| {
             let events = translator.events(&event);
             stream::iter(events).map(|event| Ok::<_, Infallible>(sse(&event)))
         });
@@ -190,7 +192,7 @@ async fn gemini(
         enqueue(&app, prepared, false).await
     };
     let events = match events.await {
-        Ok(rx) => UnboundedReceiverStream::new(rx),
+        Ok(rx) => ReceiverStream::new(rx),
         Err((status, message)) => {
             return (status, Json(gemini::error(status.as_u16(), &message))).into_response();
         }
@@ -235,7 +237,7 @@ pub fn serve(settings: Settings) -> Result<()> {
     let engine = runtime.block_on(listen(settings))?;
     // Closes all connections, which ends the engine's work.
     drop(runtime);
-    engine.join().ok().context("inference worker panicked")
+    engine.join().ok().context("inference worker panicked")?
 }
 async fn stopped() -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
@@ -246,12 +248,22 @@ async fn stopped() -> Result<()> {
     Ok(())
 }
 /// Returns the engine's thread once the server has to stop.
-async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
+async fn listen(settings: Settings) -> Result<JoinHandle<Result<()>>> {
     let Settings {
         engine: settings,
         address,
         temperature: default_temperature,
     } = settings;
+    // Loading takes a while, so a port in use has to show before.
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket
+        .bind(address)
+        .with_context(|| format!("cannot listen on {address}"))?;
     let (jobs, rx) = mpsc::sync_channel::<Job>(QUEUE);
     let (startup_tx, startup_rx) = oneshot::channel();
     let (running, ended) = oneshot::channel::<Infallible>();
@@ -271,7 +283,7 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
         match Engine::load(&settings) {
             Ok(engine) => {
                 if startup_tx.send(Ok(())).is_ok() {
-                    engine.run(&rx);
+                    engine.run(&rx)?;
                 }
             }
             Err(e) => {
@@ -279,6 +291,7 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
                 let _ = startup_tx.send(Err(format!("{e:#}")));
             }
         }
+        Ok(())
     });
     startup_rx.await?.map_err(anyhow::Error::msg)?;
     let router=Router::new().route("/v1/messages",post(messages)).route("/v1/messages/count_tokens",post(count))
@@ -287,7 +300,9 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
         .route("/health",get(||async{Json(json!({"status":"ok","model":messages::MODEL}))}))
         .route("/v1/models",get(||async{Json(json!({"data":[{"id":messages::MODEL,"type":"model","display_name":"Muse Glimmer 1.5"}],"has_more":false}))}))
         .layer(DefaultBodyLimit::max(64*1024*1024)).with_state(App{jobs, default_temperature});
-    let listener = tokio::net::TcpListener::bind(address).await?;
+    let listener = socket
+        .listen(1024)
+        .with_context(|| format!("cannot listen on {address}"))?;
     tracing::info!(
         %address,
         context,
@@ -304,7 +319,7 @@ async fn listen(settings: Settings) -> Result<JoinHandle<()>> {
     tokio::select! {
         served = axum::serve(listener, router) => served?,
         signal = stopped() => signal?,
-        // It ends on its own only by a panic. A new process can serve again.
+        // It ends on its own by a panic or when the GPU fails. A new process can serve again.
         _ = ended => {}
     }
     Ok(engine)

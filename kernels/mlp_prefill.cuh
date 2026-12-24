@@ -5,7 +5,8 @@
 //
 // A tile is a range of tokens times a range of weight rows, over all columns,
 // as in term_gemm.cuh. One thread keeps the ring of stages full, which leaves
-// its warps' registers to those that compute.
+// its warps' registers to those that compute. That split, too, follows
+// Infernix's src/ops/linear/nvfp4/nvfp4_a4_tma.cuh (Apache-2.0).
 constexpr int MP_TOKENS = 3;                // of 16 rows, in a warp
 constexpr int MP_TILE = 4 * 16 * MP_TOKENS; // tokens
 constexpr int MP_WARPS = 8, MP_THREADS = 32 * (MP_WARPS + 4);

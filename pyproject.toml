@@ -42,7 +42,8 @@ ignore = [
 [tool.pytest.ini_options]
 testpaths = ["tests/integration"]
 pythonpath = ["tests", "tests/integration"]
-addopts = "--import-mode=importlib"
+# The cache files of the servers are too large for a /tmp in memory.
+addopts = "--import-mode=importlib --basetemp=artifacts/pytest"
 
 [tool.basedpyright]
 include = ["docs/comparison", "tests", "tools"]

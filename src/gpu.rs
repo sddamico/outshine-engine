@@ -476,10 +476,19 @@ pub fn check(code: i32) -> Result<()> {
     if code != 0 {
         // SAFETY: `snprintf` ended the text, which only calls from this thread change.
         let text = unsafe { CStr::from_ptr(gl_error()) };
-        bail!("{}", text.to_string_lossy());
+        return Err(Failure(text.to_string_lossy().into_owned()).into());
     }
     Ok(())
 }
+/// A call to the kernels or to CUDA that failed.
+#[derive(Debug)]
+pub struct Failure(String);
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Failure {}
 pub const fn bf16(x: f32) -> u16 {
     let bits = x.to_bits();
     ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16
@@ -516,13 +525,24 @@ impl Buffer {
             Storage::Pinned => gl_alloc_pinned,
         };
         // SAFETY: writes one pointer, to `p`.
-        check(unsafe { alloc(&raw mut p, bytes) })?;
+        check(unsafe { alloc(&raw mut p, bytes) })
+            .with_context(|| format!("cannot allocate {} KiB", bytes.div_ceil(1024)))?;
         Ok(Self {
             storage,
             ptr: NonNull::new(p).context("CUDA allocated nothing")?,
             bytes,
             _thread: PhantomData,
         })
+    }
+    /// An address that no memory has, for kernels to fail on.
+    #[cfg(test)]
+    pub(crate) const fn astray(bytes: usize) -> Self {
+        Self {
+            storage: Storage::Device,
+            ptr: NonNull::without_provenance(std::num::NonZero::new(1 << 16).unwrap()),
+            bytes,
+            _thread: PhantomData,
+        }
     }
     pub fn zeros(elements: usize) -> Result<Self> {
         Self::new(elements * 2)

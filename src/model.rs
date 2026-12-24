@@ -1,5 +1,5 @@
 use crate::{
-    checkpoint::Checkpoint,
+    checkpoint::{self, Checkpoint},
     gpu::{
         AttentionLane, Buffer, CompressedHeadScales, Gpu, NibbleScales, PackedScales, PagePool,
         RadixWeights, Storage, TiledDown, TreeRows, UpPrefetch, is_tiled,
@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::{fs::File, path::Path};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy)]
 pub enum MemoryMode {
@@ -648,7 +648,8 @@ impl Chunk {
             gate: Buffer::zeros(padded * attn)?,
             attn: Buffer::zeros(padded * attn)?,
             projected: Buffer::zeros(padded * c.hidden_size)?,
-            up: Buffer::zeros(padded * c.intermediate_size)?,
+            // The drafter encodes its features here, in blocks of 128 rows.
+            up: Buffer::zeros(rows.next_multiple_of(128) * c.intermediate_size)?,
             mlp_gate: Buffer::zeros(padded * c.intermediate_size)?,
             dense: Buffer::zeros(dense)?,
             inverse: Buffer::new(padded * 4)?,
@@ -754,9 +755,9 @@ pub struct Model {
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
 /// Free VRAM that conversations and the low-bit copies of the head leave. The
-/// vision encoder takes 1.7 GiB, its workspace for the largest image 1.1 GiB
-/// and that of long prompts 192 MiB. With what CUDA adds, 3.5 GiB were measured.
-pub const MEDIA_HEADROOM: usize = 9 << 29;
+/// vision encoder takes 1.7 GiB and its workspace for the largest image 1.1 GiB.
+/// With what CUDA adds, 3.3 GiB were measured.
+pub const MEDIA_HEADROOM: usize = 4416 << 20;
 /// Negative log-likelihood of `next[i]` and the likeliest token for each row
 /// `i` of `width` raw logits.
 fn score_rows(
@@ -957,14 +958,17 @@ impl Model {
         prefill_chunk: usize,
         mode: MemoryMode,
     ) -> Result<Self> {
-        let config: Config = serde_json::from_reader(File::open(root.join("config.json"))?)?;
+        let config: Config = checkpoint::json(&root.join("config.json"))?;
         let c = config.text_config;
         ensure!(
             max_context > 0 && max_context <= c.max_position_embeddings,
-            "context outside model limits"
+            "a context of {max_context} tokens is outside the model's limit of {}",
+            c.max_position_embeddings
         );
+        ensure!(prefill_chunk > 0, "prefill chunk must be positive");
         ensure!(
-            c.head_dim == 128
+            (c.hidden_size, c.intermediate_size) == (6656, 19968)
+                && c.head_dim == 128
                 && c.num_hidden_layers == c.layer_types.len()
                 && c.layer_types.len() == c.layer_rope_theta.len()
                 && (c.num_attention_heads, c.num_key_value_heads) == (32, 2),
@@ -987,6 +991,14 @@ impl Model {
         .max(prefill_chunk);
         let ring_slots = max_context.min(c.sliding_window + slack);
         let mut ck = Checkpoint::open(root)?;
+        let weights = ck.bytes("model.language_model.layers.")? + ck.bytes("lm_head.")?;
+        let free = gpu.free_bytes()? as u64;
+        ensure!(
+            weights < free,
+            "the weights take {} MiB of GPU memory, and {} MiB are free. Do other programs use the GPU?",
+            weights >> 20,
+            free >> 20
+        );
         let embed = Matrix::load_in(&mut ck, &gpu, "model.language_model.embed_tokens", storage)?;
         ensure!(
             embed.rows >= c.vocab_size && embed.cols == c.hidden_size,
@@ -1008,7 +1020,6 @@ impl Model {
         }
 
         let a = Activations::new(&c)?;
-        ensure!(prefill_chunk > 0, "prefill chunk must be positive");
         let chunk = if prefill_chunk > 1 {
             let dense = layers
                 .iter()

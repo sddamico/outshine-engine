@@ -188,15 +188,17 @@ impl Model {
 
     /// Fits the low-bit copy of the head that `verify_sampled` ranks tokens
     /// with, if media keep their room. Everything else that stays on the GPU
-    /// must be loaded by now.
-    pub fn screen_head(&mut self) -> Result<()> {
+    /// must be loaded by now. Returns whether there is a copy.
+    pub fn screen_head(&mut self) -> Result<bool> {
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
-        if let Some(copy) = HeadCopy::fit(&self.gpu, &self.head, HEAD_BITS)? {
+        if d.screen.is_none()
+            && let Some(copy) = HeadCopy::fit(&self.gpu, &self.head, HEAD_BITS)?
+        {
             let rows = int(VERIFY_ROWS)?;
             let workspace = Buffer::new(gl_screen_workspace(rows))?;
             d.screen = Some(Screen { copy, workspace });
         }
-        Ok(())
+        Ok(d.screen.is_some())
     }
 
     /// Runs every row of the trees up to the head in one pass and returns how many

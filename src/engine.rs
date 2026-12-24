@@ -7,9 +7,10 @@ mod turn;
 
 use crate::{
     cache::{CacheFile, HostCache},
+    checkpoint::Checkpoint,
     copy::Text,
     draft::Draft,
-    gpu::{PAGE_TOKENS, PagePool},
+    gpu::{self, PAGE_TOKENS, PagePool},
     messages::{self, GeneratedCalls},
     model::{MemoryMode, Model, Next, VERIFY_ROWS},
     prompt::{Escapes, Prompt, Transcript},
@@ -31,7 +32,7 @@ use std::{
     sync::mpsc::{self, RecvTimeoutError, TryRecvError},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::{mpsc::Sender, oneshot};
 use turn::{Features, Turn};
 
 pub struct Settings {
@@ -59,8 +60,26 @@ pub struct Job {
     pub prepared: messages::Prepared,
     pub count_only: bool,
     /// Learns whether the request is accepted.
-    pub ready: oneshot::Sender<Result<(), String>>,
-    pub events: UnboundedSender<Value>,
+    pub ready: oneshot::Sender<Result<(), Refusal>>,
+    pub events: Sender<Value>,
+}
+
+/// Why the engine does not accept a request.
+pub enum Refusal {
+    /// The request cannot be answered.
+    Invalid(String),
+    /// The GPU, a file or a program failed, for which the client is not to blame.
+    Failed(String),
+}
+impl From<anyhow::Error> for Refusal {
+    fn from(error: anyhow::Error) -> Self {
+        let text = format!("{error:#}");
+        if error.is::<gpu::Failure>() || error.is::<std::io::Error>() {
+            Self::Failed(text)
+        } else {
+            Self::Invalid(text)
+        }
+    }
 }
 
 /// A slot and what the engine does with it.
@@ -125,6 +144,10 @@ pub struct Engine {
     cache_file: Option<CacheFile>,
     tool_calls: GeneratedCalls,
     draft: Option<Draft>,
+    /// Whether a copy of the head still waits for free GPU memory.
+    heads_missing: bool,
+    /// Whether a request failed since the GPU was last known to work.
+    failed: bool,
     totals: speculative::Stats,
 }
 /// Fewer tokens than this are cheaper to compute again than to keep.
@@ -137,6 +160,9 @@ const PAGES_PER_PASS: usize = 8;
 const QUIET: Duration = Duration::from_millis(200);
 /// Requests that wait for a slot, such as those of parallel subagents.
 pub const QUEUE: usize = 32;
+/// Events that wait for a client to read them, about a minute of a fast reply. One that
+/// falls further behind loses its reply.
+pub const EVENTS: usize = 16 << 10;
 /// Reply tokens for which a request has pages before it starts. A longer reply takes
 /// what others leave.
 const REPLY_ROOM: usize = 32 << 10;
@@ -155,6 +181,12 @@ enum Place {
     Full,
 }
 
+/// Fits the copies of the head that speed drafting and verification up. False if one
+/// has no room.
+fn screen_heads(draft: &mut Draft, model: &mut Model) -> Result<bool> {
+    Ok(draft.screen_head(model)? && model.screen_head()?)
+}
+
 impl Engine {
     pub fn load(settings: &Settings) -> Result<Self> {
         let Settings {
@@ -168,6 +200,15 @@ impl Engine {
             settings.shared_context >= settings.context,
             "the shared context is smaller than the context of one conversation"
         );
+        // The weights take a while, so what else can be missing has to show before.
+        let prompt = Prompt::with_escapes(root, settings.escapes)?;
+        if let Some(draft_root) = &settings.draft_root {
+            Checkpoint::open(draft_root)?;
+            ensure!(
+                settings.prefill_chunk.min(settings.context) >= VERIFY_ROWS,
+                "DFlash2 needs a prefill chunk and a context of at least {VERIFY_ROWS} tokens"
+            );
+        }
         let mut model =
             Model::load_with_storage(root, settings.context, settings.prefill_chunk, *memory_mode)?;
         model.share_rings(*conversations);
@@ -196,12 +237,17 @@ impl Engine {
             .map(seat)
             .collect::<Result<Vec<_>>>()
             .context("no GPU memory for the conversations")?;
+        let mut heads_missing = false;
         if matches!(memory_mode, MemoryMode::Device) {
             match &mut draft {
                 None => model.cache_decode_weights()?,
                 Some(draft) => {
-                    draft.screen_head(&model)?;
-                    model.screen_head()?;
+                    heads_missing = !screen_heads(draft, &mut model)?;
+                    if heads_missing {
+                        tracing::warn!(
+                            "replies are slower: too little GPU memory is free for copies of the head"
+                        );
+                    }
                 }
             }
         }
@@ -215,7 +261,7 @@ impl Engine {
             reasoning_guard: settings.reasoning_guard,
             seed: settings.seed,
             model,
-            prompt: Prompt::with_escapes(root, settings.escapes)?,
+            prompt,
             vision: None,
             root: root.clone(),
             pool,
@@ -226,6 +272,8 @@ impl Engine {
             cache_file,
             tool_calls: GeneratedCalls::default(),
             draft,
+            heads_missing,
+            failed: false,
             totals: speculative::Stats::default(),
         };
         engine.open_cache();
@@ -257,41 +305,51 @@ impl Engine {
         }
     }
 
-    /// Runs requests until no more can come.
-    pub fn run(mut self, jobs: &mpsc::Receiver<Job>) {
-        while self.accept_jobs(jobs) {
-            self.step();
-        }
-        self.store_cache();
+    /// Runs requests until no more can come. Fails once the GPU accepts no more work.
+    pub fn run(self, jobs: &mpsc::Receiver<Job>) -> Result<()> {
         // The end of the process frees its memory sooner.
-        let _ = std::mem::ManuallyDrop::new(self);
+        let mut engine = std::mem::ManuallyDrop::new(self);
+        while engine.accept_jobs(jobs)? {
+            engine.step();
+        }
+        engine.store_cache();
+        Ok(())
+    }
+    /// After some errors CUDA fails every call until the process ends.
+    fn check_gpu(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.failed) {
+            self.model.gpu.sync().context("the GPU stopped working")?;
+        }
+        Ok(())
     }
     fn is_idle(&self) -> bool {
         self.waiting.is_empty() && self.seats.iter().all(|seat| seat.turn.is_none())
     }
     /// Accepts the requests that came, or waits for one when there is nothing to do.
     /// False once nothing is left to do.
-    fn accept_jobs(&mut self, jobs: &mpsc::Receiver<Job>) -> bool {
+    fn accept_jobs(&mut self, jobs: &mpsc::Receiver<Job>) -> Result<bool> {
+        self.check_gpu()?;
         while self.is_idle() {
-            match self.next_job(jobs) {
+            match self.next_job(jobs)? {
                 Some(job) => self.accept(job),
-                None => return false,
+                None => return Ok(false),
             }
+            self.check_gpu()?;
         }
         while self.waiting.len() < QUEUE
             && let Ok(job) = jobs.try_recv()
         {
             self.accept(job);
         }
-        true
+        Ok(true)
     }
     /// Waits for a request. Meanwhile it copies the conversations to host memory, so
     /// that others can displace them at once.
-    fn next_job(&mut self, jobs: &mpsc::Receiver<Job>) -> Option<Job> {
+    fn next_job(&mut self, jobs: &mpsc::Receiver<Job>) -> Result<Option<Job>> {
         loop {
             match jobs.try_recv() {
-                Ok(job) => return Some(job),
-                Err(TryRecvError::Disconnected) => return None,
+                Ok(job) => return Ok(Some(job)),
+                Err(TryRecvError::Disconnected) => return Ok(None),
                 Err(TryRecvError::Empty) => {
                     let (model, host_cache) = (&self.model, &mut self.host_cache);
                     let mut slots = self.seats.iter().map(|seat| &seat.slot);
@@ -304,9 +362,22 @@ impl Engine {
         match jobs.recv_timeout(QUIET) {
             Err(RecvTimeoutError::Timeout) => {
                 self.back_up();
-                jobs.recv().ok()
+                self.retry_heads();
+                self.failed = true;
+                self.check_gpu()?;
+                Ok(jobs.recv().ok())
             }
-            job => job.ok(),
+            job => Ok(job.ok()),
+        }
+    }
+    /// Fits the copies of the head that had no room so far.
+    fn retry_heads(&mut self) {
+        let Some(draft) = self.draft.as_mut().filter(|_| self.heads_missing) else {
+            return;
+        };
+        match screen_heads(draft, &mut self.model) {
+            Ok(complete) => self.heads_missing = !complete,
+            Err(error) => tracing::warn!(%error, "no copy of the head"),
         }
     }
     fn back_up(&mut self) {
@@ -330,6 +401,9 @@ impl Engine {
             events,
             count_only,
         } = job;
+        if ready.is_closed() {
+            return;
+        }
         let accepted = Instant::now();
         self.tool_calls.restore(&mut prepared.messages);
         let reply = match prepared.generation.max_tokens {
@@ -348,8 +422,9 @@ impl Engine {
         let read = match read {
             Ok(read) => read,
             Err(e) => {
+                self.failed = true;
                 // A client that hung up does not need the answer.
-                let _ = ready.send(Err(e.to_string()));
+                let _ = ready.send(Err(e.into()));
                 return;
             }
         };
@@ -359,7 +434,7 @@ impl Engine {
         let input_tokens = read.0.ids.len();
         if count_only {
             let count = json!({"type":"result","message":{"input_tokens":input_tokens}});
-            let _ = events.send(count);
+            let _ = events.try_send(count);
             return;
         }
         let request = prepared.generation;
@@ -382,15 +457,8 @@ impl Engine {
         }
     }
     fn sampler(&mut self, request: &messages::Generation) -> Result<Sampler> {
-        let seed = match &mut self.seed {
-            Some(seed) => std::mem::replace(seed, seed.wrapping_add(1)),
-            None => u64::from_le_bytes({
-                use std::io::Read;
-                let mut bytes = [0; 8];
-                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-                bytes
-            }),
-        };
+        let next = |seed: &mut u64| std::mem::replace(seed, seed.wrapping_add(1));
+        let seed = self.seed.as_mut().map_or_else(messages::random, next);
         let mut sampler = Sampler::new(request.temperature, request.top_p, request.top_k, seed);
         if self.reasoning_guard && !sampler.greedy() {
             sampler.guard = Some(ReasoningGuard::new(&self.prompt)?);
@@ -886,6 +954,7 @@ impl Engine {
     }
     /// Ends the request on `seat` after an error that leaves nothing to rely on there.
     fn fail(&mut self, seat: usize, error: &anyhow::Error) {
+        self.failed = true;
         let Seat { slot, turn, .. } = &mut self.seats[seat];
         if let Err(error) = slot.clear(&self.model.gpu) {
             tracing::error!(%error, seat, "slot not cleared");

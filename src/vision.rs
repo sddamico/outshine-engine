@@ -1,5 +1,5 @@
 use crate::{
-    checkpoint::Checkpoint,
+    checkpoint::{self, Checkpoint},
     gpu::{Buffer, Gpu, f32_bf16},
     model::{Format, Matrix},
 };
@@ -179,8 +179,7 @@ pub struct MediaFeatures {
 impl Vision {
     pub fn load(root: &Path, g: &Gpu) -> Result<Self> {
         let mut ck = Checkpoint::open(root)?;
-        let config: serde_json::Value =
-            serde_json::from_reader(std::fs::File::open(root.join("config.json"))?)?;
+        let config: serde_json::Value = checkpoint::json(&root.join("config.json"))?;
         let config = Config::deserialize(&config["vision_config"]).context("vision config")?;
         ensure!(config.supported(), "unsupported vision architecture");
         let prefix = "model.vision_tower";
@@ -444,7 +443,8 @@ fn merge(values: &[f32], gh: usize, gw: usize, dim: usize, pool: usize) -> Vec<f
 }
 
 /// Height and width in pixels that keep the aspect ratio of `h` by `w` best within the tokens
-/// that `media` can take.
+/// that `media` can take. Ported from Transformers' `image_processing_muse_glimmer.py`
+/// (Apache-2.0).
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,

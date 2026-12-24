@@ -1,4 +1,4 @@
-"""Run Claude Code on two local ctxctl Harbor tasks and grade each patch in a fresh container."""
+"""Run Claude Code on two tasks of Hard12 and grade each patch in a fresh container."""
 
 import argparse
 import json
@@ -141,9 +141,7 @@ def grade(task: Path, out: Path, spec: Json) -> Json:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--dataset", type=Path, default=Path.home() / ".local/state/ctxctl/harbor-datasets/hard12"
-    )
+    parser.add_argument("--dataset", type=Path, required=True, help="directory of a copy of Hard12")
     parser.add_argument(
         "--output", type=Path, required=True, help="new directory for patches and logs"
     )

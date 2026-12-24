@@ -8,17 +8,17 @@ use crate::{
     speculative::{End, Reply, Round, Stats, Walk},
     vision::MediaFeatures,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use std::{rc::Rc, time::Instant};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Sender, error::TrySendError};
 
 /// Encoded images and videos, each with the hash of its file.
 pub(super) type Features = Vec<(u64, Rc<MediaFeatures>)>;
 
 pub(super) struct Turn {
     id: String,
-    events: UnboundedSender<Value>,
+    events: Sender<Value>,
     pub request: Generation,
     pub prompt: Transcript,
     pub features: Features,
@@ -39,10 +39,17 @@ pub(super) struct Turn {
     replied: Instant,
 }
 
+fn send(events: &Sender<Value>, event: Value) -> Result<()> {
+    events.try_send(event).map_err(|error| match error {
+        TrySendError::Closed(_) => anyhow!("client disconnected"),
+        TrySendError::Full(_) => anyhow!("client stopped reading"),
+    })
+}
+
 impl Turn {
     /// Tells the client that its request is accepted.
     pub fn open(
-        events: UnboundedSender<Value>,
+        events: Sender<Value>,
         request: Generation,
         (prompt, features): (Transcript, Features),
         sampler: Sampler,
@@ -75,7 +82,7 @@ impl Turn {
         Ok(turn)
     }
     fn emit(&self, event: Value) -> Result<()> {
-        self.events.send(event).context("client disconnected")
+        send(&self.events, event)
     }
     pub fn abandoned(&self) -> bool {
         self.events.is_closed()
@@ -90,7 +97,7 @@ impl Turn {
     /// Hands tokens to the client as `Reply` emits them.
     fn feed(&mut self, p: &Prompt) -> Result<(&mut Reply, impl FnMut(u32) -> Result<bool>)> {
         let (output, request, events) = (&mut self.output, &self.request, &self.events);
-        let mut emit = |event| events.send(event).context("client disconnected");
+        let mut emit = |event| send(events, event);
         let feed = move |token| {
             let (tools, stops) = (&request.tools, &request.stop_sequences);
             output.feed(token, p, tools, stops, &mut emit)
@@ -116,7 +123,7 @@ impl Turn {
     /// Sends the end of the reply.
     pub fn close(&mut self, end: End, calls: &mut GeneratedCalls) -> Result<()> {
         let events = &self.events;
-        let mut emit = |event| events.send(event).context("client disconnected");
+        let mut emit = |event| send(events, event);
         self.output.finish(&mut emit)?;
         let Output { blocks, stop, .. } = &self.output;
         calls.remember(blocks);

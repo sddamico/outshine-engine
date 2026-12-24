@@ -9,14 +9,24 @@ use std::path::Path;
 const CHECKPOINT: &str = "models/Muse-Glimmer-1.5-30B-NVFP4";
 const USAGE: &str = "usage: outshine-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>";
 
+/// The number that the environment variable `name` sets, if any.
+fn setting<T: std::str::FromStr<Err: std::error::Error + Send + Sync + 'static>>(
+    name: &str,
+) -> anyhow::Result<Option<T>> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    let value = value.to_string_lossy();
+    let number = value.parse();
+    Ok(Some(number.with_context(|| {
+        format!("{name} must be a number, not {value:?}")
+    })?))
+}
+
 /// Prompt tokens per batched prefill pass. `OUTSHINE_PREFILL_CHUNK=1` restores
 /// token-by-token prefill for A/B comparison.
 fn prefill_chunk() -> anyhow::Result<usize> {
-    Ok(std::env::var("OUTSHINE_PREFILL_CHUNK")
-        .ok()
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(1536))
+    Ok(setting("OUTSHINE_PREFILL_CHUNK")?.unwrap_or(1536))
 }
 
 /// Directory of the `DFlash2` assistant checkpoint. When set, greedy requests
@@ -28,10 +38,7 @@ fn dflash_dir() -> Option<std::path::PathBuf> {
 /// `OUTSHINE_SEED` seeds the sampler of the first request and one more for
 /// each request after it, for repeatable comparisons.
 fn seed() -> anyhow::Result<Option<u64>> {
-    Ok(std::env::var("OUTSHINE_SEED")
-        .ok()
-        .map(|v| v.parse())
-        .transpose()?)
+    setting("OUTSHINE_SEED")
 }
 
 fn memory_mode() -> anyhow::Result<model::MemoryMode> {
@@ -44,12 +51,7 @@ fn memory_mode() -> anyhow::Result<model::MemoryMode> {
 }
 
 fn default_temperature() -> anyhow::Result<f32> {
-    let value = match std::env::var("OUTSHINE_DEFAULT_TEMPERATURE") {
-        Ok(s) => s.parse()?,
-        Err(std::env::VarError::NotPresent) => 1.,
-        Err(e) => return Err(e.into()),
-    };
-    messages::validate_temperature(value)
+    messages::validate_temperature(setting("OUTSHINE_DEFAULT_TEMPERATURE")?.unwrap_or(1.))
 }
 
 fn reasoning_guard() -> anyhow::Result<bool> {
@@ -62,31 +64,21 @@ fn reasoning_guard() -> anyhow::Result<bool> {
 
 /// Pinned host memory for conversations displaced from the GPU, in bytes.
 fn host_cache() -> anyhow::Result<usize> {
-    let mebibytes: usize = std::env::var("OUTSHINE_HOST_CACHE_MIB")
-        .ok()
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(8192);
-    Ok(mebibytes << 20)
+    let mebibytes: usize = setting("OUTSHINE_HOST_CACHE_MIB")?.unwrap_or(8192);
+    mebibytes
+        .checked_mul(1 << 20)
+        .context("OUTSHINE_HOST_CACHE_MIB is too large")
 }
 
 /// Conversations that run at the same time.
 fn conversations() -> anyhow::Result<usize> {
-    Ok(std::env::var("OUTSHINE_CONVERSATIONS")
-        .ok()
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(1))
+    Ok(setting("OUTSHINE_CONVERSATIONS")?.unwrap_or(1))
 }
 
 /// Tokens that the conversations on the GPU can have together, by default one full
 /// context.
 fn shared_context(context: usize) -> anyhow::Result<usize> {
-    Ok(std::env::var("OUTSHINE_SHARED_CONTEXT")
-        .ok()
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(context))
+    Ok(setting("OUTSHINE_SHARED_CONTEXT")?.unwrap_or(context))
 }
 
 /// File that keeps the host cache from one run of the server to the next.

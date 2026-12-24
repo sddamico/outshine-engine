@@ -1,7 +1,16 @@
-use std::{env, error::Error, path::PathBuf, process::Command};
+use std::{
+    env,
+    error::Error,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let cuda = env::var("CUDA_HOME").unwrap_or_else(|_| "/opt/cuda".into());
+    let cuda = env::var("CUDA_HOME").unwrap_or_else(|_| {
+        let installed = ["/opt/cuda", "/usr/local/cuda"].into_iter();
+        let mut installed = installed.filter(|home| Path::new(home).join("bin/nvcc").exists());
+        installed.next().unwrap_or("/opt/cuda").into()
+    });
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
     let object = out.join("kernels.o");
     run(Command::new(format!("{cuda}/bin/nvcc"))

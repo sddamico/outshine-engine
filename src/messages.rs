@@ -8,18 +8,24 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::atomic::{AtomicU64, Ordering},
+    hash::{BuildHasher, Hasher, RandomState},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub const MODEL: &str = "muse-glimmer-1.5-30b";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-/// An id that no other process on this machine uses at the same time.
+/// An id that no other run of the server uses, as conversations outlive a restart.
 pub fn next_id() -> String {
-    format!(
-        "{:x}_{:x}",
-        std::process::id(),
-        NEXT_ID.fetch_add(1, Ordering::Relaxed)
-    )
+    static RUN: LazyLock<u64> = LazyLock::new(random);
+    format!("{:x}_{:x}", *RUN, NEXT_ID.fetch_add(1, Ordering::Relaxed))
+}
+/// Not for secrets.
+pub fn random() -> u64 {
+    // The standard library seeds each of these with random keys.
+    RandomState::new().build_hasher().finish()
 }
 #[derive(Deserialize)]
 pub struct Request {

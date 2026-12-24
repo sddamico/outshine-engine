@@ -19,7 +19,7 @@ mod lattice;
 use crate::sampling::Sampler;
 use crate::{
     cache::Rows,
-    checkpoint::Checkpoint,
+    checkpoint::{self, Checkpoint},
     gpu::{Buffer, Gpu, Projection, TreeRows, check, fits_nvfp4, int},
     lowbit::{HeadCopy, Lowbit, ScreenedHead},
     model::{Format, Matrix, Model, TextConfig, VERIFY_ROWS},
@@ -28,7 +28,7 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use lattice::Lattice;
 use serde::Deserialize;
-use std::{ffi::c_void, fs::File, path::Path};
+use std::{ffi::c_void, path::Path};
 
 // `safe` are those that only compute a size.
 unsafe extern "C" {
@@ -472,8 +472,7 @@ fn words<T>(bytes: &[u8], word: fn([u8; 4]) -> T) -> Vec<T> {
 
 impl Draft {
     pub fn load(root: &Path, model: &Model) -> Result<Self> {
-        let c: Config = serde_json::from_reader(File::open(root.join("config.json"))?)
-            .context("reading DFlash2 config")?;
+        let c: Config = checkpoint::json(&root.join("config.json"))?;
         let d = &c.dflash;
         let hidden = c.hidden_size;
         c.check(&model.config)?;
@@ -556,9 +555,12 @@ impl Draft {
     /// Fits the low-bit copy of the target's head that `propose` lists its
     /// candidates from, if media keep their room. Everything else that stays
     /// on the GPU, but for the target's own copy, must be loaded by now.
-    pub fn screen_head(&mut self, model: &Model) -> Result<()> {
-        self.head_screen = HeadCopy::fit(&model.gpu, &model.head, HEAD_BITS)?;
-        Ok(())
+    /// Returns whether there is a copy.
+    pub fn screen_head(&mut self, model: &Model) -> Result<bool> {
+        if self.head_screen.is_none() {
+            self.head_screen = HeadCopy::fit(&model.gpu, &model.head, HEAD_BITS)?;
+        }
+        Ok(self.head_screen.is_some())
     }
 
     /// Empty GPU memory for a conversation.

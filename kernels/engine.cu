@@ -72,12 +72,14 @@ static cudaError_t launch_after(void (*kernel)(Params...), dim3 grid,
   return launch_kernel(kernel, grid, block, 0, true, args...);
 }
 
+// Bytes that chunk_attention has for codes and for partial sums.
+constexpr size_t CA_CODES = size_t(64) << 20, CA_PARTIAL = size_t(128) << 20;
 struct Context {
   cublasLtHandle_t lt;
   cublasHandle_t blas;
   void *workspace;
   size_t workspace_bytes = 32 << 20;
-  void *chunk_workspace = nullptr; // of chunk_attention
+  void *chunk_workspace; // of chunk_attention
   int sms;
   int *host_ids;
   cudaEvent_t ready[2];
@@ -97,6 +99,7 @@ extern "C" int gl_init(Context **result) {
   BL(cublasLtCreate(&c->lt));
   BL(cublasCreate(&c->blas));
   CU(cudaMalloc(&c->workspace, c->workspace_bytes));
+  CU(cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL));
   CU(cudaHostAlloc(&c->host_ids, 2 * sizeof(int), cudaHostAllocMapped));
   for (auto &event : c->ready)
     CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
@@ -105,6 +108,7 @@ extern "C" int gl_init(Context **result) {
 }
 extern "C" void gl_destroy(Context *c) {
   if (c) {
+    (void)cudaDeviceSynchronize();
     (void)cudaFree(c->workspace);
     (void)cudaFree(c->chunk_workspace);
     for (auto *event : c->ready)
@@ -144,6 +148,8 @@ extern "C" int gl_alloc_pinned(void **p, size_t bytes) {
     return -1;
   }
   madvise(host, size, MADV_HUGEPAGE);
+  // The cache file holds whole pages, used or not.
+  memset(host, 0, size);
   const auto status = cudaHostRegister(host, size, cudaHostRegisterDefault);
   if (status != cudaSuccess)
     free(host);

@@ -243,8 +243,9 @@ impl Prompt {
     }
     pub fn with_escapes(root: &Path, escapes: Escapes) -> Result<Self> {
         let tokenizer = tokenizers::Tokenizer::from_file(root.join("tokenizer.json"))
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut template = std::fs::read_to_string(root.join("chat_template.jinja"))?
+            .map_err(|e| anyhow::anyhow!("cannot read tokenizer.json of the checkpoint: {e}"))?;
+        let mut template = std::fs::read_to_string(root.join("chat_template.jinja"))
+            .context("cannot read chat_template.jinja of the checkpoint")?
             .replace("{%- generation %}", "")
             .replace("{%- endgeneration %}", "");
         let mut templates = minijinja::Environment::new();

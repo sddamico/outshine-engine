@@ -1,6 +1,6 @@
 // NVFP4 products of the two-term rows of terms.cuh with one or more matrices
-// of the same width. The tiled copies follow Infernix's nvfp4_a4_tma.cuh
-// (Apache-2.0).
+// of the same width. The tiled copies are adapted from Infernix's
+// src/ops/linear/nvfp4/nvfp4_a4_tma.cuh (Apache-2.0), which began in NInfer.
 //
 // A tile is a range of tokens times a range of weight rows, over all columns.
 // Both terms of a token add into the same accumulators, so a weight is read

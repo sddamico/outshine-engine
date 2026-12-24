@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -51,10 +51,35 @@ pub fn tensors(header: &[u8], size: u64) -> Result<BTreeMap<String, TensorInfo>>
     }
     Ok(tensors)
 }
+impl Shard {
+    fn open(path: &Path) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let size = file.metadata()?.len();
+        let mut prefix = [0; 8];
+        file.read_exact(&mut prefix)?;
+        let len = u64::from_le_bytes(prefix);
+        ensure!(
+            len <= 100_000_000 && len + 8 <= size,
+            "invalid safetensors header length"
+        );
+        let mut data = vec![0; usize::try_from(len)?];
+        file.read_exact(&mut data)?;
+        Ok(Self {
+            tensors: tensors(&data, size - len - 8)?,
+            file,
+            base: 8 + len,
+            size,
+        })
+    }
+}
+/// What the JSON file at `path` holds.
+pub fn json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let read = || anyhow::Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?);
+    read().with_context(|| format!("cannot read {}", path.display()))
+}
 impl Checkpoint {
     pub fn open(root: &Path) -> Result<Self> {
-        let index: serde_json::Value =
-            serde_json::from_reader(File::open(root.join("model.safetensors.index.json"))?)?;
+        let index: serde_json::Value = json(&root.join("model.safetensors.index.json"))?;
         let index: BTreeMap<String, String> = serde_json::from_value(index["weight_map"].clone())?;
         let mut shards = BTreeMap::new();
         for name in index.values() {
@@ -65,28 +90,12 @@ impl Checkpoint {
             if shards.contains_key(name) {
                 continue;
             }
-            let mut file =
-                File::open(root.join(name)).with_context(|| format!("opening shard {name}"))?;
-            let size = file.metadata()?.len();
-            let mut prefix = [0; 8];
-            file.read_exact(&mut prefix)?;
-            let len = u64::from_le_bytes(prefix);
-            ensure!(
-                len <= 100_000_000 && len + 8 <= size,
-                "invalid safetensors header length"
-            );
-            let mut data = vec![0; usize::try_from(len)?];
-            file.read_exact(&mut data)?;
-            let tensors = tensors(&data, size - len - 8)?;
-            shards.insert(
-                name.clone(),
-                Shard {
-                    file,
-                    base: 8 + len,
-                    size,
-                    tensors,
-                },
-            );
+            let path = root.join(name);
+            let shard = Shard::open(&path).with_context(|| {
+                let path = path.display();
+                format!("cannot use {path}, which may not be downloaded completely")
+            })?;
+            shards.insert(name.clone(), shard);
         }
         Ok(Self { shards, index })
     }
@@ -124,6 +133,15 @@ impl Checkpoint {
         let x = f32::from_le_bytes(data.with_context(|| format!("expected scalar {name}"))?);
         ensure!(x.is_finite() && x > 0., "invalid quantization scale {name}");
         Ok(x)
+    }
+    /// Bytes of the tensors whose names start with `prefix`.
+    pub fn bytes(&self, prefix: &str) -> Result<u64> {
+        let names = self.index.keys().filter(|name| name.starts_with(prefix));
+        let sizes = names.map(|name| {
+            let [start, end] = self.info(name)?.data_offsets;
+            Ok(end - start)
+        });
+        sizes.sum()
     }
     pub fn tensor_count(&self) -> usize {
         self.index.len()

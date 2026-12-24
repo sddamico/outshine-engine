@@ -122,7 +122,10 @@ impl CacheFile {
         file.read_exact_at(&mut bytes, end)?;
         let (length, checksum) = bytes.split_at(8);
         let length = u64::from_le_bytes(length.try_into()?);
-        let start = end.checked_sub(length).context("the file has no index")?;
+        let start = end
+            .checked_sub(length)
+            .filter(|start| start.is_multiple_of(PAGE as u64))
+            .context("the file has no index")?;
         let mut index = vec![0; usize::try_from(length)?];
         file.read_exact_at(&mut index, start)?;
         ensure!(

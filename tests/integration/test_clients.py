@@ -129,6 +129,7 @@ def test_an_agent_fixes_a_function(server: Server, tmp_path: Path, client: Clien
         assert_continued(earlier, later)
 
 
+@pytest.mark.usefixtures("media")
 def test_claude_code(server: Server) -> None:
     script = ROOT / "tests/claude_code.py"
     subprocess.run([sys.executable, script, "--image", "--port", str(server.port)], check=True)
