@@ -178,6 +178,25 @@ __device__ float fp8(uint8_t b) {
   x.__x = b;
   return float(x);
 }
+// The scale of 16 values of at most `amax`, on top of the `global` one, and two
+// of the values as codes.
+__device__ __forceinline__ __nv_fp8_e4m3 nvfp4_scale(float amax, float global) {
+  return __nv_fp8_e4m3(fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+}
+__device__ __forceinline__ __nv_fp4x2_storage_t nvfp4_codes(float2 values,
+                                                            float scale) {
+  return __nv_cvt_float2_to_fp4x2(
+      make_float2(values.x / scale, values.y / scale), __NV_E2M1,
+      cudaRoundNearest);
+}
+// Rounds to BF16 after SiLU and after the product.
+__device__ __forceinline__ float2 swiglu(const __nv_bfloat162 &gate,
+                                         const __nv_bfloat162 &up) {
+  const float2 g = __bfloat1622float2(gate), u = __bfloat1622float2(up);
+  const float2 silu = __bfloat1622float2(
+      __floats2bfloat162_rn(g.x / (1 + expf(-g.x)), g.y / (1 + expf(-g.y))));
+  return __bfloat1622float2(__floats2bfloat162_rn(silu.x * u.x, silu.y * u.y));
+}
 __device__ size_t scale_idx(int row, int block, int blocks) {
   int padded = (blocks + 3) / 4 * 4;
   return size_t(row / 128) * 128 * padded + size_t(block / 4) * 512 +
@@ -812,16 +831,13 @@ __global__ void quant4(const bf16 *x, uint8_t *packed, uint8_t *scales,
     values[i] = __bfloat1622float2(((const __nv_bfloat162 *)data)[i]);
     amax = fmaxf(amax, fmaxf(fabsf(values[i].x), fabsf(values[i].y)));
   }
-  __nv_fp8_e4m3 scale(fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+  const __nv_fp8_e4m3 scale = nvfp4_scale(amax, global);
   float s = float(scale) * global;
   scales[scale_idx(b / blocks, b % blocks, blocks)] = scale.__x;
   uint2 result;
 #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    float2 pair = make_float2(values[i].x / s, values[i].y / s);
-    ((uint8_t *)&result)[i] =
-        __nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
-  }
+  for (int i = 0; i < 8; i++)
+    ((uint8_t *)&result)[i] = nvfp4_codes(values[i], s);
   ((uint2 *)packed)[b] = result;
 }
 // Where the MLP kernels for a few rows read byte `byte` of row `row`, of
@@ -865,7 +881,7 @@ __global__ void quant4_lanes(const bf16 *__restrict__ x,
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta, Lanes));
   if (!live)
     return;
-  __nv_fp8_e4m3 scale(fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+  const __nv_fp8_e4m3 scale = nvfp4_scale(amax, global);
   float s = float(scale) * global;
   int b = t / Lanes;
   if (t % Lanes == 0)
@@ -873,10 +889,7 @@ __global__ void quant4_lanes(const bf16 *__restrict__ x,
   uint32_t result = 0;
 #pragma unroll
   for (int i = 0; i < pairs; i++)
-    result |= uint32_t(__nv_cvt_float2_to_fp4x2(
-                  make_float2(values[i].x / s, values[i].y / s), __NV_E2M1,
-                  cudaRoundNearest))
-              << (8 * i);
+    result |= uint32_t(nvfp4_codes(values[i], s)) << (8 * i);
   if constexpr (Tiled) {
     static_assert(pairs == 1);
     packed[tiled_activation(t / (blocks * 8), t % (blocks * 8), blocks * 8)] =
@@ -912,20 +925,17 @@ __global__ void quant_swiglu(const bf16 *gate, const bf16 *up, uint8_t *packed,
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= pairs)
     return;
-  float2 g = __bfloat1622float2(((const __nv_bfloat162 *)gate)[i]);
-  float2 u = __bfloat1622float2(((const __nv_bfloat162 *)up)[i]);
-  float x = float(bf16(float(bf16(g.x / (1 + expf(-g.x)))) * u.x));
-  float y = float(bf16(float(bf16(g.y / (1 + expf(-g.y)))) * u.y));
-  float amax = fmaxf(fabsf(x), fabsf(y));
+  const float2 x = swiglu(((const __nv_bfloat162 *)gate)[i],
+                          ((const __nv_bfloat162 *)up)[i]);
+  float amax = fmaxf(fabsf(x.x), fabsf(x.y));
 #pragma unroll
   for (int delta = 4; delta; delta /= 2)
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta, 8));
-  __nv_fp8_e4m3 scale(fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+  const __nv_fp8_e4m3 scale = nvfp4_scale(amax, global);
   float s = float(scale) * global;
   if (!(i % 8))
     scales[scale_idx(i / 8 / blocks, i / 8 % blocks, blocks)] = scale.__x;
-  packed[i] = __nv_cvt_float2_to_fp4x2(make_float2(x / s, y / s), __NV_E2M1,
-                                       cudaRoundNearest);
+  packed[i] = nvfp4_codes(x, s);
 }
 // Bitwise equal to quant_swiglu, with one thread for each 16-value scale. That
 // needs an eighth of the threads, which pays once many rows keep them busy.
@@ -943,28 +953,19 @@ __global__ void __launch_bounds__(256)
     const uint4 g4 = gate[2 * size_t(i) + half], u4 = up[2 * size_t(i) + half];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-      const float2 g =
-          __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(&g4)[j]);
-      const float2 u =
-          __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(&u4)[j]);
-      const float2 silu = __bfloat1622float2(__floats2bfloat162_rn(
-          g.x / (1 + expf(-g.x)), g.y / (1 + expf(-g.y))));
-      const float2 x =
-          __bfloat1622float2(__floats2bfloat162_rn(silu.x * u.x, silu.y * u.y));
+      const float2 x = swiglu(reinterpret_cast<const __nv_bfloat162 *>(&g4)[j],
+                              reinterpret_cast<const __nv_bfloat162 *>(&u4)[j]);
       values[4 * half + j] = x;
       amax = fmaxf(amax, fmaxf(fabsf(x.x), fabsf(x.y)));
     }
   }
-  const __nv_fp8_e4m3 scale(
-      fminf(448.f, fmaxf(0.001953125f, amax / (6 * global))));
+  const __nv_fp8_e4m3 scale = nvfp4_scale(amax, global);
   const float s = float(scale) * global;
   scales[scale_idx(i / groups, i % groups, groups)] = scale.__x;
   uint2 codes;
 #pragma unroll
   for (int j = 0; j < 8; j++)
-    reinterpret_cast<uint8_t *>(&codes)[j] =
-        __nv_cvt_float2_to_fp4x2(make_float2(values[j].x / s, values[j].y / s),
-                                 __NV_E2M1, cudaRoundNearest);
+    reinterpret_cast<uint8_t *>(&codes)[j] = nvfp4_codes(values[j], s);
   if constexpr (Tiled) {
     const int byte = i % groups * 8;
     const auto word = [&](int at) {
@@ -1040,6 +1041,7 @@ extern "C" int gl_quant4_tiled(const void *x, const void *up, void *packed,
 #include "terms.cuh"
 #include "bulk.cuh"
 #include "term_gemm.cuh"
+#include "mlp_prefill.cuh"
 #include "mlp_nibble.cuh"
 #include "mlp_radix.cuh"
 #include "head_f4e.cuh"

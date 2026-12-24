@@ -65,22 +65,38 @@ __device__ __forceinline__ void tg_copy_tile(void *dst, const CUtensorMap *map,
                "l"(map), "r"(column), "r"(row), "r"(barrier)
                : "memory");
 }
-// Loads 16 bytes from `byte` on of eight rows, undoing the 64-byte swizzle.
-__device__ __forceinline__ void tg_load(unsigned (&r)[4], const uint8_t *tile,
-                                        int row, int byte) {
-  const uint8_t *p =
-      tile + row * TG_BYTES + ((byte / 16) ^ ((row >> 1) & 3)) * 16;
+// With a cache policy of `createpolicy`.
+__device__ __forceinline__ void tg_copy_tile(void *dst, const CUtensorMap *map,
+                                             int column, int row,
+                                             unsigned barrier,
+                                             uint64_t policy) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile."
+               "mbarrier::complete_tx::bytes.L2::cache_hint "
+               "[%0], [%1, {%2, %3}], [%4], %5;" ::"r"(shared_address(dst)),
+               "l"(map), "r"(column), "r"(row), "r"(barrier), "l"(policy)
+               : "memory");
+}
+// Where a stage has the 16 bytes from `byte` on of a row, undoing the 64-byte
+// swizzle. Flipping bit 5 gives those of the other segment of 64 columns.
+__device__ __forceinline__ int tg_offset(int row, int byte) {
+  return row * TG_BYTES + ((byte / 16) ^ ((row >> 1) & 3)) * 16;
+}
+// Loads 16 bytes of eight rows, each lane giving the address of a row's half.
+__device__ __forceinline__ void tg_load(unsigned (&r)[4], const uint8_t *from) {
   asm volatile(
       "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
       : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-      : "r"(shared_address(p))
+      : "r"(shared_address(from))
       : "memory");
 }
-// The scales of 64 columns. `row` counts from the first of the tile's blocks.
+// Where the scales of 64 columns are. `row` counts from the first of the
+// tile's blocks, and the other segment follows 512 bytes later.
+__device__ __forceinline__ int tg_scale_offset(int row) {
+  return row / 128 * TG_SCALES + row % 32 * 16 + row % 128 / 32 * 4;
+}
 __device__ __forceinline__ unsigned
-tg_scales(const uint8_t (*blocks)[TG_SCALES], int row, int segment) {
-  return *reinterpret_cast<const unsigned *>(
-      blocks[row / 128] + segment * 512 + row % 32 * 16 + row % 128 / 32 * 4);
+tg_scales(const uint8_t (*blocks)[TG_SCALES], int offset) {
+  return *reinterpret_cast<const unsigned *>(blocks[0] + offset);
 }
 // The lanes of a quad hold the scales of two A tiles or of four B tiles, of
 // which the product takes A tile `pair` and B tile `lane`.
@@ -204,17 +220,18 @@ __global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
         for (int t = 0; t < 2; t++) {
 #pragma unroll
           for (int m = 0; m < Tokens; m++)
-            tg_load(a[t][m], stage.x[t],
-                    first_token + 16 * m + lane % 8 + lane / 8 % 2 * 8,
-                    segment * 32 + lane / 16 * 16);
+            tg_load(a[t][m],
+                    stage.x[t] + tg_offset(first_token + 16 * m + lane % 8 +
+                                               lane / 8 % 2 * 8,
+                                           segment * 32 + lane / 16 * 16));
 #pragma unroll
           for (int m = 0; m < Tokens; m += 2)
-            sa[t][m / 2] =
-                tg_scales(&stage.xs[t],
-                          at.token % 128 + first_token +
-                              16 * min(m + lane % 4 / 2, Tokens - 1) +
-                              lane % 2 * 8 + lane / 4,
-                          segment);
+            sa[t][m / 2] = tg_scales(
+                &stage.xs[t],
+                segment * 512 +
+                    tg_scale_offset(at.token % 128 + first_token +
+                                    16 * min(m + lane % 4 / 2, Tokens - 1) +
+                                    lane % 2 * 8 + lane / 4));
         }
         // Weights are loaded one group of two B tiles before their products,
         // so that the Tensor Cores do not wait for them.
@@ -224,10 +241,13 @@ __global__ void __launch_bounds__(64 * TokenWarps * Splits, 1)
           if (g % 2 == 0)
             sb[g / 2 % 2] = tg_scales(
                 stage.ws[side],
-                row % 128 + 8 * min(2 * g + lane % 4, columns - 1) + lane / 4,
-                segment);
-          tg_load(b[g % 2], stage.w[side], 16 * g + lane % 8 + lane / 16 * 8,
-                  segment * 32 + lane / 8 % 2 * 16);
+                segment * 512 +
+                    tg_scale_offset(row % 128 +
+                                    8 * min(2 * g + lane % 4, columns - 1) +
+                                    lane / 4));
+          tg_load(b[g % 2],
+                  stage.w[side] + tg_offset(16 * g + lane % 8 + lane / 16 * 8,
+                                            segment * 32 + lane / 8 % 2 * 16));
         };
         load(0);
 #pragma unroll

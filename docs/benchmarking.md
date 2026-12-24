@@ -68,6 +68,13 @@ prints one line of JSON:
 - `profile_*`: milliseconds per stage of one chunk, with the GPU synchronized
   after each
 
+Prefill holds an RTX 5090 at its 600 W limit, which lowers the clock. A kernel
+timed alone for a few milliseconds runs at a higher one, and gains that also
+raise the power shrink to half in a whole prompt. Repeat the work of a layer for
+seconds and compare the energy per pass, from NVML's
+`nvmlDeviceGetTotalEnergyConsumption`, before trusting such a number. Each
+length in `cold` is read once, so the first one includes loading kernels.
+
 ## Speculative rounds without a server
 
 ```sh

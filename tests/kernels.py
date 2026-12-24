@@ -377,6 +377,105 @@ for rows in (17, 32, 100, 190, 250, 380, 500, 700, 1000):
     check_terms(rows, 33280, (6656,))
 
 
+def check_prefill_mlp(tokens: int) -> None:
+    """Check the feed-forward kernels of long passes against the products one by one."""
+    u8: Json = {"device": device, "dtype": torch.uint8}
+    hidden, inner = 6656, 19968
+    padded = -(-tokens // 128) * 128
+
+    def rows_of(count: int, width: int) -> list[Tensor]:
+        return [torch.zeros(count, width // 2, **u8), torch.zeros(padded, width // 16, **u8)]
+
+    def matrix(height: int, width: int) -> tuple[Tensor, Tensor, Tensor]:
+        scales = torch.randint(20, 74, (height, width // 16), **u8)
+        swizzled = torch.empty_like(scales)
+        call("gl_swizzle", ptr(scales), ptr(swizzled), height, width // 16)
+        return torch.randint(256, (height, width // 2), **u8), scales, swizzled
+
+    x = torch.randn(tokens, hidden, device=device, dtype=dtype)
+    up, gate, down = matrix(inner, hidden), matrix(inner, hidden), matrix(hidden, inner)
+    alphas = (C.c_float * 2)(0.0013, 0.0017)
+    in_scale, product_scale = C.c_float(0.125), C.c_float(0.0137)
+    packed, xs = rows_of(tokens, hidden)
+    call("gl_quant4", ptr(x), ptr(packed), ptr(xs), tokens, hidden, in_scale, None, None)
+    outs = [torch.empty(tokens, inner, device=device, dtype=dtype) for _ in range(2)]
+    for (w, _, ws), out, alpha in zip((up, gate), outs, alphas, strict=True):
+        call(
+            "gl_matmul4",
+            ctx,
+            ptr(w),
+            ptr(ws),
+            ptr(packed),
+            ptr(xs),
+            ptr(out),
+            inner,
+            tokens,
+            hidden,
+            C.c_float(alpha),
+        )
+    expected, expected_scales = rows_of(tokens, inner)
+    call(
+        "gl_quant4",
+        ptr(outs[1]),
+        ptr(expected),
+        ptr(expected_scales),
+        tokens,
+        inner,
+        product_scale,
+        ptr(outs[0]),
+        None,
+    )
+
+    codes, scales = rows_of(tokens + 1, inner)
+    codes[tokens:] = 0xA5
+    call(
+        "gl_prefill_gate_up",
+        ctx,
+        (C.c_void_p * 2)(up[0].data_ptr(), gate[0].data_ptr()),
+        (C.c_void_p * 2)(up[2].data_ptr(), gate[2].data_ptr()),
+        alphas,
+        ptr(packed),
+        ptr(xs),
+        ptr(codes),
+        ptr(scales),
+        product_scale,
+        inner,
+        tokens,
+        hidden,
+    )
+    assert torch.equal(codes[:tokens], expected), f"codes of {tokens} rows differ"
+    assert torch.equal(scales, expected_scales), f"scales of {tokens} rows differ"
+    assert (codes[tokens:] == 0xA5).all(), "wrote past the last row"
+
+    out = torch.full((tokens + 1, hidden), float("nan"), device=device, dtype=dtype)
+    alpha = 0.0011
+    call(
+        "gl_prefill_down",
+        ctx,
+        ptr(down[0]),
+        ptr(down[2]),
+        C.c_float(alpha),
+        ptr(codes),
+        ptr(scales),
+        ptr(out),
+        hidden,
+        tokens,
+        inner,
+    )
+    row_scales = scales.view(-1, inner // 64, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(padded, -1)
+    rows, weight = nvfp4(codes[:tokens], row_scales[:tokens]), nvfp4(down[0], down[1])
+    exact = rows @ weight.T * alpha
+    # FP32 sums, then one BF16 rounding.
+    slack = exact.abs() / 256 + 1e-5 * alpha * rows.norm(dim=1)[:, None] * weight.norm(dim=1)
+    assert ((out[:tokens].float() - exact).abs() <= slack).all(), f"{tokens} rows differ"
+    assert out[tokens:].isnan().all(), "wrote past the last row"
+
+
+# Tiles have 192 rows: one short last tile, one of a few rows, and none.
+for rows in (1040, 1156, 1536):
+    check_prefill_mlp(rows)
+
+
 class TreeRows(C.Structure):
     _fields_ = [("reads", C.c_uint32 * 32), ("depth", C.c_uint8 * 32)]
 

@@ -9,7 +9,6 @@ from benchmark import MODEL, notes
 from outshine import (
     COLD,
     MESSAGES,
-    ROOT,
     THINKING,
     Server,
     assert_continued,
@@ -55,9 +54,8 @@ def test_a_conversation_returns_after_others_took_its_place(server: Server) -> N
 
 def test_four_at_once_keep_to_their_own_text(server: Server) -> None:
     """Copying leaves the model no choice, so that rounding can't change the replies."""
-    source = (ROOT / "kernels/engine.cu").read_text().splitlines()
-    pieces = ["\n".join(source[start : start + 60]).strip() for start in range(100, 1300, 300)]
-    task = "Repeat this code exactly, in one code block with nothing before or after it:"
+    pieces = [notes(f"copied-{i}", 1000).strip() for i in range(4)]
+    task = "Repeat this text exactly, in one code block with nothing before or after it:"
     bodies = [question(f"{task}\n{piece}", max_tokens=4000) for piece in pieces]
     with ThreadPoolExecutor(len(bodies)) as pool:
         replies = [text(reply) for reply in pool.map(server.ask, bodies)]

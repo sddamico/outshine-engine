@@ -1,7 +1,7 @@
 {
- "follow_up_seconds": 0.013,
- "generation_of_1": 553.624,
- "generation_of_4": 446.886,
+ "follow_up_seconds": 0.014,
+ "generation_of_1": 513.372,
+ "generation_of_4": 485.979,
  "memory_mib": 29818,
- "prompt": 15578.059
+ "prompt": 16345.168
 }

@@ -181,6 +181,32 @@ unsafe extern "C" {
         up: *const c_void,
         tiled_down: *const c_void,
     ) -> i32;
+    fn gl_prefill_gate_up(
+        ctx: *mut c_void,
+        w: *const *const c_void,
+        ws: *const *const c_void,
+        alpha: *const f32,
+        x: *const c_void,
+        xs: *const c_void,
+        codes: *mut c_void,
+        scales: *mut c_void,
+        global: f32,
+        rows: i32,
+        tokens: i32,
+        columns: i32,
+    ) -> i32;
+    fn gl_prefill_down(
+        ctx: *mut c_void,
+        w: *const c_void,
+        ws: *const c_void,
+        alpha: f32,
+        x: *const c_void,
+        xs: *const c_void,
+        out: *mut c_void,
+        rows: i32,
+        tokens: i32,
+        columns: i32,
+    ) -> i32;
     fn gl_matmul4(
         ctx: *mut c_void,
         w: *const c_void,
@@ -421,6 +447,15 @@ const fn swizzled_bytes(rows: usize, k: usize) -> usize {
     rows.next_multiple_of(128) * (k / 16).next_multiple_of(4)
 }
 /// `n` NVFP4 values as the checkpoint has them: two in a byte, and a scale for 16.
+/// Whether NVFP4 rows with swizzled scales, padded as cuBLASLt reads them, are an
+/// operand of `rows` x `k`.
+fn fits_product(w: &Buffer, scales: &Buffer, rows: usize, k: usize) -> Result<()> {
+    ensure!(
+        w.bytes >= rows * k / 2 && scales.bytes >= swizzled_bytes(rows, k),
+        "invalid NVFP4 operand of {rows} x {k}"
+    );
+    Ok(())
+}
 pub fn fits_nvfp4(w: &Buffer, scales: &Buffer, n: usize) -> Result<()> {
     ensure!(
         w.bytes >= n.div_ceil(2) && scales.bytes >= n.div_ceil(16),
@@ -1463,6 +1498,77 @@ impl Gpu {
             )
         })
     }
+    /// Encodes the `SwiGLU` product of `n` rows with the up and the gate matrix of
+    /// `m` x `k`, given as weights, swizzled scales and global scale. The same as
+    /// two `matmul4` and `quant4` with the global scale `g`, for long passes.
+    pub fn prefill_gate_up(
+        &self,
+        matrices: [(&Buffer, &Buffer, f32); 2],
+        [x, xs]: [&Buffer; 2],
+        [codes, scales]: [&Buffer; 2],
+        g: f32,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        for (w, ws, _) in matrices {
+            fits_product(w, ws, m, k)?;
+        }
+        fits_product(x, xs, n, k)?;
+        fits_product(codes, scales, n, m)?;
+        ensure!(
+            m.is_multiple_of(128) && k.is_multiple_of(128) && g > 0.0 && g.is_finite(),
+            "invalid feed-forward product"
+        );
+        // SAFETY: the checks are the operands of two `m` x `n` products over `k`, and
+        // the codes and swizzled scales of `n` rows of `m`.
+        check(unsafe {
+            gl_prefill_gate_up(
+                self.ctx.as_ptr(),
+                matrices.map(|(w, ..)| w.p().cast_const()).as_ptr(),
+                matrices.map(|(_, ws, _)| ws.p().cast_const()).as_ptr(),
+                matrices.map(|(.., alpha)| alpha).as_ptr(),
+                x.p(),
+                xs.p(),
+                codes.p(),
+                scales.p(),
+                g,
+                int(m)?,
+                int(n)?,
+                int(k)?,
+            )
+        })
+    }
+    /// `matmul4` for what `prefill_gate_up` encoded.
+    pub fn prefill_down(
+        &self,
+        (w, ws, alpha): (&Buffer, &Buffer, f32),
+        [x, xs]: [&Buffer; 2],
+        out: &Buffer,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        out.fits(m * n)?;
+        fits_product(w, ws, m, k)?;
+        fits_product(x, xs, n, k)?;
+        ensure!(k.is_multiple_of(128), "invalid feed-forward product");
+        // SAFETY: the checks are the operands of an `m` x `n` product over `k`.
+        check(unsafe {
+            gl_prefill_down(
+                self.ctx.as_ptr(),
+                w.p(),
+                ws.p(),
+                alpha,
+                x.p(),
+                xs.p(),
+                out.p(),
+                int(m)?,
+                int(n)?,
+                int(k)?,
+            )
+        })
+    }
     pub fn matmul4(
         &self,
         w: &Buffer,
@@ -1476,14 +1582,8 @@ impl Gpu {
         alpha: f32,
     ) -> Result<()> {
         out.fits(m * n)?;
-        ensure!(
-            w.bytes >= m * k / 2 && x.bytes >= n * k / 2,
-            "invalid FP4 matmul buffers"
-        );
-        ensure!(
-            ws.bytes >= swizzled_bytes(m, k) && xs.bytes >= swizzled_bytes(n, k),
-            "invalid FP4 scale buffers"
-        );
+        fits_product(w, ws, m, k)?;
+        fits_product(x, xs, n, k)?;
         // SAFETY: the checks are the operands of an `m` x `n` product over `k`, with
         // scales padded as cuBLASLt reads them.
         check(unsafe {
