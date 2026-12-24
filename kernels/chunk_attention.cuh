@@ -482,6 +482,21 @@ static void launch_chunk_codes(const ChunkAttention &a, int sms) {
     chunk_codes<CA_WARPS><<<grid, CA_THREADS>>>(a);
 }
 
+// Encodes what attention over the rows of `a` would, for passes without
+// queries.
+static cudaError_t launch_history_codes(ChunkAttention a, HistoryCodes &codes,
+                                        int sms) {
+  const int first = std::max(0, a.pos - a.window + 1) / CA_KEYS;
+  const int end = (a.pos + a.rows - 1) / CA_KEYS + 1;
+  if (end - first > codes.layout.slots)
+    return cudaErrorInvalidValue;
+  a.first_tile = extend_codes(codes, a.pos + a.rows, first, end - first);
+  a.tile_count = end - a.first_tile;
+  read_codes(a, codes, end - 1);
+  launch_chunk_codes(a, sms);
+  return cudaGetLastError();
+}
+
 static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
                                           bf16 *out, const bf16 *gate,
                                           HistoryCodes *codes) {

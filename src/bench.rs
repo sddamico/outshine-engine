@@ -52,7 +52,7 @@ pub fn run(root: &Path, text: &Path, chunk: usize, options: &Options) -> Result<
     let prompt = Prompt::load(root)?;
     let ids = prompt.encode(&std::fs::read_to_string(text)?)?;
     let deepest = *options.depths.iter().max().context("no depths")?;
-    let margin = SUFFIXES[SUFFIXES.len() - 1];
+    let margin = chunk.max(SUFFIXES[SUFFIXES.len() - 1]);
     ensure!(
         ids.len() >= (deepest + margin).max(options.score + 1),
         "text has {} tokens, too few for depth {deepest}",

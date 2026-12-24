@@ -6,6 +6,7 @@
 // Both terms of a token add into the same accumulators, so a weight is read
 // once for the two of them. L2 delivers about 6.4 TB/s, which bounds these
 // products as much as the Tensor Cores do.
+#include <climits>
 #include <cuda.h>
 
 constexpr int TG_COLUMNS = 128,
@@ -330,7 +331,7 @@ static int tg_map(CUtensorMap *map, const void *data, int columns, int rows,
   return -1;
 }
 struct TermShape {
-  int tokens, rows;
+  int tokens, rows, splits;
   int (*launch)(TermGemm, const void *x, const void *const *w, int sms);
 };
 static int tg_tiles(const TermGemm &p, int tokens, int rows) {
@@ -362,16 +363,20 @@ static int launch_term_gemm(TermGemm p, const void *x, const void *const *w,
 }
 template <int TokenWarps, int Tokens, int Rows, int Splits = 1>
 constexpr TermShape term_shape = {
-    16 * TokenWarps * Tokens, 2 * Rows,
+    16 * TokenWarps * Tokens, 2 * Rows, Splits,
     launch_term_gemm<TokenWarps, Tokens, Rows, Splits>};
 constexpr TermShape term_shapes[] = {
     term_shape<2, 1, 32, 2>, term_shape<4, 1, 32>, term_shape<4, 1, 64>,
     term_shape<4, 1, 80>,    term_shape<4, 2, 64>, term_shape<4, 2, 80>,
     term_shape<4, 2, 112>,   term_shape<4, 2, 160>};
 // Relative time of a product: every round of blocks takes as long as a full
-// one. Fitted to measurements of the wide shapes at 64 to 1,024 tokens; the
-// narrow one only wins up to its 32 tokens.
+// one. Fitted to measurements of the wide shapes at 64 to 1,024 tokens. The one
+// with splits adds in another order. It only wins up to its 32 tokens, and must
+// not serve more, so that products round alike whatever is multiplied with
+// them.
 static int tg_cost(const TermGemm &p, const TermShape &s, int sms) {
+  if (s.splits > 1 && p.tokens > s.tokens)
+    return INT_MAX;
   const int rounds = (tg_tiles(p, s.tokens, s.rows) + sms - 1) / sms;
   return rounds * (7300 + s.tokens * s.rows);
 }

@@ -1,7 +1,7 @@
 //! Target side of `DFlash` speculative decoding: tap capture for the draft and
 //! batched verification of a draft tree, keeping the rows on the walked path.
 
-use super::{Model, Part, Sequence, Terms, TextConfig};
+use super::{Model, Next, Part, Sequence, Terms, TextConfig};
 use crate::gpu::{Access, Buffer, Gpu, TreeRows, check, int};
 use crate::lowbit::{HeadCopy, ScreenedHead};
 use crate::sampling::{Candidate, Ranked, Sampler, VERIFY_TOP_K};
@@ -232,13 +232,13 @@ impl Model {
         );
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
         d.pending.clear();
-        self.forward(&mut parts)?;
+        self.forward(&mut parts, Next::Logits)?;
         let d = self.dflash.as_mut().context("DFlash not enabled")?;
         d.pending = pending;
         let c = &self.config;
         let chunk = self.chunk()?;
         self.gpu.norm(
-            &chunk.x,
+            chunk.hidden()?,
             Some(&self.final_norm),
             None,
             &chunk.normalized,
@@ -549,6 +549,35 @@ mod tests {
                 (2100, 52)
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "needs GPU and checkpoint"]
+    fn a_pass_without_outputs_leaves_what_later_passes_read() -> Result<()> {
+        // A few rows take other kernels, and the third pass starts inside a tile.
+        const PASSES: [usize; 5] = [512, 9, 512, 300, 200];
+        let (mut m, mut s) = model();
+        let ids = prompt();
+        let drafts: Vec<u32> = (2000..2031).collect();
+        let mut after = |next| -> Result<_> {
+            s.position = 0;
+            let mut left = ids.as_slice();
+            for (i, rows) in PASSES.into_iter().enumerate() {
+                let (tokens, rest) = left.split_at(rows);
+                let last = i + 1 == PASSES.len();
+                let next = if last { Next::Logits } else { next };
+                m.read(&mut s, tokens, &vec![None; rows], next)?;
+                assert_eq!(m.last_logits(rows).is_ok(), next == Next::Logits);
+                left = rest;
+            }
+            let logits = m.last_logits(PASSES[PASSES.len() - 1])?;
+            let verified = candidates(&mut m, &mut s, &Tree::chain(1999, &drafts))?;
+            m.keep(&mut s, 0, &[])?;
+            Ok((logits, verified))
+        };
+        let expected = after(Next::Logits)?;
+        assert!(after(Next::Tokens)? == expected, "the outputs differ");
+        Ok(())
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::{
     draft::Draft,
     gpu::{PAGE_TOKENS, PagePool},
     messages::{self, GeneratedCalls},
-    model::{MemoryMode, Model, VERIFY_ROWS},
+    model::{MemoryMode, Model, Next, VERIFY_ROWS},
     prompt::{Escapes, Prompt, Transcript},
     reasoning::ReasoningGuard,
     sampling::Sampler,
@@ -710,7 +710,12 @@ impl Engine {
                 embedding.flatten().map(Vec::as_slice)
             })
             .collect();
-        model.read(&mut slot.sequence, &ids[start..end], &media)?;
+        let next = if end < ids.len() {
+            Next::Tokens
+        } else {
+            Next::Logits
+        };
+        model.read(&mut slot.sequence, &ids[start..end], &media, next)?;
         if turn.speculative
             && let (Some(draft), Some(context)) = (&self.draft, &mut slot.context)
         {

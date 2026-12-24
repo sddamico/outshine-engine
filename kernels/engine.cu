@@ -2669,6 +2669,19 @@ extern "C" int gl_prefill_attention(const void *q, const void *k, const void *v,
                            qheads, kvheads, dim, ctx, gate, nullptr, nullptr);
 }
 
+// Encodes the keys and values of a chunk whose queries nothing needs.
+extern "C" int gl_encode_history(const void *k, const void *v, const void *kc,
+                                 const void *vc, int pos, int rows,
+                                 int capacity, int window, Context *ctx,
+                                 HistoryCodes *codes) {
+  ChunkAttention a{};
+  a.k = (const bf16 *)k, a.v = (const bf16 *)v;
+  a.kc = (const bf16 *)kc, a.vc = (const bf16 *)vc;
+  a.pos = pos, a.rows = rows, a.capacity = capacity, a.window = window;
+  CU(launch_history_codes(a, *codes, ctx->sms));
+  return 0;
+}
+
 // Moves the kept rows of a verify pass to the front of its chunk in every
 // buffer. Kept rows ascend, so a thread never reads a slot it has written.
 constexpr int KEEP_BUFFERS = 128;

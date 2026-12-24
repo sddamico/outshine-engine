@@ -325,6 +325,18 @@ unsafe extern "C" {
         tree: *const TreeRows,
         codes: *mut HistoryCodes,
     ) -> i32;
+    fn gl_encode_history(
+        k: *const c_void,
+        v: *const c_void,
+        kc: *const c_void,
+        vc: *const c_void,
+        pos: i32,
+        rows: i32,
+        capacity: i32,
+        window: i32,
+        ctx: *mut c_void,
+        codes: *mut HistoryCodes,
+    ) -> i32;
     fn gl_lane_attention(
         ctx: *mut c_void,
         q: *mut c_void,
@@ -2104,6 +2116,46 @@ impl Gpu {
                 self.ctx.as_ptr(),
                 gate.p(),
                 tree.map_or(std::ptr::null(), std::ptr::from_ref),
+                cache.codes(),
+            )
+        })
+    }
+    /// Encodes `rows` keys and values from `pos` on for later passes, as
+    /// `prefill_attention` over them would. `prepare_qk` has written them to `cache`.
+    pub fn encode_history(
+        &self,
+        k: &Buffer,
+        v: &Buffer,
+        cache: &KvCache,
+        pos: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<()> {
+        let ring = cache.ring();
+        ensure!(
+            cache.is_paged() && cache.holds(pos, rows),
+            "invalid KV ring"
+        );
+        k.fits(rows * width)?;
+        v.fits(rows * width)?;
+        let [kc, vc] = cache.buffers(Access::Read);
+        kc.fits(ring.slots * width)?;
+        vc.fits(ring.slots * width)?;
+        let [pos, rows] = positions(pos, rows)?;
+        // SAFETY: `rows` rows of `k` and `v`, and rings of `ring.slots` rows, in which
+        // the kernel wraps positions. `holds` checked that the cache has pages for
+        // them. The codes are in a `Cell`, so C may change them.
+        check(unsafe {
+            gl_encode_history(
+                k.p(),
+                v.p(),
+                kc.p(),
+                vc.p(),
+                pos,
+                rows,
+                int(ring.slots)?,
+                int(ring.window)?,
+                self.ctx.as_ptr(),
                 cache.codes(),
             )
         })

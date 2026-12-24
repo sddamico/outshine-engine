@@ -556,11 +556,23 @@ impl Activations {
         })
     }
 }
+/// What a pass over prompt tokens is followed by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// The next tokens of the prompt, which need only the keys and values of this
+    /// pass and its taps.
+    Tokens,
+    /// Logits after any of its rows.
+    Logits,
+}
 /// Activations for a chunk of prompt rows processed together.
 struct Chunk {
     rows: usize,
     tokens: Buffer,
     x: Buffer,
+    /// What the last pass prepared for. `x` holds the output of the last layer only
+    /// before logits.
+    next: Next,
     normalized: Buffer,
     q: Buffer,
     k: Buffer,
@@ -585,6 +597,7 @@ impl Chunk {
             rows,
             tokens: Buffer::new(rows * 4)?,
             x: Buffer::zeros(padded * c.hidden_size)?,
+            next: Next::Tokens,
             normalized: Buffer::zeros(padded * c.hidden_size)?,
             q: Buffer::zeros(padded * attn)?,
             k: Buffer::zeros(padded * kv)?,
@@ -603,6 +616,26 @@ impl Chunk {
                 )?,
             },
         })
+    }
+    /// Outputs of the last layer for the rows of the last pass.
+    fn hidden(&self) -> Result<&Buffer> {
+        ensure!(self.next == Next::Logits, "the pass skipped its outputs");
+        Ok(&self.x)
+    }
+    /// Multiplies `n` normalized rows with W4A16 matrices of their width.
+    fn project<const N: usize>(
+        &self,
+        gpu: &Gpu,
+        m: [(&Matrix, &Buffer); N],
+        n: usize,
+    ) -> Result<()> {
+        if m.iter().all(|(m, _)| m.multiplies_terms(n)) {
+            return self.multiply_terms(gpu, m, &self.normalized, n);
+        }
+        for (m, out) in m {
+            m.forward_rows(gpu, &self.normalized, out, n, &self.scratch, &self.dense)?;
+        }
+        Ok(())
     }
     /// Multiplies `n` BF16 rows with W4A16 matrices of the same width, as two
     /// NVFP4 terms.
@@ -1230,9 +1263,15 @@ impl Model {
             "prompt exceeds context"
         );
         let rows = self.pass_rows();
-        for (tokens, features) in ids.chunks(rows).zip(media.chunks(rows)) {
+        let last = ids.len().div_ceil(rows) - 1;
+        for (i, (tokens, features)) in ids.chunks(rows).zip(media.chunks(rows)).enumerate() {
             ensure!(!cancelled(), "client disconnected");
-            self.read(s, tokens, features)?;
+            let next = if i == last {
+                Next::Logits
+            } else {
+                Next::Tokens
+            };
+            self.read(s, tokens, features, next)?;
             observe(self, s, tokens.len())?;
         }
         self.last_logits((ids.len() - 1) % rows + 1)
@@ -1243,24 +1282,26 @@ impl Model {
         s: &mut Sequence,
         ids: &[u32],
         media: &[Option<&[f32]>],
+        next: Next,
     ) -> Result<()> {
-        match (&self.chunk, ids) {
-            (None, &[id]) => self.step(s, id, media[0], false).map(drop),
-            _ => self.forward(&mut [Part {
-                sequence: s,
-                first_row: 0,
-                ids,
-                media,
-                tree: None,
-            }]),
+        if let (None, &[id]) = (&self.chunk, ids) {
+            return self.step(s, id, media[0], false).map(drop);
         }
+        let part = Part {
+            sequence: s,
+            first_row: 0,
+            ids,
+            media,
+            tree: None,
+        };
+        self.forward(&mut [part], next)
     }
     /// The logits after a pass of `rows` prompt tokens.
     pub(crate) fn last_logits(&self, rows: usize) -> Result<Vec<f32>> {
         if let Some(c) = &self.chunk {
             let hidden = self.config.hidden_size;
             self.gpu
-                .copy(&c.x, (rows - 1) * hidden, &self.a.x, 0, hidden)?;
+                .copy(c.hidden()?, (rows - 1) * hidden, &self.a.x, 0, hidden)?;
         }
         self.logits()
     }
@@ -1280,10 +1321,10 @@ impl Model {
         let mut scores = Vec::new();
         for (index, tokens) in ids[..ids.len() - 1].chunks(rows).enumerate() {
             let base = index * rows;
-            self.read(s, tokens, &vec![None; tokens.len()])?;
+            self.read(s, tokens, &vec![None; tokens.len()], Next::Logits)?;
             let chunk = self.chunk()?;
             self.gpu.norm(
-                &chunk.x,
+                chunk.hidden()?,
                 Some(&self.final_norm),
                 None,
                 &chunk.normalized,
@@ -1319,9 +1360,34 @@ impl Model {
         }
         Ok(scores)
     }
+    /// Has `layer`, the last, keep the keys and values of `part` for later passes.
+    /// The rest of the layer only computes outputs.
+    fn store_kv(&self, part: &Part<'_>, layer: &Layer, index: usize) -> Result<()> {
+        let (c, g, a) = (&self.config, &self.gpu, self.chunk()?);
+        let (kvh, dim, n) = (c.num_key_value_heads, c.head_dim, part.ids.len());
+        let (kv, pos) = (&part.sequence.caches[index], part.sequence.position);
+        a.project(g, [(&layer.k, &a.k), (&layer.v, &a.v)], n)?;
+        g.prepare_qk(
+            &a.q,
+            &a.k,
+            &a.v,
+            kv,
+            n,
+            0,
+            kvh,
+            dim,
+            pos,
+            c.rms_norm_eps,
+            c.layer_rope_theta[index],
+            c.qk_scale_factor,
+            None,
+        )?;
+        g.encode_history(&a.k, &a.v, kv, pos, n, kvh * dim)?;
+        g.mark("last_kv")
+    }
     /// One batched pass over the rows of all `parts`, one after the other.
     #[expect(clippy::too_many_lines, reason = "one pass, in the order it runs")]
-    fn forward(&mut self, parts: &mut [Part<'_>]) -> Result<()> {
+    fn forward(&mut self, parts: &mut [Part<'_>], next: Next) -> Result<()> {
         for p in parts.iter_mut() {
             p.sequence.reserve(p.sequence.position + p.ids.len())?;
         }
@@ -1376,6 +1442,13 @@ impl Model {
         )?;
         g.mark("embed")?;
         for (i, l) in self.layers.iter().enumerate() {
+            if i + 1 == self.layers.len()
+                && next == Next::Tokens
+                && let [p] = &*parts
+            {
+                self.store_kv(p, l, i)?;
+                break;
+            }
             let qkvg = [(&l.q, &a.q), (&l.gate, &a.gate), (&l.k, &a.k), (&l.v, &a.v)];
             if qkvg.iter().all(|(m, _)| m.multiplies_packed(n)) {
                 g.project_attention_rows(
@@ -1383,12 +1456,8 @@ impl Model {
                     try_map(qkvg, |(m, out)| Ok((&m.weight, m.scales()?, out, m.global)))?,
                     n,
                 )?;
-            } else if qkvg.iter().all(|(m, _)| m.multiplies_terms(n)) {
-                a.multiply_terms(g, qkvg, &a.normalized, n)?;
             } else {
-                for (m, out) in qkvg {
-                    m.forward_rows(g, &a.normalized, out, n, &a.scratch, &a.dense)?;
-                }
+                a.project(g, qkvg, n)?;
             }
             g.mark("qkvg")?;
             let (eps, theta, scale) = (c.rms_norm_eps, c.layer_rope_theta[i], c.qk_scale_factor);
@@ -1476,6 +1545,9 @@ impl Model {
         }
         if let Some(d) = &mut self.dflash {
             d.rows = n;
+        }
+        if let Some(chunk) = &mut self.chunk {
+            chunk.next = next;
         }
         Ok(())
     }
