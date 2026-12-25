@@ -44,9 +44,8 @@ settings](#native-context-on-a-32-gib-rtx-5090). Override `OUTSHINE_MODEL_DIR` o
 the server to use other checkpoint locations.
 
 To use the full context for text, set `OUTSHINE_CONTEXT=1048576` for both
-commands. At that size the launcher defaults to `OUTSHINE_LOW_VRAM=1` on
-the server. It gives Claude Code's [streaming idle watchdog](https://code.claude.com/docs/en/network-config#streaming-idle-watchdogs)
-an hour for a cold prefill. You can override either setting. The client
+commands. At that size the launcher gives Claude Code's [streaming idle watchdog](https://code.claude.com/docs/en/network-config#streaming-idle-watchdogs)
+an hour for a cold prefill, unless `CLAUDE_STREAM_IDLE_TIMEOUT_MS` is set. The client
 [uses the declared context](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id)
 and can still compact or decline a prompt based on its own token estimate.
 
@@ -208,7 +207,7 @@ On a dedicated 5090, try `OUTSHINE_LOW_VRAM=embeddings` to map just the 721 MiB 
 
 A smaller `OUTSHINE_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
 
-Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request takes about 6.5 minutes and the follow-up 0.7 s.
+Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. A cold read of a million tokens takes about 250 s and a follow-up 0.4 s.
 
 ## Long waits
 

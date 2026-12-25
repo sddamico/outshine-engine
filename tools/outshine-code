@@ -12,9 +12,6 @@ case ${1:-} in
     model=${OUTSHINE_MODEL_DIR:-$root/models/Muse-Glimmer-1.5-30B-NVFP4}
     export OUTSHINE_DFLASH_DIR=${OUTSHINE_DFLASH_DIR:-$model-assistant}
     export OUTSHINE_REASONING_GUARD=${OUTSHINE_REASONING_GUARD:-1}
-    if [[ $context == "$native_context" ]]; then
-      export OUTSHINE_LOW_VRAM=${OUTSHINE_LOW_VRAM:-1}
-    fi
     exec "$root/target/release/outshine-engine" serve "$model" "$port" "$context"
     ;;
   claude)
