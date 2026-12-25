@@ -1,0 +1,57 @@
+# Runs what needs no GPU. `tools/gpu-tests.sh` has the rest, which runs by hand.
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CUDA_HOME: /usr/local/cuda-13.5
+      PYTHON: /opt/python/bin/python
+      # Only `tools/fuzz.sh` runs it, and building it takes a while.
+      MISE_DISABLE_TOOLS: cargo:cargo-fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install CUDA and LLVM
+        run: |
+          nvidia=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64
+          sudo curl -fsSL -o /usr/share/keyrings/nvidia.asc "$nvidia/3bf863cc.pub"
+          sudo curl -fsSL -o /usr/share/keyrings/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo tee /etc/apt/sources.list.d/tools.list >/dev/null <<END
+          deb [signed-by=/usr/share/keyrings/nvidia.asc] $nvidia /
+          deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main
+          END
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends \
+            cuda-nvcc-13-5 libcublas-dev-13-5 libcurand-dev-13-5 clang-format-23 clang-tidy-23
+          for tool in clang-format clang-tidy; do
+            sudo ln -sf "/usr/bin/$tool-23" "/usr/local/bin/$tool"
+          done
+      - name: Install Python packages
+        run: |
+          sudo python3 -m venv /opt/python
+          sudo /opt/python/bin/pip install -q -r tests/requirements.txt \
+            --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock', 'rust-toolchain.toml') }}
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - name: Download the tokenizer
+        run: python3 tools/download.py --metadata-only models/Muse-Glimmer-1.5-30B-NVFP4
+      - name: Check
+        run: tools/check.sh

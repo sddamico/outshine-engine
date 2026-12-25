@@ -55,11 +55,20 @@ shell_lint() {
   shfmt -i 2 -ci -d "${scripts[@]}"
 }
 
+slots=$(nproc)
 names=()
 pids=()
+running=0
+# At most one check per processor runs at a time.
 start() {
   local name=$1
   shift
+  if ((running == slots)); then
+    # How it ended shows below.
+    wait -n || true
+  else
+    running=$((running + 1))
+  fi
   # A subshell of its own, so that `set -e` stops a check at its first failure.
   (
     set -e

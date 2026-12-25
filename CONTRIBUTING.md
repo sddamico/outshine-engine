@@ -11,7 +11,7 @@ mise install                          # the other linters and cargo-fuzz
 git config core.hooksPath .githooks   # runs tools/check.sh before each push
 ```
 
-`PYTHON` has to name a Python 3.12 or later with `torch`, `pytest`, `safetensors`, `pillow`, `numpy`, `jinja2` and `tokenizers`. `CUDA_HOME` is where CUDA is, if not in `/opt/cuda`. Set both in the shell or in `mise.local.toml`. Three commands then run all checks:
+`PYTHON` has to name a Python 3.12 or later with the packages in `tests/requirements.txt`. The unit tests read the tokenizer, which `python3 tools/download.py --metadata-only models/Muse-Glimmer-1.5-30B-NVFP4` gets without the weights. `CUDA_HOME` is where CUDA is, if not in `/opt/cuda`. Set both in the shell or in `mise.local.toml`. Three commands then run all checks:
 
 ```sh
 mise exec -- tools/check.sh      # four minutes, no GPU
@@ -19,7 +19,7 @@ tools/gpu-tests.sh               # thirteen minutes, needs the whole GPU
 mise exec -- tools/fuzz.sh 600   # as many seconds as you give it, no GPU
 ```
 
-`tools/check.sh` runs everything that needs no GPU: Clippy, rustfmt and the unit tests, clang-tidy, clang-format and nvcc with warnings as errors for the kernels and benchmarks, Ruff and basedpyright, ShellCheck and shfmt, `cargo deny`, `cargo machete` and `typos`. The rules are strict and any finding fails the run. A rule that is off has its reason next to it, in `Cargo.toml`, `.clang-tidy`, `pyproject.toml`, `.shellcheckrc`, `typos.toml` or `deny.toml`. An exception in the code needs a reason too.
+GitHub runs `tools/check.sh` for each pull request. It covers everything that needs no GPU: Clippy, rustfmt and the unit tests, clang-tidy, clang-format and nvcc with warnings as errors for the kernels and benchmarks, Ruff and basedpyright, ShellCheck and shfmt, `cargo deny`, `cargo machete` and `typos`. The rules are strict and any finding fails the run. A rule that is off has its reason next to it, in `Cargo.toml`, `.clang-tidy`, `pyproject.toml`, `.shellcheckrc`, `typos.toml` or `deny.toml`. An exception in the code needs a reason too.
 
 `tools/gpu-tests.sh` runs three suites. Give it a name to run only one. It builds to `target/tests`, so a server that runs from `target/release` keeps its binary.
 

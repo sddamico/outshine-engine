@@ -1,0 +1,4 @@
+# Each release of Clippy finds something new, so every checkout uses the same one.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
