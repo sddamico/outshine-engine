@@ -1,4 +1,4 @@
-# Outshine
+# Outshine Engine
 
 Outshine is a Rust and CUDA inference engine for one model on one card: Muse Glimmer 1.5 30B on the RTX 5090. It serves coding agents over the Messages API (Claude Code), the Responses API (Codex) and the Gemini API (Antigravity's CLI), with text, images, video and tool calls.
 
