@@ -502,11 +502,11 @@ impl HostCache {
             "the cached rings start after the window of token {tokens}"
         );
         let coded = c.coded.min(tokens);
-        let present = c.transcript.common(&slot.live).min(slot.sequence.coded());
-        // A failed copy must not leave a sequence that mixes both.
-        slot.sequence.position = 0;
-        slot.sequence.reserve(tokens)?;
-        let missing = present.min(coded) / PAGE_TOKENS..coded.div_ceil(PAGE_TOKENS);
+        // Nothing can go on from this if a copy fails.
+        let present = c.transcript.common(&slot.live).min(coded);
+        slot.sequence.keep_codes(present);
+        let missing = slot.sequence.pages().len()..coded.div_ceil(PAGE_TOKENS);
+        slot.sequence.reserve(gpu, tokens)?;
         copy_codes(gpu, slot, missing, &c.global, Direction::ToGpu)?;
         let rows = c.first..c.position();
         RingRows::new(slot, Access::WriteFrom(c.first), rows).copy(

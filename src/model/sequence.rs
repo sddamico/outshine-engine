@@ -1,11 +1,14 @@
 use super::TextConfig;
 use crate::{
     cache::Rows,
-    gpu::{
-        Access, Buffer, Gpu, KvCache, PAGE_BYTES, PAGE_LAYERS, PAGE_TOKENS, PagePool, Pages, Ring,
-    },
+    gpu::{Access, Buffer, Gpu, KvCache, PAGE_LAYERS, PAGE_TOKENS, PagePool, Pages, Ring},
 };
 use anyhow::{Result, ensure};
+
+/// The most of `tokens` that fill pages.
+const fn whole_pages(tokens: usize) -> usize {
+    tokens / PAGE_TOKENS * PAGE_TOKENS
+}
 
 /// The keys and values of one conversation on the GPU.
 pub struct Sequence {
@@ -80,16 +83,21 @@ impl Sequence {
         let coded = self.paged_kv().map(KvCache::coded).min();
         coded.unwrap_or(0).min(self.position)
     }
-    /// Holds pages for `tokens` positions.
-    pub(crate) fn reserve(&mut self, tokens: usize) -> Result<()> {
-        self.pages.reserve(tokens)
+    /// Holds pages for `tokens` positions, and alone those that the next passes write.
+    pub(crate) fn reserve(&mut self, gpu: &Gpu, tokens: usize) -> Result<()> {
+        self.pages.reserve(gpu, self.coded(), tokens)
+    }
+    /// Free pages that `reserve` would take.
+    pub(crate) fn lacking(&self, tokens: usize) -> usize {
+        self.pages.lacking(self.coded(), tokens)
     }
     /// Gives back the pages after those of the first `tokens` positions.
     pub(crate) fn release(&mut self, tokens: usize) {
         self.pages.release(tokens);
     }
-    pub(crate) const fn held_pages(&self) -> usize {
-        self.pages.held()
+    /// The numbers of the pages that it holds, in the order of its positions.
+    pub(crate) fn pages(&self) -> impl ExactSizeIterator<Item = u16> {
+        self.pages.numbers()
     }
     /// The buffer that holds page `i`, and where in it that starts, in elements.
     pub(crate) fn page(&self, i: usize) -> (&Buffer, usize) {
@@ -106,24 +114,34 @@ impl Sequence {
         self.paged_kv()
             .for_each(|kv| kv.set_coded(coded.min(position)));
     }
-    /// Takes over the first `tokens` tokens of `other`, which can resume there.
+    /// Takes over the first `tokens` tokens of `other`, which can resume there. Both hold
+    /// the pages of these from then on.
     pub(crate) fn copy_from(&mut self, gpu: &Gpu, other: &Self, tokens: usize) -> Result<()> {
         ensure!(other.can_resume(tokens), "the rings start after the window");
         // A failed copy must not leave a sequence that mixes both.
         self.position = 0;
-        self.reserve(tokens)?;
         let oldest = other.evicted;
         let rings = self.ring_kv(Access::WriteFrom(oldest));
         for (to, from) in rings.zip(other.ring_kv(Access::Read)) {
             gpu.copy(from.buffer, 0, to.buffer, 0, from.slots * from.width)?;
         }
         let coded = other.coded().min(tokens);
-        for i in 0..coded.div_ceil(PAGE_TOKENS) {
-            let ((from, start), (to, end)) = (other.page(i), self.page(i));
-            gpu.copy(from, start, to, end, PAGE_BYTES / 2)?;
-        }
+        self.pages.share(&other.pages, coded);
         self.resume_from(tokens, oldest, coded);
         Ok(())
+    }
+    /// Keeps only whole pages of codes, of the first `tokens` tokens at most. Nothing can
+    /// go on from them before the rings are filled.
+    pub(crate) fn keep_codes(&mut self, tokens: usize) {
+        let tokens = whole_pages(tokens.min(self.coded()));
+        self.release(tokens);
+        self.resume_from(tokens, tokens, tokens);
+    }
+    /// `keep_codes` with those of `other`.
+    pub(crate) fn share_codes(&mut self, other: &Self, tokens: usize) {
+        let tokens = whole_pages(tokens.min(other.coded()));
+        self.pages.share(&other.pages, tokens);
+        self.resume_from(tokens, tokens, tokens);
     }
     /// The next token at `position` can still read its whole sliding window.
     pub const fn can_resume(&self, position: usize) -> bool {

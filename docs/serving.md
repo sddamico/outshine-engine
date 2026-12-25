@@ -126,7 +126,8 @@ while the others leave room.
   Requests with media take turns with each image or pair of video frames
 - While a prompt is read, one chunk of it and one round of the replies alternate. Of several
   prompts, one that ends with its next chunk goes first, then the oldest
-- A conversation that starts like another one on the GPU copies that beginning. Parallel
+- A conversation that starts like another one on the GPU shares the pages of that beginning
+  with it, so a fork of a long conversation takes only the room of what it adds. Parallel
   requests with the same system prompt, such as subagents, read it once
 - When a prompt needs room, conversations without a request leave the GPU first, the one not
   used for longest before the others. The host cache keeps them, except for a last question
@@ -187,17 +188,19 @@ last conversation.
 
 ## Native context on a 32 GiB RTX 5090
 
-For text with DFlash2, stop other GPU workloads first and run
+Stop other GPU workloads first and run
 
 ```sh
-OUTSHINE_LOW_VRAM=1 OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8012 1048576
+OUTSHINE_CONVERSATIONS=4 OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8012 1048576
 ```
 
-This maps the input embedding and draft lookup tables into about 1 GiB of pinned system RAM, and sliding layers keep 4,096 tokens. The keys and values stay on the GPU. The copies of scales and of the vocabulary head that speed up the MLP, attention and verification are left out, so prefill and decode are slower. Leave this mode off when the default fits.
+Four conversations then share 1,048,576 tokens, and forks of a long one take only the room of what they add. The largest image still fits. The vision encoder keeps about two thirds of its layers in host memory there, which adds up to 75 ms to an image.
 
-On a dedicated 5090, try `OUTSHINE_LOW_VRAM=embeddings` to map just the 721 MiB input table. This keeps the scales and draft tables in VRAM, and leaves out only the copies of the head. With the desktop moved off the GPU, 236 MiB remained after a 47K request at native capacity. Use `1` for more headroom.
+If other programs need GPU memory too, add `OUTSHINE_LOW_VRAM=1`. This maps the input embedding and draft lookup tables into about 1 GiB of pinned system RAM, and sliding layers keep 4,096 tokens. The keys and values stay on the GPU. The copies of scales and of the vocabulary head that speed up the MLP, attention and verification are left out, so prefill and decode are slower. Leave this mode off when the default fits.
 
-With the desktop on the 5090 and the default 1,536-token prefill chunk, free VRAM can fall below 150 MiB. Desktop usage can prevent startup. Avoid vision at this capacity. A smaller `OUTSHINE_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
+On a dedicated 5090, try `OUTSHINE_LOW_VRAM=embeddings` to map just the 721 MiB input table. This keeps the scales and draft tables in VRAM. Use `1` for more headroom.
+
+A smaller `OUTSHINE_PREFILL_CHUNK=512` reduces workspace use but can change generated tokens.
 
 Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request takes about 6.5 minutes and the follow-up 0.7 s.
 

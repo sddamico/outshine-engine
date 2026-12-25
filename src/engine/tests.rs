@@ -130,10 +130,10 @@ impl Engine {
             Instant::now(),
         );
         let turn = turn.unwrap();
-        let Place::Seat(seat) = self.place(prompt, 1) else {
+        let Place::Seat(seat, origin) = self.place(prompt, 1) else {
             panic!("no seat is free")
         };
-        self.start(seat, turn).unwrap();
+        self.start(seat, origin, turn).unwrap();
         seat
     }
     /// Reads `prompt`. Returns its seat, how many of its tokens were already computed,
@@ -423,10 +423,10 @@ fn kv(engine: &Engine, tokens: Range<usize>) -> Vec<Vec<u8>> {
         })
         .collect()
 }
-/// The full pages of codes for the first `tokens` tokens.
-fn codes(engine: &Engine, tokens: usize) -> Vec<Vec<u8>> {
+/// The full pages of codes for the first `tokens` tokens on a seat.
+fn codes(engine: &Engine, seat: usize, tokens: usize) -> Vec<Vec<u8>> {
     let page = |i| {
-        let (pages, start) = engine.seats[0].slot.sequence.page(i);
+        let (pages, start) = engine.seats[seat].slot.sequence.page(i);
         let bytes = pages.read(start * 2 + PAGE_BYTES).unwrap();
         bytes[start * 2..].to_vec()
     };
@@ -448,7 +448,7 @@ fn a_conversation_continues_after_a_restart() {
     // What the next token reads.
     let window = tokens + 1 - engine.model.config.sliding_window..tokens;
     let expected = kv(&engine, window.clone());
-    let expected_codes = codes(&engine, tokens);
+    let expected_codes = codes(&engine, 0, tokens);
     assert_ne!(expected_codes.len(), 0);
 
     engine.restart();
@@ -456,7 +456,7 @@ fn a_conversation_continues_after_a_restart() {
     assert_eq!(reused, tokens - 1);
     assert!(restored == logits, "logits differ after the restart");
     assert_eq!(restored_drafts, drafts);
-    assert_eq!(codes(&engine, tokens), expected_codes);
+    assert_eq!(codes(&engine, 0, tokens), expected_codes);
     let read = kv(&engine, window);
     for (i, (kept, read)) in expected.iter().zip(read).enumerate() {
         assert!(*kept == read, "buffer {i} differs after the restart");
@@ -706,6 +706,80 @@ fn parallel_requests_read_a_shared_system_prompt_once() {
     assert!(logits == cold[next].1, "logits differ after a copy");
 }
 
+/// Pages that two seats hold together.
+fn shared_pages(engine: &Engine, [a, b]: [usize; 2]) -> usize {
+    let pages = |seat: usize| engine.seats[seat].slot.sequence.pages();
+    pages(a).filter(|page| pages(b).any(|p| p == *page)).count()
+}
+/// `prompt` up to token `end`, then other text of two chunks and a token.
+fn branch(prompt: &Transcript, end: usize, first: u32) -> Transcript {
+    let mut branch = prompt.clone();
+    branch.truncate(end);
+    branch.ids.extend((first..).take(2 * CHUNK + 1));
+    branch
+}
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_fork_and_its_original_hold_their_beginning_together() {
+    // The pages of one full context, too few for two conversations of this length.
+    let mut engine = engine_for(2, CONTEXT, 0);
+    let text = json!([{"type":"text","text":source(0, 1300)}]);
+    let long = engine.align(&mut request("Review code.".into(), text));
+    let tokens = long.ids.len();
+    assert!(2 * tokens > CONTEXT && tokens + 2 * PAGE_TOKENS < CONTEXT);
+    let (original, _, _) = engine.read(&long, true);
+    let kept = codes(&engine, original, tokens);
+
+    let start = tokens - 1 - 8 * CHUNK;
+    let fork = branch(&long, start, 1000);
+    let (seat, reused, forked) = engine.read(&fork, true);
+    assert_ne!(seat, original);
+    assert_eq!(reused, start);
+    let both = [original, seat];
+    assert_eq!(shared_pages(&engine, both), start / PAGE_TOKENS);
+    assert!(codes(&engine, original, tokens) == kept, "the fork wrote");
+
+    // Now the original goes back to the middle of a page that both hold.
+    let middle = (start / PAGE_TOKENS - 1) * PAGE_TOKENS + 3 * CHUNK;
+    let kept = codes(&engine, seat, fork.ids.len());
+    let early = branch(&long, middle, 5000);
+    let (seat, reused, rewound) = engine.read(&early, true);
+    assert_eq!((seat, reused), (original, middle));
+    assert_eq!(shared_pages(&engine, both), middle / PAGE_TOKENS);
+    let other = codes(&engine, both[1], fork.ids.len());
+    assert!(other == kept, "the original wrote");
+
+    for (prompt, logits) in [(fork, forked), (early, rewound)] {
+        engine.forget();
+        assert_eq!(engine.pool.free(), engine.pool.size());
+        let (_, reused, cold) = engine.read(&prompt, true);
+        assert_eq!(reused, 0);
+        assert!(logits == cold, "logits differ after sharing pages");
+    }
+}
+/// The rings of the slot have moved on, and those on the host have no use for a second
+/// copy of the pages.
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn an_opening_from_the_host_goes_on_with_the_pages_of_a_slot() {
+    let mut engine = engine_for(2, 2 * CONTEXT, 4 << 30);
+    let ask = |lines| request(source(0, 300), source(300, lines).into());
+    let [long, short] = [1300, 30].map(|lines| engine.prompt(&ask(lines)));
+    let opening = engine.prompt.first_message(&long.ids);
+    assert!(opening > PAGE_TOKENS);
+    let (first, _, _) = engine.read(&long, true);
+    assert!(!engine.seats[first].slot.sequence.can_resume(opening));
+    let (second, reused, logits) = engine.read(&short, true);
+    assert_eq!(reused, opening);
+    let shared = shared_pages(&engine, [first, second]);
+    assert_eq!(shared, opening / PAGE_TOKENS);
+    engine.forget();
+    engine.host_cache = HostCache::new(0);
+    let (_, reused, cold) = engine.read(&short, true);
+    assert_eq!(reused, 0);
+    assert!(logits == cold, "logits differ after sharing an opening");
+}
+
 /// Tokens of all replies that are running.
 fn replied(engine: &Engine) -> usize {
     let turns = engine.seats.iter().filter_map(|seat| seat.turn.as_ref());
@@ -807,23 +881,25 @@ fn conversations_that_need_the_same_pages_take_turns() {
 #[test]
 #[ignore = "requires both checkpoints and exclusive GPU access"]
 fn a_claimed_page_stays_with_its_reply() {
-    let mut engine = engine_for(2, CONTEXT, 0);
+    let mut engine = engine_for(3, CONTEXT, 0);
     // The rows of the first round already reach into the next page.
-    let seats = [0, 600].map(|skip| {
+    let [first, second, rest] = [0, 600, 900].map(|skip| {
         let mut prompt = engine.prompt(&request(source(skip, 400), "Go on.".into()));
         prompt.truncate(PAGE_TOKENS - 10);
         engine.seat(&prompt, true)
     });
-    let mut rest = engine.model.sequence(&engine.pool).unwrap();
-    rest.reserve(engine.pool.free() * PAGE_TOKENS).unwrap();
-    for seat in seats {
+    let held = |engine: &Engine, seat: usize| engine.seats[seat].slot.sequence.pages().len();
+    let others = held(&engine, first) + held(&engine, second);
+    let most = (engine.pool.size() - others) * PAGE_TOKENS;
+    assert!(engine.claim(rest, most).unwrap());
+    for seat in [first, second] {
         assert!(engine.claim(seat, PAGE_TOKENS - 10 + VERIFY_ROWS).unwrap());
     }
-    rest.release((rest.held_pages() - 1) * PAGE_TOKENS);
-    let [first, second] = seats;
+    let one_less = most - PAGE_TOKENS;
+    engine.seats[rest].slot.sequence.release(one_less);
     assert!(engine.claim(first, 2 * PAGE_TOKENS + 1).unwrap());
     assert!(!engine.claim(second, 2 * PAGE_TOKENS + 1).unwrap());
-    assert_eq!(engine.seats[first].slot.sequence.held_pages(), 3);
+    assert_eq!(held(&engine, first), 3);
 }
 
 /// What clients do to the engine.
@@ -837,6 +913,8 @@ enum Act {
         lines: (usize, usize),
         max_tokens: usize,
     },
+    /// A client goes on with the conversation of another one, as a subagent does.
+    Fork(usize, usize),
     HangUp(usize),
     Steps(usize),
     /// No requests for a while.
@@ -849,6 +927,7 @@ fn act() -> impl Strategy<Value = Act> {
     let ask = (0..CLIENTS, any::<Index>(), lines, 1..300usize);
     prop_oneof![
         6 => ask.prop_map(|(client, kept, lines, max_tokens)| Act::Ask { client, kept, lines, max_tokens }),
+        2 => (0..CLIENTS, 0..CLIENTS).prop_map(|(from, to)| Act::Fork(from, to)),
         2 => (0..CLIENTS).prop_map(Act::HangUp),
         6 => (1..80usize).prop_map(Act::Steps),
         1 => Just(Act::Pause),
@@ -974,6 +1053,12 @@ impl Engine {
                 question["max_tokens"] = json!(max_tokens);
                 client.received = Some(self.submit(&question));
             }
+            Act::Fork(from, to) => {
+                // Clients with the same system prompt.
+                let to = to / 2 * 2 + from % 2;
+                clients[to].received = None;
+                clients[to].messages = clients[from].messages.clone();
+            }
             Act::HangUp(client) => clients[client].received = None,
             Act::Steps(steps) => (0..steps).for_each(|_| self.step()),
             Act::Pause => {
@@ -997,8 +1082,8 @@ impl Engine {
             }
         }
         clients.iter_mut().for_each(Client::receive);
-        let held = self.seats.iter().map(|s| s.slot.sequence.held_pages());
-        let pages = self.pool.free() + held.sum::<usize>();
+        let held = self.seats.iter().flat_map(|s| s.slot.sequence.pages());
+        let pages = self.pool.free() + held.collect::<HashSet<_>>().len();
         assert_eq!(pages, CONTEXT / PAGE_TOKENS, "pages got lost");
     }
 }

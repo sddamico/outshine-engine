@@ -1,7 +1,7 @@
 //! The keys and values of a layer, and the bytes that batched attention reads in
 //! their place.
 
-use super::{Buffer, Ring, gl_history_codes, int};
+use super::{Buffer, Gpu, Ring, gl_history_codes, int};
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::{Cell, RefCell},
@@ -64,17 +64,25 @@ impl PagePool {
     pub fn free(&self) -> usize {
         self.free.borrow().len()
     }
-    fn take(&self) -> Option<Page> {
-        let index = self.free.borrow_mut().pop()?;
+    /// All pages, free or not.
+    pub fn size(&self) -> usize {
+        self.tiles.byte_len() / PAGE_BYTES
+    }
+    fn take(&self) -> Result<Rc<Page>> {
+        let index = self.free.borrow_mut().pop();
+        let index = index.context("no free page for the KV cache")?;
         let free = Rc::clone(&self.free);
-        Some(Page { index, free })
+        Ok(Rc::new(Page { index, free }))
     }
 }
 
 /// The codes of a conversation's global layers, in the order of its positions.
+///
+/// Conversations with a common beginning hold its pages together. Nobody writes to such
+/// a page: `reserve` gives a conversation its own before a pass can.
 pub struct Pages {
     pool: PagePool,
-    held: Vec<Page>,
+    held: Vec<Rc<Page>>,
     /// Numbers of the pages held, where the kernels read them.
     table: Rc<[Cell<u16>]>,
 }
@@ -88,21 +96,51 @@ impl Pages {
             table: vec![Cell::new(0); most].into(),
         })
     }
-    /// Holds the pages of the first `tokens` positions.
-    pub fn reserve(&mut self, tokens: usize) -> Result<()> {
+    /// Those of its pages up to position `tokens` that others hold too and that a pass
+    /// which writes from position `first` on would change.
+    fn shared(&self, first: usize, tokens: usize) -> impl Iterator<Item = usize> {
+        let end = self.held.len().min(tokens.div_ceil(PAGE_TOKENS));
+        (first / PAGE_TOKENS..end).filter(|&i| Rc::strong_count(&self.held[i]) > 1)
+    }
+    /// Free pages that `reserve` would take.
+    pub fn lacking(&self, first: usize, tokens: usize) -> usize {
+        let new = tokens.div_ceil(PAGE_TOKENS).saturating_sub(self.held.len());
+        new + self.shared(first, tokens).count()
+    }
+    /// Holds the pages of the first `tokens` positions, and alone those that a pass which
+    /// writes from position `first` on changes.
+    pub fn reserve(&mut self, gpu: &Gpu, first: usize, tokens: usize) -> Result<()> {
+        let shared: Vec<_> = self.shared(first, tokens).collect();
+        for i in shared {
+            let page = self.pool.take()?;
+            if i * PAGE_TOKENS < first {
+                let ((tiles, from), to) = (self.page(i), usize::from(page.index));
+                gpu.copy(tiles, from, tiles, to * PAGE_BYTES / 2, PAGE_BYTES / 2)?;
+            }
+            self.table[i].set(page.index);
+            self.held[i] = page;
+        }
         while self.held.len() * PAGE_TOKENS < tokens {
-            let page = self.pool.take().context("no free page for the KV cache")?;
+            let page = self.pool.take()?;
             self.table[self.held.len()].set(page.index);
             self.held.push(page);
         }
         Ok(())
     }
+    /// Holds the pages of the first `tokens` positions of `other` in place of its own.
+    pub fn share(&mut self, other: &Self, tokens: usize) {
+        self.held = other.held[..tokens.div_ceil(PAGE_TOKENS)].to_vec();
+        for (entry, page) in self.table.iter().zip(&self.held) {
+            entry.set(page.index);
+        }
+    }
     /// Keeps only the pages of the first `tokens` positions.
     pub fn release(&mut self, tokens: usize) {
         self.held.truncate(tokens.div_ceil(PAGE_TOKENS));
     }
-    pub const fn held(&self) -> usize {
-        self.held.len()
+    /// The numbers of the pages held.
+    pub fn numbers(&self) -> impl ExactSizeIterator<Item = u16> {
+        self.held.iter().map(|page| page.index)
     }
     /// The buffer of all pages, and where the page of positions `PAGE_TOKENS * i`
     /// on starts in it, in elements.

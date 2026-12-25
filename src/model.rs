@@ -1087,7 +1087,7 @@ impl Model {
         let g = &self.gpu;
         let pos = s.position;
         ensure!(pos < self.max_context, "context limit reached");
-        s.reserve(pos + 1)?;
+        s.reserve(g, pos + 1)?;
         g.begin_pass()?;
         if let Some(feature) = feature {
             ensure!(feature.len() == c.hidden_size, "invalid media embedding");
@@ -1456,7 +1456,8 @@ impl Model {
     #[expect(clippy::too_many_lines, reason = "one pass, in the order it runs")]
     fn forward(&mut self, parts: &mut [Part<'_>], next: Next) -> Result<()> {
         for p in parts.iter_mut() {
-            p.sequence.reserve(p.sequence.position + p.ids.len())?;
+            let end = p.sequence.position + p.ids.len();
+            p.sequence.reserve(&self.gpu, end)?;
         }
         let c = &self.config;
         let a = self.chunk()?;

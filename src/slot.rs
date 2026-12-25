@@ -41,7 +41,8 @@ impl Slot {
             context.rewind(tokens);
         }
     }
-    /// Takes over the first `tokens` tokens of `other`, which are resident there.
+    /// Takes over the first `tokens` tokens of `other`, which are resident there. Both
+    /// hold the pages of these from then on.
     pub fn copy_from(&mut self, gpu: &Gpu, other: &Self, tokens: usize) -> Result<()> {
         // Copies to the host may still read what this overwrites.
         gpu.wait_aside()?;
@@ -49,6 +50,20 @@ impl Slot {
         if let (Some(to), Some(from)) = (&mut self.context, &other.context) {
             to.copy_from(gpu, from, tokens)?;
         }
+        Ok(())
+    }
+    /// Gives up the conversation but for the codes of its first `tokens` tokens, for the
+    /// host cache to complete.
+    pub fn keep_codes(&mut self, gpu: &Gpu, tokens: usize) -> Result<()> {
+        gpu.wait_aside()?;
+        self.sequence.keep_codes(tokens);
+        Ok(())
+    }
+    /// `keep_codes` with those of `other`.
+    pub fn share_codes(&mut self, gpu: &Gpu, other: &Self, tokens: usize) -> Result<()> {
+        gpu.wait_aside()?;
+        self.sequence.share_codes(&other.sequence, tokens);
+        self.live.clone_from(&other.live);
         Ok(())
     }
     /// Cuts the conversation to what both the sequence and the transcript hold.

@@ -33,7 +33,7 @@
 - **Baseline and candidate**: the reference commit and the commit being judged against it by `tests/benchmark.py compare`
 - **Sequence**: what the target holds of one conversation on the GPU: its sliding rings, the pages of its global layers and its position
 - **Context** of the drafter: what the drafter holds of one conversation, its rings of keys and values and how far it has observed the target
-- **Page**: the history codes of 2,048 positions in all 13 global layers, 13.4 MiB. A **page pool** holds the pages that all conversations take from, and its size is the **shared context**
+- **Page**: the history codes of 2,048 positions in all 13 global layers, 13.4 MiB. Conversations with the same beginning hold its pages together, until one of them writes to a page and gets its own copy. A **page pool** holds the pages that all conversations take from, and its size is the **shared context**
 - **Slot**: room on the GPU for one conversation: a sequence, a drafter's context and the tokens they hold. A conversation stays in its slot after its reply until another one needs it
 - **Seat**: a slot and the request that it serves, if any
 - **Turn**: one request from its acceptance to the end of its reply, with what the client has been sent

@@ -25,7 +25,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::mpsc::{self, RecvTimeoutError, TryRecvError},
     time::{Duration, Instant},
@@ -186,10 +186,22 @@ const LANES: usize = VERIFY_ROWS / (2 * BLOCK);
 /// Tokens a reply without drafts gets while others wait for the GPU.
 const BURST: usize = 16;
 
+/// Where the beginning of a prompt can come from.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// So many tokens of what its slot holds, which can be none.
+    Slot(usize),
+    /// So many tokens of what the slot of another seat holds.
+    Other(usize, usize),
+    /// A conversation in the host cache. The slot of this seat has the codes of so many
+    /// of its tokens.
+    Host(usize, usize),
+}
+
 /// Whether a waiting request can start.
 enum Place {
-    /// On this seat.
-    Seat(usize),
+    /// On this seat, from there.
+    Seat(usize, Origin),
     /// Another request is reading a beginning that both share.
     AfterSharedPrompt,
     /// Not before another request ends.
@@ -588,9 +600,9 @@ impl Engine {
         let mut i = 0;
         while let Some(turn) = self.waiting.get(i) {
             match self.place(&turn.prompt, turn.budget) {
-                Place::Seat(seat) => {
+                Place::Seat(seat, origin) => {
                     if let Some(turn) = self.waiting.remove(i)
-                        && let Err(error) = self.start(seat, turn)
+                        && let Err(error) = self.start(seat, origin, turn)
                     {
                         self.fail(seat, &error);
                     }
@@ -618,11 +630,39 @@ impl Engine {
         let Some(seat) = own.map(|(_, i)| i).or(oldest) else {
             return Place::Full;
         };
+        let origin = self.origin(seat, prompt);
+        let (holder, kept) = match origin {
+            Origin::Slot(tokens) => (seat, tokens),
+            Origin::Other(holder, tokens) | Origin::Host(holder, tokens) => (holder, tokens),
+        };
         let reserved = self.reservation(prompt.ids.len(), budget);
-        if self.missing_pages(seat, reserved) > self.spare(seat) {
+        if !self.fits(seat, (holder, kept), reserved) {
             return Place::Full;
         }
-        Place::Seat(seat)
+        Place::Seat(seat, origin)
+    }
+    /// What saves the most of `prompt` for a request on `seat`.
+    fn origin(&self, seat: usize, prompt: &Transcript) -> Origin {
+        let slots = self.seats.iter().map(|seat| &seat.slot).enumerate();
+        let in_place = self.seats[seat].slot.resident(prompt);
+        let others = slots.clone().filter(|&(i, _)| i != seat);
+        let others = others.map(|(i, slot)| (slot.resident(prompt), i));
+        let (on_gpu, other) = others.max().unwrap_or((0, seat));
+        let stored = self.host_cache.find(&self.model, prompt);
+        let on_host = stored.map_or(0, |(_, tokens)| tokens);
+        if on_gpu.max(on_host) < in_place + WORTH_SAVING {
+            return Origin::Slot(in_place);
+        }
+        if on_gpu >= on_host {
+            return Origin::Other(other, on_gpu);
+        }
+        // The rings of a slot do not reach back as far as its pages.
+        let coded = slots.map(|(i, slot)| {
+            let tokens = slot.live.common(prompt).min(slot.sequence.coded());
+            (tokens.min(on_host), i == seat, i)
+        });
+        let (coded, _, holder) = coded.max().unwrap_or((0, true, seat));
+        Origin::Host(holder, coded)
     }
     /// Whether a request is still reading a beginning of `prompt` that nothing else
     /// holds.
@@ -645,42 +685,48 @@ impl Engine {
     fn reservation(&self, prompt: usize, budget: usize) -> usize {
         (prompt + budget.min(REPLY_ROOM) + VERIFY_ROWS).min(self.model.max_context)
     }
-    /// Pages that `seat` lacks for `tokens` tokens.
-    fn missing_pages(&self, seat: usize, tokens: usize) -> usize {
-        let held = self.seats[seat].slot.sequence.held_pages();
-        tokens.div_ceil(PAGE_TOKENS).saturating_sub(held)
-    }
-    /// Pages that `make_room` could free for `seat`.
-    fn spare(&self, seat: usize) -> usize {
+    /// Whether `seat` can have the pages of `tokens` tokens once idle conversations
+    /// leave, if it holds those that the first `kept` tokens on the seat `holder` fill
+    /// together with whoever has them.
+    fn fits(&self, seat: usize, (holder, kept): (usize, usize), tokens: usize) -> bool {
+        let sequence = &self.seats[holder].slot.sequence;
+        let kept = kept.min(sequence.coded()) / PAGE_TOKENS;
+        let kept: HashSet<u16> = sequence.pages().take(kept).collect();
         let others = self.seats.iter().enumerate().filter(|&(i, _)| i != seat);
-        let spare = others.map(|(_, other)| match other.turn {
-            Some(_) => {
-                let held = other.slot.sequence.held_pages();
-                held.saturating_sub(other.needed_pages())
-            }
-            None => other.slot.sequence.held_pages(),
-        });
-        self.pool.free() + spare.sum::<usize>()
+        let running = others.filter(|(_, other)| other.turn.is_some());
+        let claimed: HashSet<u16> = running
+            .flat_map(|(_, other)| other.slot.sequence.pages().take(other.needed_pages()))
+            .collect();
+        claimed.difference(&kept).count() + tokens.div_ceil(PAGE_TOKENS) <= self.pool.size()
     }
-    /// Frees `pages` pages for `seat`: those that no conversation needs, then those of
-    /// idle conversations, the least recently used first. False if there are not
-    /// enough.
-    fn make_room(&mut self, seat: usize, pages: usize) -> Result<bool> {
-        if self.pool.free() >= pages {
+    /// Frees the pages that `seat` lacks for `tokens` tokens: those that no conversation
+    /// needs, then those of idle conversations, the least recently used first. False if
+    /// there are not enough.
+    fn make_room(&mut self, seat: usize, tokens: usize) -> Result<bool> {
+        let lacks_room = |engine: &Self| {
+            let sequence = &engine.seats[seat].slot.sequence;
+            engine.pool.free() < sequence.lacking(tokens)
+        };
+        if !lacks_room(self) {
             return Ok(true);
         }
-        if self.spare(seat) < pages {
+        let kept = self.seats[seat].slot.sequence.position;
+        if !self.fits(seat, (seat, kept), tokens) {
             return Ok(false);
         }
         // Copies to the host may still read the pages.
         self.model.gpu.wait_aside()?;
-        for (_, other) in self.seats.iter_mut().enumerate().filter(|s| s.0 != seat) {
-            let needed = other.needed_pages();
-            other.slot.sequence.release(needed * PAGE_TOKENS);
+        for (i, other) in self.seats.iter_mut().enumerate() {
+            let needed = if i == seat {
+                tokens
+            } else {
+                other.needed_pages() * PAGE_TOKENS
+            };
+            other.slot.sequence.release(needed);
         }
-        while self.pool.free() < pages {
+        while lacks_room(self) {
             let others = self.seats.iter().enumerate().filter(|&(i, other)| {
-                i != seat && other.turn.is_none() && other.slot.sequence.held_pages() > 0
+                i != seat && other.turn.is_none() && other.slot.sequence.pages().len() > 0
             });
             let oldest = others.min_by_key(|(_, other)| other.used);
             let (oldest, _) = oldest.context("the pool lost pages")?;
@@ -694,9 +740,9 @@ impl Engine {
         Ok(true)
     }
 
-    /// Brings `seat` to the longest known beginning of the prompt. A conversation that
-    /// it displaces moves to host memory.
-    fn start(&mut self, seat: usize, mut turn: Turn) -> Result<()> {
+    /// Brings `seat` to the beginning of the prompt that `origin` has. A conversation
+    /// that it displaces moves to host memory.
+    fn start(&mut self, seat: usize, origin: Origin, mut turn: Turn) -> Result<()> {
         turn.started = Instant::now();
         self.clock += 1;
         let tokens = turn.prompt.ids.len();
@@ -704,8 +750,6 @@ impl Engine {
         let prompt = turn.prompt.clone();
         self.seats[seat].features.clone_from(&turn.features);
         self.seats[seat].turn = Some(turn);
-        let room = self.missing_pages(seat, reserved);
-        ensure!(self.make_room(seat, room)?, "no room for the conversation");
 
         let (model, host_cache) = (&self.model, &mut self.host_cache);
         let displaced = &self.seats[seat];
@@ -726,26 +770,28 @@ impl Engine {
         if !displaced.goes_on_with(&prompt) {
             host_cache.save(model, slot, slot.live.clone(), false, in_place);
         }
-        let others = self.seats.iter().enumerate().filter(|&(i, _)| i != seat);
-        let others = others.map(|(i, other)| (other.slot.resident(&prompt), i));
-        let (on_gpu, other) = others.max().unwrap_or((0, seat));
-        let stored = host_cache.find(model, &prompt);
-        let on_host = stored.map_or(0, |(_, tokens)| tokens);
-        let elsewhere = on_gpu.max(on_host);
-        let copied = elsewhere >= in_place + WORTH_SAVING;
-        let reused = if copied { elsewhere } else { in_place };
-        let source = if !copied {
-            self.seats[seat].slot.rewind(reused);
-            "slot"
-        } else if reused == on_gpu {
-            let [this, other] = self.seats.get_disjoint_mut([seat, other])?;
-            this.slot.copy_from(&model.gpu, &other.slot, reused)?;
-            "other slot"
-        } else {
-            let index = stored.context("the host cache lost a conversation")?.0;
-            host_cache.restore(model, &mut self.seats[seat].slot, index, reused)?;
-            "host"
+        let gpu = &model.gpu;
+        match origin {
+            Origin::Slot(tokens) => self.seats[seat].slot.rewind(tokens),
+            Origin::Other(other, tokens) => {
+                let [this, other] = self.seats.get_disjoint_mut([seat, other])?;
+                this.slot.copy_from(gpu, &other.slot, tokens)?;
+            }
+            Origin::Host(holder, tokens) if holder == seat => {
+                self.seats[seat].slot.keep_codes(gpu, tokens)?;
+            }
+            Origin::Host(holder, tokens) => {
+                let [this, other] = self.seats.get_disjoint_mut([seat, holder])?;
+                this.slot.share_codes(gpu, &other.slot, tokens)?;
+            }
+        }
+        let (reused, source) = match origin {
+            Origin::Slot(tokens) => (tokens, "slot"),
+            Origin::Other(_, tokens) => (tokens, "other slot"),
+            Origin::Host(..) => (self.restore(seat, &prompt, reserved)?, "host"),
         };
+        let room = self.make_room(seat, reserved)?;
+        ensure!(room, "no room for the conversation");
         tracing::info!(
             seat,
             prompt_tokens = tokens,
@@ -765,9 +811,31 @@ impl Engine {
             turn.opening = opening;
         }
         seat.slot.live = prompt;
-        seat.slot.sequence.reserve(reserved)?;
+        seat.slot.sequence.reserve(&self.model.gpu, reserved)?;
         (seat.reserved, seat.reply, seat.used) = (reserved, tokens, self.clock);
         Ok(())
+    }
+    /// Makes room for `reserved` tokens on `seat`, then brings it to what the host cache
+    /// has of `prompt`. Returns how many tokens that is.
+    fn restore(&mut self, seat: usize, prompt: &Transcript, reserved: usize) -> Result<usize> {
+        loop {
+            // What moved there to make room may have displaced what was found before.
+            let stored = self.host_cache.find(&self.model, prompt);
+            let slot = &mut self.seats[seat].slot;
+            slot.sequence
+                .keep_codes(stored.map_or(0, |(_, tokens)| tokens));
+            if slot.sequence.lacking(reserved) > self.pool.free() {
+                let room = self.make_room(seat, reserved)?;
+                ensure!(room, "no room for the conversation");
+                continue;
+            }
+            let Some((index, tokens)) = stored else {
+                slot.rewind(0);
+                return Ok(0);
+            };
+            self.host_cache.restore(&self.model, slot, index, tokens)?;
+            return Ok(tokens);
+        }
     }
 
     /// The prompt to read next: one that the next chunk ends, else the oldest.
@@ -879,10 +947,10 @@ impl Engine {
     /// False if there are not enough pages. The other replies of the same step cannot
     /// take claimed ones.
     fn claim(&mut self, seat: usize, tokens: usize) -> Result<bool> {
-        let room = self.make_room(seat, self.missing_pages(seat, tokens))?;
+        let room = self.make_room(seat, tokens)?;
         if room {
             let Seat { slot, reserved, .. } = &mut self.seats[seat];
-            slot.sequence.reserve(tokens)?;
+            slot.sequence.reserve(&self.model.gpu, tokens)?;
             *reserved = tokens.max(*reserved);
         }
         Ok(room)
