@@ -325,7 +325,7 @@ impl Session {
         }
     }
     #[must_use]
-    pub fn next_prompt(&self) -> (Transcript, Generation) {
+    pub fn next_prompt(&mut self) -> (Transcript, Generation) {
         let prepared = self.api.prepare(self.request.clone());
         let mut prepared = prepared.expect("the client's request");
         self.calls.restore(&mut prepared.messages);

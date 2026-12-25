@@ -840,6 +840,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "proptest",
+ "rayon",
  "serde",
  "serde_json",
  "tokenizers",

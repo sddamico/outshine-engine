@@ -2,7 +2,8 @@
 //! lines an edit quotes. Where the last tokens occurred before, the tokens
 //! that followed them are drafts for what follows now.
 
-use std::{collections::HashMap, num::NonZeroU32};
+use crate::prompt::shared;
+use std::num::NonZeroU32;
 
 /// Tokens two places share before one counts as an occurrence of the other.
 const MATCH: usize = 8;
@@ -17,17 +18,76 @@ const EXTENSION: usize = 16;
 /// most are accepted, and 64 rows take 2 ms more than 32.
 pub const LONG_EXTENSION: usize = 48;
 
+/// An odd number whose bits have no pattern, by which hashes of runs are multiplied.
+const MIXER: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// The number of tokens up to the end of an occurrence.
 type End = NonZeroU32;
 
 /// The tokens of a request, prompt and reply, and where every run of `MATCH`
 /// of them occurs.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct Text {
     tokens: Vec<u32>,
-    latest: HashMap<[u32; MATCH], End>,
+    latest: Runs,
     /// For the run ending at each token, its occurrence before that one.
     earlier: Vec<Option<End>>,
+}
+
+/// The latest occurrence of every run in a text. It is where the hash of the run says or in
+/// the next free place after that. Runs leave in the reverse order in which they came, so no
+/// other one ever has to move up.
+///
+/// A `HashMap` takes eight times as long for the million tokens of a long conversation.
+#[derive(Debug, Default)]
+struct Runs(
+    /// With some more bits of the hash, as finding out in the text whether it is the same
+    /// run takes longer.
+    Vec<Option<(u32, End)>>,
+);
+impl Runs {
+    /// Empty places for the runs of `tokens` tokens. Half as many again still fit.
+    fn for_tokens(tokens: usize) -> Self {
+        Self(vec![None; (2 * tokens).next_power_of_two()])
+    }
+    const fn is_crowded(&self, tokens: usize) -> bool {
+        4 * tokens > 3 * self.0.len()
+    }
+    /// Where `run` is or belongs, and the bits to keep with it.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each half of the hash has its own use"
+    )]
+    fn place(&self, tokens: &[u32], run: &[u32; MATCH]) -> (usize, u32) {
+        let pairs = run.as_chunks::<2>().0.iter();
+        let hash = pairs.fold(0, |hash: u64, &[a, b]| {
+            let mixed = (hash ^ u64::from(a) ^ u64::from(b) << 32).wrapping_mul(MIXER);
+            mixed ^ mixed >> 32
+        });
+        let bits = (hash >> 32) as u32;
+        // Their number is a power of two.
+        let last = self.0.len() - 1;
+        let mut place = hash as usize & last;
+        while let Some((other, end)) = self.0[place]
+            && (other != bits || tokens[..end.get() as usize].last_chunk() != Some(run))
+        {
+            place = (place + 1) & last;
+        }
+        (place, bits)
+    }
+    fn get(&self, tokens: &[u32], run: &[u32; MATCH]) -> Option<End> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0[self.place(tokens, run).0].map(|(_, end)| end)
+    }
+    /// Makes `end` the latest occurrence of `run`, or forgets the run. Returns the one that
+    /// was the latest.
+    fn set(&mut self, tokens: &[u32], run: &[u32; MATCH], end: Option<End>) -> Option<End> {
+        let (place, bits) = self.place(tokens, run);
+        let latest = end.map(|end| (bits, end));
+        std::mem::replace(&mut self.0[place], latest).map(|(_, end)| end)
+    }
 }
 
 impl Text {
@@ -35,12 +95,7 @@ impl Text {
     /// with the last one unless forgetting the others takes longer than
     /// reading the shared ones again.
     pub fn resume(&mut self, ids: &[u32]) {
-        let mut shared = self
-            .tokens
-            .iter()
-            .zip(ids)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let mut shared = shared(&self.tokens, ids);
         if shared < self.tokens.len() - shared {
             *self = Self::default();
             shared = 0;
@@ -48,25 +103,37 @@ impl Text {
         while self.tokens.len() > shared {
             self.pop();
         }
+        if self.latest.is_crowded(ids.len()) {
+            self.make_places(ids.len());
+        }
         ids[shared..].iter().for_each(|&token| self.push(token));
+    }
+    fn make_places(&mut self, tokens: usize) {
+        self.latest = Runs::for_tokens(tokens);
+        for end in MATCH..=self.tokens.len() {
+            self.note(end);
+        }
+    }
+    /// Makes the run up to `end` the latest of its kind and returns the one before it.
+    fn note(&mut self, end: usize) -> Option<End> {
+        let run = self.tokens[..end].last_chunk()?;
+        let end = u32::try_from(end).ok().and_then(End::new)?;
+        self.latest.set(&self.tokens, run, Some(end))
     }
 
     pub fn push(&mut self, token: u32) {
+        if self.latest.is_crowded(self.tokens.len() + 1) {
+            self.make_places(self.tokens.len() + 1);
+        }
         self.tokens.push(token);
-        let earlier = self
-            .tokens
-            .last_chunk()
-            .zip(u32::try_from(self.tokens.len()).ok().and_then(End::new))
-            .and_then(|(&run, end)| self.latest.insert(run, end));
+        let earlier = self.note(self.tokens.len());
         self.earlier.push(earlier);
     }
 
     fn pop(&mut self) {
         if let Some(run) = self.tokens.last_chunk() {
-            match self.earlier[self.tokens.len() - 1] {
-                Some(end) => self.latest.insert(*run, end),
-                None => self.latest.remove(run),
-            };
+            let earlier = self.earlier[self.tokens.len() - 1];
+            self.latest.set(&self.tokens, run, earlier);
         }
         self.tokens.pop();
         self.earlier.pop();
@@ -94,7 +161,7 @@ impl Text {
                 .take_while(|(a, b)| a == b)
                 .count()
         };
-        std::iter::successors(self.latest.get(run).copied(), |end| {
+        std::iter::successors(self.latest.get(&self.tokens, run), |end| {
             self.earlier[end.get() as usize - 1]
         })
         .map(|end| end.get() as usize)
@@ -194,9 +261,17 @@ mod tests {
             shared in tokens(0..200), a in tokens(0..200), b in tokens(0..200),
         ) {
             let next = [&shared[..], &b].concat();
-            let mut resumed = text(&[shared, a].concat());
+            let before = [&shared[..], &a].concat();
+            let mut resumed = text(&before);
             resumed.resume(&next);
-            prop_assert_eq!(resumed, text(&next));
+            let read = text(&next);
+            prop_assert_eq!(&resumed.tokens, &read.tokens);
+            prop_assert_eq!(&resumed.earlier, &read.earlier);
+            // Of runs that are in the text no more, too.
+            for run in next.windows(MATCH).chain(before.windows(MATCH)) {
+                let latest = |text: &Text| text.latest.get(&text.tokens, run.try_into().unwrap());
+                prop_assert_eq!(latest(&resumed), latest(&read));
+            }
         }
 
         #[test]

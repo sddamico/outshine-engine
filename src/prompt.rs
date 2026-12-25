@@ -1,5 +1,6 @@
 use crate::vision::Media;
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
@@ -104,6 +105,18 @@ pub enum Escapes {
     /// template does.
     Template,
 }
+/// Messages that one thread renders at a time.
+const PART: usize = 128;
+/// What the template takes.
+#[derive(Serialize)]
+struct Conversation<'a> {
+    messages: Vec<&'a Value>,
+    tools: &'a Value,
+    reasoning_effort: Effort,
+    add_generation_prompt: bool,
+    bos_token: &'static str,
+    current_date: Option<&'static str>,
+}
 /// The part of the template that `Escapes::ControlTokens` replaces.
 const TEMPLATE_ESCAPES: &str = "| replace('<|', '< |')
         | replace('<image>', '< image>')
@@ -172,6 +185,35 @@ struct Cut {
     byte: usize,
     token: usize,
 }
+/// Length of the beginning that two lists share. Whole blocks are compared at once, as a
+/// conversation can have a million tokens.
+pub fn shared<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    const BLOCK: usize = 512;
+    let [blocks_a, blocks_b] = [a, b].map(|list| list.as_chunks::<BLOCK>().0);
+    let blocks = blocks_a.iter().zip(blocks_b);
+    let same = BLOCK * blocks.take_while(|(a, b)| a == b).count();
+    let rest = a[same..].iter().zip(&b[same..]);
+    same + rest.take_while(|(a, b)| a == b).count()
+}
+/// Bytes of a text that one thread encodes at a time, and after which it can be split.
+pub const PIECE: usize = 32 << 10;
+/// Splits `text` into pieces that encode to the same tokens as the whole. The tokenizer
+/// joins a line break only with what is before it, and with white space and slashes after it.
+fn pieces(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    loop {
+        let ends = rest.as_bytes().windows(2).enumerate().skip(PIECE);
+        let end = |&(_, pair): &(usize, &[u8])| matches!(pair, [b'\n', next] if next.is_ascii_graphic() && *next != b'/');
+        let Some((before, _)) = ends.into_iter().find(end) else {
+            pieces.push(rest);
+            return pieces;
+        };
+        let (piece, after) = rest.split_at(before + 1);
+        pieces.push(piece);
+        rest = after;
+    }
+}
 const CUTS: [&str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
 const ASSISTANT: &str = "assistant";
 
@@ -187,12 +229,7 @@ pub struct Generated {
 impl Transcript {
     /// Leading tokens that both conversations agree on.
     pub fn common(&self, other: &Self) -> usize {
-        let n = self
-            .ids
-            .iter()
-            .zip(&other.ids)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let n = shared(&self.ids, &other.ids);
         // Placeholders are the same for every image.
         self.media
             .iter()
@@ -217,12 +254,7 @@ impl Transcript {
     }
     /// The last cut inside the text shared with `text`.
     fn shared_cut(&self, text: &str) -> usize {
-        let shared = self
-            .text
-            .bytes()
-            .zip(text.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let shared = shared(self.text.as_bytes(), text.as_bytes());
         // Content never spells a control token, because the template breaks it.
         let control = |byte: usize| {
             let (before, after) = text.split_at(byte);
@@ -247,7 +279,9 @@ impl Prompt {
         let mut template = std::fs::read_to_string(root.join("chat_template.jinja"))
             .context("cannot read chat_template.jinja of the checkpoint")?
             .replace("{%- generation %}", "")
-            .replace("{%- endgeneration %}", "");
+            .replace("{%- endgeneration %}", "")
+            // Minijinja walks a slice from its start for each message it looks up there.
+            .replace("messages[1:]", "messages[1:] | list");
         let mut templates = minijinja::Environment::new();
         templates.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         templates.add_function(
@@ -276,8 +310,12 @@ impl Prompt {
                 "unknown control tokens; use the template's own escapes"
             );
             template = template.replace(TEMPLATE_ESCAPES, "| break_control_tokens");
-            templates.add_filter("break_control_tokens", move |text: String| {
-                break_control_tokens(&text, &control)
+            templates.add_filter("break_control_tokens", move |value: minijinja::Value| {
+                let broken = value
+                    .as_str()
+                    .filter(|text| text.contains("<|"))
+                    .map(|text| break_control_tokens(text, &control).into());
+                broken.unwrap_or(value)
             });
         }
         templates.add_template_owned("chat", template)?;
@@ -296,8 +334,57 @@ impl Prompt {
             cuts,
         })
     }
+    /// The prompt for a list of messages. Several threads share a long one.
     pub fn render(&self, messages: &Value, tools: &Value, effort: Effort) -> Result<String> {
-        Ok(self.templates.get_template("chat")?.render(json!({"messages":messages,"tools":tools,"reasoning_effort":effort,"add_generation_prompt":true,"bos_token":"<|begin_of_text|>","current_date":null}))?)
+        let messages = messages.as_array().context("the messages are no list")?;
+        self.render_parts(messages, tools, effort, PART)
+    }
+    /// Renders `size` messages at a time. The template writes each message on its own but
+    /// for the end of a tool call, which depends on whose message is next.
+    pub fn render_parts(
+        &self,
+        messages: &[Value],
+        tools: &Value,
+        effort: Effort,
+        size: usize,
+    ) -> Result<String> {
+        let system = json!({"role":"system","content":"-"});
+        let parts = messages.len().div_ceil(size).max(1);
+        let part = |i: usize| -> Result<String> {
+            let end = messages.len().min((i + 1) * size);
+            let next = messages
+                .get(end)
+                .map(|next| json!({"role":next["role"],"name":"-","content":"-"}));
+            // Only the first part opens with the instructions, and with the tools.
+            let (opening, tools) = if i == 0 {
+                (None, tools)
+            } else {
+                (Some(&system), &Value::Null)
+            };
+            let shown = opening
+                .into_iter()
+                .chain(&messages[i * size..end])
+                .chain(&next);
+            let text = self.templates.get_template("chat")?.render(Conversation {
+                messages: shown.collect(),
+                tools,
+                reasoning_effort: effort,
+                add_generation_prompt: next.is_none(),
+                bos_token: "<|begin_of_text|>",
+                current_date: None,
+            })?;
+            let [start, .., end] = CUTS;
+            let mut own = text.as_str();
+            if opening.is_some() {
+                (_, own) = own.split_once(end).context("no system message")?;
+            }
+            if next.is_some() {
+                let last = own.rfind(start).context("no next message")?;
+                (own, _) = own.split_at(last);
+            }
+            Ok(own.to_owned())
+        };
+        (0..parts).into_par_iter().map(part).collect()
     }
     /// Encodes `text`, taking the tokens of its longest known beginning from
     /// `known`.
@@ -413,12 +500,13 @@ impl Prompt {
         transcript.ids.extend_from_slice(ids);
     }
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(self
-            .tokenizer
-            .encode_fast(text, false)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .get_ids()
-            .to_vec())
+        let encoded = self.tokenizer.encode_batch_fast(pieces(text), false);
+        let encoded = encoded.map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(encoded
+            .iter()
+            .flat_map(tokenizers::Encoding::get_ids)
+            .copied()
+            .collect())
     }
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tokenizer

@@ -28,6 +28,8 @@ pub(super) struct Turn {
     pub opening: usize,
     /// Tokens of the prompt that were already computed.
     pub reused: usize,
+    /// Embeddings of images and videos in the part of the prompt that is read.
+    pub embedded: usize,
     /// Set once the whole prompt is read.
     pub reply: Option<Reply>,
     output: Output,
@@ -66,6 +68,7 @@ impl Turn {
             budget,
             opening: 0,
             reused: 0,
+            embedded: 0,
             reply: None,
             received,
             started: received,

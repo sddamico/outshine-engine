@@ -1,6 +1,6 @@
 use crate::{
-    messages::{Output, Reasoning, Request, Tool, tool_block},
-    prompt::{Effort, Escapes, Prompt, Transcript},
+    messages::{GeneratedCalls, Output, Reasoning, Request, Tool, tool_block},
+    prompt::{Effort, Escapes, PIECE, Prompt, Transcript},
     properties::{self, Api, Session},
 };
 use proptest::{
@@ -9,6 +9,8 @@ use proptest::{
     sample::{Index, select},
 };
 use serde_json::json;
+
+mod long_turns;
 
 /// `PROPTEST_CASES`, or `default` where a case takes long.
 pub fn cases(default: u32) -> u32 {
@@ -131,6 +133,88 @@ proptest! {
         let text = render(&turns);
         prop_assert_eq!(p.transcribe(&text, known.iter()).unwrap().ids, cold(&text));
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(100)))]
+
+    #[test]
+    fn threads_that_share_a_prompt_write_what_one_would(
+        turns in vec(turn(), 1..12), system in any::<bool>(), size in 1..5usize,
+    ) {
+        let mut turns = turns;
+        if system {
+            turns.insert(0, json!({"role":"system","content":"Be brief."}));
+        }
+        // One after the first message is no instruction, and stays where it is.
+        turns.insert(turns.len() / 2, json!({"role":"system","content":"Go on."}));
+        let tools = json!([{"type":"function","function":{"name":"Read","parameters":{}}}]);
+        let render = |size| prompt().render_parts(&turns, &tools, Effort::Medium, size).unwrap();
+        prop_assert_eq!(render(size), render(turns.len()));
+    }
+}
+#[test]
+fn threads_that_share_a_text_find_the_tokens_that_one_would() {
+    // Everything that the tokenizer could join across the end of a line.
+    const JOINTS: &[&str] = &[
+        "\n",
+        "\n\n",
+        "\r\n",
+        "\n ",
+        "\n\t",
+        " \n",
+        ";\n",
+        "}\n",
+        "/\n/",
+        "\n//",
+        "\n'",
+        "\n's",
+        "'\ns",
+        "\n1",
+        "1\n2",
+        "\n(",
+        ".\n.",
+        "\u{a0}\n",
+        "\n\u{3000}",
+        "\né",
+        "\n\u{301}",
+        "<|eot|>\n",
+        "\n<|eot|>",
+    ];
+    let p = prompt();
+    let whole = |text: &str| p.tokenizer.encode(text, false).unwrap().get_ids().to_vec();
+    let words = "let x = 7; ".repeat(PIECE / 11);
+    proptest!(ProptestConfig::with_cases(cases(30)), |(
+        joints in vec(vec(select(JOINTS), 1..4), 1..5),
+    )| {
+        let joints = joints.iter().map(|joint| joint.concat());
+        let text: String = joints.flat_map(|joint| [words.clone(), joint]).collect();
+        let text = text + "end";
+        prop_assert_eq!(p.encode(&text).unwrap(), whole(&text));
+    });
+}
+
+#[test]
+fn calls_of_a_conversation_that_goes_on_are_never_forgotten() {
+    let call =
+        |id: usize| json!({"type":"tool_use","id":format!("call_{id}"),"input":{"path":"a"}});
+    // The client filled in a default.
+    let arguments = |calls: &mut GeneratedCalls, id: usize| {
+        let sent = json!({"path":"a","limit":100});
+        let mut messages = json!([{"role":"assistant","tool_calls":[
+            {"id":format!("call_{id}"),"function":{"name":"Read","arguments":sent}}]}]);
+        calls.restore(&mut messages);
+        messages[0]["tool_calls"][0]["function"]["arguments"].clone()
+    };
+    let mut calls = GeneratedCalls::default();
+    calls.remember(&[call(0), call(1)]);
+    for id in 2..2 * GeneratedCalls::LIMIT {
+        calls.remember(&[call(id)]);
+        if id.is_multiple_of(GeneratedCalls::LIMIT / 4) {
+            assert_eq!(arguments(&mut calls, 0), json!({"path":"a"}));
+        }
+    }
+    assert_eq!(arguments(&mut calls, 1), json!({"path":"a","limit":100}));
 }
 
 /// A string a client controls, and one that has to be a name.
@@ -765,7 +849,7 @@ proptest! {
         body in text(),
         cuts in vec(any::<bool>(), 1..50),
     ) {
-        let session = Session::new(Api::Messages, "summarized");
+        let mut session = Session::new(Api::Messages, "summarized");
         let (p, generation) = (session.prompt, session.next_prompt().1);
         let call = edit(&path, &body);
         for (to, text) in [("user", &body), ("commentary", &body), ("self", &body), ("Edit", &call)] {

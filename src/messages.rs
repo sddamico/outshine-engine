@@ -7,7 +7,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     hash::{BuildHasher, Hasher, RandomState},
     sync::{
         LazyLock,
@@ -429,11 +429,12 @@ fn tool_result(
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct GeneratedCalls {
     inputs: HashMap<String, Value>,
-    /// Ids from oldest to newest.
+    /// Ids, those first that no request had for longest.
     order: VecDeque<String>,
 }
 impl GeneratedCalls {
-    const LIMIT: usize = 4096;
+    /// A million tokens of a coding session have some 2,000 calls.
+    pub const LIMIT: usize = 32 << 10;
 
     pub fn remember(&mut self, blocks: &[Value]) {
         for block in blocks.iter().filter(|b| b["type"] == "tool_use") {
@@ -449,23 +450,34 @@ impl GeneratedCalls {
     }
     /// Undoes the additions of the client. A call whose arguments it changed
     /// stays as it is.
-    pub fn restore(&self, messages: &mut Value) {
+    pub fn restore(&mut self, messages: &mut Value) {
         let calls = messages
             .as_array_mut()
             .into_iter()
             .flatten()
             .filter_map(|m| m.get_mut("tool_calls")?.as_array_mut())
             .flatten();
+        let mut used = HashSet::new();
         for call in calls {
-            let written = call["id"].as_str().and_then(|id| self.inputs.get(id));
+            let known = call["id"]
+                .as_str()
+                .and_then(|id| self.inputs.get_key_value(id));
             let arguments = &mut call["function"]["arguments"];
-            if let Some(written) = written
-                && let Some(mut fields) = written.as_object().map(|w| w.iter())
+            let Some((id, written)) = known else { continue };
+            used.insert(id.as_str());
+            if let Some(mut fields) = written.as_object().map(|w| w.iter())
                 && fields.all(|(name, value)| arguments.get(name).is_some_and(|v| same(v, value)))
             {
                 *arguments = written.clone();
             }
         }
+        // The calls of conversations that go on stay the longest. Without the arguments of
+        // an early one, most of its conversation would have to be read again.
+        let (used, others): (VecDeque<_>, _) = std::mem::take(&mut self.order)
+            .into_iter()
+            .partition(|id| used.contains(id.as_str()));
+        self.order = others;
+        self.order.extend(used);
     }
 }
 /// Equal once JavaScript has parsed and printed both, which turns `1.0` into `1`.

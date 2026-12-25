@@ -384,7 +384,7 @@ impl Engine {
                 Err(TryRecvError::Empty) => {
                     let (model, host_cache) = (&self.model, &mut self.host_cache);
                     let mut slots = self.seats.iter().map(|seat| &seat.slot);
-                    if !slots.any(|slot| host_cache.prepare(model, slot, &slot.live)) {
+                    if !slots.any(|slot| host_cache.prepare(model, slot, &slot.live, 1)) {
                         break;
                     }
                 }
@@ -542,9 +542,11 @@ impl Engine {
         Ok(job.attachments.features())
     }
     fn transcribe(&self, prepared: &messages::Prepared, features: &Features) -> Result<Transcript> {
+        let start = Instant::now();
         let mut rendered =
             self.prompt
                 .render(&prepared.messages, &prepared.tools, prepared.effort)?;
+        let render = start.elapsed();
         let mut offset = 0;
         for (_, feature) in features {
             let marker = feature.media.token();
@@ -571,6 +573,7 @@ impl Engine {
             }
         }
         ensure!(placeholders.next().is_none(), "unused media embeddings");
+        tracing::debug!(bytes = rendered.len(), ?render, all = ?start.elapsed(), "prompt transcribed");
         Ok(transcript)
     }
 
@@ -807,6 +810,8 @@ impl Engine {
         let seat = &mut self.seats[seat];
         let turn = seat.turn.as_mut().context("the request is gone")?;
         turn.reused = reused;
+        let read = prompt.ids[..reused].iter();
+        turn.embedded = read.filter(|&&id| self.prompt.is_placeholder(id)).count();
         if opening >= WORTH_SAVING && reused < opening && opening < tokens {
             turn.opening = opening;
         }
@@ -861,11 +866,8 @@ impl Engine {
             ids.len()
         };
         let end = part.min(start + model.pass_rows());
-        let read = ids[..start]
-            .iter()
-            .filter(|&&id| self.prompt.is_placeholder(id));
         let embeddings = turn.features.iter().flat_map(|(_, f)| &f.embeddings);
-        let mut embeddings = embeddings.skip(read.count());
+        let mut embeddings = embeddings.skip(turn.embedded);
         let media: Vec<_> = ids[start..end]
             .iter()
             .map(|&id| {
@@ -879,6 +881,7 @@ impl Engine {
             Next::Logits
         };
         model.read(&mut slot.sequence, &ids[start..end], &media, next)?;
+        turn.embedded += media.iter().flatten().count();
         if turn.speculative
             && let (Some(draft), Some(context)) = (&self.draft, &mut slot.context)
         {
@@ -891,9 +894,7 @@ impl Engine {
         }
         if end < ids.len() {
             // Pinning would delay the answer after the last pass.
-            (0..PAGES_PER_PASS)
-                .take_while(|_| host_cache.prepare(model, slot, &turn.prompt))
-                .for_each(drop);
+            host_cache.prepare(model, slot, &turn.prompt, PAGES_PER_PASS);
             return Ok(None);
         }
         let logits = model.last_logits(end - start)?;

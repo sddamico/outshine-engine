@@ -298,40 +298,52 @@ impl HostCache {
             .max_by_key(|&(_, pages)| pages)
             .map_or(&[], |(c, pages)| &c.global[..pages])
     }
-    /// Adds a free page unless `count` are free or the limit is reached. The
-    /// limit drops to what the host has if it runs out first.
-    fn allocate(&mut self, count: usize) -> bool {
-        if self.spare.len() >= count || self.allocated >= self.limit {
-            return false;
-        }
-        match (self.pin)() {
-            Ok(page) => {
-                self.spare.push(Rc::new(page));
-                self.allocated += 1;
-                true
+    /// Adds up to `most` pages while fewer than `count` are free and the limit allows it.
+    /// The limit drops to what the host has if it runs out first. Returns whether more are
+    /// to be added.
+    fn allocate(&mut self, count: usize, most: usize) -> bool {
+        for _ in 0..most {
+            if self.spare.len() >= count || self.allocated >= self.limit {
+                return false;
             }
-            Err(error) => {
-                let pages = self.allocated;
-                tracing::warn!(%error, pages, "no more host memory for conversations");
-                self.limit = self.allocated;
-                false
+            match (self.pin)() {
+                Ok(page) => {
+                    self.spare.push(Rc::new(page));
+                    self.allocated += 1;
+                }
+                Err(error) => {
+                    let pages = self.allocated;
+                    tracing::warn!(%error, pages, "no more host memory for conversations");
+                    self.limit = self.allocated;
+                }
             }
         }
+        true
     }
-    /// Allocates one of the pages that saving `transcript` will need. Pinning
+    /// Allocates up to `most` of the pages that saving `transcript` will need. Pinning
     /// memory takes longer than the copy itself, so the server does it while the
     /// GPU reads a prompt and between requests. False when nothing is left to
     /// allocate.
-    pub fn prepare(&mut self, model: &Model, slot: &Slot, transcript: &Transcript) -> bool {
+    pub fn prepare(
+        &mut self,
+        model: &Model,
+        slot: &Slot,
+        transcript: &Transcript,
+        most: usize,
+    ) -> bool {
         let tokens = transcript.ids.len();
-        let pages = tokens.div_ceil(PAGE_TOKENS);
-        let shared = self.shared_pages(transcript, tokens).len();
-        let recent = tokens.min(model.config.sliding_window + MARGIN);
-        let ring_pages = RingRows::new(slot, Access::Read, 0..recent).pages();
-        if pages + ring_pages > self.limit {
+        let Some(pages) = self.pages(model, slot, tokens) else {
             return false;
-        }
-        self.allocate(pages - shared + ring_pages)
+        };
+        let shared = self.shared_pages(transcript, tokens).len();
+        self.allocate(pages - shared, most)
+    }
+    /// Pages that `tokens` tokens of a conversation take, unless they exceed the limit.
+    fn pages(&self, model: &Model, slot: &Slot, tokens: usize) -> Option<usize> {
+        let recent = tokens.min(model.config.sliding_window + MARGIN);
+        let rings = RingRows::new(slot, Access::Read, 0..recent);
+        let pages = tokens.div_ceil(PAGE_TOKENS) + rings.pages();
+        (pages <= self.limit).then_some(pages)
     }
     /// Free pages, displacing the least recently used conversations.
     fn take(&mut self, count: usize) -> Result<Vec<Rc<Buffer>>> {
@@ -399,7 +411,7 @@ impl HostCache {
             self.conversations[i].shared |= shared;
             return Ok(None);
         }
-        while self.prepare(model, slot, &transcript) {}
+        self.prepare(model, slot, &transcript, usize::MAX);
         if count + rings.pages() > self.limit {
             tracing::debug!(tokens, "conversation exceeds the host cache");
             return Ok(None);
@@ -770,7 +782,7 @@ mod tests {
             rig.run(&long)?;
         }
 
-        while cache.prepare(&rig.model, &rig.slot, &long) {}
+        cache.prepare(&rig.model, &rig.slot, &long, usize::MAX);
         let prepared = cache.allocated;
         rig.keep(&mut cache, &long, false);
         assert_eq!(cache.allocated, prepared);

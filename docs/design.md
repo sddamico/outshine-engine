@@ -8,6 +8,15 @@ The default is one conversation with a context of 8,192 tokens; [several](servin
 
 Prefill runs in chunks of 1,536 prompt tokens. Each chunk does one batched pass per layer. Attention quantizes the BF16 keys and values it reads to signed bytes and multiplies them on INT8 Tensor Cores. It keeps these bytes for the next pass. The global layers keep nothing else of older tokens, 1.7 GiB for 262,144 of them, so every pass reads the bytes there. In the sliding layers single-token decode reads BF16, as do passes of up to 16 rows after fewer than 4,096 tokens. Up to 16 rows, the query, gate, key, value and output projections read packed W4A16 weights directly into Tensor Core tiles. Longer passes split the BF16 input of these projections into two NVFP4 terms, and one W4A4 kernel multiplies both and adds their products. With `OUTSHINE_LOW_VRAM=1` cuBLAS multiplies BF16 instead, and one matrix is expanded at a time. Image and video embeddings are placed in their chunk rows. In every chunk but the last of a prompt, the last layer only computes and stores its keys and values, as nothing reads its output. `OUTSHINE_PREFILL_CHUNK` sets the chunk size; `OUTSHINE_PREFILL_CHUNK=1` restores token-by-token prefill through the decode path. See [Prompt cache](serving.md#prompt-cache) for what a request can skip.
 
+## Long conversations on the host
+
+A client sends its whole conversation with every turn, 4 MB of text for a million tokens. All of it is rendered and compared again, but only what is new is encoded:
+
+- Threads render 128 messages each. The template writes a message without regard to the others, except for the role of the next one, for which each part ends with an empty message
+- Text without known tokens is encoded in pieces of 32 KB on all threads. A piece ends with a line whose next one starts with a visible ASCII character other than a slash, since the tokenizer joins nothing there
+- Known and new tokens are compared in blocks of 512
+- The index that finds [copies](#speculative-decoding) keeps each place in the text with 32 bits of a hash and looks the tokens up in the text
+
 ## Speculative decoding
 
 The assistant supports greedy decoding and sampling with `top_k` up to 64. For
