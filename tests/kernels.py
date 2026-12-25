@@ -72,6 +72,16 @@ for mode in [0, 1, 3]:
         expected = expected * (w.float() + (1 if mode == 1 else 0))
     torch.testing.assert_close(out, expected.to(dtype), atol=0.03125, rtol=0.008)
 
+# The mean and the variance share the memory of a block, so a warp that falls behind can take
+# one for the other. That happens to a few rows in a million.
+x = torch.randn(5236, 1536, device=device, dtype=dtype) + 1
+w, b = torch.randn(2, 1536, device=device, dtype=dtype)
+first = torch.empty_like(x)
+out = torch.empty_like(x)
+for i in range(1000):
+    call("gl_norm", ptr(x), ptr(w), ptr(b), ptr(out if i else first), *x.shape, C.c_float(1e-5), 3)
+    assert i == 0 or torch.equal(out, first), "the norm of the same rows changed"
+
 for rows in (1, 24, 64):
     w = torch.randn(6656, device=device, dtype=dtype)
     gain = torch.randn_like(w)

@@ -235,7 +235,10 @@ __device__ float sum_block(float x) {
   if (threadIdx.x == 0)
     scratch[0] = x;
   __syncthreads();
-  return scratch[0];
+  x = scratch[0];
+  // The next call must not write before every thread has read.
+  __syncthreads();
+  return x;
 }
 __global__ void norm(const bf16 *x, const bf16 *w, const bf16 *bias, bf16 *y,
                      int width, float eps, int mode) {
@@ -291,8 +294,6 @@ __global__ void rms_hidden(const bf16 *x, const bf16 *w, bf16 *y, float eps,
       v[i] = float(normalized);
   }
   if constexpr (Next) {
-    // The second reduction reuses the first reduction's shared scratch.
-    __syncthreads();
     float sum = 0;
 #pragma unroll
     for (float i : v)
