@@ -173,7 +173,8 @@ replies the model generated.
 - An interrupted reply, or one with a malformed tool call, stays cached up to its
   last token. So does a prompt whose client hangs up while it is read
 - `OUTSHINE_CACHE_FILE` names a file that keeps all of this over a restart. The
-  server writes it when SIGTERM or SIGINT stops it, and reads it before it serves.
+  server writes it when SIGTERM or SIGINT stops it, unless nothing has changed, and reads
+  it before it serves. Give it time to stop: 15 GB took 9 to 12 s.
   A crash loses what was cached since the last clean stop. The file is as large
   as the host cache in use and holds the text of the conversations, so only its
   owner can read it. A damaged file, one from other checkpoints or another

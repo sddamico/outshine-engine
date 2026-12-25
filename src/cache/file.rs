@@ -28,6 +28,8 @@ pub struct CacheFile {
     path: PathBuf,
     /// All that the keys and values depend on besides the tokens.
     key: String,
+    /// The clock of the host cache whose conversations it holds, if any.
+    pub(super) clock: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,6 +72,7 @@ impl CacheFile {
         Ok(Self {
             path: path.to_owned(),
             key: json!([FORMAT, PAGE, layout, files]).to_string(),
+            clock: None,
         })
     }
     pub(super) fn write<'a>(

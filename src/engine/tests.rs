@@ -10,7 +10,7 @@ use crate::{
 };
 use base64::Engine as _;
 use proptest::{collection::vec, prelude::*, sample::Index, test_runner::TestRunner};
-use std::{cell::RefCell, ops::Range, time::Duration};
+use std::{cell::RefCell, ops::Range, os::unix::fs::MetadataExt, time::Duration};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 const CHUNK: usize = 256;
@@ -477,6 +477,35 @@ fn a_conversation_continues_after_a_restart() {
     for (i, (kept, read)) in expected.iter().zip(read).enumerate() {
         assert!(*kept == read, "buffer {i} differs after the restart");
     }
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn only_a_server_that_was_used_writes_the_cache_file() {
+    let mut engine = engine(4 << 30);
+    let first = engine.prompt(&request(source(0, 200), "Go on.".into()));
+    engine.results(&first);
+    let path = std::env::temp_dir().join(format!("outshine-unused-{}", std::process::id()));
+    let mut stored = |use_it: &dyn Fn(&mut Engine)| {
+        let root = engine.root.clone();
+        let file = HostCache::file(&path, &[&root], &engine.seats[0].slot);
+        engine.cache_file = Some(file.unwrap());
+        engine.open_cache();
+        use_it(&mut engine);
+        engine.store_cache();
+        engine.forget();
+        engine.host_cache = HostCache::new(4 << 30);
+        // Every write makes another file.
+        std::fs::metadata(&path).unwrap().ino()
+    };
+    let written = stored(&|_| {});
+    assert_eq!(stored(&|_| {}), written);
+    let used = stored(&|engine| {
+        let prompt = engine.prompt(&other());
+        engine.results(&prompt);
+    });
+    assert_ne!(used, written);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

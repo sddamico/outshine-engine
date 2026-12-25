@@ -235,9 +235,10 @@ impl HostCache {
         let layout: Vec<_> = rings.iter().map(|r| (r.slots, r.width)).collect();
         CacheFile::new(path, checkpoints, &layout)
     }
-    /// Writes all conversations to `file`, with the tool calls they contain.
-    pub fn store(&self, gpu: &Gpu, file: &CacheFile, calls: &GeneratedCalls) -> Result<()> {
-        if self.conversations.is_empty() {
+    /// Writes all conversations to `file`, with the tool calls they contain, unless it has
+    /// them already.
+    pub fn store(&self, gpu: &Gpu, file: &mut CacheFile, calls: &GeneratedCalls) -> Result<()> {
+        if self.conversations.is_empty() || file.clock == Some(self.clock) {
             return Ok(());
         }
         gpu.sync()?;
@@ -252,6 +253,7 @@ impl HostCache {
         let conversations = self.conversations.iter().map(|c| c.with_pages(&mut number));
         let conversations = conversations.collect();
         file.write(pages.iter().map(|p| p.host()), conversations, calls.clone())?;
+        file.clock = Some(self.clock);
         tracing::info!(
             pages = pages.len(),
             "conversations written to the cache file"
@@ -259,7 +261,7 @@ impl HostCache {
         Ok(())
     }
     /// Fills the empty cache from `file` and returns the tool calls in it.
-    pub fn open(&mut self, file: &CacheFile) -> Result<GeneratedCalls> {
+    pub fn open(&mut self, file: &mut CacheFile) -> Result<GeneratedCalls> {
         let stored = file.open()?;
         let count = stored.checksums.len();
         ensure!(
@@ -275,6 +277,7 @@ impl HostCache {
             .collect();
         self.clock = self.conversations.iter().map(|c| c.used).max().unwrap_or(0);
         self.allocated = count;
+        file.clock = Some(self.clock);
         tracing::info!(pages = count, "conversations read from the cache file");
         Ok(stored.calls)
     }

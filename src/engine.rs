@@ -316,7 +316,7 @@ impl Engine {
         Ok(engine)
     }
     fn open_cache(&mut self) {
-        let Some(file) = &self.cache_file else {
+        let Some(file) = &mut self.cache_file else {
             return;
         };
         match self.host_cache.open(file) {
@@ -326,7 +326,7 @@ impl Engine {
     }
     /// Writes the cache file for the next run, with the conversations on the GPU.
     fn store_cache(&mut self) {
-        let Some(file) = &self.cache_file else {
+        let Some(file) = &mut self.cache_file else {
             return;
         };
         for Seat { slot, .. } in self.seats.iter().filter(|seat| seat.worth_saving()) {
