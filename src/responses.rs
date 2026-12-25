@@ -403,6 +403,8 @@ impl Translator {
                 .into();
                 Vec::new()
             }
+            // As OpenAI does it. Codex does not count a comment as a sign of life.
+            "ping" => vec![self.event("keepalive", json!({}))],
             "message_stop" if self.response["status"] == "incomplete" => {
                 vec![self.whole("response.incomplete")]
             }

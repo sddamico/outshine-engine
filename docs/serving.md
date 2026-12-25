@@ -208,6 +208,19 @@ A smaller `OUTSHINE_PREFILL_CHUNK=512` reduces workspace use but can change gene
 
 Run `python3 tests/native_context.py` from a checkout with commit `9389c01` available to exercise the limit, retrieval and a follow-up. The cold request takes about 6.5 minutes and the follow-up 0.7 s.
 
+## Long waits
+
+A cold prompt of a million tokens takes minutes to read, and longer beside other requests.
+
+- Streams get a sign of life every 15 seconds: a `ping` in the Messages API, a `keepalive`
+  event in the Responses API and an empty chunk in the Gemini API. In a test with a server
+  that sent nothing else, Codex 0.179 and Antigravity's CLI waited for 16 minutes. Claude Code
+  2.1.358 gave up after 12.6, for which `CLAUDE_STREAM_IDLE_TIMEOUT_MS` sets the limit
+- A request without `"stream": true` gets its status after four minutes at the latest, then
+  a line break every 15 seconds before the JSON. If it fails after that, the connection
+  breaks off
+- A client that gives up and asks again goes on where the server stopped reading
+
 ## Messages API
 
 Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code's `max` to `xhigh`, the highest level in Glimmer's template. That is also the default, or `low` for requests that disable `thinking`. Reasoning counts toward `max_tokens`. Requests that enable `thinking` get it back as a `thinking` block whose `signature` carries the text. Send the block back unchanged, as Claude Code does: the chat template keeps earlier reasoning in the prompt, and the prompt cache needs it to match. `"display": "omitted"` leaves the visible text empty. Use a sufficient token budget for reasoning-heavy requests.

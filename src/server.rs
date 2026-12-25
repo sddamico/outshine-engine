@@ -11,15 +11,13 @@ use crate::{
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
-    http::StatusCode,
-    response::{
-        IntoResponse, Response, Sse,
-        sse::{Event, KeepAlive},
-    },
+    http::{StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -27,17 +25,23 @@ use std::{
     net::SocketAddr,
     sync::{Arc, mpsc},
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::TcpSocket,
     signal::unix::{SignalKind, signal},
     sync::{Semaphore, mpsc as async_mpsc, oneshot},
+    time::{interval_at, timeout},
 };
-use tokio_stream::wrappers::ReceiverStream;
 
 /// Requests whose images and videos are decoded at the same time.
 const DECODERS: usize = 4;
+/// Time between signs of life. The engine sends no events while it reads a prompt, which can
+/// take minutes, or reasons in private.
+const PING: Duration = Duration::from_secs(15);
+/// How long a client that does not stream waits for the status of its reply. Many give up
+/// after five minutes without one.
+const PATIENCE: Duration = Duration::from_secs(240);
 
 #[derive(Clone)]
 struct App {
@@ -118,6 +122,39 @@ async fn enqueue(
         )),
     }
 }
+/// The events of a request, with a `ping` among them every now and then.
+fn with_pings(events: async_mpsc::Receiver<Value>) -> impl Stream<Item = Value> {
+    let pings = interval_at(tokio::time::Instant::now() + PING, PING);
+    stream::unfold((events, pings), |(mut events, mut pings)| async {
+        let event = tokio::select! {
+            event = events.recv() => event?,
+            _ = pings.tick() => json!({"type":"ping"}),
+        };
+        Some((event, (events, pings)))
+    })
+}
+/// Waits for a reply that is sent in one piece. One that takes long begins with white space,
+/// which JSON allows, and can then only fail by breaking off.
+async fn in_one_piece(
+    reply: impl Future<Output = std::result::Result<Value, String>> + Send + 'static,
+) -> Response {
+    let mut reply = Box::pin(reply);
+    if let Ok(reply) = timeout(PATIENCE, &mut reply).await {
+        return match reply {
+            Ok(reply) => Json(reply).into_response(),
+            Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+        };
+    }
+    let parts = stream::unfold(Some(reply), |reply| async {
+        let mut reply = reply?;
+        let Ok(end) = timeout(PING, &mut reply).await else {
+            return Some((Ok(Bytes::from_static(b"\n")), Some(reply)));
+        };
+        Some((end.map(|reply| reply.to_string().into()), None))
+    });
+    let json = [(CONTENT_TYPE, "application/json")];
+    (json, Body::from_stream(parts)).into_response()
+}
 fn sse(event: &Value) -> Event {
     Event::default()
         .event(event["type"].as_str().unwrap_or("error"))
@@ -142,35 +179,24 @@ async fn submit(
         Err((status, message)) => return error(status, &message),
     };
     if stream {
-        let events = ReceiverStream::new(rx).map(|event| Ok::<_, Infallible>(sse(&event)));
-        return Sse::new(events)
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        let events = with_pings(rx).map(|event| Ok::<_, Infallible>(sse(&event)));
+        return Sse::new(events).into_response();
     }
-    let mut response = None;
-    while let Some(event) = rx.recv().await {
-        match event["type"].as_str() {
-            Some("result") => response = Some(event["message"].clone()),
-            Some("error") => {
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    event["error"]["message"]
-                        .as_str()
-                        .unwrap_or("inference failed"),
-                );
+    in_one_piece(async move {
+        let mut response = Err("inference ended without a result".into());
+        while let Some(event) = rx.recv().await {
+            match event["type"].as_str() {
+                Some("result") => response = Ok(event["message"].clone()),
+                Some("error") => {
+                    let message = event["error"]["message"].as_str();
+                    return Err(message.unwrap_or("inference failed").into());
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    response.map_or_else(
-        || {
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "inference ended without a result",
-            )
-        },
-        |r| Json(r).into_response(),
-    )
+        response
+    })
+    .await
 }
 async fn messages(
     State(app): State<App>,
@@ -199,26 +225,24 @@ async fn responses(
         Err((status, message)) => return error(status, &message),
     };
     if stream {
-        let events = ReceiverStream::new(rx).flat_map(move |event| {
+        let events = with_pings(rx).flat_map(move |event| {
             let events = translator.events(&event);
             stream::iter(events).map(|event| Ok::<_, Infallible>(sse(&event)))
         });
-        return Sse::new(events)
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        return Sse::new(events).into_response();
     }
-    while let Some(event) = rx.recv().await {
-        translator.events(&event);
-    }
-    let response = translator.into_response();
-    if response["status"] == "failed" {
-        let message = response["error"]["message"].as_str();
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            message.unwrap_or("inference failed"),
-        );
-    }
-    Json(response).into_response()
+    in_one_piece(async move {
+        while let Some(event) = rx.recv().await {
+            translator.events(&event);
+        }
+        let response = translator.into_response();
+        if response["status"] == "failed" {
+            let message = response["error"]["message"].as_str();
+            return Err(message.unwrap_or("inference failed").into());
+        }
+        Ok(response)
+    })
+    .await
 }
 /// The streaming method of the model that the path names.
 async fn gemini(
@@ -239,7 +263,7 @@ async fn gemini(
         enqueue(&app, prepared, false).await
     };
     let events = match events.await {
-        Ok(rx) => ReceiverStream::new(rx),
+        Ok(rx) => with_pings(rx),
         Err((status, message)) => {
             return (status, Json(gemini::error(status.as_u16(), &message))).into_response();
         }
@@ -249,9 +273,7 @@ async fn gemini(
         let chunk = translator.chunk(&event);
         ready(chunk.map(|chunk| Ok::<_, Infallible>(Event::default().data(chunk.to_string()))))
     });
-    // Google's client takes the comment that a keep-alive usually is for a broken chunk.
-    let idle = KeepAlive::new().event(Event::default().data("{}"));
-    Sse::new(chunks).keep_alive(idle).into_response()
+    Sse::new(chunks).into_response()
 }
 async fn count(
     State(app): State<App>,
@@ -376,4 +398,60 @@ async fn listen(settings: Settings) -> Result<JoinHandle<Result<()>>> {
         _ = ended => {}
     }
     Ok(engine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use tokio::time::sleep;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_shows_signs_of_life_until_its_end() {
+        let (events, received) = async_mpsc::channel(1);
+        let mut stream = Box::pin(with_pings(received));
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            // A cold prompt, then private reasoning.
+            sleep(Duration::from_secs(300)).await;
+            events.send(json!({"type":"message_delta"})).await.unwrap();
+            sleep(Duration::from_secs(100)).await;
+        });
+        let mut last = start;
+        let mut kinds = Vec::new();
+        while let Some(event) = stream.next().await {
+            assert!(last.elapsed() <= PING);
+            last = tokio::time::Instant::now();
+            kinds.push(event["type"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(400));
+        let events = kinds.iter().filter(|kind| *kind != "ping").count();
+        assert_eq!(events, 1);
+    }
+
+    async fn after(
+        seconds: u64,
+        reply: std::result::Result<Value, String>,
+    ) -> std::result::Result<Value, String> {
+        sleep(Duration::from_secs(seconds)).await;
+        reply
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_reply_has_its_status_within_five_minutes() {
+        let failed = in_one_piece(after(200, Err("no".into()))).await;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let start = tokio::time::Instant::now();
+        let long = in_one_piece(after(900, Ok(json!({"a":1})))).await;
+        assert!(start.elapsed() < Duration::from_secs(300));
+        assert_eq!(long.status(), StatusCode::OK);
+        let body = to_bytes(long.into_body(), usize::MAX).await.unwrap();
+        assert!(body.starts_with(&[b'\n'; 40]), "the connection was silent");
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply, json!({"a":1}));
+
+        // No client may take what it got for a reply.
+        let failed = in_one_piece(after(900, Err("no".into()))).await;
+        assert!(to_bytes(failed.into_body(), usize::MAX).await.is_err());
+    }
 }

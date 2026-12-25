@@ -88,6 +88,24 @@ def test_clients_that_hang_up_free_their_places(server: Server) -> None:
         assert [text(reply) for reply in pool.map(server.ask, [COUNT] * 4)] == [COUNTED] * 4
 
 
+def test_a_long_prompt_holds_up_no_one_and_waits_for_its_client(server: Server) -> None:
+    body = question(notes("long", 100_000) + "\nReply with only the first word of line 1.")
+    since = server.mark()
+    with server.open(MESSAGES, {"model": MODEL, "stream": True, **body}) as stream:
+        assert next(data(stream))["type"] == "message_start"
+        assert text(server.ask(COUNT)) == COUNTED
+        [short] = server.completed(since)
+        assert short["input_tokens"] < COLD, "the long prompt was read first"
+    deadline = time.monotonic() + 5
+    while "client disconnected" not in server.logged(since):
+        assert time.monotonic() < deadline, server.logged(since)
+        time.sleep(0.05)
+    since = server.mark()
+    server.ask(body)
+    [measured] = server.completed(since)
+    assert measured["reused_prompt_tokens"] > 10_000
+
+
 def test_a_full_queue_refuses_what_does_not_fit(server: Server) -> None:
     """32 requests can wait for the engine, and it lets more in as it gets to them."""
 

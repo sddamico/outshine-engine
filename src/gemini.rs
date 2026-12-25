@@ -357,6 +357,8 @@ impl Translator {
                     "candidatesTokenCount":output,"totalTokenCount":self.input_tokens + output});
                 Some(chunk)
             }
+            // Google's client takes a comment for a broken chunk.
+            "ping" => Some(json!({})),
             "error" => {
                 let message = event["error"]["message"].as_str().unwrap_or_default();
                 Some(error(500, message))
