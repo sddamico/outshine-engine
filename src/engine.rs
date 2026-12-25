@@ -4,6 +4,7 @@
 //! takes one round of all replies together, so media and long prompts slow running replies
 //! down without stopping them.
 
+mod schedule;
 mod turn;
 
 use crate::{
@@ -23,6 +24,7 @@ use crate::{
     vision::{Pass, Vision},
 };
 use anyhow::{Context, Result, ensure};
+use schedule::{Pace, Readers, Unread};
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
@@ -160,6 +162,8 @@ pub struct Engine {
     heads_missing: bool,
     /// Whether a request failed since the GPU was last known to work.
     failed: bool,
+    readers: Readers,
+    pace: Pace,
     totals: speculative::Stats,
 }
 /// Fewer tokens than this are cheaper to compute again than to keep.
@@ -304,6 +308,8 @@ impl Engine {
             draft,
             heads_missing,
             failed: false,
+            readers: Readers::default(),
+            pace: Pace::default(),
             totals: speculative::Stats::default(),
         };
         engine.open_cache();
@@ -843,17 +849,54 @@ impl Engine {
         }
     }
 
-    /// The prompt to read next: one that the next chunk ends, else the oldest.
-    fn next_to_read(&self) -> Option<usize> {
-        let rows = self.model.pass_rows();
-        let unread = self.seats.iter().enumerate();
-        unread
-            .filter_map(|(i, seat)| Some((seat.unread()? > rows, seat.used, i)))
-            .min()
-            .map(|(.., i)| i)
+    /// The seat whose prompt has its next chunk read.
+    fn next_to_read(&mut self) -> Option<usize> {
+        let seats = self.seats.iter().enumerate();
+        let unread = seats.filter_map(|(i, seat)| {
+            Some(Unread {
+                seat: i,
+                tokens: seat.unread()?,
+                started: seat.used,
+            })
+        });
+        self.readers.next(unread)
     }
-    /// Reads one chunk of a prompt. Returns the token after the prompt at its end.
+    /// Whether replies, media or shorter prompts wait while the prompt on `seat` is read.
+    fn holds_up_others(&self, seat: usize) -> bool {
+        let unread = self.seats[seat].unread();
+        let shorter = |other: &Seat| other.unread().is_some() && other.unread() < unread;
+        let mut others = self.seats.iter();
+        !self.arriving.is_empty() || others.any(|other| other.replies() || shorter(other))
+    }
+    /// Reads one chunk of a prompt, a shorter one if it holds up others. Returns the token
+    /// after the prompt at its end.
     fn read_chunk(&mut self, seat: usize) -> Result<Option<u32>> {
+        let start = self.seats[seat].slot.sequence.position;
+        let most = self.model.pass_rows();
+        if !self.holds_up_others(seat) {
+            return self.read_tokens(seat, most);
+        }
+        // The last chunk may still run if no one waited for it.
+        self.model.gpu.sync()?;
+        let began = Instant::now();
+        let next = self.read_tokens(seat, self.pace.tokens(start, most))?;
+        self.model.gpu.sync()?;
+        let (read, took) = (
+            self.seats[seat].slot.sequence.position - start,
+            began.elapsed(),
+        );
+        self.pace.learn(read, start, took);
+        tracing::debug!(
+            seat,
+            tokens = read,
+            history = start,
+            ?took,
+            "chunk read beside others"
+        );
+        Ok(next)
+    }
+    /// Reads up to `most` tokens of a prompt in one pass.
+    fn read_tokens(&mut self, seat: usize, most: usize) -> Result<Option<u32>> {
         let (model, host_cache) = (&mut self.model, &mut self.host_cache);
         let Seat { slot, turn, .. } = &mut self.seats[seat];
         let turn = turn.as_mut().context("no request to read")?;
@@ -865,7 +908,7 @@ impl Engine {
         } else {
             ids.len()
         };
-        let end = part.min(start + model.pass_rows());
+        let end = part.min(start + most);
         let embeddings = turn.features.iter().flat_map(|(_, f)| &f.embeddings);
         let mut embeddings = embeddings.skip(turn.embedded);
         let media: Vec<_> = ids[start..end]
@@ -1030,6 +1073,7 @@ impl Engine {
             turn,
             text,
             used,
+            reply,
             ..
         } = &mut self.seats[seat];
         let Some(mut turn) = turn.take() else { return };
@@ -1038,6 +1082,8 @@ impl Engine {
         let closed = ended.and_then(|end| turn.close(end, &mut self.tool_calls));
         let kept = turn.append_reply(&self.prompt, &mut slot.live);
         slot.settle();
+        // A client that hangs up before its prompt is read comes back for the rest.
+        *reply = slot.live.ids.len().min(*reply);
         if let Err(error) = closed.and(kept) {
             turn.fail(&error);
         }

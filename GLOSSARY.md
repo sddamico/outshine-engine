@@ -12,7 +12,8 @@
 - **Split-KV**: CUDA blocks process disjoint ranges of keys and values for the same query, then combine their partial softmax results
 - **Prefill**: processing prompt tokens to populate the KV cache
 - **Prompt logits**: scores for the first generated token. An ordinary text request can reuse these when the complete previous prompt matches and its KV entries remain resident
-- **Prefill chunk**: a run of consecutive prompt tokens processed in one batched pass through every layer
+- **Prefill chunk**: a run of consecutive prompt tokens processed in one batched pass through every layer: 1,536, or fewer while others wait, so that it takes no longer than the **chunk share**
+- **Pace**: the time the GPU takes for a prompt token, from the last chunk that others waited for and the length of its history. It says how many tokens fit the chunk share
 - **Decode**: generating one new token from the populated KV cache
 - **Greedy pipeline** feeds each selected token ID directly to the next embedding kernel. Two event-backed host slots let the server read one result while the next step runs. At most one forward pass is in flight after a stop sequence
 - **Messages**: the Anthropic-compatible HTTP request and streaming response contract

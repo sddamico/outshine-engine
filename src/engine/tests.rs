@@ -10,7 +10,7 @@ use crate::{
 };
 use base64::Engine as _;
 use proptest::{collection::vec, prelude::*, sample::Index, test_runner::TestRunner};
-use std::{cell::RefCell, ops::Range};
+use std::{cell::RefCell, ops::Range, time::Duration};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 const CHUNK: usize = 256;
@@ -334,6 +334,22 @@ fn cancelled_prompts_continue_where_they_stopped() {
     assert_eq!(continued_drafts, drafts);
 }
 
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_cancelled_prompt_goes_on_in_its_seat() {
+    let mut engine = engine_for(2, 2 * CONTEXT, 0);
+    let prompt = engine.prompt(&request(source(0, 150), source(150, 600).into()));
+    let seat = engine.seat(&prompt, true);
+    while engine.seats[seat].slot.sequence.position < 2 * WORTH_SAVING {
+        assert!(engine.read_chunk(seat).unwrap().is_none());
+    }
+    let read = engine.seats[seat].slot.sequence.position;
+    assert!(read < prompt.ids.len() / 2);
+    engine.end(seat, Err(anyhow::anyhow!("client disconnected")));
+    let (again, reused, _) = engine.read(&prompt, true);
+    assert_eq!((again, reused), (seat, read));
+}
+
 /// A picture as a block of a message. Each `shade` gives another one.
 fn picture(shade: u8) -> Value {
     let mut png = std::io::Cursor::new(Vec::new());
@@ -574,11 +590,12 @@ fn questions(system: &str) -> Vec<Value> {
 #[ignore = "requires both checkpoints and exclusive GPU access"]
 fn conversations_side_by_side_keep_to_their_own_text() {
     let mut engine = engine_for(4, 2 * CONTEXT, 0);
-    // The sooner a reply starts, the longer it is, so that all of them run together.
+    // The shortest prompt is read first and gets the longest reply, so that all of them run
+    // together.
     let texts = [(100, 200), (330, 130), (905, 90), (1210, 60)].map(|(skip, n)| source(skip, n));
     let mut i = 0;
     let codes = texts.map(|text| {
-        let context = source(400 * i, 10 + 20 * i);
+        let context = source(400 * i, [10, 100, 160, 210][i]);
         i += 1;
         [context, text]
     });
@@ -834,6 +851,54 @@ fn a_reply_goes_on_while_another_prompt_is_read() {
         chunks += 1;
     }
     assert!(chunks > 10);
+}
+
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn only_replies_shorten_the_chunks_of_a_prompt() {
+    let mut engine = engine_for(2, 2 * CONTEXT, 0);
+    let _long = engine.submit(&request("Review code.".into(), source(300, 400).into()));
+    engine.step();
+    let reader = engine.seats.iter().position(|seat| seat.unread().is_some());
+    let chunk = |engine: &mut Engine| {
+        // As slow as after a million tokens.
+        engine.pace.learn(CHUNK, 0, Duration::from_millis(200));
+        let before = engine.seats[reader.unwrap()].unread().unwrap();
+        engine.step();
+        before - engine.seats[reader.unwrap()].unread().unwrap()
+    };
+    assert_eq!(chunk(&mut engine), CHUNK);
+
+    let mut question = request("Be brief.".into(), "Count to one hundred.".into());
+    question["max_tokens"] = json!(4000);
+    let first = engine.submit(&question);
+    while !engine.seats.iter().any(Seat::replies) {
+        engine.step();
+    }
+    assert_eq!(chunk(&mut engine), CHUNK / 2);
+    drop(first);
+    engine.step();
+    assert_eq!(chunk(&mut engine), CHUNK);
+}
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_short_prompt_overtakes_a_long_one() {
+    let mut engine = engine_for(2, 2 * CONTEXT, 0);
+    let long = request("Review code.".into(), source(0, 1200).into());
+    let _long = engine.submit(&long);
+    engine.step();
+    let short = request("Be brief.".into(), source(0, 200).into());
+    let chunks = engine.prompt(&short).ids.len().div_ceil(CHUNK);
+    let _short = engine.submit(&short);
+    let mut steps = 0;
+    while !engine.seats.iter().any(Seat::replies) {
+        engine.step();
+        steps += 1;
+    }
+    let reading = engine.seats.iter().find_map(Seat::unread);
+    assert!(reading.unwrap() > 0, "the long prompt was read first");
+    assert!(steps > chunks, "the long prompt stood still");
+    assert!(steps <= 2 * chunks, "{steps} steps for {chunks} chunks");
 }
 
 #[test]

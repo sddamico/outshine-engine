@@ -124,8 +124,12 @@ while the others leave room.
 - Images and videos are decoded before their request reaches the engine, four requests at a
   time. The engine then encodes them for about 50 ms between two rounds of the replies.
   Requests with media take turns with each image or pair of video frames
-- While a prompt is read, one chunk of it and one round of the replies alternate. Of several
-  prompts, one that ends with its next chunk goes first, then the oldest
+- While a prompt is read, one chunk of it and one round of the replies alternate. A chunk of
+  1,536 tokens takes 60 ms at the start of a conversation and 0.6 s after a million tokens.
+  While others wait for it, the server reads as many tokens as take 100 ms by its last
+  measurement, but at least 128
+- Of several prompts, the one with the fewest tokens left is read first. The oldest gets at
+  least every fourth chunk
 - A conversation that starts like another one on the GPU shares the pages of that beginning
   with it, so a fork of a long conversation takes only the room of what it adds. Parallel
   requests with the same system prompt, such as subagents, read it once
@@ -135,8 +139,8 @@ while the others leave room.
   shared context, the request waits. A reply that finds no room ends with `max_tokens`
 - Three or more slots share the sliding layers' memory of two. With four, these layers keep
   8,192 tokens each instead of 16,384, and a client can edit less far back without the host cache
-- The size of a pass changes how it rounds, so the same request and seed can give a different
-  text beside other conversations than alone
+- The size of a pass changes how it rounds, for prompts as for replies, so the same request
+  and seed can give a different text beside other conversations than alone
 
 ## DFlash2
 
@@ -167,7 +171,7 @@ replies the model generated.
   8192, 0 turns it off), and it drops to what the host can pin if that is less.
   100K tokens take about 0.8 GiB
 - An interrupted reply, or one with a malformed tool call, stays cached up to its
-  last token
+  last token. So does a prompt whose client hangs up while it is read
 - `OUTSHINE_CACHE_FILE` names a file that keeps all of this over a restart. The
   server writes it when SIGTERM or SIGINT stops it, and reads it before it serves.
   A crash loses what was cached since the last clean stop. The file is as large
