@@ -22,6 +22,9 @@
 - **Recorded replies**: what the engine answers to 40 turns of coding sessions on an empty server at temperature 0. A change that alters them on purpose records them anew
 - **Namespace**: a named group of tools in a Responses request, which Glimmer calls as `namespace.function`
 - **Media features**: normalized vision encoder output replacing image/video placeholder embeddings
+- **Pair of frames**: what the vision encoder takes at a time: two frames of a video, or an image twice
+- **Attachment**: an image or a video of a request, decoded or already encoded. The **library** finds the features of those that a conversation still holds
+- **Arrival**: a request whose attachments the encoder has not seen to the end. It waits for a slot after that
 
 - **Prefix reuse**: skipping prefill for leading prompt tokens that match a conversation still held on the GPU or in the host cache
 - **Cold request**: a benchmark request whose prompt shares only the chat template header with the previous request

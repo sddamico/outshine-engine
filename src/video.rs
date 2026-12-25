@@ -1,6 +1,7 @@
 use crate::{
-    gpu::Gpu,
-    vision::{Media, MediaFeatures, Vision, smart_resize},
+    media::Decoded,
+    messages,
+    vision::{Media, Patches, smart_resize},
 };
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbImage;
@@ -10,22 +11,41 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{LazyLock, mpsc},
+    thread,
 };
 
 /// Frames a video gives at most, and for each second.
 const MAX_FRAMES: usize = 600;
 const FRAMES_PER_SECOND: f64 = 2.;
+/// Pairs of frames in memory that wait for the encoder, 19 MiB each at most.
+const READ_AHEAD: usize = 2;
 /// In seconds, for each program that reads a video.
 const TIME_LIMIT: &str = "30";
+
+/// Holds the files of all videos that this process reads.
+static FILES: LazyLock<PathBuf> =
+    LazyLock::new(|| std::env::temp_dir().join(format!("outshine-{}", messages::next_id())));
+
+/// Removes what videos leave behind when the process ends before they are read.
+pub fn remove_files() -> io::Result<()> {
+    // Under another name, no program that still runs can add to them.
+    let removed = FILES.with_extension("removed");
+    match std::fs::rename(&*FILES, &removed) {
+        Ok(()) => std::fs::remove_dir_all(removed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 
 struct Clip {
     dir: PathBuf,
 }
 impl Clip {
     fn new(bytes: &[u8]) -> Result<Self> {
-        let name = format!("glimmer-video-{}", crate::messages::next_id());
-        let dir = std::env::temp_dir().join(name);
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let dir = FILES.join(messages::next_id());
+        let mut private = std::fs::DirBuilder::new();
+        private.recursive(true).mode(0o700).create(&dir)?;
         let clip = Self { dir };
         std::fs::write(clip.input(), bytes)?;
         Ok(clip)
@@ -37,6 +57,9 @@ impl Clip {
         // ffmpeg counts from one.
         let path = self.dir.join(format!("frame-{:04}.png", i + 1));
         Ok(image::open(path)?.to_rgb8())
+    }
+    fn pair(&self, first: usize, second: usize) -> Result<Patches> {
+        Ok(Patches::of([&self.frame(first)?, &self.frame(second)?]))
     }
 }
 impl Drop for Clip {
@@ -54,44 +77,39 @@ struct Stream {
     width: u32,
 }
 
-pub fn encode(
-    vision: &Vision,
-    gpu: &Gpu,
-    bytes: &[u8],
-    max_tokens: usize,
-) -> Result<MediaFeatures> {
+/// Extracts the frames that the encoder takes, and reads them ahead of it.
+pub fn open(bytes: &[u8], max_tokens: usize) -> Result<Decoded> {
     let media = Media::Video;
     let clip = Clip::new(bytes)?;
     let stream = probe(&clip.input())?;
     let chosen = sample(stream.frames, stream.fps);
     let (height, width) = smart_resize(stream.height, stream.width, media)?;
+    let tokens = media.tokens(height, width);
     ensure!(
-        chosen.len().div_ceil(2) * media.tokens(height, width) <= max_tokens,
+        chosen.len().div_ceil(2) * tokens <= max_tokens,
         "video embeddings exceed context budget"
     );
     extract(&clip, &chosen, height, width)?;
-    let mut embeddings = Vec::new();
     let mut replacement = String::from("<|vid_start|>");
     for (i, pair) in chosen.chunks(2).enumerate() {
-        let first = clip.frame(2 * i)?;
-        let second = match pair {
-            [_, _] => &clip.frame(2 * i + 1)?,
-            _ => &first,
-        };
-        let features = vision.frame_pair(gpu, [&first, second], media)?;
         if i > 0 {
             replacement.push_str("<|vid_frame_separator|>");
         }
         write!(replacement, "Time: {:.1}s", pair[0] as f64 / stream.fps)?;
-        replacement.push_str(&media.token().repeat(features.len()));
-        embeddings.extend(features);
+        replacement.push_str(&media.token().repeat(tokens));
     }
     replacement.push_str("<|vid_end|>");
-    Ok(MediaFeatures {
-        media,
-        replacement,
-        embeddings,
-    })
+    let (sender, pairs) = mpsc::sync_channel(READ_AHEAD);
+    thread::Builder::new().spawn(move || {
+        for first in (0..chosen.len()).step_by(2) {
+            let second = (first + 1).min(chosen.len() - 1);
+            if sender.send(clip.pair(first, second)).is_err() {
+                // The request is gone.
+                break;
+            }
+        }
+    })?;
+    Ok(Decoded::new(media, replacement, pairs.into_iter()))
 }
 
 fn probe(input: &Path) -> Result<Stream> {
@@ -165,7 +183,7 @@ fn extract(clip: &Clip, frames: &[usize], height: u32, width: u32) -> Result<()>
     succeeded(decoded, "ffmpeg").map(drop)
 }
 
-/// Runs `program` for `TIME_LIMIT` at most, as all conversations wait for it.
+/// Runs `program` for `TIME_LIMIT` at most, as other videos can wait for it.
 fn limited(program: &str) -> Command {
     let mut command = Command::new("timeout");
     command.args([TIME_LIMIT, program]);

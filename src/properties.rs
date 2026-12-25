@@ -113,9 +113,10 @@ pub fn image(bytes: &[u8]) {
     let Ok(image) = vision::decode(bytes) else {
         return;
     };
-    let Ok(patches) = Patches::of([&image; 2], media) else {
+    let Ok(image) = vision::fit(&image, media) else {
         return;
     };
+    let patches = Patches::of([&image; 2]);
     let values = patches.rows * patches.columns * 2 * 3 * PATCH * PATCH;
     assert_eq!(patches.pixels.len(), values);
     let normal = patches.pixels.iter().all(|value| value.abs() <= 1.);

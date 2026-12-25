@@ -11,6 +11,7 @@ mod engine;
 mod gemini;
 mod gpu;
 mod lowbit;
+mod media;
 mod messages;
 mod model;
 mod prompt;

@@ -21,6 +21,7 @@ const MERGE: usize = 2;
 /// Entries along each side of the learned position table.
 const SIDE: usize = 32;
 const EPSILON: f32 = 1e-5;
+const TOWER: &str = "model.vision_tower";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Media {
@@ -157,11 +158,31 @@ struct Layer {
     n2: Norm,
     window: bool,
 }
+impl Layer {
+    fn load(ck: &mut Checkpoint, g: &Gpu, i: usize, window: bool) -> Result<Self> {
+        let p = format!("{TOWER}.layers.{i}");
+        Ok(Self {
+            q: Linear::load(ck, g, &format!("{p}.attn.q_proj"))?,
+            k: Linear::load(ck, g, &format!("{p}.attn.k_proj"))?,
+            v: Linear::load(ck, g, &format!("{p}.attn.v_proj"))?,
+            o: Linear::load(ck, g, &format!("{p}.attn.proj"))?,
+            fc1: Linear::load(ck, g, &format!("{p}.mlp.fc1"))?,
+            fc2: Linear::load(ck, g, &format!("{p}.mlp.fc2"))?,
+            n1: Norm::load(ck, &format!("{p}.norm1"))?,
+            n2: Norm::load(ck, &format!("{p}.norm2"))?,
+            window,
+        })
+    }
+}
 pub struct Vision {
+    ck: Checkpoint,
+    /// Whether each layer attends within windows only.
+    windows: Vec<bool>,
     patch: Linear,
     positions: Vec<f32>,
     pre: Norm,
     post: Norm,
+    /// Those that a pass has reached so far. Loading all at once would take seconds.
     layers: Vec<Layer>,
     fc1: Linear,
     fc2: Linear,
@@ -171,10 +192,28 @@ pub struct Vision {
     inter: usize,
 }
 
-pub struct MediaFeatures {
-    pub media: Media,
-    pub replacement: String,
-    pub embeddings: Vec<Vec<f32>>,
+/// A pair of frames on its way through the layers.
+pub struct Pass {
+    media: Media,
+    rows: usize,
+    columns: usize,
+    /// The next layer.
+    layer: usize,
+    x: Buffer,
+    normal: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    attended: Buffer,
+    projected: Buffer,
+    intermediate: Buffer,
+    scores: Buffer,
+    probabilities: Buffer,
+}
+impl Pass {
+    const fn tokens(&self) -> usize {
+        self.rows * self.columns
+    }
 }
 impl Vision {
     pub fn load(root: &Path, g: &Gpu) -> Result<Self> {
@@ -182,159 +221,149 @@ impl Vision {
         let config: serde_json::Value = checkpoint::json(&root.join("config.json"))?;
         let config = Config::deserialize(&config["vision_config"]).context("vision config")?;
         ensure!(config.supported(), "unsupported vision architecture");
-        let prefix = "model.vision_tower";
         let patch = Linear::load(
             &mut ck,
             g,
-            &format!("{prefix}.patch_embedder.patch_embedding"),
+            &format!("{TOWER}.patch_embedder.patch_embedding"),
         )?;
         let positions = ck
             .read(&format!(
-                "{prefix}.patch_embedder.position_embedding_table.weight"
+                "{TOWER}.patch_embedder.position_embedding_table.weight"
             ))?
             .as_chunks::<2>()
             .0
             .iter()
             .map(|b| f32_bf16(u16::from_le_bytes([b[0], b[1]])))
             .collect();
-        let pre = Norm::load(&mut ck, &format!("{prefix}.ln_pre"))?;
-        let post = Norm::load(&mut ck, &format!("{prefix}.ln_post"))?;
-        let mut layers = Vec::new();
-        for (i, kind) in config.layer_types.iter().enumerate() {
-            let p = format!("{prefix}.layers.{i}");
-            layers.push(Layer {
-                q: Linear::load(&mut ck, g, &format!("{p}.attn.q_proj"))?,
-                k: Linear::load(&mut ck, g, &format!("{p}.attn.k_proj"))?,
-                v: Linear::load(&mut ck, g, &format!("{p}.attn.v_proj"))?,
-                o: Linear::load(&mut ck, g, &format!("{p}.attn.proj"))?,
-                fc1: Linear::load(&mut ck, g, &format!("{p}.mlp.fc1"))?,
-                fc2: Linear::load(&mut ck, g, &format!("{p}.mlp.fc2"))?,
-                n1: Norm::load(&mut ck, &format!("{p}.norm1"))?,
-                n2: Norm::load(&mut ck, &format!("{p}.norm2"))?,
-                window: kind == "window_attention",
-            });
-        }
-        let fc1 = Linear::load(&mut ck, g, "model.vision_adapter.fc1")?;
-        let fc2 = Linear::load(&mut ck, g, "model.vision_adapter.fc2")?;
-        let projection = Linear::load(&mut ck, g, "model.vision_projection")?;
+        let windows = config.layer_types.iter();
         Ok(Self {
             patch,
             positions,
-            pre,
-            post,
-            layers,
-            fc1,
-            fc2,
-            projection,
+            pre: Norm::load(&mut ck, &format!("{TOWER}.ln_pre"))?,
+            post: Norm::load(&mut ck, &format!("{TOWER}.ln_post"))?,
+            layers: Vec::new(),
+            fc1: Linear::load(&mut ck, g, "model.vision_adapter.fc1")?,
+            fc2: Linear::load(&mut ck, g, "model.vision_adapter.fc2")?,
+            projection: Linear::load(&mut ck, g, "model.vision_projection")?,
+            windows: windows.map(|kind| kind == "window_attention").collect(),
             width: config.hidden_size,
             heads: config.num_attention_heads,
             inter: config.intermediate_size,
+            ck,
         })
     }
-    pub fn image(&self, g: &Gpu, bytes: &[u8]) -> Result<MediaFeatures> {
-        let image = decode(bytes)?;
-        let media = Media::Image;
-        let embeddings = self.frame_pair(g, [&image; 2], media)?;
-        Ok(MediaFeatures {
-            media,
-            replacement: format!(
-                "<|image_start|>{}<|image_end|>",
-                media.token().repeat(embeddings.len())
-            ),
-            embeddings,
-        })
-    }
-    /// Encodes two frames of one size, or an image twice.
-    pub fn frame_pair(
-        &self,
-        g: &Gpu,
-        frames: [&RgbImage; 2],
-        media: Media,
-    ) -> Result<Vec<Vec<f32>>> {
-        let Patches {
-            pixels: patches,
-            rows: gh,
-            columns: gw,
-        } = Patches::of(frames, media)?;
+    pub fn start(&self, g: &Gpu, patches: &Patches, media: Media) -> Result<Pass> {
+        let (gh, gw) = (patches.rows, patches.columns);
         let tokens = gh * gw;
         let dim = self.width;
-        let pixels = Buffer::floats(&patches)?;
-        let x = Buffer::zeros(tokens * dim)?;
-        let normal = Buffer::zeros(tokens * dim)?;
-        let q = Buffer::zeros(tokens * dim)?;
-        let k = Buffer::zeros(tokens * dim)?;
-        let v = Buffer::zeros(tokens * dim)?;
-        let attended = Buffer::zeros(tokens * dim)?;
-        let projected = Buffer::zeros(tokens * dim)?;
-        let intermediate = Buffer::zeros(tokens * self.inter)?;
+        let pixels = Buffer::floats(&patches.pixels)?;
+        let zeros = || Buffer::zeros(tokens * dim);
         let rows = tokens.min(ATTENTION_ROWS);
-        let scores = Buffer::new(rows * tokens * 4)?;
-        let probabilities = Buffer::zeros(rows * tokens)?;
-        self.patch.forward(g, &pixels, &x, tokens)?;
+        let pass = Pass {
+            media,
+            rows: gh,
+            columns: gw,
+            layer: 0,
+            x: zeros()?,
+            normal: zeros()?,
+            q: zeros()?,
+            k: zeros()?,
+            v: zeros()?,
+            attended: zeros()?,
+            projected: zeros()?,
+            intermediate: Buffer::zeros(tokens * self.inter)?,
+            scores: Buffer::new(rows * tokens * 4)?,
+            probabilities: Buffer::zeros(rows * tokens)?,
+        };
+        let x = &pass.x;
+        self.patch.forward(g, &pixels, x, tokens)?;
         let pos = Buffer::floats(&position_embeddings(&self.positions, gh, gw, dim))?;
-        g.element(&x, Some(&pos), &x, tokens * dim, 0, 1.)?;
-        self.pre.forward(g, &x, &x, tokens, dim)?;
-        for layer in &self.layers {
-            layer.n1.forward(g, &x, &normal, tokens, dim)?;
-            layer.q.forward(g, &normal, &q, tokens)?;
-            layer.k.forward(g, &normal, &k, tokens)?;
-            layer.v.forward(g, &normal, &v, tokens)?;
-            g.vision_rope(&q, tokens, self.heads, dim / self.heads, gw)?;
-            g.vision_rope(&k, tokens, self.heads, dim / self.heads, gw)?;
-            g.vision_attention(
-                &q,
-                &k,
-                &v,
-                &attended,
-                &scores,
-                &probabilities,
-                rows,
-                tokens,
-                self.heads,
-                dim / self.heads,
-                gw,
-                layer.window,
-            )?;
-            layer.o.forward(g, &attended, &projected, tokens)?;
-            g.element(&x, Some(&projected), &x, tokens * dim, 0, 1.)?;
-            layer.n2.forward(g, &x, &normal, tokens, dim)?;
-            layer.fc1.forward(g, &normal, &intermediate, tokens)?;
-            g.element(
-                &intermediate,
-                None,
-                &intermediate,
-                tokens * self.inter,
-                3,
-                1.,
-            )?;
-            layer.fc2.forward(g, &intermediate, &projected, tokens)?;
-            g.element(&x, Some(&projected), &x, tokens * dim, 0, 1.)?;
+        g.element(x, Some(&pos), x, tokens * dim, 0, 1.)?;
+        self.pre.forward(g, x, x, tokens, dim)?;
+        Ok(pass)
+    }
+    /// Runs the next layer. False if there is none.
+    pub fn run_layer(&mut self, g: &Gpu, pass: &mut Pass) -> Result<bool> {
+        let Some(&window) = self.windows.get(pass.layer) else {
+            return Ok(false);
+        };
+        if self.layers.len() == pass.layer {
+            let layer = Layer::load(&mut self.ck, g, pass.layer, window)?;
+            self.layers.push(layer);
         }
-        self.post.forward(g, &x, &x, tokens, dim)?;
-        let merged = merge(&x.to_floats(tokens * dim)?, gh, gw, dim, media.pool());
+        let layer = &self.layers[pass.layer];
+        pass.layer += 1;
+        let (tokens, gw) = (pass.tokens(), pass.columns);
+        let (dim, head) = (self.width, self.width / self.heads);
+        let Pass {
+            x,
+            normal,
+            q,
+            k,
+            v,
+            attended,
+            projected,
+            intermediate,
+            scores,
+            probabilities,
+            ..
+        } = pass;
+        layer.n1.forward(g, x, normal, tokens, dim)?;
+        layer.q.forward(g, normal, q, tokens)?;
+        layer.k.forward(g, normal, k, tokens)?;
+        layer.v.forward(g, normal, v, tokens)?;
+        g.vision_rope(q, tokens, self.heads, head, gw)?;
+        g.vision_rope(k, tokens, self.heads, head, gw)?;
+        g.vision_attention(
+            q,
+            k,
+            v,
+            attended,
+            scores,
+            probabilities,
+            tokens.min(ATTENTION_ROWS),
+            tokens,
+            self.heads,
+            head,
+            gw,
+            layer.window,
+        )?;
+        layer.o.forward(g, attended, projected, tokens)?;
+        g.element(x, Some(projected), x, tokens * dim, 0, 1.)?;
+        layer.n2.forward(g, x, normal, tokens, dim)?;
+        layer.fc1.forward(g, normal, intermediate, tokens)?;
+        let inner = tokens * self.inter;
+        g.element(intermediate, None, intermediate, inner, 3, 1.)?;
+        layer.fc2.forward(g, intermediate, projected, tokens)?;
+        g.element(x, Some(projected), x, tokens * dim, 0, 1.)?;
+        Ok(true)
+    }
+    /// The embeddings, once all layers have run.
+    pub fn finish(&self, g: &Gpu, pass: &Pass) -> Result<Vec<Vec<f32>>> {
+        let (x, tokens, dim) = (&pass.x, pass.tokens(), self.width);
+        self.post.forward(g, x, x, tokens, dim)?;
+        let merged = merge(
+            &x.to_floats(tokens * dim)?,
+            pass.rows,
+            pass.columns,
+            dim,
+            pass.media.pool(),
+        );
         let count = merged.len() / (MERGE * MERGE * dim);
         let merged = Buffer::floats(&merged)?;
         let adapted = Buffer::zeros(count * 4096)?;
         let adapted2 = Buffer::zeros(count * 4096)?;
-        let out = Buffer::zeros(count * self.projection.matrix.rows)?;
+        let width = self.projection.matrix.rows;
+        let out = Buffer::zeros(count * width)?;
         self.fc1.forward(g, &merged, &adapted, count)?;
         g.element(&adapted, None, &adapted, count * 4096, 3, 1.)?;
         self.fc2.forward(g, &adapted, &adapted2, count)?;
         g.element(&adapted2, None, &adapted2, count * 4096, 3, 1.)?;
         self.projection.forward(g, &adapted2, &out, count)?;
-        g.norm(
-            &out,
-            None,
-            None,
-            &out,
-            count,
-            self.projection.matrix.rows,
-            EPSILON,
-            0,
-        )?;
-        Ok(out
-            .to_floats(count * self.projection.matrix.rows)?
-            .chunks_exact(self.projection.matrix.rows)
+        g.norm(&out, None, None, &out, count, width, EPSILON, 0)?;
+        let embeddings = out.to_floats(count * width)?;
+        Ok(embeddings
+            .chunks_exact(width)
             .map(<[f32]>::to_vec)
             .collect())
     }
@@ -344,7 +373,13 @@ pub fn decode(image: &[u8]) -> Result<RgbImage> {
     Ok(image::load_from_memory(image)?.to_rgb8())
 }
 
-/// Two frames, resized for the encoder.
+/// The image at the size that the encoder takes.
+pub fn fit(image: &RgbImage, media: Media) -> Result<RgbImage> {
+    let (height, width) = smart_resize(image.height(), image.width(), media)?;
+    Ok(resize(image, width, height, FilterType::Lanczos3))
+}
+
+/// A pair of frames, or an image twice, as the encoder reads them.
 pub struct Patches {
     /// Normalized, by patch, frame, channel, row and column.
     pub pixels: Vec<f32>,
@@ -352,19 +387,18 @@ pub struct Patches {
     pub columns: usize,
 }
 impl Patches {
-    pub fn of(frames: [&RgbImage; 2], media: Media) -> Result<Self> {
+    /// Of two frames of one size, a multiple of `PATCH`.
+    pub fn of(frames: [&RgbImage; 2]) -> Self {
         let (width, height) = frames[0].dimensions();
-        let (height, width) = smart_resize(height, width, media)?;
         let (rows, columns) = (height as usize / PATCH, width as usize / PATCH);
-        let frames = frames.map(|frame| resize(frame, width, height, FilterType::Lanczos3));
-        Ok(Self {
-            pixels: normalized(&frames, rows, columns),
+        Self {
+            pixels: normalized(frames, rows, columns),
             rows,
             columns,
-        })
+        }
     }
 }
-fn normalized(frames: &[RgbImage; 2], gh: usize, gw: usize) -> Vec<f32> {
+fn normalized(frames: [&RgbImage; 2], gh: usize, gw: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(gh * gw * 2 * 3 * PATCH * PATCH);
     for y in 0..gh {
         for x in 0..gw {

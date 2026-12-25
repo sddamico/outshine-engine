@@ -8,6 +8,7 @@ use crate::{
     messages::Request,
     tests::cases,
 };
+use base64::Engine as _;
 use proptest::{collection::vec, prelude::*, sample::Index, test_runner::TestRunner};
 use std::{cell::RefCell, ops::Range};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -20,20 +21,23 @@ fn engine(host_cache: usize) -> Engine {
     engine_for(1, CONTEXT, host_cache)
 }
 fn engine_for(conversations: usize, shared_context: usize, host_cache: usize) -> Engine {
-    Engine::load(&Settings {
-        root: "models/Muse-Glimmer-1.5-30B-NVFP4".into(),
-        context: CONTEXT,
-        conversations,
-        shared_context,
-        prefill_chunk: CHUNK,
-        draft_root: Some("models/Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
-        seed: None,
-        memory_mode: MemoryMode::Device,
-        reasoning_guard: false,
-        host_cache,
-        cache_file: None,
-        escapes: Escapes::default(),
-    })
+    Engine::load(
+        &Settings {
+            root: "models/Muse-Glimmer-1.5-30B-NVFP4".into(),
+            context: CONTEXT,
+            conversations,
+            shared_context,
+            prefill_chunk: CHUNK,
+            draft_root: Some("models/Muse-Glimmer-1.5-30B-NVFP4-assistant".into()),
+            seed: None,
+            memory_mode: MemoryMode::Device,
+            reasoning_guard: false,
+            host_cache,
+            cache_file: None,
+            escapes: Escapes::default(),
+        },
+        Library::default(),
+    )
     .unwrap()
 }
 /// Lines of this repository's own source.
@@ -55,12 +59,37 @@ fn prepare(request: &Value) -> messages::Prepared {
     let request: Request = serde_json::from_value(request.clone()).unwrap();
     request.prepare(0.).unwrap()
 }
+/// A job for the request, and what learns whether it is accepted.
+fn job(events: Sender<Value>, request: &Value) -> (Job, oneshot::Receiver<Result<(), Refusal>>) {
+    let prepared = prepare(request);
+    let (ready, accepted) = oneshot::channel();
+    let job = Job {
+        attachments: Library::default().open(&prepared.media, CONTEXT).unwrap(),
+        received: Instant::now(),
+        prepared,
+        count_only: false,
+        ready,
+        events,
+    };
+    (job, accepted)
+}
 fn other() -> Value {
     request(source(700, 200), source(900, 200).into())
 }
 impl Engine {
     fn prompt(&mut self, request: &Value) -> Transcript {
-        self.transcribe(&prepare(request)).unwrap().0
+        let (job, _accepted) = job(channel(1).0, request);
+        let mut arrival = Arrival { job, pass: None };
+        let features = loop {
+            if let Some(features) = arrival.job.attachments.features() {
+                break features;
+            }
+            self.encode(&mut arrival).unwrap();
+        };
+        let prompt = self.transcribe(&arrival.job.prepared, &features);
+        // `seat` finds them there.
+        self.seats[0].features = features;
+        prompt.unwrap()
     }
     /// Accepts the request and returns the events that will answer it.
     fn submit(&mut self, request: &Value) -> Receiver<Value> {
@@ -71,13 +100,8 @@ impl Engine {
         (events, received): (Sender<Value>, Receiver<Value>),
         request: &Value,
     ) -> Receiver<Value> {
-        let (ready, _accepted) = oneshot::channel();
-        self.accept(Job {
-            prepared: prepare(request),
-            count_only: false,
-            ready,
-            events,
-        });
+        let (job, _accepted) = job(events, request);
+        self.accept(job);
         received
     }
     fn finish(&mut self) {
@@ -89,7 +113,9 @@ impl Engine {
     fn seat(&mut self, prompt: &Transcript, speculative: bool) -> usize {
         let known = self.seats.iter().flat_map(|seat| &seat.features);
         let features = if prompt.ids.iter().any(|&id| self.prompt.is_placeholder(id)) {
-            known.take(1).cloned().collect()
+            let features: Features = known.take(1).cloned().collect();
+            assert_eq!(features.len(), 1, "the picture is not encoded");
+            features
         } else {
             Vec::new()
         };
@@ -258,15 +284,8 @@ fn a_gpu_that_stopped_working_ends_the_engine() {
     }
     let engine = engine(0);
     let (jobs, receiver) = mpsc::sync_channel(1);
-    let (ready, _accepted) = oneshot::channel();
     let (events, mut replies) = channel(EVENTS);
-    let prepared = prepare(&other());
-    let job = Job {
-        prepared,
-        count_only: false,
-        ready,
-        events,
-    };
+    let (job, _accepted) = job(events, &other());
     assert!(jobs.send(job).is_ok());
     drop(jobs);
     let astray = Buffer::astray(2 * 6656);
@@ -315,22 +334,27 @@ fn cancelled_prompts_continue_where_they_stopped() {
     assert_eq!(continued_drafts, drafts);
 }
 
-#[test]
-#[ignore = "requires both checkpoints and exclusive GPU access"]
-fn images_return_from_host_memory() {
+/// A picture as a block of a message. Each `shade` gives another one.
+fn picture(shade: u8) -> Value {
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_fn(224, 112, |x, y| {
-        image::Rgb([x, y, 90].map(|c| u8::try_from(c).unwrap()))
+        let [x, y] = [x, y].map(|c| u8::try_from(c).unwrap());
+        image::Rgb([x, y, shade])
     })
     .write_to(&mut png, image::ImageFormat::Png)
     .unwrap();
     let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
+}
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn images_return_from_host_memory() {
     let mut engine = engine(4 << 30);
     let mut question = request(
         source(0, 200),
         json!([
             {"type":"text","text":"Describe the picture."},
-            {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}},
+            picture(90),
             {"type":"text","text":"Name its colors."}
         ]),
     );
@@ -682,6 +706,38 @@ fn parallel_requests_read_a_shared_system_prompt_once() {
     assert!(logits == cold[next].1, "logits differ after a copy");
 }
 
+/// Tokens of all replies that are running.
+fn replied(engine: &Engine) -> usize {
+    let turns = engine.seats.iter().filter_map(|seat| seat.turn.as_ref());
+    let replies = turns.filter_map(|turn| turn.reply.as_ref());
+    replies.map(|reply| reply.tokens).sum()
+}
+#[test]
+#[ignore = "requires both checkpoints and exclusive GPU access"]
+fn a_reply_goes_on_while_images_are_encoded() {
+    let mut engine = engine_for(2, 2 * CONTEXT, 0);
+    let mut question = questions("Review code.").remove(0);
+    question["max_tokens"] = json!(4000);
+    let _first = engine.submit(&question);
+    while !engine.seats.iter().any(Seat::replies) {
+        engine.step();
+    }
+    let pictures = (0..5).map(picture).collect();
+    let (events, mut second) = channel(EVENTS);
+    let (job, _accepted) = job(events, &request("Describe.".into(), pictures));
+    engine.accept(job);
+    let mut steps = 0;
+    while !engine.arriving.is_empty() {
+        let before = replied(&engine);
+        engine.step();
+        assert!(replied(&engine) > before, "the reply stood still");
+        steps += 1;
+    }
+    assert!(steps >= 5);
+    engine.finish();
+    reply(&mut second);
+}
+
 #[test]
 #[ignore = "requires both checkpoints and exclusive GPU access"]
 fn a_reply_goes_on_while_another_prompt_is_read() {
@@ -693,21 +749,14 @@ fn a_reply_goes_on_while_another_prompt_is_read() {
         engine.step();
     }
     let _second = engine.submit(&request("Review code.".into(), source(300, 400).into()));
-    let tokens = |engine: &Engine| {
-        let replies = engine.seats.iter().filter_map(|seat| seat.turn.as_ref());
-        replies
-            .filter_map(|turn| turn.reply.as_ref())
-            .map(|r| r.tokens)
-            .sum::<usize>()
-    };
     let mut chunks = 0;
     loop {
-        let before = tokens(&engine);
+        let before = replied(&engine);
         engine.step();
         if !engine.seats.iter().any(|seat| seat.unread().is_some()) {
             break;
         }
-        assert!(tokens(&engine) > before, "the reply stood still");
+        assert!(replied(&engine) > before, "the reply stood still");
         chunks += 1;
     }
     assert!(chunks > 10);

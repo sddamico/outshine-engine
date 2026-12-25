@@ -121,6 +121,9 @@ while the others leave room.
 - With DFlash2, replies share their passes: the drafter fills in two blocks at a time and the
   target verifies the drafts of up to four in one pass of 128 rows. Without it, or with `top_k` over
   64, replies take turns of 16 tokens
+- Images and videos are decoded before their request reaches the engine, four requests at a
+  time. The engine then encodes them for about 50 ms between two rounds of the replies.
+  Requests with media take turns with each image or pair of video frames
 - While a prompt is read, one chunk of it and one round of the replies alternate. Of several
   prompts, one that ends with its next chunk goes first, then the oldest
 - A conversation that starts like another one on the GPU copies that beginning. Parallel
@@ -219,7 +222,7 @@ Video is an explicit Glimmer extension, because the Anthropic Messages schema ha
 {"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"<base64>"}}
 ```
 
-Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. An image takes up to 4,096 tokens of 28 × 28 pixels. A pair of frames takes up to 256 of 56 × 56 pixels, as Glimmer 1.5 averages every 2 × 2 patches of a video. Inputs are bounded by the 64 MiB HTTP body limit and the context budget.
+Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. An image takes up to 4,096 tokens of 28 × 28 pixels. A pair of frames takes up to 256 of 56 × 56 pixels, as Glimmer 1.5 averages every 2 × 2 patches of a video. Inputs are bounded by the 64 MiB HTTP body limit and the context budget. `ffprobe` and `ffmpeg` get 30 seconds each for a video. An image that a conversation still holds is not encoded again when the client sends it with the next turn.
 
 Tool choice supports `auto` and `none`. Forced tool choice returns an error. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools.
 

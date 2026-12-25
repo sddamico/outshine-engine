@@ -1,7 +1,7 @@
 //! The commands of the program.
 
 use crate::{
-    bench, checkpoint, engine, gpu, messages, model, prompt, sampling, server, video, vision,
+    bench, checkpoint, engine, gpu, media, messages, model, prompt, sampling, server, video, vision,
 };
 use anyhow::Context;
 use std::path::Path;
@@ -166,11 +166,12 @@ fn encode(media: vision::Media, args: &Args) -> anyhow::Result<()> {
         .context("a checkpoint and a file are required")?;
     let data = std::fs::read(path)?;
     let gpu = gpu::Gpu::new()?;
-    let vision = vision::Vision::load(args.checkpoint(), &gpu)?;
-    let result = match media {
-        vision::Media::Image => vision.image(&gpu, &data)?,
-        vision::Media::Video => video::encode(&vision, &gpu, &data, 8192)?,
-    };
+    let mut vision = vision::Vision::load(args.checkpoint(), &gpu)?;
+    let mut decoded = media::Decoded::open(media, &data, 8192)?;
+    let mut pass = None;
+    while decoded.encode(&mut pass, &mut vision, &gpu)? {}
+    let result = decoded.take_features();
+    video::remove_files()?;
     let values = result.embeddings.iter().flatten();
     std::fs::create_dir_all("artifacts")?;
     std::fs::write(

@@ -3,8 +3,10 @@
 use crate::{
     engine::{self, Engine, Job, QUEUE},
     gemini,
-    messages::{self, Request},
-    responses,
+    media::{Attachments, Library},
+    messages::{self, Request, Source},
+    responses, video,
+    vision::Media,
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -19,37 +21,83 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use std::{convert::Infallible, future::ready, net::SocketAddr, sync::mpsc, thread::JoinHandle};
+use std::{
+    convert::Infallible,
+    future::ready,
+    net::SocketAddr,
+    sync::{Arc, mpsc},
+    thread::JoinHandle,
+    time::Instant,
+};
 use tokio::{
     net::TcpSocket,
     signal::unix::{SignalKind, signal},
-    sync::{mpsc as async_mpsc, oneshot},
+    sync::{Semaphore, mpsc as async_mpsc, oneshot},
 };
 use tokio_stream::wrappers::ReceiverStream;
+
+/// Requests whose images and videos are decoded at the same time.
+const DECODERS: usize = 4;
 
 #[derive(Clone)]
 struct App {
     jobs: mpsc::SyncSender<Job>,
+    library: Library,
+    decoders: Arc<Semaphore>,
+    context: usize,
     default_temperature: f32,
 }
 /// Why a request got no reply, which each API reports in its own form.
 type Refusal = (StatusCode, String);
+fn refused(refusal: engine::Refusal) -> Refusal {
+    let (status, error) = match refusal {
+        engine::Refusal::Invalid(e) => (StatusCode::BAD_REQUEST, e),
+        engine::Refusal::Failed(e) => (StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    tracing::warn!(%status, error, "request refused");
+    (status, error)
+}
 fn error(status: StatusCode, message: &str) -> Response {
     (status,Json(json!({"type":"error","error":{"type":if status==StatusCode::BAD_REQUEST{"invalid_request_error"}else{"api_error"},"message":message}}))).into_response()
+}
+
+/// Decodes the images and videos of a request on a thread for work that blocks.
+async fn attachments(
+    app: &App,
+    media: Vec<(Media, Source)>,
+) -> std::result::Result<Attachments, Refusal> {
+    if media.is_empty() {
+        return Ok(Attachments::default());
+    }
+    let (library, context) = (app.library.clone(), app.context);
+    let place = Arc::clone(&app.decoders).acquire_owned().await;
+    let opened = tokio::task::spawn_blocking(move || {
+        // Held to the end of the work, also if the client hangs up before.
+        let _place = place;
+        library.open(&media, context)
+    });
+    match opened.await {
+        Ok(opened) => opened.map_err(|error| refused(error.into())),
+        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
+    }
 }
 
 /// Returns the events of the request once the engine has accepted it.
 async fn enqueue(
     app: &App,
-    prepared: messages::Prepared,
+    mut prepared: messages::Prepared,
     count_only: bool,
 ) -> std::result::Result<async_mpsc::Receiver<Value>, Refusal> {
+    let received = Instant::now();
+    let attachments = attachments(app, std::mem::take(&mut prepared.media)).await?;
     let (tx, rx) = async_mpsc::channel(engine::EVENTS);
     let (ready_tx, ready_rx) = oneshot::channel();
     if app
         .jobs
         .try_send(Job {
             prepared,
+            attachments,
+            received,
             count_only,
             ready: ready_tx,
             events: tx,
@@ -63,8 +111,7 @@ async fn enqueue(
     }
     match ready_rx.await {
         Ok(Ok(())) => Ok(rx),
-        Ok(Err(engine::Refusal::Invalid(e))) => Err((StatusCode::BAD_REQUEST, e)),
-        Ok(Err(engine::Refusal::Failed(e))) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
+        Ok(Err(refusal)) => Err(refused(refusal)),
         Err(_) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "inference worker unavailable".into(),
@@ -235,9 +282,13 @@ pub struct Settings {
 pub fn serve(settings: Settings) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let engine = runtime.block_on(listen(settings))?;
-    // Closes all connections, which ends the engine's work.
-    drop(runtime);
-    engine.join().ok().context("inference worker panicked")?
+    // Closes all connections, which ends the engine's work, but waits for no decoder.
+    runtime.shutdown_background();
+    let ended = engine.join().ok().context("inference worker panicked")?;
+    if let Err(error) = video::remove_files() {
+        tracing::warn!(%error, "files of a video stay on disk");
+    }
+    ended
 }
 async fn stopped() -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
@@ -278,9 +329,11 @@ async fn listen(settings: Settings) -> Result<JoinHandle<Result<()>>> {
         escapes,
         ..
     } = settings;
+    let library = Library::default();
+    let shelves = library.clone();
     let engine = std::thread::spawn(move || {
         let _running = running;
-        match Engine::load(&settings) {
+        match Engine::load(&settings, shelves) {
             Ok(engine) => {
                 if startup_tx.send(Ok(())).is_ok() {
                     engine.run(&rx)?;
@@ -299,7 +352,7 @@ async fn listen(settings: Settings) -> Result<JoinHandle<Result<()>>> {
         .route("/v1beta/models/{call}",post(gemini))
         .route("/health",get(||async{Json(json!({"status":"ok","model":messages::MODEL}))}))
         .route("/v1/models",get(||async{Json(json!({"data":[{"id":messages::MODEL,"type":"model","display_name":"Muse Glimmer 1.5"}],"has_more":false}))}))
-        .layer(DefaultBodyLimit::max(64*1024*1024)).with_state(App{jobs, default_temperature});
+        .layer(DefaultBodyLimit::max(64*1024*1024)).with_state(App{jobs, library, decoders: Arc::new(Semaphore::new(DECODERS)), context, default_temperature});
     let listener = socket
         .listen(1024)
         .with_context(|| format!("cannot listen on {address}"))?;

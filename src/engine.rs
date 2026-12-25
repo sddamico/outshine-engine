@@ -1,7 +1,8 @@
 //! Runs requests on the GPU, several at a time.
 //!
-//! Every step reads one chunk of one prompt and then takes one round of all replies
-//! together, so a long prompt slows running replies down without stopping them.
+//! Every step encodes a part of an image or a video, reads one chunk of one prompt and then
+//! takes one round of all replies together, so media and long prompts slow running replies
+//! down without stopping them.
 
 mod turn;
 
@@ -11,6 +12,7 @@ use crate::{
     copy::Text,
     draft::Draft,
     gpu::{self, PAGE_TOKENS, PagePool},
+    media::{Attachments, Features, Library},
     messages::{self, GeneratedCalls},
     model::{MemoryMode, Model, Next, VERIFY_ROWS},
     prompt::{Escapes, Prompt, Transcript},
@@ -18,22 +20,18 @@ use crate::{
     sampling::Sampler,
     slot::Slot,
     speculative::{self, BLOCK, End, Lane},
-    video,
-    vision::{Media, Vision},
+    vision::{Pass, Vision},
 };
 use anyhow::{Context, Result, ensure};
-use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    rc::Rc,
     sync::mpsc::{self, RecvTimeoutError, TryRecvError},
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc::Sender, oneshot};
-use turn::{Features, Turn};
+use turn::Turn;
 
 pub struct Settings {
     pub root: PathBuf,
@@ -58,6 +56,10 @@ pub struct Settings {
 
 pub struct Job {
     pub prepared: messages::Prepared,
+    /// The media of `prepared`.
+    pub attachments: Attachments,
+    /// When the server got the request.
+    pub received: Instant,
     pub count_only: bool,
     /// Learns whether the request is accepted.
     pub ready: oneshot::Sender<Result<(), Refusal>>,
@@ -80,6 +82,13 @@ impl From<anyhow::Error> for Refusal {
             Self::Invalid(text)
         }
     }
+}
+
+/// A request whose media the encoder has not seen to the end.
+struct Arrival {
+    job: Job,
+    /// The pair of frames that the encoder is at.
+    pass: Option<Pass>,
 }
 
 /// A slot and what the engine does with it.
@@ -134,9 +143,12 @@ pub struct Engine {
     model: Model,
     prompt: Prompt,
     vision: Option<Vision>,
+    library: Library,
     root: PathBuf,
     pool: PagePool,
     seats: Vec<Seat>,
+    /// Requests with media to encode, the next one first.
+    arriving: VecDeque<Arrival>,
     /// Accepted requests without a slot, in the order they came.
     waiting: VecDeque<Turn>,
     clock: u64,
@@ -158,6 +170,9 @@ const PAGES_PER_PASS: usize = 8;
 /// How long the engine waits for the next turn before it copies conversations to
 /// host memory. The copy would hold that turn up, by 60 ms at 131K tokens.
 const QUIET: Duration = Duration::from_millis(200);
+/// How long the encoder can hold up replies and prompts at a time. A layer that starts
+/// before runs to its end.
+const ENCODER_SHARE: Duration = Duration::from_millis(50);
 /// Requests that wait for a slot, such as those of parallel subagents.
 pub const QUEUE: usize = 32;
 /// Events that wait for a client to read them, about a minute of a fast reply. One that
@@ -188,7 +203,8 @@ fn screen_heads(draft: &mut Draft, model: &mut Model) -> Result<bool> {
 }
 
 impl Engine {
-    pub fn load(settings: &Settings) -> Result<Self> {
+    /// Adds what it encodes to `library`.
+    pub fn load(settings: &Settings, library: Library) -> Result<Self> {
         let Settings {
             root,
             memory_mode,
@@ -263,9 +279,11 @@ impl Engine {
             model,
             prompt,
             vision: None,
+            library,
             root: root.clone(),
             pool,
             seats,
+            arriving: VecDeque::new(),
             waiting: VecDeque::new(),
             clock: 0,
             host_cache: HostCache::new(settings.host_cache),
@@ -323,7 +341,8 @@ impl Engine {
         Ok(())
     }
     fn is_idle(&self) -> bool {
-        self.waiting.is_empty() && self.seats.iter().all(|seat| seat.turn.is_none())
+        let seated = self.seats.iter().any(|seat| seat.turn.is_some());
+        self.arriving.is_empty() && self.waiting.is_empty() && !seated
     }
     /// Accepts the requests that came, or waits for one when there is nothing to do.
     /// False once nothing is left to do.
@@ -336,7 +355,7 @@ impl Engine {
             }
             self.check_gpu()?;
         }
-        while self.waiting.len() < QUEUE
+        while self.arriving.len() + self.waiting.len() < QUEUE
             && let Ok(job) = jobs.try_recv()
         {
             self.accept(job);
@@ -393,45 +412,52 @@ impl Engine {
         }
     }
 
-    /// Answers a request for a count, and has any other wait for a slot.
     fn accept(&mut self, job: Job) {
+        match job.attachments.features() {
+            Some(features) => self.admit(job, features),
+            None => self.arriving.push_back(Arrival { job, pass: None }),
+        }
+    }
+    fn refuse(&mut self, ready: oneshot::Sender<Result<(), Refusal>>, error: anyhow::Error) {
+        self.failed = true;
+        // A client that hung up does not need the answer.
+        let _ = ready.send(Err(error.into()));
+    }
+    /// Answers a request for a count, and has any other wait for a slot.
+    fn admit(&mut self, job: Job, features: Features) {
         let Job {
             mut prepared,
+            received,
             ready,
             events,
             count_only,
+            ..
         } = job;
         if ready.is_closed() {
             return;
         }
-        let accepted = Instant::now();
         self.tool_calls.restore(&mut prepared.messages);
         let reply = match prepared.generation.max_tokens {
             _ if count_only => 0,
             tokens => tokens.unwrap_or(1),
         };
         let limit = self.model.max_context;
-        let read = self.transcribe(&prepared).and_then(|read| {
-            let tokens = read.0.ids.len().checked_add(reply);
+        let prompt = self.transcribe(&prepared, &features).and_then(|prompt| {
+            let tokens = prompt.ids.len().checked_add(reply);
             ensure!(
                 tokens.is_some_and(|n| n <= limit),
                 "prompt plus max_tokens exceeds context limit {limit}"
             );
-            Ok(read)
+            Ok(prompt)
         });
-        let read = match read {
-            Ok(read) => read,
-            Err(e) => {
-                self.failed = true;
-                // A client that hung up does not need the answer.
-                let _ = ready.send(Err(e.into()));
-                return;
-            }
+        let prompt = match prompt {
+            Ok(prompt) => prompt,
+            Err(error) => return self.refuse(ready, error),
         };
         if ready.send(Ok(())).is_err() {
             return;
         }
-        let input_tokens = read.0.ids.len();
+        let input_tokens = prompt.ids.len();
         if count_only {
             let count = json!({"type":"result","message":{"input_tokens":input_tokens}});
             let _ = events.try_send(count);
@@ -444,11 +470,11 @@ impl Engine {
             Turn::open(
                 events,
                 request,
-                read,
+                (prompt, features),
                 sampler,
                 speculative,
                 budget,
-                accepted,
+                received,
             )
         });
         match turn {
@@ -465,50 +491,50 @@ impl Engine {
         }
         Ok(sampler)
     }
-    fn media(&mut self, prepared: &messages::Prepared) -> Result<Features> {
-        let mut features = Features::new();
-        for (media, source) in &prepared.media {
-            let mut hasher = DefaultHasher::new();
-            (media, &source.data).hash(&mut hasher);
-            let hash = hasher.finish();
-            let waiting = self.waiting.iter().flat_map(|turn| &turn.features);
-            let mut known = self
-                .seats
-                .iter()
-                .flat_map(|seat| &seat.features)
-                .chain(waiting);
-            if let Some((_, known)) = known.find(|(h, _)| *h == hash) {
-                features.push((hash, Rc::clone(known)));
-                continue;
-            }
-            let data = base64::engine::general_purpose::STANDARD
-                .decode(&source.data)
-                .context("invalid media base64")?;
-            let vision = if let Some(vision) = &self.vision {
-                vision
-            } else {
-                self.model.release_decode_caches();
-                tracing::info!("loading vision encoder");
-                self.vision
-                    .insert(Vision::load(&self.root, &self.model.gpu)?)
-            };
-            let encoded = match media {
-                Media::Video => {
-                    video::encode(vision, &self.model.gpu, &data, self.model.max_context)?
-                }
-                Media::Image => vision.image(&self.model.gpu, &data)?,
-            };
-            features.push((hash, Rc::new(encoded)));
+    /// Encodes media of the first request that has any, and has it wait for a slot once all
+    /// are encoded. Requests take turns with each pair of frames.
+    fn encode_next(&mut self) {
+        let Some(mut arrival) = self.arriving.pop_front() else {
+            return;
+        };
+        if arrival.job.ready.is_closed() {
+            return;
         }
-        Ok(features)
+        match self.encode(&mut arrival) {
+            Ok(Some(features)) => self.admit(arrival.job, features),
+            Ok(None) if arrival.pass.is_some() => self.arriving.push_front(arrival),
+            Ok(None) => self.arriving.push_back(arrival),
+            Err(error) => self.refuse(arrival.job.ready, error),
+        }
     }
-    fn transcribe(&mut self, prepared: &messages::Prepared) -> Result<(Transcript, Features)> {
+    /// Encodes for `ENCODER_SHARE`, or to the end of a pair of frames. Returns the features
+    /// once there are all.
+    fn encode(&mut self, arrival: &mut Arrival) -> Result<Option<Features>> {
+        let start = Instant::now();
+        let vision = if let Some(vision) = &mut self.vision {
+            vision
+        } else {
+            self.model.release_decode_caches();
+            tracing::info!("loading vision encoder");
+            self.vision
+                .insert(Vision::load(&self.root, &self.model.gpu)?)
+        };
+        let Arrival { job, pass } = arrival;
+        let gpu = &self.model.gpu;
+        while job.attachments.encode(pass, &self.library, vision, gpu)? {
+            gpu.sync()?;
+            if pass.is_none() || start.elapsed() >= ENCODER_SHARE {
+                return Ok(None);
+            }
+        }
+        Ok(job.attachments.features())
+    }
+    fn transcribe(&self, prepared: &messages::Prepared, features: &Features) -> Result<Transcript> {
         let mut rendered =
             self.prompt
                 .render(&prepared.messages, &prepared.tools, prepared.effort)?;
-        let features = self.media(prepared)?;
         let mut offset = 0;
-        for (_, feature) in &features {
+        for (_, feature) in features {
             let marker = feature.media.token();
             let index = rendered
                 .get(offset..)
@@ -525,7 +551,7 @@ impl Engine {
             .filter(|&i| self.prompt.is_placeholder(transcript.ids[i]))
             .collect::<Vec<_>>()
             .into_iter();
-        for (hash, feature) in &features {
+        for (hash, feature) in features {
             let first = placeholders.next().context("missing media token")?;
             transcript.add_media(first, *hash);
             for _ in 1..feature.embeddings.len() {
@@ -533,11 +559,12 @@ impl Engine {
             }
         }
         ensure!(placeholders.next().is_none(), "unused media embeddings");
-        Ok((transcript, features))
+        Ok(transcript)
     }
 
-    /// One chunk of a prompt, then one round of all replies.
+    /// A share of the encoder, one chunk of a prompt, then one round of all replies.
     fn step(&mut self) {
+        self.encode_next();
         self.waiting.retain(|turn| !turn.abandoned());
         for i in 0..self.seats.len() {
             let turn = self.seats[i].turn.as_ref();

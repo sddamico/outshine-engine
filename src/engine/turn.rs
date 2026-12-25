@@ -2,19 +2,16 @@
 
 use crate::{
     copy::Text,
+    media::Features,
     messages::{self, GeneratedCalls, Generation, Output, next_id},
     prompt::{Prompt, Transcript},
     sampling::Sampler,
     speculative::{End, Reply, Round, Stats, Walk},
-    vision::MediaFeatures,
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
-use std::{rc::Rc, time::Instant};
+use std::time::Instant;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
-
-/// Encoded images and videos, each with the hash of its file.
-pub(super) type Features = Vec<(u64, Rc<MediaFeatures>)>;
 
 pub(super) struct Turn {
     id: String,
@@ -34,7 +31,7 @@ pub(super) struct Turn {
     /// Set once the whole prompt is read.
     pub reply: Option<Reply>,
     output: Output,
-    accepted: Instant,
+    received: Instant,
     pub started: Instant,
     replied: Instant,
 }
@@ -55,7 +52,7 @@ impl Turn {
         sampler: Sampler,
         speculative: bool,
         budget: usize,
-        accepted: Instant,
+        received: Instant,
     ) -> Result<Self> {
         let turn = Self {
             id: format!("msg_{}", next_id()),
@@ -70,9 +67,9 @@ impl Turn {
             opening: 0,
             reused: 0,
             reply: None,
-            accepted,
-            started: accepted,
-            replied: accepted,
+            received,
+            started: received,
+            replied: received,
         };
         turn.emit(json!({"type":"message_start","message":{
             "id":turn.id,"type":"message","role":"assistant","content":[],"model":messages::MODEL,
@@ -152,11 +149,11 @@ impl Turn {
             speculative = self.speculative,
             input_tokens,
             output_tokens,
-            waited_seconds = seconds(self.accepted, self.started),
+            waited_seconds = seconds(self.received, self.started),
             prefill_seconds = seconds(self.started, self.replied),
             reused_prompt_tokens = self.reused,
             decode_tokens_per_second = output_tokens as f64 / seconds(self.replied, now),
-            seconds = seconds(self.accepted, now),
+            seconds = seconds(self.received, now),
             "request completed"
         );
         Ok(())
