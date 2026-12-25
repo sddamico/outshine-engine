@@ -20,7 +20,7 @@ These are from December 22 and 23, 2026. [Results](docs/results.md) has the rest
 - CUDA 13.5 at `/opt/cuda` or `/usr/local/cuda`, or elsewhere with `CUDA_HOME` set
 - Rust 1.100 or later
 - FFmpeg and ffprobe, only for videos
-- 19 GB of disk for the two checkpoints, and 24 GiB of free GPU memory, or 28 GiB for large images. Stop other model servers first
+- 19 GB of disk for the two checkpoints, and 24 GiB of free GPU memory, or 25 GiB for large images. Stop other model servers first
 
 ## Start
 

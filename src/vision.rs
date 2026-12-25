@@ -1,7 +1,7 @@
 use crate::{
     checkpoint::{self, Checkpoint},
-    gpu::{Buffer, Gpu, f32_bf16},
-    model::{Format, Matrix},
+    gpu::{Buffer, Gpu, Storage, f32_bf16},
+    model::{Format, MEDIA_HEADROOM, Matrix, Scratch},
 };
 use anyhow::{Context, Result, ensure};
 use image::{
@@ -91,8 +91,8 @@ struct Linear {
     bias: Option<Buffer>,
 }
 impl Linear {
-    fn load(ck: &mut Checkpoint, gpu: &Gpu, name: &str) -> Result<Self> {
-        let matrix = Matrix::load(ck, gpu, name)?;
+    fn load(ck: &mut Checkpoint, gpu: &Gpu, name: &str, storage: Storage) -> Result<Self> {
+        let matrix = Matrix::load_in(ck, gpu, name, storage)?;
         let bias = if ck.has(&format!("{name}.bias")) {
             Some(Buffer::upload(&ck.read(&format!("{name}.bias"))?)?)
         } else {
@@ -100,13 +100,19 @@ impl Linear {
         };
         Ok(Self { matrix, bias })
     }
-    fn forward(&self, g: &Gpu, x: &Buffer, out: &Buffer, tokens: usize) -> Result<()> {
-        let dense;
+    fn forward(
+        &self,
+        g: &Gpu,
+        x: &Buffer,
+        out: &Buffer,
+        tokens: usize,
+        room: &Weights,
+    ) -> Result<()> {
         let w = if self.matrix.format == Format::Bf16 {
             &self.matrix.weight
         } else {
-            dense = self.matrix.dense(g)?;
-            &dense
+            self.matrix.dense_through(g, &room.staging, &room.dense)?;
+            &room.dense
         };
         if let Some(b) = &self.bias {
             g.matmul16_bias(w, x, b, out, self.matrix.rows, tokens, self.matrix.cols)?;
@@ -147,6 +153,24 @@ impl Norm {
         )
     }
 }
+/// Room for the matrix that is multiplied with.
+struct Weights {
+    /// For one that comes from host memory.
+    staging: Scratch,
+    dense: Buffer,
+}
+impl Weights {
+    /// For matrices of up to `values` weights.
+    fn new(values: usize) -> Result<Self> {
+        Ok(Self {
+            staging: Scratch {
+                packed: Buffer::new(values)?,
+                scales: Buffer::new(values / 16)?,
+            },
+            dense: Buffer::zeros(values)?,
+        })
+    }
+}
 struct Layer {
     q: Linear,
     k: Linear,
@@ -159,15 +183,22 @@ struct Layer {
     window: bool,
 }
 impl Layer {
-    fn load(ck: &mut Checkpoint, g: &Gpu, i: usize, window: bool) -> Result<Self> {
+    fn load(
+        ck: &mut Checkpoint,
+        g: &Gpu,
+        i: usize,
+        window: bool,
+        storage: Storage,
+    ) -> Result<Self> {
         let p = format!("{TOWER}.layers.{i}");
+        let mut linear = |name| Linear::load(ck, g, &format!("{p}.{name}"), storage);
         Ok(Self {
-            q: Linear::load(ck, g, &format!("{p}.attn.q_proj"))?,
-            k: Linear::load(ck, g, &format!("{p}.attn.k_proj"))?,
-            v: Linear::load(ck, g, &format!("{p}.attn.v_proj"))?,
-            o: Linear::load(ck, g, &format!("{p}.attn.proj"))?,
-            fc1: Linear::load(ck, g, &format!("{p}.mlp.fc1"))?,
-            fc2: Linear::load(ck, g, &format!("{p}.mlp.fc2"))?,
+            q: linear("attn.q_proj")?,
+            k: linear("attn.k_proj")?,
+            v: linear("attn.v_proj")?,
+            o: linear("attn.proj")?,
+            fc1: linear("mlp.fc1")?,
+            fc2: linear("mlp.fc2")?,
             n1: Norm::load(ck, &format!("{p}.norm1"))?,
             n2: Norm::load(ck, &format!("{p}.norm2"))?,
             window,
@@ -209,10 +240,39 @@ pub struct Pass {
     intermediate: Buffer,
     scores: Buffer,
     probabilities: Buffer,
+    weights: Weights,
 }
 impl Pass {
     const fn tokens(&self) -> usize {
         self.rows * self.columns
+    }
+    /// Where the weights of another layer go: to the GPU if that leaves room for the
+    /// largest image, else to host memory, from where each pass reads them.
+    fn storage_of_layer(&self, g: &Gpu) -> Result<Storage> {
+        /// 30 MiB of weights, and what CUDA adds.
+        const LAYER: usize = 40 << 20;
+        let free = g.free_bytes()? + self.bytes();
+        Ok(if free >= LAYER + MEDIA_HEADROOM {
+            Storage::Device
+        } else {
+            Storage::Pinned
+        })
+    }
+    /// GPU memory that it gives back at its end.
+    fn bytes(&self) -> usize {
+        let buffers = [
+            &self.x,
+            &self.normal,
+            &self.q,
+            &self.k,
+            &self.v,
+            &self.attended,
+            &self.projected,
+            &self.intermediate,
+            &self.scores,
+            &self.probabilities,
+        ];
+        buffers.iter().map(|buffer| buffer.byte_len()).sum()
     }
 }
 impl Vision {
@@ -225,6 +285,7 @@ impl Vision {
             &mut ck,
             g,
             &format!("{TOWER}.patch_embedder.patch_embedding"),
+            Storage::Device,
         )?;
         let positions = ck
             .read(&format!(
@@ -242,9 +303,9 @@ impl Vision {
             pre: Norm::load(&mut ck, &format!("{TOWER}.ln_pre"))?,
             post: Norm::load(&mut ck, &format!("{TOWER}.ln_post"))?,
             layers: Vec::new(),
-            fc1: Linear::load(&mut ck, g, "model.vision_adapter.fc1")?,
-            fc2: Linear::load(&mut ck, g, "model.vision_adapter.fc2")?,
-            projection: Linear::load(&mut ck, g, "model.vision_projection")?,
+            fc1: Linear::load(&mut ck, g, "model.vision_adapter.fc1", Storage::Device)?,
+            fc2: Linear::load(&mut ck, g, "model.vision_adapter.fc2", Storage::Device)?,
+            projection: Linear::load(&mut ck, g, "model.vision_projection", Storage::Device)?,
             windows: windows.map(|kind| kind == "window_attention").collect(),
             width: config.hidden_size,
             heads: config.num_attention_heads,
@@ -274,9 +335,10 @@ impl Vision {
             intermediate: Buffer::zeros(tokens * self.inter)?,
             scores: Buffer::new(rows * tokens * 4)?,
             probabilities: Buffer::zeros(rows * tokens)?,
+            weights: Weights::new(dim * self.inter)?,
         };
         let x = &pass.x;
-        self.patch.forward(g, &pixels, x, tokens)?;
+        self.patch.forward(g, &pixels, x, tokens, &pass.weights)?;
         let pos = Buffer::floats(&position_embeddings(&self.positions, gh, gw, dim))?;
         g.element(x, Some(&pos), x, tokens * dim, 0, 1.)?;
         self.pre.forward(g, x, x, tokens, dim)?;
@@ -288,7 +350,8 @@ impl Vision {
             return Ok(false);
         };
         if self.layers.len() == pass.layer {
-            let layer = Layer::load(&mut self.ck, g, pass.layer, window)?;
+            let storage = pass.storage_of_layer(g)?;
+            let layer = Layer::load(&mut self.ck, g, pass.layer, window, storage)?;
             self.layers.push(layer);
         }
         let layer = &self.layers[pass.layer];
@@ -306,12 +369,13 @@ impl Vision {
             intermediate,
             scores,
             probabilities,
+            weights,
             ..
         } = pass;
         layer.n1.forward(g, x, normal, tokens, dim)?;
-        layer.q.forward(g, normal, q, tokens)?;
-        layer.k.forward(g, normal, k, tokens)?;
-        layer.v.forward(g, normal, v, tokens)?;
+        layer.q.forward(g, normal, q, tokens, weights)?;
+        layer.k.forward(g, normal, k, tokens, weights)?;
+        layer.v.forward(g, normal, v, tokens, weights)?;
         g.vision_rope(q, tokens, self.heads, head, gw)?;
         g.vision_rope(k, tokens, self.heads, head, gw)?;
         g.vision_attention(
@@ -328,13 +392,17 @@ impl Vision {
             gw,
             layer.window,
         )?;
-        layer.o.forward(g, attended, projected, tokens)?;
+        layer.o.forward(g, attended, projected, tokens, weights)?;
         g.element(x, Some(projected), x, tokens * dim, 0, 1.)?;
         layer.n2.forward(g, x, normal, tokens, dim)?;
-        layer.fc1.forward(g, normal, intermediate, tokens)?;
+        layer
+            .fc1
+            .forward(g, normal, intermediate, tokens, weights)?;
         let inner = tokens * self.inter;
         g.element(intermediate, None, intermediate, inner, 3, 1.)?;
-        layer.fc2.forward(g, intermediate, projected, tokens)?;
+        layer
+            .fc2
+            .forward(g, intermediate, projected, tokens, weights)?;
         g.element(x, Some(projected), x, tokens * dim, 0, 1.)?;
         Ok(true)
     }
@@ -355,11 +423,14 @@ impl Vision {
         let adapted2 = Buffer::zeros(count * 4096)?;
         let width = self.projection.matrix.rows;
         let out = Buffer::zeros(count * width)?;
-        self.fc1.forward(g, &merged, &adapted, count)?;
+        self.fc1
+            .forward(g, &merged, &adapted, count, &pass.weights)?;
         g.element(&adapted, None, &adapted, count * 4096, 3, 1.)?;
-        self.fc2.forward(g, &adapted, &adapted2, count)?;
+        self.fc2
+            .forward(g, &adapted, &adapted2, count, &pass.weights)?;
         g.element(&adapted2, None, &adapted2, count * 4096, 3, 1.)?;
-        self.projection.forward(g, &adapted2, &out, count)?;
+        self.projection
+            .forward(g, &adapted2, &out, count, &pass.weights)?;
         g.norm(&out, None, None, &out, count, width, EPSILON, 0)?;
         let embeddings = out.to_floats(count * width)?;
         Ok(embeddings
@@ -554,6 +625,42 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    #[ignore = "requires the checkpoint and exclusive GPU access"]
+    fn the_largest_image_fits_and_encodes_the_same_with_layers_on_the_host() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let side = 128 * 14;
+        let image = RgbImage::from_fn(side, side, |x, y| {
+            image::Rgb([x / 7, y / 7, x * y / 991].map(|v| v.to_le_bytes()[0]))
+        });
+        let patches = Patches::of([&image, &image]);
+        assert_eq!(
+            patches.rows * patches.columns,
+            4 * Media::Image.max_tokens()
+        );
+        let encode = |vision: &mut Vision| {
+            let mut pass = vision.start(&gpu, &patches, Media::Image)?;
+            while vision.run_layer(&gpu, &mut pass)? {}
+            vision.finish(&gpu, &pass)
+        };
+        let on_gpu = |vision: &Vision| {
+            let layers = vision.layers.iter();
+            layers.filter(|l| l.q.matrix.weight.is_on_gpu()).count()
+        };
+        let root = Path::new("models/Muse-Glimmer-1.5-30B-NVFP4");
+
+        let full = Buffer::new(gpu.free_bytes()? - MEDIA_HEADROOM)?;
+        let mut vision = Vision::load(root, &gpu)?;
+        let streamed = encode(&mut vision)?;
+        assert_eq!(on_gpu(&vision), 0);
+        drop((full, vision));
+
+        let mut vision = Vision::load(root, &gpu)?;
+        let resident = encode(&mut vision)?;
+        assert_eq!(on_gpu(&vision), vision.layers.len());
+        assert!(streamed == resident, "the features differ");
+        Ok(())
+    }
     #[test]
     fn positions_follow_the_rows_and_columns_of_a_wide_image() {
         let (gh, gw) = (SIDE, 2 * SIDE);

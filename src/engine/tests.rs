@@ -259,7 +259,7 @@ fn the_drafter_never_reads_rows_of_another_conversation() {
 #[test]
 #[ignore = "requires both checkpoints and exclusive GPU access"]
 fn copies_of_the_head_follow_once_memory_is_free() {
-    let other_program = Buffer::new(8 << 30).unwrap();
+    let other_program = Buffer::new(10 << 30).unwrap();
     let mut engine = engine(0);
     engine.retry_heads();
     assert!(engine.heads_missing);

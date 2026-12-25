@@ -590,6 +590,9 @@ impl Buffer {
     pub(crate) const fn byte_len(&self) -> usize {
         self.bytes
     }
+    pub(crate) fn is_on_gpu(&self) -> bool {
+        self.storage == Storage::Device
+    }
     /// Pinned memory. No copy may still be running.
     pub(crate) fn host(&self) -> &[u8] {
         assert!(matches!(self.storage, Storage::Pinned));

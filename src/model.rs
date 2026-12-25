@@ -74,7 +74,12 @@ impl Matrix {
     pub fn load(ck: &mut Checkpoint, gpu: &Gpu, name: &str) -> Result<Self> {
         Self::load_in(ck, gpu, name, Storage::Device)
     }
-    fn load_in(ck: &mut Checkpoint, gpu: &Gpu, name: &str, storage: Storage) -> Result<Self> {
+    pub(crate) fn load_in(
+        ck: &mut Checkpoint,
+        gpu: &Gpu,
+        name: &str,
+        storage: Storage,
+    ) -> Result<Self> {
         let info = ck.info(&format!("{name}.weight"))?.clone();
         ensure!(info.shape.len() == 2, "matrix {name} must be 2D");
         let rows = info.shape[0];
@@ -249,16 +254,24 @@ impl Matrix {
     fn multiplies_packed(&self, n: usize) -> bool {
         n <= 16 && self.input_scale.is_none() && self.format == Format::Nvfp4
     }
-    pub fn dense(&self, gpu: &Gpu) -> Result<Buffer> {
-        let out = Buffer::zeros(self.rows * self.cols)?;
-        self.dense_into(gpu, &out)?;
-        Ok(out)
-    }
     fn dense_into(&self, gpu: &Gpu, out: &Buffer) -> Result<()> {
+        self.expand(gpu, &self.weight, self.scales()?, out)
+    }
+    /// `dense_into` by way of `staging` for a matrix in pinned host memory.
+    pub(crate) fn dense_through(&self, gpu: &Gpu, staging: &Scratch, out: &Buffer) -> Result<()> {
+        let (weight, scales) = (&self.weight, self.scales()?);
+        if weight.is_on_gpu() {
+            return self.dense_into(gpu, out);
+        }
+        gpu.copy(weight, 0, &staging.packed, 0, weight.byte_len() / 2)?;
+        gpu.copy(scales, 0, &staging.scales, 0, scales.byte_len() / 2)?;
+        self.expand(gpu, &staging.packed, &staging.scales, out)
+    }
+    fn expand(&self, gpu: &Gpu, weight: &Buffer, scales: &Buffer, out: &Buffer) -> Result<()> {
         ensure!(self.format != Format::Bf16, "matrix is already dense");
         gpu.dequant(
-            &self.weight,
-            self.scales()?,
+            weight,
+            scales,
             out,
             self.rows * self.cols,
             i32::from(self.format != Format::Nvfp4),
@@ -553,8 +566,8 @@ impl Layer {
 /// `Layer::prefill_mlp` takes less energy, by 3 to 7%.
 const STAGED_MLP_ROWS: usize = 1024;
 pub struct Scratch {
-    packed: Buffer,
-    scales: Buffer,
+    pub(crate) packed: Buffer,
+    pub(crate) scales: Buffer,
 }
 struct Activations {
     x: Buffer,
@@ -754,10 +767,10 @@ pub struct Model {
 /// Free VRAM that optional decode caches leave for lazy CUDA allocations
 /// after warmup.
 const DECODE_CACHE_HEADROOM: usize = 1 << 30;
-/// Free VRAM that conversations and the low-bit copies of the head leave. The
-/// vision encoder takes 1.7 GiB and its workspace for the largest image 1.1 GiB.
-/// With what CUDA adds, 3.3 GiB were measured.
-pub const MEDIA_HEADROOM: usize = 4416 << 20;
+/// Free VRAM that the low-bit copies of the head and the layers of the vision encoder
+/// leave. The largest image takes 1.4 GiB of it, with the parts of the encoder that are
+/// always on the GPU.
+pub const MEDIA_HEADROOM: usize = 1792 << 20;
 /// Negative log-likelihood of `next[i]` and the likeliest token for each row
 /// `i` of `width` raw logits.
 fn score_rows(
