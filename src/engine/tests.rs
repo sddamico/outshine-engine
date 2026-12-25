@@ -1011,8 +1011,8 @@ enum Act {
     Fork(usize, usize),
     HangUp(usize),
     Steps(usize),
-    /// No requests for a while.
-    Pause,
+    /// No requests for a while, which ends before or after so many parts of a backup.
+    Pause(usize),
     Restart,
 }
 const CLIENTS: usize = 6;
@@ -1024,7 +1024,7 @@ fn act() -> impl Strategy<Value = Act> {
         2 => (0..CLIENTS, 0..CLIENTS).prop_map(|(from, to)| Act::Fork(from, to)),
         2 => (0..CLIENTS).prop_map(Act::HangUp),
         6 => (1..80usize).prop_map(Act::Steps),
-        1 => Just(Act::Pause),
+        1 => (0..60usize).prop_map(Act::Pause),
         1 => Just(Act::Restart),
     ]
 }
@@ -1155,9 +1155,16 @@ impl Engine {
             }
             Act::HangUp(client) => clients[client].received = None,
             Act::Steps(steps) => (0..steps).for_each(|_| self.step()),
-            Act::Pause => {
+            Act::Pause(mut parts) => {
                 self.finish();
-                self.back_up();
+                for seat in 0..self.seats.len() {
+                    while parts > 0 && self.back_up_part(seat) {
+                        parts -= 1;
+                    }
+                }
+                if parts > 0 {
+                    self.back_up();
+                }
             }
             Act::Restart => {
                 self.finish();
@@ -1215,7 +1222,10 @@ fn whatever_clients_do_every_slot_holds_its_conversation() {
         let used = |seat: &Seat| !seat.slot.live.ids.is_empty();
         let seats = (0..engine.seats.len()).filter(|&seat| used(&engine.seats[seat]));
         let mut held: Vec<_> = seats.map(|seat| Held::by(engine, seat)).collect();
-        let stored: Vec<_> = engine.host_cache.transcripts().cloned().collect();
+        // Whole pages were copied ahead, and nothing can resume from them yet.
+        let stored = engine.host_cache.transcripts();
+        let stored = stored.filter(|t| !t.ids.len().is_multiple_of(PAGE_TOKENS));
+        let stored: Vec<_> = stored.cloned().collect();
         for conversation in stored.iter().take(4) {
             engine.forget();
             let (seat, reused, _) = engine.read(conversation, true);

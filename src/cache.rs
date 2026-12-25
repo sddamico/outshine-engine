@@ -137,6 +137,7 @@ struct Conversation<Page = Rc<Buffer>> {
     /// Codes of the first `coded` tokens.
     global: Vec<Page>,
     coded: usize,
+    /// None after `save_ahead`. Then only `save` can use the codes.
     rings: Vec<Page>,
     /// Oldest token in `rings`.
     first: usize,
@@ -360,6 +361,60 @@ impl HostCache {
             self.release(oldest);
         }
         Ok(self.spare.split_off(self.spare.len() - count))
+    }
+
+    /// Does a part of what `save` would: allocates a page, or if none is missing copies up
+    /// to `most` pages of codes and waits for them. Only whole pages, as these stay the
+    /// same while the conversation goes on. False when nothing is left to do.
+    pub fn save_ahead(&mut self, model: &Model, slot: &Slot, most: usize) -> bool {
+        self.copy_ahead(model, slot, most).unwrap_or_else(|error| {
+            tracing::warn!(%error, "pages not saved to host memory");
+            false
+        })
+    }
+    fn copy_ahead(&mut self, model: &Model, slot: &Slot, most: usize) -> Result<bool> {
+        if self.prepare(model, slot, &slot.live, 1) {
+            return Ok(true);
+        }
+        let whole = slot.sequence.coded() / PAGE_TOKENS;
+        let shared = self.shared_pages(&slot.live, whole * PAGE_TOKENS);
+        let mut pages = shared.to_vec();
+        let new = pages.len()..whole.min(pages.len() + most);
+        if new.is_empty() || self.pages(model, slot, slot.live.ids.len()).is_none() {
+            return Ok(false);
+        }
+        pages.extend(self.take(new.len())?);
+        let gpu = &model.gpu;
+        // The free pages may still receive an earlier conversation.
+        let copied = gpu
+            .wait_aside()
+            .and_then(|()| copy_codes(gpu, slot, new, &pages, Direction::ToHost(When::Before)))
+            .and_then(|()| gpu.sync());
+        if let Err(error) = copied {
+            self.recycle(pages);
+            return Err(error);
+        }
+        let tokens = pages.len() * PAGE_TOKENS;
+        let mut transcript = slot.live.clone();
+        transcript.truncate(tokens);
+        for i in (0..self.conversations.len()).rev() {
+            let c = &self.conversations[i];
+            if c.rings.is_empty() && c.transcript.common(&transcript) == c.position() {
+                self.release(i);
+            }
+        }
+        self.clock += 1;
+        self.conversations.push(Conversation {
+            transcript,
+            global: pages,
+            coded: tokens,
+            rings: Vec::new(),
+            first: tokens,
+            draft_first: tokens,
+            shared: false,
+            used: self.clock,
+        });
+        Ok(true)
     }
 
     /// Keeps `transcript`, all that the sequence of `slot` holds, in place of its own
@@ -810,6 +865,46 @@ mod tests {
         let mut distant = long.clone();
         distant.ids.truncate(9000);
         assert!(cache.find(&rig.model, &distant).is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the 30B checkpoint and exclusive GPU access"]
+    fn pages_copied_ahead_serve_only_the_text_they_came_from() -> Result<()> {
+        const BATCH: usize = 512;
+        const COMMON: usize = 3 * PAGE_TOKENS;
+        let mut rig = Rig::load(BATCH)?;
+        let mut cache = HostCache::new(4 << 30);
+        let long = rig.text(0, 38 * BATCH + 1)?;
+        let expected = rig.run(&long)?.0;
+        let mut other = rig.text(700, 30 * BATCH)?;
+        other.ids = [&long.ids[..COMMON], &other.ids[COMMON..]].concat();
+        // Two pages at a time.
+        let copy = |rig: &Rig, cache: &mut HostCache| {
+            let copied = || cache.save_ahead(&rig.model, &rig.slot, 2);
+            std::iter::repeat_with(copied)
+                .take_while(|&more| more)
+                .count()
+        };
+
+        rig.slot.sequence.position = 0;
+        rig.run(&other)?;
+        cache.prepare(&rig.model, &rig.slot, &other, usize::MAX);
+        assert_eq!(copy(&rig, &mut cache), 4, "seven whole pages");
+        assert!(cache.find(&rig.model, &other).is_none(), "it has no rings");
+
+        rig.slot.sequence.position = COMMON;
+        rig.run(&long)?;
+        cache.prepare(&rig.model, &rig.slot, &long, usize::MAX);
+        assert_eq!(copy(&rig, &mut cache), 3, "six pages after the common ones");
+        rig.keep(&mut cache, &long, false);
+        assert_eq!(cache.conversations.len(), 2, "one for each text");
+
+        rig.slot.rewind(0);
+        rig.run(&other)?;
+        let (index, tokens) = cache.find(&rig.model, &long).unwrap();
+        cache.restore(&rig.model, &mut rig.slot, index, tokens)?;
+        assert!(rig.run(&long)?.0 == expected, "logits differ");
         Ok(())
     }
 

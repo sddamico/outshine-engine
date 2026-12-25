@@ -162,8 +162,9 @@ replies the model generated.
 - The GPU holds the last conversation of each slot. Sliding layers keep up to 16,384 tokens
   instead of their 2,048-token window, so a client can edit or retry recent
   turns
-- After 200 ms without a request the server copies its keys and values to pinned
-  host memory, from where they return after another conversation has taken its place. After a
+- Between requests the server copies its keys and values to pinned host memory, from where
+  they return after another conversation has taken its place. It copies about 100 MiB at a
+  time and then looks for a request, and copies the last tokens after 200 ms without one. After a
   reply of more than about 13,000 tokens the copy from before the question stays,
   in case the client drops the reply. Conversations share the pages of a common
   beginning. The system prompt and tools are also kept on their own for

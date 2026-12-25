@@ -171,8 +171,11 @@ const WORTH_SAVING: usize = 1024;
 /// Host pages pinned during each pass of a prompt that another one follows, for
 /// its conversation. Pinning one takes 1 ms, and a full pass 60 ms or more.
 const PAGES_PER_PASS: usize = 8;
-/// How long the engine waits for the next turn before it copies conversations to
-/// host memory. The copy would hold that turn up, by 60 ms at 131K tokens.
+/// Pages of codes copied to host memory before the idle engine looks for a request
+/// again. They take 5 ms.
+const PAGES_AT_ONCE: usize = 8;
+/// How long the engine waits for the next turn before it copies the rest of the
+/// conversations to host memory. The copy would hold that turn up by 20 ms.
 const QUIET: Duration = Duration::from_millis(200);
 /// How long the encoder can hold up replies and prompts at a time. A layer that starts
 /// before runs to its end.
@@ -383,25 +386,25 @@ impl Engine {
     /// Waits for a request. Meanwhile it copies the conversations to host memory, so
     /// that others can displace them at once.
     fn next_job(&mut self, jobs: &mpsc::Receiver<Job>) -> Result<Option<Job>> {
-        loop {
+        // Each seat gets one turn, as those that do not fit the host cache together
+        // displace each other.
+        let mut seat = 0;
+        while seat < self.seats.len() {
             match jobs.try_recv() {
                 Ok(job) => return Ok(Some(job)),
                 Err(TryRecvError::Disconnected) => return Ok(None),
-                Err(TryRecvError::Empty) => {
-                    let (model, host_cache) = (&self.model, &mut self.host_cache);
-                    let mut slots = self.seats.iter().map(|seat| &seat.slot);
-                    if !slots.any(|slot| host_cache.prepare(model, slot, &slot.live, 1)) {
-                        break;
-                    }
-                }
+                Err(TryRecvError::Empty) if self.back_up_part(seat) => {}
+                Err(TryRecvError::Empty) => seat += 1,
             }
         }
         match jobs.recv_timeout(QUIET) {
             Err(RecvTimeoutError::Timeout) => {
+                let start = Instant::now();
                 self.back_up();
                 self.retry_heads();
                 self.failed = true;
                 self.check_gpu()?;
+                tracing::debug!(took = ?start.elapsed(), "conversations backed up");
                 Ok(jobs.recv().ok())
             }
             job => Ok(job.ok()),
@@ -416,6 +419,13 @@ impl Engine {
             Ok(complete) => self.heads_missing = !complete,
             Err(error) => tracing::warn!(%error, "no copy of the head"),
         }
+    }
+    /// Copies a few pages of the conversation on `seat` to host memory. False when only
+    /// `back_up` can go on.
+    fn back_up_part(&mut self, seat: usize) -> bool {
+        let seat = &self.seats[seat];
+        let host_cache = &mut self.host_cache;
+        seat.worth_saving() && host_cache.save_ahead(&self.model, &seat.slot, PAGES_AT_ONCE)
     }
     fn back_up(&mut self) {
         for seat in self.seats.iter().filter(|seat| seat.worth_saving()) {
