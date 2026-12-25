@@ -167,6 +167,16 @@ requires a separate agent and grader.
 ./artifacts/verify_attention_bench 152 536 1024 2304
 ```
 
+## Attention over long histories
+
+`tools/history_attention_bench.cu` times one global layer over 8K to 1M tokens of random INT8 codes, for passes of 1 to 1,536 rows or for the lanes of one verify pass. It takes about 1.9 GiB of VRAM. Built with another version of `chunk_attention.cuh` as `BASELINE`, it times both by turns and counts the outputs that differ. Many rows run into the power limit, so compare the two columns of a run rather than runs.
+
+```sh
+/opt/cuda/bin/nvcc -std=c++17 -O3 -gencode arch=compute_120a,code=sm_120a -DBASELINE='"/path/to/kernels/chunk_attention.cuh"' tools/history_attention_bench.cu -lcublasLt -lcublas -lnvidia-ml -o artifacts/history_attention_bench
+./artifacts/history_attention_bench -r 1,64,1536 131072 1048576
+./artifacts/history_attention_bench 32@262144+32@8192+32@8192
+```
+
 ## Native context retrieval with llama.cpp
 
 Use the same synthetic source prompt as the [Glimmer test](serving.md#native-context-on-a-32-gib-rtx-5090).

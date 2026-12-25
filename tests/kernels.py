@@ -1076,6 +1076,83 @@ for n, (window, capacity, pos) in itertools.product(
         out, attend(map(eight_bits, exact), hidden) if coarse else attend(exact, hidden)
     )
 
+
+class AttentionLane(C.Structure):
+    _fields_ = [
+        ("kc", C.c_void_p),
+        ("vc", C.c_void_p),
+        ("codes", C.POINTER(HistoryCodes)),
+        ("tree", C.POINTER(TreeRows)),
+        ("pos", C.c_int),
+        ("rows", C.c_int),
+        ("capacity", C.c_int),
+        ("window", C.c_int),
+    ]
+
+
+# Conversations that share a pass attend as each would alone, up to the order of their
+# sums. Their histories take different numbers of splits, but for two neighbours.
+tree = tree_rows(parents)
+lanes, caches = [], []
+for pos, n in ((700, 19), (40_000, 32), (5000, 13), (5010, 24)):
+    capacity = pos + n
+    kept, tiles = history_codes(capacity)
+    kc = torch.randn(capacity, kvh, dim, device=device, dtype=dtype)
+    vc = torch.randn_like(kc)
+    caches.append((kc, vc, tiles))
+    branches = C.pointer(tree) if n == len(parents) else None
+    lanes.append(
+        AttentionLane(
+            kc.data_ptr(), vc.data_ptr(), C.pointer(kept), branches, pos, n, capacity, capacity
+        )
+    )
+total = sum(lane.rows for lane in lanes)
+q = torch.randn(total, qh, dim, device=device, dtype=dtype)
+k, v = (torch.randn(total, kvh, dim, device=device, dtype=dtype) for _ in range(2))
+out, gate = torch.empty_like(q), torch.randn_like(q)
+call(
+    "gl_lane_attention",
+    ctx,
+    ptr(q),
+    ptr(k),
+    ptr(v),
+    ptr(gate),
+    ptr(out),
+    (AttentionLane * len(lanes))(*lanes),
+    len(lanes),
+    C.c_float(1e-6),
+    C.c_float(10000),
+    C.c_float(3),
+)
+start = 0
+for lane in lanes:
+    own = slice(start, start + lane.rows)
+    alone = torch.empty_like(q[own])
+    # The pass left its prepared queries and keys in place.
+    call(
+        "gl_tree_attention",
+        ptr(q[own]),
+        ptr(k[own]),
+        ptr(v[own]),
+        C.c_void_p(lane.kc),
+        C.c_void_p(lane.vc),
+        ptr(alone),
+        lane.pos,
+        lane.rows,
+        lane.capacity,
+        lane.window,
+        qh,
+        kvh,
+        dim,
+        ctx,
+        ptr(gate[own]),
+        lane.tree,
+        lane.codes,
+    )
+    torch.testing.assert_close(out[own], alone, atol=2**-6, rtol=2**-6)
+    start += lane.rows
+del lanes, caches
+
 # Keeping rows 0, 3, 6 and 7 of a pass moves them to its first four slots.
 buffers = [torch.randn(slots, 300, device=device, dtype=dtype) for slots in (40, 16, 23)]
 before = [b.clone() for b in buffers]

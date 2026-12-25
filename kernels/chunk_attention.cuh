@@ -421,7 +421,8 @@ __device__ __forceinline__ void attend_chunk(const ChunkAttention &a, int block,
           make_float2(acc[n][2 * h], acc[n][2 * h + 1]);
   }
 }
-// Grid: [token blocks, KV heads, splits]. Prompts do without the tree's masks.
+// Grid: [token blocks, KV heads, splits], which lanes put in one dimension
+// since each has its own splits. Prompts do without the tree's masks.
 template <bool Tree>
 __global__ void __launch_bounds__(CA_THREADS)
     chunk_attention(const __grid_constant__ ChunkAttention a) {
@@ -429,23 +430,52 @@ __global__ void __launch_bounds__(CA_THREADS)
 }
 __global__ void __launch_bounds__(CA_THREADS)
     lane_attention(const __grid_constant__ ChunkLanes l) {
-  const int i = l.of(blockIdx.x);
-  attend_chunk<true>(l.lane[i], blockIdx.x - l.first[i], blockIdx.y,
-                     blockIdx.z);
+  const int i = l.of(blockIdx.x), block = blockIdx.x - l.first[i];
+  const int blocks = (l.lane[i].rows + CA_WARPS - 1) / CA_WARPS;
+  attend_chunk<true>(l.lane[i], block % blocks, block / blocks % CA_KV_HEADS,
+                     block / (blocks * CA_KV_HEADS));
 }
 
-// The fewest splits that leave few SMs idle in the last round of blocks.
-static int chunk_attention_splits(int blocks, int tiles, int limit, int sms) {
-  limit = std::min({128, std::max(1, tiles), limit});
-  int best = 1;
-  float filled = 0;
-  for (int s = 1; s <= limit; s++) {
-    const int ctas = blocks * s, rounds = (ctas + sms - 1) / sms;
-    const float fill = float(ctas) / float(rounds * sms);
-    if (fill > filled + 0.02f)
-      best = s, filled = fill;
+// What a launch reads for one conversation.
+struct ChunkShare {
+  int rows, tiles;
+  int splits;
+  [[nodiscard]] int blocks() const {
+    return (rows + CA_WARPS - 1) / CA_WARPS * CA_KV_HEADS;
   }
-  return best;
+  [[nodiscard]] size_t records() const {
+    return size_t(rows) * CA_KV_HEADS * CA_HEADS * splits;
+  }
+};
+// Chooses the fewest splits that leave few SMs idle in the last round of
+// blocks. Those of each share follow its tiles, so that all blocks read about
+// as many, and their records must fit `bytes`.
+static void chunk_attention_splits(ChunkShare *shares, int count, size_t bytes,
+                                   int sms) {
+  int longest = 1;
+  for (int i = 0; i < count; i++)
+    longest = std::max(longest, shares[i].tiles);
+  ChunkShare tried[CA_LANES];
+  std::copy_n(shares, count, tried);
+  float filled = 0;
+  for (int s = 1; s <= std::min(128, longest); s++) {
+    int blocks = 0;
+    size_t records = 0;
+    for (int i = 0; i < count; i++) {
+      ChunkShare &share = tried[i];
+      share.splits = std::max(1, (share.tiles * s + longest - 1) / longest);
+      blocks += share.blocks() * share.splits;
+      records += share.records();
+    }
+    if (records * CA_RECORD > bytes)
+      break;
+    const int rounds = (blocks + sms - 1) / sms;
+    const float fill = float(blocks) / float(rounds * sms);
+    if (fill > filled + 0.02f) {
+      filled = fill;
+      std::copy_n(tried, count, shares);
+    }
+  }
 }
 
 // Moves the ends of `codes` past a pass that reads `tiles` tiles from tile
@@ -532,9 +562,9 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
     const int rows = std::min(most_rows, a.rows - a.first_row);
     const int blocks = (rows + CA_WARPS - 1) / CA_WARPS;
     const int heads = rows * row_heads;
-    a.splits = chunk_attention_splits(
-        blocks * CA_KV_HEADS, read / launches,
-        int(CA_PARTIAL / (heads * CA_RECORD * launches)), c->sms);
+    ChunkShare share{rows, read / launches, 1};
+    chunk_attention_splits(&share, 1, CA_PARTIAL / launches, c->sms);
+    a.splits = share.splits;
     a.records = a.splits * launches;
     a.partial = a.ml + size_t(heads) * a.records * 2;
     for (int i = 0; i < launches; i++) {
@@ -560,14 +590,15 @@ static cudaError_t launch_chunk_attention(Context *c, ChunkAttention a,
 static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
                                          HistoryCodes *const *codes, bf16 *out,
                                          const bf16 *gate) {
-  constexpr int smem = sizeof(ChunkShared), row_heads = CA_KV_HEADS * CA_HEADS;
+  constexpr int smem = sizeof(ChunkShared);
   if (auto e = cudaFuncSetAttribute(
           lane_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem))
     return e;
   ChunkLanes coded = l;
-  int rows = 0, blocks = 0, missing = 0, read = 0;
+  ChunkShare shares[CA_LANES];
+  int missing = 0;
   for (int i = 0; i < CA_LANES; i++) {
-    l.first[i] = blocks, coded.first[i] = missing;
+    coded.first[i] = missing;
     if (i >= count)
       continue;
     ChunkAttention &a = l.lane[i];
@@ -580,9 +611,7 @@ static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
     fresh.first_tile = std::max(a.first_tile, from);
     fresh.tile_count -= fresh.first_tile - a.first_tile;
     missing += fresh.tile_count;
-    rows += a.rows;
-    blocks += (a.rows + CA_WARPS - 1) / CA_WARPS;
-    read = std::max(read, std::min(a.pos + CA_WARPS, a.window) / CA_KEYS);
+    shares[i] = {a.rows, a.tile_count, 1};
   }
   const dim3 tiles(missing, 2 * CA_KV_HEADS);
   if (int(tiles.x * tiles.y) <= c->sms)
@@ -590,21 +619,34 @@ static cudaError_t launch_lane_attention(Context *c, ChunkLanes l, int count,
   else
     lane_codes<CA_WARPS><<<tiles, CA_THREADS>>>(coded);
 
-  const int heads = rows * row_heads;
-  const int splits =
-      chunk_attention_splits(blocks * CA_KV_HEADS, read,
-                             int(CA_PARTIAL / (heads * CA_RECORD)), c->sms);
+  chunk_attention_splits(shares, count, CA_PARTIAL, c->sms);
+  size_t records = 0;
+  for (int i = 0; i < count; i++)
+    records += shares[i].records();
   auto *ml = (float *)((char *)c->chunk_workspace + CA_CODES);
-  float *partial = ml + size_t(heads) * splits * 2;
-  for (int i = 0, record = 0; i < count; i++) {
+  float *partial = ml + records * 2;
+  int blocks = 0;
+  for (int i = 0; i < CA_LANES; i++) {
+    l.first[i] = blocks;
+    if (i >= count)
+      continue;
     ChunkAttention &a = l.lane[i];
-    a.splits = a.records = splits;
-    a.ml = ml + size_t(record) * 2,
-    a.partial = partial + size_t(record) * CA_DIM;
-    record += a.rows * row_heads * splits;
+    a.splits = a.records = shares[i].splits;
+    a.ml = ml, a.partial = partial;
+    ml += shares[i].records() * 2, partial += shares[i].records() * CA_DIM;
+    blocks += shares[i].blocks() * shares[i].splits;
   }
-  lane_attention<<<dim3(blocks, CA_KV_HEADS, splits), CA_THREADS, smem>>>(l);
-  launch_combine<16>(heads, splits, ml, partial, out, gate);
+  lane_attention<<<blocks, CA_THREADS, smem>>>(l);
+  // Neighbours with as many splits share a launch.
+  for (int i = 0; i < count;) {
+    const ChunkAttention &a = l.lane[i];
+    int heads = 0;
+    for (; i < count && shares[i].splits == a.splits; i++)
+      heads += shares[i].rows * CA_KV_HEADS * CA_HEADS;
+    launch_combine<16>(heads, a.splits, a.ml, a.partial, out, gate);
+    out += size_t(heads) * CA_DIM;
+    gate = gate ? gate + size_t(heads) * CA_DIM : nullptr;
+  }
   return cudaGetLastError();
 }
 
