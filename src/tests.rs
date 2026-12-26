@@ -454,6 +454,14 @@ proptest! {
         let call = tool_block(&edit("", &value), "Edit", &[tool], "id").unwrap();
         prop_assert_eq!(&call["input"]["code"], &value);
     }
+
+    #[test]
+    fn a_number_reaches_the_tool_to_the_last_digit(value in proptest::num::f64::NORMAL) {
+        let tool: Tool = serde_json::from_value(json!({"name":"Edit",
+            "input_schema":{"properties":{"code":{"type":"number"}}}})).unwrap();
+        let call = tool_block(&edit("", &format!("{value:?}")), "Edit", &[tool], "id").unwrap();
+        prop_assert_eq!(call["input"]["code"].as_f64(), Some(value));
+    }
 }
 
 #[test]
