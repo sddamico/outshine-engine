@@ -9,7 +9,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.client import HTTPResponse
 from pathlib import Path
 from typing import IO, Any, NamedTuple
@@ -119,14 +119,23 @@ class Server:
 
     def completed(self, since: int, count: int = 1) -> list[Json]:
         """Wait for `count` requests to end after `since` and return what the server measured."""
+        return self.wait_for(
+            lambda log: [fields for line in log.splitlines() if (fields := parse_log_line(line))],
+            since,
+            count,
+        )
+
+    def passes(self, since: int, count: int = 1) -> int:
+        """Wait for `count` replies to end after `since` and return how many passes they took."""
+        found = self.wait_for(lambda log: re.findall(r" verifies=(\d+)", log), since, count)
+        return sum(map(int, found))
+
+    def wait_for[T](self, find: Callable[[str], list[T]], since: int, count: int) -> list[T]:
         deadline = time.monotonic() + 10
-        while True:
-            lines = self.logged(since).splitlines()
-            requests = [fields for line in lines if (fields := parse_log_line(line))]
-            if len(requests) >= count:
-                return requests
-            assert time.monotonic() < deadline, f"{len(requests)} of {count} requests completed"
+        while len(found := find(self.logged(since))) < count:
+            assert time.monotonic() < deadline, f"{len(found)} of {count} logged"
             time.sleep(0.05)
+        return found
 
     def logged(self, since: int) -> str:
         with self.log.open("rb") as log:

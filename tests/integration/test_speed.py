@@ -10,6 +10,7 @@ import threading
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from statistics import median
 
 import pytest
 
@@ -44,25 +45,42 @@ def coding() -> list[Json]:
     return [{**body, **options} for body in list(bodies.values())[:4]]
 
 
-@pytest.mark.parametrize("conversations", [1, 4])
-def test_generation(
-    server: Server, coding: list[Json], conversations: int, *, record: bool
-) -> None:
+def decode_seconds(request: Json) -> float:
+    return request["output_tokens"] / request["decode_tokens_per_second"]
+
+
+def test_generation(server: Server, coding: list[Json], *, record: bool) -> None:
     """Tokens per second of a reply, once its prompt is read."""
 
     def measure() -> float:
         since = server.mark()
-        with ThreadPoolExecutor(conversations) as pool:
-            list(pool.map(server.ask, coding))
+        for body in coding:
+            server.ask(body)
         requests = server.completed(since, len(coding))
-        seconds = [r["output_tokens"] / r["decode_tokens_per_second"] for r in requests]
-        return sum(r["output_tokens"] for r in requests) / sum(seconds)
+        return sum(r["output_tokens"] for r in requests) / sum(map(decode_seconds, requests))
 
     measure()
-    # Side by side, rounding picks one of a few replies, and drafts fit some better. Three
-    # trials miss the fastest one time in six.
-    best = max(measure() for _ in range(4 * TRIALS))
-    compare(f"generation_of_{conversations}", best, 1 - SLOWER, record=record)
+    best = max(measure() for _ in range(TRIALS))
+    compare("generation_of_1", best, 1 - SLOWER, record=record)
+
+
+def test_passes_of_four_conversations(server: Server, coding: list[Json], *, record: bool) -> None:
+    """Milliseconds from one pass of a reply to its next beside three others.
+
+    Side by side, rounding picks one of a few replies, and drafts fit some better. That
+    decides how many passes a reply takes, but hardly how long one lasts.
+    """
+
+    def measure() -> float:
+        since = server.mark()
+        with ThreadPoolExecutor(len(coding)) as pool:
+            list(pool.map(server.ask, coding))
+        seconds = sum(map(decode_seconds, server.completed(since, len(coding))))
+        return 1000 * seconds / server.passes(since, len(coding))
+
+    measure()
+    typical = median(measure() for _ in range(3 * TRIALS))
+    compare("pass_of_4_milliseconds", typical, 1 + SLOWER, record=record)
 
 
 def test_reading_a_long_prompt(server: Server, *, record: bool) -> None:
