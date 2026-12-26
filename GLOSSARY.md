@@ -32,6 +32,9 @@
 - **Warm request**: a benchmark request that repeats a primed document, so most of its prompt is reused
 - **Public TTFT**: time from sending a request to its first streamed public text; it includes prefill and any private reasoning
 - **Baseline and candidate**: the reference commit and the commit being judged against it by `tests/benchmark.py compare`
+- **Attempt**: one Claude Code session at a coding task and the grade of its patch. A task has as many per engine as the run has repeats
+- **Grade**: 1 if the committed patch passes all tests that the task requires, else 0. An attempt that the server, Docker or a hang cut short has an error instead of a grade
+- **Reference engine**: the engine that Outshine is compared with on coding tasks, serving the same checkpoint with 16-bit keys and values
 - **Sequence**: what the target holds of one conversation on the GPU: its sliding rings, the pages of its global layers and its position
 - **Context** of the drafter: what the drafter holds of one conversation, its rings of keys and values and how far it has observed the target
 - **Page**: the history codes of 2,048 positions in all 13 global layers, 13.4 MiB. Conversations with the same beginning hold its pages together, until one of them writes to a page and gets its own copy. A **page pool** holds the pages that all conversations take from, and its size is the **shared context**

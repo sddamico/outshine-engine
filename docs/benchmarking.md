@@ -233,39 +233,98 @@ extra VRAM.
 ./artifacts/mlp_scale_bench
 ```
 
-## Claude Code on two Hard12 tasks
+## Coding tasks
 
-Use [the coding server](serving.md#claude-code) with the native Claude
-Code executable, Python 3.11+, Docker and `socat`. The harness uses the
-`termenv-preserve-ansi-resets` and `sqlfmt-create-table-ddl-formatting` tasks
-of Hard12, which is `ibragim-badertdinov/hard12` on Harbor Hub. `--dataset` names the
-directory of a copy. The harness never pulls Docker images, so pull those of the two tasks
-first. `--claude PATH` and `--port PORT` change where Claude Code and the server are.
+`tests/claude_harbor.py` lets Claude Code work on coding tasks in Harbor's format and grades each
+patch with the task's hidden tests. It needs the native Claude Code executable, Python 3.12+, Docker
+and `socat`. The harness never pulls images, so pull those of the tasks first:
+`sed -n 's/^docker_image = "\(.*\)"/\1/p' deep-swe/tasks/*/task.toml | xargs -n1 docker pull`.
+
+The client gets the task's instruction, the pinned checkout and six tools (Read, Edit, Write, Bash,
+Glob and Grep). It runs in an offline container that reaches only the Messages API of the local
+server. The grader gets a fresh container and the Git diff from the base commit to the client's
+HEAD, so uncommitted edits do not count.
 
 ```sh
-python3 tests/claude_harbor.py --dataset hard12 --effort high --turns 45 --output artifacts/hard12-high
-python3 tests/claude_harbor.py --dataset hard12 --effort medium --turns 45 --output artifacts/hard12-medium
+python3 tests/claude_harbor.py check --dataset deep-swe/tasks --output artifacts/check
+python3 tests/claude_harbor.py run --dataset deep-swe/tasks --tasks tests/fixtures/deepswe.txt \
+  --engine outshine --effort high --repeats 2 --output artifacts/coding/outshine
 ```
 
-These commands use the running server's sampling defaults. Record the
-temperature, reasoning guard and draft settings with each result. Use
-`OUTSHINE_DEFAULT_TEMPERATURE=0` when launching the coding server to
-compare against greedy decoding. The client sends the same task at each
-effort, and sampled runs can follow different paths.
+- `check` runs without a model. The reference solution of each task has to be graded 1 and an empty
+  patch 0
+- `run` takes a copy of the client with `--claude`, because Claude Code updates itself. Runs that
+  are compared need the same one
+- An attempt ends after 200 requests with tool calls (`--turns`) or 400,000 output tokens
+  (`--output-tokens`), not after a time, so a slower server loses no tasks for its speed
+- `<output>/<task>/<attempt>/` has the client's events, the committed patch, the grader's log and
+  `result.json`. Only `reward: 1` means that all required tests passed
+- An attempt without a grade has an `error` instead: the server failed or was gone, the image was
+  missing, or the client or the grader hung. The same command repeats those and keeps the rest, also
+  after an interruption
+- `--jobs` and `--graders` are how many clients and graders run at a time. Containers start only
+  while 25 GB of memory are available (`--reserve-gb`)
 
-Choose a fresh output directory for each run. Use `--task` to run just one
-task and `--turns` to change the 100-turn limit. The client gets the original
-instructions, the pinned checkout and six tools (Read, Edit, Write, Bash,
-Glob and Grep). It runs in an offline container with only the local Messages
-socket and read-only launcher, client and socket forwarding script mounted.
-The verifier gets a fresh container and the binary Git diff from the specified
-base commit to the agent's HEAD. Uncommitted edits do not count.
+### Outshine against a reference engine
 
-Every task directory contains the event stream, stderr, status, committed
-patch, verifier log and `result.json`. A successful Claude Code exit means
-the session finished. Only `reward: 1` means the task passed all required
-tests. Client turns can include parallel tool calls. Use fixed request
-replays when measuring inference changes in isolation.
+The question is whether the model solves as many tasks on Outshine as on an engine that serves the
+same weights more exactly. This was written down before the first run.
+
+**Tasks.** [DeepSWE 1.1](https://github.com/datacurve-ai/deep-swe) at `0b9fabb`: features to add to
+91 open source projects in Go, TypeScript, Python, JavaScript and Rust, written for the benchmark
+and graded by hidden tests. All 113 are in `tests/fixtures/deepswe.txt`, because all passed `check`.
+Their images take about 93 GB in Docker. Meta reports
+[74.1%](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B#benchmarks) for this model with
+mini-swe-agent at effort `xhigh`, over four attempts per task
+([method](https://research.meta.ai/static/muse-glimmer-1-5-evaluation-methodology)). Claude Code at
+`high` is another setup, so only the two engines compare with each other. Epoch AI found that
+[at least 23 tasks](https://epoch.ai/benchmarks/deepswe/review) can reject a correct patch, mostly
+when it adds tests whose names collide with the hidden ones. That lowers both scores and adds noise,
+but favors neither engine.
+
+**Engines.** Both serve Meta's NVFP4 checkpoint, draft with DFlash2 and have four conversations at a
+time.
+
+| | Outshine | Infernix, the reference |
+| --- | --- | --- |
+| Keys and values of global layers | 8 bits | 16 bits, `--kv-dtype bf16`. Its default is 8 |
+| Activations of attention in prompts | two 4-bit terms | 16 bits, `--reproducible` |
+| Temperature, top-p, top-k | 1, 0.95, 64: the client sends none | the same defaults |
+| Reasoning that repeats itself | `OUTSHINE_REASONING_GUARD=0` | `--reasoning-loop off`. The two guards measure differently |
+| Part of the output reserved for the answer | none | `--no-thinking-answer-room` |
+| End of the turn while reasoning | allowed | `--end-in-thinking allow` |
+| Text that looks like control tokens | `OUTSHINE_ESCAPES=template` | the checkpoint's template |
+| Earlier reasoning in the prompt | kept | kept |
+| Context | 262,144 | 262,144 |
+
+One difference stays. When the model writes a malformed tool call, Outshine fails the request and
+the client asks again, while Infernix returns the call as text, which ends the session. That favors
+Outshine, so the comparison counts repeated requests.
+
+```sh
+export OUTSHINE_CONVERSATIONS=4 OUTSHINE_SHARED_CONTEXT=1048576 OUTSHINE_REASONING_GUARD=0 OUTSHINE_ESCAPES=template
+bench() {
+  python3 tests/claude_harbor.py run --dataset deep-swe/tasks --tasks tests/fixtures/deepswe.txt \
+    --claude claude-2.1.358 --effort high --repeats 2 --engine "$1" --output "artifacts/coding/$1"
+}
+export -f bench
+docs/comparison/serve/outshine.sh bash -c 'bench outshine'
+INFERNIX=~/infernix docs/comparison/serve/infernix-reference.sh bash -c 'bench infernix'
+python3 tests/harbor_compare.py artifacts/coding/infernix artifacts/coding/outshine
+```
+
+**Analysis.** `tests/harbor_compare.py` pairs the engines by task. The result is the mean difference
+of the tasks' scores with a 95% interval from resampling the tasks. It is read once, after both runs
+are complete. Attempts without a grade are left out, and a second line counts them as unsolved. The
+first request of a task has to have the same number of tokens on both engines, or their prompts
+differ.
+
+**Size.** Two attempts per engine at every task. Simulated on the
+[public attempts](https://deepswe.datacurve.ai/) of 33 setups that solve 60-75% of these
+tasks, that gives a 95% interval of about ±6 points. A loss of 15 points is found in 99% of runs and
+one of 10 points in 86%, but one of 5 points only in 34%. So a run that finds no difference rules
+out a large loss and says little about one below 10 points. Finding 5 points in 80% of runs takes
+seven attempts per engine.
 
 ## DFlash2 projection microbenchmark
 

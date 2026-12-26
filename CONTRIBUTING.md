@@ -57,4 +57,4 @@ It needs Claude Code, `bwrap`, `socat` and Git on Linux. Claude Code runs in an 
 - `--long` adds a session that edits a file using about 145,000 tokens of code from commit `9928cc9`, and answers a follow-up after resuming
 - `--native` does the same with at least a million tokens in every turn. Set `OUTSHINE_CONTEXT=1048576` for the server and the test, and allow ten minutes for the first prefill
 
-[Coding benchmarks](docs/benchmarking.md#claude-code-on-two-hard12-tasks) has two larger tasks in isolated containers.
+[Coding tasks](docs/benchmarking.md#coding-tasks) has a benchmark of larger tasks in isolated containers.
