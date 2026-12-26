@@ -18,12 +18,14 @@ jobs=$(($(nproc) / ${#targets[@]}))
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 pids=()
+# An accepted image of 130 megapixels takes 20 s in this build, and over a minute on a busy
+# machine, so only what takes minutes counts as endless.
 for target in "${targets[@]}"; do
   mkdir -p "fuzz/corpus/$target"
   cargo fuzz run "${options[@]}" --jobs "$((jobs > 0 ? jobs : 1))" "$target" \
     "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
     -dict=fuzz/tokens.dict -max_total_time="$seconds" -max_len=8192 \
-    -timeout=60 -rss_limit_mb=4096 -ignore_timeouts=0 -ignore_ooms=0 \
+    -timeout=300 -rss_limit_mb=4096 -ignore_timeouts=0 -ignore_ooms=0 \
     >"$logs/$target" 2>&1 &
   pids+=($!)
 done
