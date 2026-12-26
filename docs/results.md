@@ -1,6 +1,35 @@
 # Results
 
-Validated on December 19–25, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+Validated on December 19–26, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+
+## A night of random clients and fuzzing at `e3765cd`
+
+Run on 2026-12-26 with the settings of a server for four conversations that share
+1,048,576 tokens.
+
+| Run | Amount | Found |
+| --- | --- | --- |
+| Seven random clients on one server, 135 minutes | 3,301 requests, 288 damaged requests, 212 hang-ups, 7 restarts | Nothing |
+| Random sessions of six clients on the engine | 21 batches of 40 passed, 2 failed | A wrong rule in the test |
+| Fuzzing request bodies, 4.8 hours | 170 million inputs | Nothing |
+| Fuzzing checkpoint headers, 4.8 hours | 1.9 billion inputs | Nothing |
+| Fuzzing replies, until the first finding after 4 hours | | A changed digit |
+| Fuzzing images, until the first finding after 1.2 hours | | A slow image |
+
+- **Random clients** asked for code words hidden in their own documents, up to 737K tokens
+  into a conversation. No reply held the code word of another client, no request failed
+  without a reason, and at least 643 MiB of GPU memory stayed free. 2,667 answers were right
+  and 26 wrong. 18 of those asked for a document that the client itself had dropped, one for
+  two documents of one name, and in two the model used up its tokens without an answer, which
+  it also does without other clients. The other five were not saved
+- **The wrong rule** expected a stored conversation of exactly 1,024 tokens to be restored,
+  which saves one token too few
+- **The changed digit** was the last of a number in the arguments of a tool: about one in ten
+  numbers with 16 or 17 significant digits reached the client changed. Numbers of up to 12
+  decimals did not
+- **The slow image** is a JPEG of 906 bytes that says it has 65,495 by 2,018 pixels. It takes
+  3.4 s on one CPU thread in a release build, as other images of that size, and passed the
+  fuzzer's limit of 60 s only on the busy machine
 
 ## Native context at `e3765cd`
 
