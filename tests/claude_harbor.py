@@ -105,6 +105,8 @@ def project(args: argparse.Namespace, spec: Json) -> Generator[str]:
                 "-e", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1",
                 # A faster model would look at a background command more often before it ends.
                 "-e", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1",
+                # Engines differ in whether the model sees the placeholder tool that this would add.
+                "-e", "ENABLE_TOOL_SEARCH=false",
                 "-e", f"OUTSHINE_CONTEXT={args.context}",
                 "-e", f"OUTSHINE_EFFORT={args.effort}",
             ) as cid:

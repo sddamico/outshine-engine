@@ -268,7 +268,8 @@ python3 tests/claude_harbor.py run --dataset deep-swe/tasks --tasks tests/fixtur
 ### Outshine against a reference engine
 
 The question is whether the model solves as many tasks on Outshine as on an engine that serves the
-same weights more exactly. This was written down before the first run.
+same weights more exactly. This was written down before the first run. Only eight tasks had one
+attempt per engine before, to time them and to compare the prompts, and those do not count.
 
 **Tasks.** [DeepSWE 1.1](https://github.com/datacurve-ai/deep-swe) at `0b9fabb`: features to add to
 91 open source projects in Go, TypeScript, Python, JavaScript and Rust, written for the benchmark
@@ -295,11 +296,18 @@ time.
 | End of the turn while reasoning | allowed | `--end-in-thinking allow` |
 | Text that looks like control tokens | `OUTSHINE_ESCAPES=template` | the checkpoint's template |
 | Earlier reasoning in the prompt | kept | kept |
+| Current date in the system prompt | none, clients give it | the template's line is taken out |
 | Context | 262,144 | 262,144 |
 
-One difference stays. When the model writes a malformed tool call, Outshine fails the request and
-the client asks again, while Infernix returns the call as text, which ends the session. That favors
-Outshine, so the comparison counts repeated requests.
+Claude Code's tool search is off, because Infernix shows the model the placeholder tool that it adds
+and Outshine does not. With that, recorded sessions of up to 181 messages have the same number of
+tokens on both engines, except after a failed tool call. Two differences stay:
+
+- The result of a failed tool call begins with `Tool error: ` on Outshine and with `[tool_error]` on
+  Infernix
+- When the model writes a malformed tool call, Outshine fails the request and the client asks again,
+  while Infernix returns the call as text, which ends the session. That favors Outshine, so the
+  comparison counts repeated requests
 
 ```sh
 export OUTSHINE_CONVERSATIONS=4 OUTSHINE_SHARED_CONTEXT=1048576 OUTSHINE_REASONING_GUARD=0 OUTSHINE_ESCAPES=template
@@ -324,7 +332,9 @@ differ.
 tasks, that gives a 95% interval of about ±6 points. A loss of 15 points is found in 99% of runs and
 one of 10 points in 86%, but one of 5 points only in 34%. So a run that finds no difference rules
 out a large loss and says little about one below 10 points. Finding 5 points in 80% of runs takes
-seven attempts per engine.
+seven attempts per engine. The eight timed tasks took 5 minutes per attempt on Outshine and 9 on the
+reference, four at a time. That makes about 13 GPU hours for both engines, or 9 to 19 with the spread
+between tasks.
 
 ## DFlash2 projection microbenchmark
 
