@@ -1222,8 +1222,10 @@ fn whatever_clients_do_every_slot_holds_its_conversation() {
         let used = |seat: &Seat| !seat.slot.live.ids.is_empty();
         let seats = (0..engine.seats.len()).filter(|&seat| used(&engine.seats[seat]));
         let mut held: Vec<_> = seats.map(|seat| Held::by(engine, seat)).collect();
-        // Whole pages were copied ahead, and nothing can resume from them yet.
+        // Whole pages were copied ahead, and nothing can resume from them yet. The last token is
+        // always read again, so of `WORTH_SAVING` tokens too few are left to bring back.
         let stored = engine.host_cache.transcripts();
+        let stored = stored.filter(|t| t.ids.len() > WORTH_SAVING);
         let stored = stored.filter(|t| !t.ids.len().is_multiple_of(PAGE_TOKENS));
         let stored: Vec<_> = stored.cloned().collect();
         for conversation in stored.iter().take(4) {
