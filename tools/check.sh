@@ -48,7 +48,7 @@ python_lint() {
   ruff check .
   ruff format --check .
   basedpyright --pythonpath "$python"
-  "$python" -m unittest tests/test_benchmark.py
+  "$python" -m unittest tests/test_benchmark.py tests/test_harbor.py
 }
 shell_lint() {
   shellcheck "${scripts[@]}"

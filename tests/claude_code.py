@@ -160,18 +160,18 @@ def ask(
     return result["session_id"], report["answer"], list(calls.values())
 
 
-def client_args(parser: argparse.ArgumentParser) -> argparse.Namespace:
+def add_client_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8001")))
     parser.add_argument("--claude", type=Path, help="path to the native Claude Code binary")
-    args = parser.parse_args()
-    cli = args.claude or Path.home() / ".local/bin/claude"
-    if not args.claude and not cli.exists() and (found := shutil.which("claude")):
+
+
+def native_client(parser: argparse.ArgumentParser, chosen: Path | None) -> Path:
+    cli = chosen or Path.home() / ".local/bin/claude"
+    if not chosen and not cli.exists() and (found := shutil.which("claude")):
         cli = Path(found)
     if not cli.is_file():
         parser.error("provide a native Claude Code binary with --claude")
-
-    args.claude = cli.resolve()
-    return args
+    return cli.resolve()
 
 
 def page_table(start: int, count: int) -> str:
@@ -237,7 +237,9 @@ def main() -> None:
     length.add_argument(
         "--native", action="store_true", help="pad the snapshot past one million input tokens"
     )
-    args = client_args(parser)
+    add_client_args(parser)
+    args = parser.parse_args()
+    args.claude = native_client(parser, args.claude)
     fff = shutil.which("fff-mcp") if args.fff else None
     if args.fff and not fff:
         parser.error("--fff requires fff-mcp on PATH")
