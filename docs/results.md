@@ -1,6 +1,61 @@
 # Results
 
-Validated on December 19–23, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+Validated on December 19–25, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+
+## Native context at `e3765cd`
+
+One RTX 5090, 1,048,576 tokens shared by four conversations, measured on 2026-12-25.
+
+### One conversation
+
+`outshine-engine` reads source code, then a turn of 400 or 1,024 more tokens. Measured
+at `370d635`, whose kernels give the same bits for one conversation.
+
+| Tokens | Cold read (s) | Next turn, 400 tokens (ms) | Next turn, 1,024 tokens (ms) |
+| ---: | ---: | ---: | ---: |
+| 131K | 9.5 | 47 | 108 |
+| 262K | 24.9 | 66 | 159 |
+| 524K | 74.7 | 105 | 264 |
+| 786K | 151 | 149 | 380 |
+| 1,040K | 250 | 191 | 492 |
+
+Around the passes, a turn at 975K tokens now takes 33 instead of 565 ms from the request
+to its first pass, and 0.39 instead of 0.90 s in all. A 6K prompt that arrives during a
+cold read of 974K tokens starts its reply after 1.0 instead of 21.5 s.
+
+### Four conversations
+
+One run over the Messages API with a main conversation of 871K tokens.
+
+| Request | Time until its reply is complete (s) |
+| --- | ---: |
+| Cold read of 871K tokens | 193.9 |
+| 26K prompt during that read | 3.1 |
+| Next turns of the long conversation | 0.37–0.40 |
+| Four requests at once, two of them forks of the long one | 0.6, 1.1, 3.9, 4.6 |
+| Image of 12 megapixels beside a turn | 5.0 |
+| Cold read of 144K tokens, which takes the room of the forks | 11.1 |
+| Long conversation after that | 0.40 |
+
+At least 649 MiB of GPU memory stayed free, during the image, and 2.7 GiB at rest. A
+browser that took 1.2 GiB in another run left 51 MiB.
+
+### What the model still finds
+
+96 questions, each for the value of one constant in the source code that fills the
+context, answered without reasoning. The history of global attention is kept in 8 bits.
+The other build is `7ae17a9`, which kept it in 16 and has no result at 1M.
+
+| Tokens | Right, 8 bits | Right, 16 bits | Score of the right value, 8 minus 16 bits | Score of 8K tokens of code, 8 minus 16 bits |
+| ---: | ---: | ---: | ---: | ---: |
+| 131K | 92 | 91 | +0.003 ± 0.032 | +0.017 ± 0.015 |
+| 262K | 82 | 82 | +0.042 ± 0.044 | −0.004 ± 0.006 |
+| 524K | 71 | 68 | −0.071 ± 0.068 | −0.003 ± 0.002 |
+| 1,044K | 69 | | | |
+
+Scores are mean negative log-likelihoods, so lower is better, with standard errors. The
+8 bits cost nothing that these questions show. The model finds less in a longer context
+with either, wherever in the text the constant is.
 
 ## Against Loopy, Infernix and mengine at `1185016`
 
