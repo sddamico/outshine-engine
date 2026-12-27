@@ -1,6 +1,6 @@
 # Results
 
-Validated on December 19–26, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+Validated on December 19–27, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
 
 ## A night of random clients and fuzzing at `e3765cd`
 
@@ -85,6 +85,37 @@ The other build is `7ae17a9`, which kept it in 16 and has no result at 1M.
 Scores are mean negative log-likelihoods, so lower is better, with standard errors. The
 8 bits cost nothing that these questions show. The model finds less in a longer context
 with either, wherever in the text the constant is.
+
+## Coding tasks against Infernix at `4fe9811`
+
+Claude Code on the 113 tasks of DeepSWE 1.1, two attempts per engine, run on 2026-12-26 and
+27 as [written down before](benchmarking.md#outshine-against-a-reference-engine). The
+reference is Infernix `7cfd7cfae` with 16-bit keys and values and exact activations.
+
+| | Outshine | Reference |
+| --- | ---: | ---: |
+| Score, the mean over the tasks | 71.7% | 67.7% |
+| Attempts solved | 162 of 225 | 153 of 225 |
+| Tasks solved in both attempts, one, none | 67, 28, 18 | 63, 27, 23 |
+| Two attempts at a task end differently | 25% | 24% |
+| Median attempt (s) | 222 | 334 |
+| Mean attempt (s) | 296 | 400 |
+| Median output tokens | 40,327 | 38,809 |
+| Requests repeated after a malformed tool call | 3 | 0 |
+
+Outshine scores **4.0 points more, with a 95% interval of −1.8 to +9.7**. It is better at 21
+tasks, worse at 11 and the same at 81. So the run finds no loss from Outshine's 8-bit history
+and 4-bit activations, and does not show that Outshine is better either. An attempt takes 26%
+less time (22 to 30%), including the client's own commands.
+
+- **Malformed tool calls** favor Outshine, because its client asks again. With the three
+  attempts that did so as unsolved, the difference is +2.7 points (−3.5 to +8.8)
+- **No grade**: the tests of `pwntools-tube-multiplexing` ran into the task's limit of 30
+  minutes for one patch of each engine, in every try. The other attempt of each engine at
+  this task failed, so counting these two as unsolved changes nothing
+- **An early look**: the difference was read once before the end, after 385 of the 452
+  attempts, at +2.7 points. Nothing was changed after it
+- First requests had the same number of tokens on both engines at all 113 tasks
 
 ## Against Loopy, Infernix and mengine at `1185016`
 

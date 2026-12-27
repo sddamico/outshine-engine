@@ -270,6 +270,7 @@ python3 tests/claude_harbor.py run --dataset deep-swe/tasks --tasks tests/fixtur
 The question is whether the model solves as many tasks on Outshine as on an engine that serves the
 same weights more exactly. This was written down before the first run. Only eight tasks had one
 attempt per engine before, to time them and to compare the prompts, and those do not count.
+The outcome is in [results](results.md#coding-tasks-against-infernix-at-4fe9811).
 
 **Tasks.** [DeepSWE 1.1](https://github.com/datacurve-ai/deep-swe) at `0b9fabb`: features to add to
 91 open source projects in Go, TypeScript, Python, JavaScript and Rust, written for the benchmark
