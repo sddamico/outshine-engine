@@ -28,6 +28,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -126,20 +127,33 @@ def save_patch(cid: str, out: Path, spec: Json) -> int:
     return len(patch)
 
 
+def failed_requests(marks: list[str]) -> int:
+    """Count the replies that broke off and the requests that the client says it repeats.
+
+    It reports only some of the broken replies, and those count once.
+    """
+    ends = ("message_delta", "api_retry")
+    marks = [mark for mark in marks if mark in ("message_start", *ends)]
+    return sum(
+        mark == "api_retry" or (mark == "message_start" and following not in ends)
+        for mark, following in pairwise([*marks, ""])
+    )
+
+
 def follow(client: subprocess.Popen[str], events: Path, limit: int) -> Json:
     """Log the client's events and stop it once its replies have more than `limit` tokens."""
-    session: Json = {"stop": None, "requests": 0, "retries": 0, "output_tokens": 0}
+    session: Json = {"stop": None, "requests": 0, "output_tokens": 0}
     prompts: list[int] = []
+    marks: list[str] = []
     assert client.stdout
     with events.open("w") as log:
         for line in client.stdout:
             event = json.loads(line)
             if event["type"] == "stream_event":
                 # Only these events tell the tokens of a whole reply, and that one broke off.
-                session["retries"] += event["event"]["type"] == "message_start"
+                marks.append(event["event"]["type"])
                 if event["event"]["type"] == "message_delta":
                     session["requests"] += 1
-                    session["retries"] -= 1
                     session["output_tokens"] += event["event"]["usage"]["output_tokens"]
                 if session["output_tokens"] > limit:
                     session["stop"] = "max_output_tokens"
@@ -148,7 +162,7 @@ def follow(client: subprocess.Popen[str], events: Path, limit: int) -> Json:
                 continue
             log.write(line)
             if event["type"] == "system":
-                session["retries"] += event["subtype"] == "api_retry"
+                marks.append(event["subtype"])
             elif event["type"] == "assistant":
                 usage = event["message"]["usage"].items()
                 prompts.append(sum(n or 0 for name, n in usage if name.endswith("input_tokens")))
@@ -158,7 +172,12 @@ def follow(client: subprocess.Popen[str], events: Path, limit: int) -> Json:
                     raise RuntimeError(event["result"])
     if not session["stop"]:
         raise RuntimeError("Claude Code ended without a result")
-    return {**session, "first_prompt": prompts[0], "longest_prompt": max(prompts)}
+    return {
+        **session,
+        "retries": failed_requests(marks),
+        "first_prompt": prompts[0],
+        "longest_prompt": max(prompts),
+    }
 
 
 def run_client(args: argparse.Namespace, task: Path, out: Path, spec: Json) -> Json:

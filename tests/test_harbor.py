@@ -94,6 +94,8 @@ class SessionTest(unittest.TestCase):
         end = {"type": "result", "terminal_reason": "completed"}
         session = self.follow(refused, start, start, prompt, self.reply(1), end)
         self.assertEqual((session["requests"], session["retries"]), (1, 2))
+        session = self.follow(start, refused, start, prompt, self.reply(1), end)
+        self.assertEqual((session["requests"], session["retries"]), (1, 1))
 
     def test_a_failed_server_is_no_result(self) -> None:
         # Claude Code calls this a success, with the error as its answer.
