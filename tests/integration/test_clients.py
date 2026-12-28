@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
@@ -94,13 +95,14 @@ def run(client: Client, root: Path, port: int) -> subprocess.CompletedProcess[st
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",  # noqa: S108 - a mount inside the sandbox
         "--bind", work, "/work", "--chdir", "/work", "--bind", home, "/home/test",
         "--ro-bind", installed(client.name), f"/opt/{client.name}",
-        "--ro-bind", root / "api", "/run/api", "--",
-        "bash", "-c", f'socat {listen} UNIX-CONNECT:/run/api & exec "$@"', "client", client.name,
     ]
     # fmt: on
-    with bridge(root / "api", port):
+    script = f'socat {listen} UNIX-CONNECT:/run/api & exec "$@"'
+    command = ["bash", "-c", script, "client", client.name, *client.arguments]
+    # The path of a socket can have 107 bytes, and that of a checkout can be longer.
+    with tempfile.TemporaryDirectory() as short, bridge(api := Path(short) / "api", port):
         return subprocess.run(
-            [*box, *client.arguments],
+            [*box, "--ro-bind", api, "/run/api", "--", *command],
             env=environment | client.environment,
             stdin=subprocess.DEVNULL,
             text=True,

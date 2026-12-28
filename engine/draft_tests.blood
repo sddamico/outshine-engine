@@ -133,6 +133,7 @@ test "kept rows of long chains fill the context as prompts do" {
 }
 
 /// A conversation's drafts must not depend on whose blocks share the pass, nor on their place in it.
+/// Only the likeliest ones are drafted then.
 @tag("gpu")
 @timeout(ms: 600000)
 test "conversations draft together as alone" {
@@ -152,6 +153,7 @@ test "conversations draft together as alone" {
         }
         let alone: Vec<outshine.speculative.Tree> = []
         for anchor in anchors { alone.push(p.draft.propose(p.bench.m, [anchor.clone()])?[0].clone()) }
+        for tree in mut alone { tree.truncate(outshine.speculative.BLOCK) }
         assert alone[0] != alone[1] && alone[1] != alone[2]
         let orders: Vec<Vec<u64>> = [[0, 1, 2], [2, 0, 1], [1, 2, 0]]
         for order in orders {

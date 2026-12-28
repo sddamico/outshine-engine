@@ -232,15 +232,15 @@ coding profile does, with `OUTSHINE_CONVERSATIONS=4` and a shared context of 786
 
 | At a time | `50b019f` | Now | Each |
 | ---: | ---: | ---: | ---: |
-| 1 | 604 tok/s | 559 tok/s | 559 tok/s |
-| 2 | 416 tok/s | 837 tok/s | 419 tok/s |
-| 3 | 506 tok/s | 1,195 tok/s | 398 tok/s |
-| 4 | 460 tok/s | 1,284 tok/s | 321 tok/s |
+| 1 | 604 tok/s | 576 tok/s | 576 tok/s |
+| 2 | 416 tok/s | 1,011 tok/s | 505 tok/s |
+| 3 | 506 tok/s | 1,370 tok/s | 457 tok/s |
+| 4 | 460 tok/s | 1,443 tok/s | 361 tok/s |
 
-- Replies differ in text, which moves the rates by several percent, and other programs kept the CPU
-  busy during the new build's run. In equal rounds one conversation is at most 0.4% slower than before
-- A new prompt of 50K tokens beside three replies has its first token after 4.25 s, against 3.45 s
-  alone. The replies go on at 946 tok/s together
+- Replies differ in text, which moves the rates by several percent. In equal rounds one conversation
+  is at most 0.4% slower than before
+- A new prompt of 50K tokens beside three replies has its first token after 3.90 s, against 3.16 s
+  alone. The replies go on at 1,111 tok/s together
 - 4.5 GiB of VRAM stay free while text is served, and 1,072 MiB at the lowest point with the largest
   image and a video of 600 frames beside three replies. Encoding that video took most of a minute, in
   which the replies stood still

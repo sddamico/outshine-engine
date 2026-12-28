@@ -64,7 +64,9 @@ from the nucleus's probabilities. The noise is fixed by the seed, the number of
 the draw and the token, so the host adds it to the drafter's scores and the
 tree leans to the tokens the next draws favor. In coding sessions trees of 16
 rows yielded 4.0 tokens per pass where their greedy path alone yielded 3.1, and
-4.3 with the noise. Trees of 32 rows yield 7% to 11% more than those.
+4.3 with the noise. Trees of 32 rows yield 7% to 11% more than those. Where
+conversations share a pass, that is less than the time of the additional rows,
+so each gets a tree of 16.
 
 When the drafter is sure of all its 15 tokens, the tree is a single chain, and
 the round ends with it even if the text beyond is as predictable. Where the request's text and that chain

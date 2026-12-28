@@ -549,8 +549,10 @@ pub fn Draft.propose(d: Draft, model: outshine.model.Model, anchors: [Anchor]) -
     let trees: Vec<outshine.speculative.Tree> = Vec.with_capacity(anchors.len())
     for i in 0..anchors.len() {
         let anchor = anchors[i]
-        // The tree fills its part of a verify pass, which must fit the context.
-        let pass = std.num.min(outshine.gpu.TREE_ROWS, model.max_context.saturating_sub(anchor.position))
+        // The rows of other conversations cost more time than a second half of the tree gains. The
+        // first half still holds a chain that a copy can follow.
+        let most = if anchors.len() > 1 { block } else { outshine.gpu.TREE_ROWS }
+        let pass = std.num.min(most, model.max_context.saturating_sub(anchor.position))
         let steps = std.num.min(block - 1, pass.saturating_sub(1))
         if steps == 0 {
             trees.push(outshine.speculative.Tree.new(anchor.token))
