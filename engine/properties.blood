@@ -18,7 +18,7 @@ fn prepared(
         .Completions => outshine.completions.Request.parse(body)?.translate()?.0
         .Gemini => outshine.gemini.Request.parse(body)?.translate(outshine.messages.MODEL)?
     }
-    request.prepare(1.0, begun)?
+    request.prepare(.{}, begun)?
 }
 
 /// A request with its prompt.

@@ -151,6 +151,18 @@ def test_a_tool_call_and_its_result(server: Server) -> None:
     assert_continued(*server.completed(since, 2))
 
 
+def test_a_tool_that_comes_late_is_called_without_reading_the_prompt_again(server: Server) -> None:
+    history = [user("I have a question about an order. Ask me for its code.")]
+    body = question("", messages=history, tools=[CANCEL], thinking=THINKING)
+    since = server.mark()
+    history += [{"role": "assistant", "content": server.ask(body)["content"]}]
+    addition = {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": LOOKUP}}
+    news = {"type": "text", "text": "You can call this tool from now on."}
+    history += [user("Look up 00123."), {"role": "system", "content": [news, addition]}]
+    assert calls(server.ask(body)) == [("lookup_order", {"code": "00123"})]
+    assert_continued(*server.completed(since, 2))
+
+
 def test_no_tool_is_called_when_none_may_be(server: Server) -> None:
     body = question("Look up order 00123.", tools=[LOOKUP], tool_choice={"type": "none"})
     assert server.ask(body)["stop_reason"] != "tool_use"

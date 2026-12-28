@@ -460,9 +460,11 @@ priv fn Talk.message(mut t: Talk, mut tape: std.Tape, mut open: Vec<u64>) -> str
         9 => listed("user", [file(mut tape)])
         10 | 11 => listed(["user", "user", "assistant"][tape.pick(3)], [])
         12 => {
+            let name = ["Search", "Late", "New"][tape.pick(3)]
+            let schema = ["{\"type\":\"object\"}", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"integer\"}}}"][tape.pick(2)]
             let tool = [
                 "{\"type\":\"tool_reference\",\"name\":\"Late\"}"
-                "{\"type\":\"tool_definition\",\"definition\":{\"name\":\"New\",\"input_schema\":{\"type\":\"object\"}}}"
+                "{\"type\":\"tool_definition\",\"definition\":{\"name\":\"$name\",\"input_schema\":$schema}}"
             ][tape.pick(2)]
             listed("system", ["{\"type\":\"tool_addition\",\"tool\":$tool}"])
         }

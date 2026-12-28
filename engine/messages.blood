@@ -5,8 +5,19 @@ namespace outshine.messages
 pub const MODEL: str = "muse-glimmer-1.5-30b"
 pub const MODEL_NAME: str = "Muse Glimmer 1.5"
 
-pub fn ensure_served(model: str) fails { outshine.Error } {
-    outshine.ensure(model == MODEL) { "unknown model; use $MODEL" }?
+/// What the owner of the server chooses about its answers.
+pub struct Options {
+    /// A name that clients can use for the model besides its own.
+    pub alias: Option<str> = .None
+    /// Temperature of requests that name none.
+    pub temperature: f32 = 1.0
+    /// Effort of requests that name none, unless they disable thinking.
+    pub effort: outshine.prompt.Effort = .XHigh
+}
+
+pub fn Options.ensure_served(o: Options, model: str) fails { outshine.Error } {
+    let is_alias = if o.alias is .Some(alias) { model == alias } else { false }
+    outshine.ensure(model == MODEL || is_alias) { "unknown model; use $MODEL" }?
 }
 
 @derive(std.Json)
@@ -450,6 +461,7 @@ pub fn Begun.memory(b: Begun) -> u64 {
     let known = b.context.tools
     let tools = known.available.fold(0, { sum, tool => sum + outshine.json.memory(tool.input_schema.value) })
     known.deferred.for_each { _, tool => tools += outshine.json.memory(tool.input_schema.value) }
+    known.replaced.for_each { _, tool => tools += outshine.json.memory(tool.input_schema.value) }
     // The instructions have most of them again.
     b.settled.text.len() + 2 * tools
 }
@@ -535,7 +547,7 @@ pub fn validate_temperature(t: f32) -> f32 fails { outshine.Error } {
     t
 }
 
-priv fn is_valid_name(name: str) -> bool {
+fn is_valid_name(name: str) -> bool {
     if name.is_empty() || name.len() > 128 { return false }
     for i in 0..name.len() {
         let b = name.byte(i)
@@ -580,13 +592,18 @@ priv fn Tool.function(t: Tool) -> std.json.Value {
 /// Claude Code sends newly discovered schemas back in the top-level tools
 /// array. Expand them at ToolSearch's result to keep the prompt prefix stable.
 priv struct Tools {
+    /// Those that the model can call, each as it was defined last.
     available: Vec<Tool>
     deferred: std.BTreeMap<str, Tool>
+    /// How many of `available` the prompt starts with, which come first.
+    opening: u64
+    /// Those that the prompt starts with but a message replaced, by their place in `available`.
+    replaced: std.BTreeMap<u64, Tool>
 }
 
 priv fn Tools.new(move tools: Vec<Tool>) -> Tools fails { outshine.Error } {
     let names: std.BTreeSet<str> = .new()
-    let all = Tools { available: [], deferred: .new() }
+    let all = Tools { available: [], deferred: .new(), opening: 0, replaced: .new() }
     for tool in move tools {
         tool.validate()?
         outshine.ensure(names.insert(tool.name.clone())) { "duplicate tool name" }?
@@ -596,27 +613,27 @@ priv fn Tools.new(move tools: Vec<Tool>) -> Tools fails { outshine.Error } {
             all.available.push(tool)
         }
     }
+    all.opening = all.available.len()
     all
 }
 
-/// The number of tools that the prompt starts with. More can come, but none goes.
-priv fn Tools.shown(t: Tools) -> u64 { t.available.count { tool => !tool.defer_loading } }
+/// The tool that the prompt has at the place `at` of its start.
+priv fn Tools.opener(t: Tools, at: u64) -> view Tool { t.replaced.get_view(at) ?? t.available[at] }
 
+/// The tools that the prompt starts with, as the chat template takes them.
 priv fn Tools.definitions(t: Tools) -> std.json.Value {
-    let shown = [i for i in 0..t.available.len() if !t.available[i].defer_loading]
     let definitions: Vec<std.json.Value> = []
     let at: u64 = 0
-    while at < shown.len() {
-        let first = shown[at]
-        match t.available[first].within {
+    while at < t.opening {
+        match t.opener(at).within {
             .None => {
-                definitions.push(t.available[first].definition())
+                definitions.push(t.opener(at).definition())
                 at += 1
             }
             .Named { name, description } => {
                 let members: Vec<std.json.Value> = []
-                while at < shown.len() && t.available[shown[at]].is_in(name) {
-                    members.push(t.available[shown[at]].definition())
+                while at < t.opening && t.opener(at).is_in(name) {
+                    members.push(t.opener(at).definition())
                     at += 1
                 }
                 definitions.push(outshine.json.object([
@@ -653,20 +670,41 @@ priv fn Tools.load(mut t: Tools, name: str) -> u64 fails { outshine.Error } {
     at
 }
 
-priv fn Tools.announce(mut t: Tools, move addition: ToolAddition) -> str fails { outshine.Error } {
-    let name = match move addition {
-        .ToolReference { name } => name
-        .ToolDefinition { definition } => {
-            definition.validate()?
-            let name = definition.name.clone()
-            if !t.deferred.contains(name) && position(t.available, name).is_none() {
-                t.available.push(definition)
-            }
-            name
+/// Makes the tool of an addition available. Returns what the model reads there.
+priv fn Tools.add(mut t: Tools, move addition: ToolAddition) -> str fails { outshine.Error } {
+    match move addition {
+        .ToolReference { name } => {
+            let at = t.load(name)?
+            if t.available[at].defer_loading { t.available[at].search_result() } else { available(name) }
         }
+        .ToolDefinition { definition } => t.define(definition)?
     }
-    let tool = t.available[t.load(name)?]
-    if tool.defer_loading { tool.search_result() } else { "Tool available: $name" }
+}
+
+priv fn available(name: str) -> str { "Tool available: $name" }
+
+/// Adds `tool`, which takes the place of an earlier one with its name. The model reads it here, so
+/// that the prompt before it stays the same. Only a prompt that starts with a tool says how to call
+/// one, so the first of all goes there.
+priv fn Tools.define(mut t: Tools, move tool: Tool) -> str fails { outshine.Error } {
+    tool.validate()?
+    let text = tool.search_result()
+    if position(t.available, tool.name) is .Some(at) {
+        if t.available[at] == tool { return available(tool.name) }
+        let before = std.mem.replace(mut t.available[at], tool)
+        if at < t.opening && !t.replaced.contains(at) { t.replaced.insert(at, before) }
+        return text
+    }
+    let _ = t.deferred.remove(tool.name)
+    if t.opening == 0 {
+        let text = available(tool.name)
+        let loaded = std.mem.replace(mut t.available, [tool])
+        t.available.append_move(loaded)
+        t.opening = 1
+        return text
+    }
+    t.available.push(tool)
+    text
 }
 
 /// The content of a message. The template escapes each part separately, so adjacent text is
@@ -684,6 +722,12 @@ priv fn Parts.push_text(mut p: Parts, move more: str) {
         }
         .None => { p.text = .Some(more) }
     }
+}
+
+/// Adds `more` on a line of its own.
+priv fn Parts.push_line(mut p: Parts, move more: str) {
+    if p.text is .Some(text) && !text.ends_with("\n") { p.push_text("\n") }
+    p.push_text(more)
 }
 
 priv fn Parts.push_media(mut p: Parts, kind: outshine.media.Media) {
@@ -930,7 +974,7 @@ priv fn Conversation.add_blocks(mut c: Conversation, role: Role, move blocks: Ve
                 outshine.ensure(role == .System || role == .Developer) {
                     "tool_addition requires a system or developer message"
                 }?
-                content.push_text(c.context.tools.announce(tool)?)
+                content.push_line(c.context.tools.add(tool)?)
             }
             .ToolResult { tool_use_id, content: result, is_error } => {
                 outshine.ensure(role == .User) { "tool_result requires user role" }?
@@ -1067,7 +1111,6 @@ priv fn Request.read(body: [u8]) -> Request needs { std.tasks.Tasks } fails { ou
 }
 
 priv fn Request.validate(r: Request) fails { outshine.Error } {
-    ensure_served(r.model)?
     outshine.ensure(!r.messages.list.is_empty()) { "messages cannot be empty" }?
     outshine.ensure(r.max_tokens != .Some(0)) { "max_tokens must be positive" }?
     let top_p = r.top_p ?? 1.0
@@ -1079,23 +1122,24 @@ priv fn Request.validate(r: Request) fails { outshine.Error } {
 }
 
 /// How much to think, which without an effort depends on whether to think at all.
-priv fn Request.effort(r: Request) -> outshine.prompt.Effort {
+priv fn Request.effort(r: Request, default: outshine.prompt.Effort) -> outshine.prompt.Effort {
     if r.output_config is .Some(config) && config.effort is .Some(effort) { return effort }
-    if r.thinking is .Some(thinking) && thinking.type == .Disabled { .Low } else { .XHigh }
+    if r.thinking is .Some(thinking) && thinking.type == .Disabled { .Low } else { default }
 }
 
 /// Prepares a request, whose messages go on from `begun` if there is one. Returns too what the
 /// next request can go on from. Fails if the prompt starts differently now.
 pub fn Request.prepare(
     move r: Request,
-    default_temperature: f32,
+    options: Options,
     move begun: Option<Begun> = .None,
 ) -> (Prepared, Option<Begun>) fails { outshine.Error } {
+    options.ensure_served(r.model)?
     r.validate()?
-    let temperature = validate_temperature(r.temperature ?? default_temperature)?
+    let temperature = validate_temperature(r.temperature ?? options.temperature)?
     let shows_tools = r.tool_choice != .None
     let reasoning = if r.thinking is .Some(thinking) { thinking.reasoning() } else { Reasoning.Dropped }
-    let effort = r.effort()
+    let effort = r.effort(options.effort)
     let format = if r.output_config is .Some(config) && config.format.is_some() { config.format.clone() } else { r.output_format }
     let grammar: Option<outshine.grammar.Grammar> = if format is .Some(format) { .Some(format.grammar()?) } else { .None }
     let schema: std.json.Value = if format is .Some(.JsonSchema { schema }) { schema.value.clone() } else { .Null }
@@ -1109,7 +1153,7 @@ pub fn Request.prepare(
         }
         .None => (Settled {}, instructions.open()?)
     }
-    let shown = conversation.context.tools.shown()
+    let opening = conversation.context.tools.opening
     let Turns { list, first, reply, settled: before_reply, .. } = r.messages
     let settled: u64 = 0
     let context: Option<Context> = .None
@@ -1124,11 +1168,11 @@ pub fn Request.prepare(
         at += 1
     }
     let Conversation { messages, media, context: Context { tools, .. } } = conversation
-    // The prompt starts with tools that a message defined too.
-    outshine.ensure(!is_begun || tools.shown() == shown) { "the prompt starts with another tool" }?
+    // The first tool of all can come from a message.
+    outshine.ensure(!is_begun || tools.opening == opening) { "the prompt starts with another tool" }?
     outshine.ensure(!is_begun || !messages.is_empty()) { "nothing follows" }?
     let next: Option<Begun> = .None
-    if move context is .Some(context) && context.tools.shown() == tools.shown() && settled < messages.len() {
+    if move context is .Some(context) && context.tools.opening == tools.opening && settled < messages.len() {
         next = .Some(Begun { first, end: reply, instructions, context })
     }
     let prepared = Prepared {

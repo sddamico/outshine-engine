@@ -4,8 +4,7 @@ namespace outshine.server
 pub struct Settings {
     pub engine: outshine.engine.Settings
     pub address: std.sys.SocketAddr
-    /// Temperature of requests that name none.
-    pub temperature: f32
+    pub options: outshine.messages.Options
     /// What clients have to send with their requests, if anything.
     pub key: Option<std.Redacted<str>>
 }
@@ -35,7 +34,7 @@ struct App {
     decoders: std.sync.Semaphore
     earlier: std.sync.Mutex<outshine.followup.Earlier>
     context: u64
-    temperature: f32
+    options: outshine.messages.Options
     access: Access
 }
 
@@ -200,9 +199,9 @@ fn App.answer(app: App, mut peer: Peer, mut request: Request) needs { Connected 
         .CountTokens => app.messages(mut peer, mut request, true)?
         .Responses => app.responses(mut peer, mut request)?
         .Completions => app.completions(mut peer, mut request)?
-        .Models => peer.reply_json(request, 200, models(app.context).encode())?
+        .Models => peer.reply_json(request, 200, models(app.context, app.options).encode())?
         .GeminiModels => peer.reply_json(request, 200, outshine.gemini.models(app.context).encode())?
-        .Model(id) => app.model(mut peer, request, id, model(app.context))?
+        .Model(id) => app.model(mut peer, request, id, model(app.context, app.options))?
         .GeminiModel(id) => app.model(mut peer, request, id, outshine.gemini.model(app.context))?
         .Gemini(model, method) => app.gemini(mut peer, mut request, model, method)?
     }
@@ -218,7 +217,7 @@ struct Health {
 fn App.model(app: App, mut peer: Peer, request: Request, id: str, model: std.json.Value)
     needs { Connected } fails { Lost }
 {
-    match try outshine.messages.ensure_served(id) {
+    match try app.options.ensure_served(id) {
         .Ok(_) => peer.reply_json(request, 200, model.encode())?
         .Err(error) => peer.refuse(request, request.api, Refusal { status: 404, message: error.text() })?
     }
@@ -228,25 +227,27 @@ fn App.model(app: App, mut peer: Peer, request: Request, id: str, model: std.jso
 const RELEASED: u64 = 1_796_860_800
 
 /// The model as both Anthropic's and OpenAI's clients read it. Its replies are part of the context.
-fn model(context: u64) -> std.json.Value {
+fn model(context: u64, options: outshine.messages.Options) -> std.json.Value {
     let released = std.time.Timestamp { ns: RELEASED.to_i64() * 1_000_000_000 }
+    let aliases: Vec<std.json.Value> = if options.alias is .Some(alias) { [.Str(alias.clone())] } else { [] }
     outshine.json.object([
         ("id", .Str(outshine.messages.MODEL))
+        ("aliases", outshine.json.list(aliases))
         ("type", .Str("model"))
         ("object", .Str("model"))
         ("display_name", .Str(outshine.messages.MODEL_NAME))
         ("created_at", .Str(std.time.format_rfc3339(released)))
         ("created", outshine.json.count(RELEASED))
-        ("owned_by", .Str("meta"))
+        ("owned_by", .Str("outshine"))
         ("max_input_tokens", outshine.json.count(context))
         ("max_tokens", outshine.json.count(context))
     ])
 }
 
-fn models(context: u64) -> std.json.Value {
+fn models(context: u64, options: outshine.messages.Options) -> std.json.Value {
     outshine.json.object([
         ("object", .Str("list"))
-        ("data", outshine.json.list([model(context)]))
+        ("data", outshine.json.list([model(context, options)]))
         ("has_more", .Bool(false))
         ("first_id", .Str(outshine.messages.MODEL))
         ("last_id", .Str(outshine.messages.MODEL))
@@ -540,7 +541,7 @@ fn App.prepare(app: App, mut request: Request, count_only: bool)
             } else {
                 outshine.messages.Request.parse(body)?
             }
-            outshine.messages.Request.prepare(move parsed, app.temperature, begun)?
+            outshine.messages.Request.prepare(move parsed, app.options, begun)?
         }
     }?
 }
@@ -602,7 +603,7 @@ fn App.translate(app: App, mut request: Request)
             let parsed = outshine.responses.Request.parse(body)?
             let stream = parsed.stream
             let (translated, translator) = outshine.responses.Request.translate(move parsed)?
-            let (prepared, next) = outshine.messages.Request.prepare(move translated, app.temperature, begun)?
+            let (prepared, next) = outshine.messages.Request.prepare(move translated, app.options, begun)?
             ((prepared, translator, stream), next)
         }
     }?
@@ -639,7 +640,7 @@ fn App.translate_completion(app: App, mut request: Request)
     app.read(.Completions, mut request) { body, move begun =>
         try {
             let (translated, translator) = outshine.completions.Request.parse(body)?.translate()?
-            let (prepared, next) = outshine.messages.Request.prepare(move translated, app.temperature, begun)?
+            let (prepared, next) = outshine.messages.Request.prepare(move translated, app.options, begun)?
             ((prepared, translator), next)
         }
     }?
@@ -689,7 +690,7 @@ fn App.prepare_gemini(app: App, mut request: Request, model: str, method: outshi
         try {
             let parsed = outshine.gemini.Request.parse(body)?
             let translated = outshine.gemini.Request.translate(move parsed, model, stream)?
-            outshine.messages.Request.prepare(move translated, app.temperature, begun)?
+            outshine.messages.Request.prepare(move translated, app.options, begun)?
         }
     }?
 }
@@ -724,7 +725,7 @@ pub fn serve(move settings: Settings)
         decoders: .new(DECODERS)
         earlier: .new(outshine.followup.Earlier.new())
         context: settings.engine.context
-        temperature: settings.temperature
+        options: settings.options
         access: .of(settings)
     }
     let ended: Result<(), outshine.Error> = scope {
@@ -742,6 +743,7 @@ fn log_ready(settings: Settings) needs { std.Log } {
     let engine: view outshine.engine.Settings = settings.engine
     let memory_mode = "${engine.memory_mode}"
     let escapes = "${engine.escapes}"
+    let effort = "${settings.options.effort}"
     std.Log.info("ready", [
         .Str("address", settings.address.text()),
         .Uint("context", engine.context),
@@ -751,7 +753,9 @@ fn log_ready(settings: Settings) needs { std.Log } {
         .Str("memory_mode", memory_mode),
         .Uint("host_cache", engine.host_cache),
         .Str("escapes", escapes),
-        .Float("default_temperature", settings.temperature.to_f64()),
+        .Str("alias", settings.options.alias ?? ""),
+        .Float("default_temperature", settings.options.temperature.to_f64()),
+        .Str("default_effort", effort),
         .Bool("reasoning_guard", engine.reasoning_guard),
     ])
     if Access.of(settings) is .Open {

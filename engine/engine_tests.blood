@@ -76,7 +76,7 @@ fn Question.prepare(q: Question) -> outshine.messages.Prepared needs { std.tasks
         ("messages", outshine.json.list(move messages))
         ("tools", outshine.json.list(q.tools.clone()))
     ])
-    outshine.messages.Request.parse(std.bytes.of_str(body.encode()))?.prepare(0.0)?.0
+    outshine.messages.Request.parse(std.bytes.of_str(body.encode()))?.prepare(.{ temperature: 0.0 })?.0
 }
 
 fn other() -> Question needs { std.sys.Fs } fails { outshine.Error } {

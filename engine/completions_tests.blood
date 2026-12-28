@@ -6,7 +6,7 @@ priv fn prepared(
 ) -> (outshine.messages.Prepared, Translator) needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
     let body = "{\"model\":\"${outshine.messages.MODEL}\",$fields}"
     let (request, translator) = Request.parse(body)?.translate()?
-    (request.prepare(1.0)?.0, translator)
+    (request.prepare(.{})?.0, translator)
 }
 
 /// What is wrong with a request, or nothing.

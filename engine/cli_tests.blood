@@ -18,3 +18,13 @@ test "a key that no client could send does not open the server" {
     for value in unusable { assert key(value)? == "refused" }
     provide { std.sys.Env.Empty } { assert api_key()?.is_none() }
 }
+
+test "an alias has to be a name that paths and requests can hold" {
+    for (alias, is_usable) in [("local", true), ("glimmer-1.5", true), ("", false), ("a b", false), ("a/b", false), ("a:b", false)] {
+        let environment = std.sys.EnvMap.empty().set("OUTSHINE_ALIAS", alias)?
+        provide { std.sys.Env.Fixed(environment) } {
+            let options: Result<outshine.messages.Options, outshine.Error> = try options()
+            assert options.is_ok() == is_usable
+        }
+    }
+}

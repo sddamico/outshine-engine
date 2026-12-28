@@ -3,7 +3,7 @@ namespace outshine.gemini
 priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
 
 priv fn translated(body: str) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
-    Request.parse(body)?.translate(outshine.messages.MODEL)?.prepare(1.0)?.0
+    Request.parse(body)?.translate(outshine.messages.MODEL)?.prepare(.{})?.0
 }
 
 priv fn prepared(contents: str) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {

@@ -189,7 +189,7 @@ fn time<T>(name: str, run: || -> T fails E) -> T needs { std.sys.Clock, std.sys.
 }
 
 fn prepare(body: [u8]) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
-    outshine.messages.Request.parse(body)?.prepare(0.0)?.0
+    outshine.messages.Request.parse(body)?.prepare(.{ temperature: 0.0 })?.0
 }
 
 @tag("times")
@@ -207,14 +207,14 @@ test "host time of a long turn" {
         let prepared = time("messages: parse and prepare") { prepare(body)? }?
         let translated = responses_body(all)
         let _ = time("responses: parse, translate and prepare") {
-            outshine.responses.Request.parse(translated)?.translate()?.0.prepare(0.0)?.0
+            outshine.responses.Request.parse(translated)?.translate()?.0.prepare(.{ temperature: 0.0 })?.0
         }?
         let translated = gemini_body(all)
         let _ = time("gemini: parse, translate and prepare") {
-            outshine.gemini.Request.parse(translated)?.translate(outshine.messages.MODEL)?.prepare(0.0)?.0
+            outshine.gemini.Request.parse(translated)?.translate(outshine.messages.MODEL)?.prepare(.{ temperature: 0.0 })?.0
         }?
         let _ = time("count_tokens: parse and prepare") {
-            outshine.messages.Request.parse_to_count(body)?.prepare(0.0)?.0
+            outshine.messages.Request.parse_to_count(body)?.prepare(.{ temperature: 0.0 })?.0
         }?
 
         let rendered = time("render") { p.render(prepared.messages, prepared.tools, prepared.effort)? }?
@@ -248,7 +248,7 @@ test "host time of a long turn" {
             let started = std.sys.Clock.now()
             let kept = earlier.take(.Messages, body)
             let (prepared, reading) = outshine.followup.read(kept, .Messages, body) { body, move begun =>
-                try { outshine.messages.Request.parse(body)?.prepare(0.0, begun)? }
+                try { outshine.messages.Request.parse(body)?.prepare(.{ temperature: 0.0 }, begun)? }
             }?
             let (text, settled) = prepared.render(p)?
             if turn > 0 { times.push(std.sys.Clock.now() - started) }

@@ -19,6 +19,8 @@ The positional arguments are the checkpoint's directory, the port and the contex
 | `OUTSHINE_CACHE_FILE` | none | File that keeps the prompt cache over a restart |
 | `OUTSHINE_LOW_VRAM` | 0 | `1` or `embeddings` moves tables to host memory, for [very long contexts](#native-context-on-a-32-gib-rtx-5090) |
 | `OUTSHINE_DEFAULT_TEMPERATURE` | 1 | Temperature from 0 to 2 for requests without one |
+| `OUTSHINE_DEFAULT_EFFORT` | `xhigh` | Effort for requests without one: `low`, `medium`, `high` or `xhigh` |
+| `OUTSHINE_ALIAS` | none | A second name for the model, which every API takes and `GET /v1/models` lists |
 | `OUTSHINE_SEED` | random | Seed of the first request. Each later request adds 1 |
 | `OUTSHINE_REASONING_GUARD` | 0 | `1` ends reasoning that [repeats itself](#claude-code) |
 | `OUTSHINE_ESCAPES` | `control` | `template` breaks up more of the text that looks like [control tokens](#claude-code) |
@@ -256,7 +258,7 @@ A prompt that does not fit the context gets status 400 in a form that clients kn
 
 ## Messages API
 
-Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code's `max` to `xhigh`, the highest level in Glimmer's template. That is also the default, or `low` for requests that disable `thinking`. Reasoning counts toward `max_tokens`. Requests that enable `thinking` get it back as a `thinking` block whose `signature` carries the text. Send the block back unchanged, as Claude Code does: the chat template keeps earlier reasoning in the prompt, and the prompt cache needs it to match. `"display": "omitted"` leaves the visible text empty. Use a sufficient token budget for reasoning-heavy requests.
+Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code's `max` to `xhigh`, the highest level in Glimmer's template. A request without an effort gets that too, or what `OUTSHINE_DEFAULT_EFFORT` names, and `low` if it disables `thinking`. Reasoning counts toward `max_tokens`. Requests that enable `thinking` get it back as a `thinking` block whose `signature` carries the text. Send the block back unchanged, as Claude Code does: the chat template keeps earlier reasoning in the prompt, and the prompt cache needs it to match. `"display": "omitted"` leaves the visible text empty. Use a sufficient token budget for reasoning-heavy requests.
 
 - `POST /v1/messages`: text, image and document input, tool declarations, tool-use/result history, temperature/top-p/top-k, stop sequences, and streaming
 - `POST /v1/messages/count_tokens`: the same input format without required `max_tokens`
@@ -288,7 +290,7 @@ Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames,
 
 `tool_choice` takes `auto`, `any`, `tool` and `none`, and `disable_parallel_tool_use` ends a reply after its first call. Unlike Claude's, a reply that has to call a tool can reason once before that, and write one text if it can choose among several tools. It calls none if `max_tokens` runs out first, and ends after its calls. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools.
 
-The adapter preserves in-conversation `system` and `developer` turns. It accepts tool additions in those turns or the top-level system prompt. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks, base64 images and documents.
+The adapter preserves in-conversation `system` and `developer` turns, wherever they are. A `tool_addition` in one, or in the top-level system prompt, makes a deferred tool of the request available, or defines a new one or another version of one. The model reads the definition there, so the prompt before it stays in the cache. Only the first tool of a conversation that starts without any goes to its beginning. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks, base64 images and documents.
 
 The server fetches nothing and runs no tools. It refuses what it cannot do if that changes the reply: images and documents by `url` or `file`, `citations`, [schemas that it cannot keep to](#json-schemas), Anthropic's own tools such as `web_search`, `mcp_servers`, `container`, and a conversation that ends with an assistant message to continue. These have no effect:
 

@@ -22,7 +22,7 @@ const CODING: str = """
     """
 
 priv fn prepared(body: str) -> Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
-    Request.parse(body)?.prepare(0.0)?.0
+    Request.parse(body)?.prepare(.{ temperature: 0.0 })?.0
 }
 
 /// The prompt of a request.
@@ -391,11 +391,27 @@ test "Claude's effort max is Glimmer's xhigh" {
     }
 }
 
+test "the server's effort is for requests that leave it open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        for (more, strength) in [
+            ("", "256")
+            ("\"output_config\":{\"effort\":null},\"thinking\":{\"type\":\"adaptive\"},", "256")
+            ("\"output_config\":{\"effort\":\"max\"},", "512")
+            ("\"thinking\":{\"type\":\"disabled\"},", "8")
+        ] {
+            let asked = Request.parse(coding_request("[{\"role\":\"user\",\"content\":\"inspect\"}]", more))?
+            let prepared = asked.prepare(.{ effort: .High })?.0
+            assert prepared.render(p)?.0.contains("Reasoning strength: $strength.")
+        }
+    }
+}
+
 test "an explicit temperature wins over the server's default" {
     provide { std.tasks.PoolTasks } {
         let user = "[{\"role\":\"user\",\"content\":\"test\"}]"
         for (more, default, expected) in [("", 0.0f32, 0.0f32), ("", 1.0, 1.0), ("\"temperature\":0.35,", 0.0, 0.35), ("\"temperature\":0,", 1.0, 0.0)] {
-            assert Request.parse(coding_request(user, more))?.prepare(default)?.0.generation.temperature == expected
+            assert Request.parse(coding_request(user, more))?.prepare(.{ temperature: default })?.0.generation.temperature == expected
         }
         assert refusal(coding_request(user, "\"temperature\":-0.1,")) == "temperature must be between 0 and 1"
     }
@@ -447,6 +463,38 @@ test "only instructions can add tools" {
         assert outshine.json.at(input.tools, "0.function.name") == .Str("mcp__docs__lookup")
         let forged = coding_request("[{\"role\":\"user\",\"content\":$addition},$reference]", "")
         assert refusal(forged) == "tool_addition requires a system or developer message"
+    }
+}
+
+/// A block that defines the tool `name` with a text as its parameter `field`.
+priv fn addition(name: str, field: str) -> str {
+    """
+    {"type":"tool_addition","tool":{"type":"tool_definition","definition":
+        {"name":"$name","input_schema":{"type":"object","properties":{"$field":{"type":"string"}}}}}}
+    """
+}
+
+test "a tool that a message defines leaves the prompt before it as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let tools = "\"tools\":[{\"name\":\"order\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"integer\"}}}}],"
+        let asked = "{\"role\":\"user\",\"content\":\"Look it up.\"}"
+        let answered = "$asked,{\"role\":\"assistant\",\"content\":\"Which one?\"},{\"role\":\"user\",\"content\":\"42\"}"
+        let added = """
+            {"role":"system","content":[{"type":"text","text":"New tools:"},${addition("city", "name")},
+                ${addition("order", "code")},${addition("city", "name")}]}
+            """
+        let text = rendered(p, coding_request("[$answered,$added]", tools))?
+        assert text.starts_with(rendered(p, coding_request("[$asked]", tools))?)
+        let read = text.split_once("<|start|>system<|message|>New tools:\n<functions>\n")?.after
+        assert read.contains("{\"name\":\"city\"") && read.contains("{\"name\":\"order\"")
+        assert read.contains("</functions>\nTool available: city<|eot|>")
+
+        let call = "<atem:invoke name=\"order\"><atem:parameter name=\"code\">42</atem:parameter></atem:invoke>"
+        for (messages, input) in [(answered.clone(), "{\"code\":42}"), ("$answered,$added", "{\"code\":\"42\"}")] {
+            let known = prepared(coding_request("[$messages]", tools))?.generation.tools
+            assert arguments(call, "order", known)?.encode() == input
+        }
     }
 }
 

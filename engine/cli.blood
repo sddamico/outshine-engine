@@ -39,6 +39,20 @@ fn memory_mode() -> outshine.model.MemoryMode needs { std.sys.Env } fails { outs
     }
 }
 
+fn options() -> outshine.messages.Options needs { std.sys.Env } fails { outshine.Error } {
+    let alias = std.sys.Env.var("OUTSHINE_ALIAS")
+    outshine.ensure(alias is .None || outshine.messages.is_valid_name(alias ?? "")) {
+        "OUTSHINE_ALIAS must be a name of letters, digits, `_`, `.` and `-`"
+    }?
+    let effort: outshine.prompt.Effort = match choice("OUTSHINE_DEFAULT_EFFORT", ["xhigh", "high", "medium", "low"])? {
+        0 => .XHigh
+        1 => .High
+        2 => .Medium
+        _ => .Low
+    }
+    outshine.messages.Options { alias, temperature: default_temperature()?, effort }
+}
+
 fn default_temperature() -> f32 needs { std.sys.Env } fails { outshine.Error } {
     let .Some(value) = std.sys.Env.var("OUTSHINE_DEFAULT_TEMPERATURE") else { return 1.0 }
     let number = std.num.parse_f64(value) catch {
@@ -173,7 +187,7 @@ fn serve(args: Args) needs { Host } fails { outshine.Error } {
             escapes: if choice("OUTSHINE_ESCAPES", ["control", "template"])? == 0 { .ControlTokens } else { .Template }
         }
         address: address(port.to_u16())?
-        temperature: default_temperature()?
+        options: options()?
         key: api_key()?
     })?
 }

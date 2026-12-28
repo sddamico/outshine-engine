@@ -4,7 +4,7 @@ priv fn translated(
     body: std.json.Value,
 ) -> (outshine.messages.Prepared, Translator) needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
     let (request, translator) = Request.parse(body.encode())?.translate()?
-    (request.prepare(1.0)?.0, translator)
+    (request.prepare(.{})?.0, translator)
 }
 
 priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
@@ -117,7 +117,7 @@ priv fn calls(more: str) -> outshine.messages.Calls
     needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error }
 {
     let body = "{\"model\":\"${outshine.messages.MODEL}\",\"input\":\"Go\",\"tools\":$AGENTS,$more}"
-    Request.parse(body)?.translate()?.0.prepare(1.0)?.0.generation.calls
+    Request.parse(body)?.translate()?.0.prepare(.{})?.0.generation.calls
 }
 
 test "a tool choice can name functions and their namespace" {
