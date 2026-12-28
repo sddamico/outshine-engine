@@ -88,7 +88,7 @@ def run(send: Send) -> None:
         try:
             request(messages, budget=LIMIT - count + 1)
         except urllib.error.HTTPError as error:
-            assert error.code == 400 and b"exceeds context limit" in error.read()
+            assert error.code == 400 and b"exceed context limit" in error.read()
         else:
             raise AssertionError("oversized request was accepted")
     values: list[str] = []

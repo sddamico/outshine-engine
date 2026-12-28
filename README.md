@@ -1,6 +1,6 @@
 # Outshine Engine
 
-Outshine is an inference engine in Blood and CUDA for one model on one card: Muse Glimmer 1.5 30B on the RTX 5090. It serves coding agents over the Messages API (Claude Code), the Responses API (Codex) and the Gemini API (Antigravity's CLI), with text, images, video and tool calls.
+Outshine is an inference engine in Blood and CUDA for one model on one card: Muse Glimmer 1.5 30B on the RTX 5090. It serves coding agents over the Messages API (Claude Code), the Responses API (Codex), the Gemini API (Antigravity's CLI) and the Chat Completions API (most other tools), with text, images, video and tool calls.
 
 On 160 turns recorded from Claude Code sessions it generates 580 tokens a second. On the same card:
 
@@ -19,7 +19,7 @@ These are from December 22 and 23, 2026. [Results](docs/results.md) has the rest
 - Linux, and an NVIDIA driver for CUDA 13.5. Measurements ran on driver 620.85.02
 - CUDA 13.5 at `/opt/cuda` or `/usr/local/cuda`, or elsewhere with `CUDA_HOME` set
 - [Blood](https://github.com/anomalyco/blood) 0.0.23, which `mise install` gets, and Clang 16 or later. The language still changes from version to version, so use this one
-- FFmpeg and ffprobe, only for videos
+- FFmpeg and ffprobe, only for videos, and poppler (`poppler-utils` on Debian and Ubuntu), only for PDFs
 - 19 GB of disk for the two checkpoints, and 24 GiB of free GPU memory, or 25 GiB for large images. Stop other model servers first
 
 ## Start
@@ -48,10 +48,10 @@ curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{
 
 ## Know before you use it
 
-- The server does not authenticate its clients. It listens on `127.0.0.1` unless `OUTSHINE_HOST` says otherwise
+- The server listens on `127.0.0.1` unless `OUTSHINE_HOST` says otherwise, and serves every program that reaches it unless `OUTSHINE_API_KEY` sets a key
 - The model's weights run as published, without further quantization. Only the drafter runs on 3-bit and 4-bit copies of its own, and the model checks what it drafts. The keys and values of the context are kept in 8 bits, and prompts round differently from single tokens. [Results](docs/results.md) has the effect on the likelihood of text; no benchmark has compared the quality of the engines' answers
 - The same request can give a different text beside other conversations than alone, because the size of a pass changes how it rounds
-- There is no constrained decoding for JSON schemas, no forced tool choice and no fetching of media by URL
+- There is no constrained decoding for JSON schemas and no fetching of media by URL
 
 ## How it works
 

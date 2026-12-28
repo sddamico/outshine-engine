@@ -14,7 +14,7 @@ const MOST_KEPT: u64 = 32
 
 /// The APIs that a client can speak.
 @derive(Copy, Eq, Show)
-pub enum Api { Messages, Responses, Gemini }
+pub enum Api { Messages, Responses, Completions, Gemini }
 
 /// The beginning of a body, and what became of it.
 pub struct Kept {

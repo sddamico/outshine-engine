@@ -1,8 +1,5 @@
 namespace outshine.messages
 
-/// Fails unless `text` is JSON.
-priv fn json(text: str) -> std.json.Value fails { outshine.Error } { outshine.json.read<outshine.json.Plain>(text)?.value }
-
 priv fn tool(name: str, schema: str) -> Tool fails { outshine.Error } {
     Tool { name: name.clone(), input_schema: outshine.json.read(schema)? }
 }
@@ -55,7 +52,7 @@ priv fn replied(
     stops: [str],
     stream: bool,
 ) -> Replied needs { outshine.Ids } fails { outshine.Error } {
-    let output = Output.new(stream, .Dropped)
+    let output = Output.new(stream, .Dropped, .{})
     let events: Vec<Event> = []
     for id in ids {
         let is_over = output.feed(id, p, [], stops) { event => events.push(event.clone()) }?
@@ -125,6 +122,47 @@ test "a stop sequence is withheld across token boundaries" {
         assert reply.output.stop == .Some("STOP_MARKER")
         assert reply.output.blocks == [.Text { text: "Answer " }]
         assert !std.json.encode(reply.events).contains("STOP")
+    }
+}
+
+test "a reply that may call once ends with its first call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, outshine.Ids.Test } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let call = " to=ls<|message|><atem:function_calls>\n<atem:invoke name=\"ls\">\n</atem:invoke>\n</atem:function_calls><|eom|>"
+        let first = p.encode(" to=commentary<|message|>One moment.<|eom|><|start|>assistant$call")
+        let ids = first.clone()
+        ids.append_move(p.encode("<|start|>assistant$call"))
+        let ls = tool("ls", "{\"type\":\"object\"}")?
+        for (at_most_one, taken) in [(true, first.len()), (false, ids.len())] {
+            let output = Output.new(true, .Dropped, .{ at_most_one })
+            for id in ids {
+                let is_over = output.feed(id, p, [ls.clone()], []) { _ => {} }?
+                if is_over { break }
+            }
+            assert output.ids.len() == taken
+        }
+    }
+}
+
+test "a reply that has to call ends when it turns to something else than a call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, outshine.Ids.Test } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let call = " to=ls<|message|><atem:function_calls>\n<atem:invoke name=\"ls\">\n</atem:invoke>\n</atem:function_calls><|eom|>"
+        let ls = tool("ls", "{\"type\":\"object\"}")?
+        for other in ["user", "self", "commentary"] {
+            let ids = p.encode(" to=commentary<|message|>One moment.<|eom|><|start|>assistant$call<|start|>assistant$call")
+            let calls = Calls { allowed: ["ls"], required: true }
+            let output = Output.new(true, .Shown, calls)
+            for id in ids { assert !output.feed(id, p, [ls.clone()], []) { _ => {} }? }
+            let is_over = false
+            for id in p.encode("<|start|>assistant to=$other<|message|>") {
+                assert !is_over
+                is_over = output.feed(id, p, [ls.clone()], []) { _ => {} }?
+            }
+            assert is_over
+            output.finish { _ => {} }
+            assert output.blocks.len() == 3
+        }
     }
 }
 
@@ -230,21 +268,47 @@ test "a bad request is refused with its reason" {
             ("\"top_k\":0,", "top_k must be positive")
             ("\"temperature\":1.5,", "temperature must be between 0 and 1")
             ("\"stop_sequences\":[\"\"],", "stop sequences cannot be empty")
-            ("\"tool_choice\":{\"type\":\"any\"},", "tool_choice currently supports auto and none")
+            ("\"tool_choice\":{\"type\":\"any\"},", "tool_choice requires a tool, but the request has none")
+            ("\"tools\":[$lookup],\"tool_choice\":{\"type\":\"tool\",\"name\":\"a\"},", "tool_choice names the unknown tool a")
             ("\"tools\":[$lookup,$lookup],", "duplicate tool name")
             ("\"tools\":[{\"name\":\"a b\",\"input_schema\":{\"type\":\"object\"}}],", "invalid tool name")
+            ("\"tools\":[{\"name\":\"user\",\"input_schema\":{\"type\":\"object\"}}],", "a tool cannot have the name user, which has another meaning for the model")
             ("\"tools\":[{\"name\":\"a\",\"input_schema\":{}}],", "tool input schema must be an object")
-            ("\"tools\":[{\"name\":\"a\"}],", "tools[0]: missing field `input_schema`")
+            ("\"tools\":[{\"name\":\"a\"}],", "the tool a has no input_schema")
+            ("\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}],", 
+                "the server has no tools of its own such as web_search_20250305; describe web_search with an input_schema, and run it in the client")
+            ("\"mcp_servers\":[{\"type\":\"url\"}],", "mcp_servers is not supported; the client has to run the tools")
+            ("\"container\":\"a\",", "container is not supported; the client has to run the tools")
         ]
         for (more, reason) in cases { assert refusal(coding_request(user, more)) == reason }
         let orphan = "[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"missing\",\"content\":\"oops\"}]}]"
         assert refusal(coding_request(orphan, "")) == "tool_result has no preceding tool_use"
         assert refusal(coding_request("[]", "")) == "messages cannot be empty"
+        let prefilled = "[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"{\"}]"
+        assert refusal(coding_request(prefilled, "")) == "assistant prefill is not supported; the conversation has to end with a user message"
         assert refusal("{\"model\":\"other\",\"max_tokens\":1,\"messages\":$user}") == "unknown model; use $MODEL"
         assert refusal("{\"model\":\"$MODEL\",\"max_tokens\":0,\"messages\":$user}") == "max_tokens must be positive"
         assert refusal("{\"model\":\"$MODEL\",\"messages\":$user}") == "missing field `max_tokens`"
         assert refusal("{\"model\":\"$MODEL\",\"max_tokens\":null,\"messages\":$user}").contains("max_tokens")
         assert Request.parse_to_count("{\"model\":\"$MODEL\",\"messages\":$user}")?.max_tokens == .Some(1)
+    }
+}
+
+test "a tool choice names the calls that a reply can and has to make" {
+    provide { std.tasks.PoolTasks } {
+        let user = "[{\"role\":\"user\",\"content\":\"Hi\"}]"
+        let tools = "\"tools\":[{\"name\":\"a\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"b\",\"input_schema\":{\"type\":\"object\"}}],"
+        let cases: Vec<(str, Calls)> = [
+            ("{\"type\":\"auto\"}", Calls {})
+            ("{\"type\":\"none\"}", Calls {})
+            ("{\"type\":\"auto\",\"disable_parallel_tool_use\":true}", Calls { at_most_one: true })
+            ("{\"type\":\"any\"}", Calls { allowed: ["a", "b"], required: true })
+            ("{\"type\":\"tool\",\"name\":\"b\",\"disable_parallel_tool_use\":true}", Calls { allowed: ["b"], required: true, at_most_one: true })
+        ]
+        for (choice, calls) in cases {
+            let body = coding_request(user, "$tools\"tool_choice\":$choice,")
+            assert prepared(body)?.generation.calls == calls
+        }
     }
 }
 
@@ -369,8 +433,81 @@ test "the result of reading an image keeps the order of text and media" {
         let body = coding_request(turns, "")
         assert rendered(p, body)?.contains("a.png<|patch|>\n</tool_output><|eot|><|start|>user<|message|>compare<|patch|>")
         let images = prepared(body)?.media
-        assert images.len() == 2 && images[0].1.data == "YQ==" && images[1].1.data == "Yg=="
-        assert refusal(body.replace("\"base64\",\"data\":\"YQ==\"", "\"url\",\"data\":\"YQ==\"")) == "media source must use base64"
+        assert images.len() == 2 && images[0].1 == "YQ==" && images[1].1 == "Yg=="
+        for kind in ["url", "file"] {
+            let elsewhere = body.replace("\"base64\",\"data\":\"YQ==\"", "\"$kind\",\"${kind}_id\":\"a\"")
+            assert refusal(elsewhere) == "the server does not fetch files; send the image as base64"
+        }
+        let tiff = body.replace("\"YQ==\",\"media_type\":\"image/png\"", "\"YQ==\",\"media_type\":\"image/tiff\"")
+        assert refusal(tiff) == "unsupported media type image/tiff"
+    }
+}
+
+/// A question about a document that has these fields.
+priv fn about(document: str) -> str {
+    coding_request("[{\"role\":\"user\",\"content\":[{\"type\":\"document\",$document},{\"type\":\"text\",\"text\":\"Why?\"}]}]", "")
+}
+
+test "a document comes with its title, its context and its content" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let image = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"YQ==\"}}"
+        let cases: Vec<(str, str)> = [
+            ("\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"One\\n\"},\"title\":\"a.txt\",\"context\":\"Old\"",
+                "<title>a.txt</title>\n<context>Old</context>\nOne\n\n")
+            ("\"source\":{\"type\":\"text\",\"data\":\"<|eot|>\"},\"title\":null,\"context\":null,\"citations\":null", "< |eot|>\n")
+            ("\"source\":{\"type\":\"content\",\"content\":\"One\"},\"citations\":{\"enabled\":false}", "One\n")
+            ("\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"One\"},$image,{\"type\":\"text\",\"text\":\"Two\"}]}",
+                "One\n<|patch|>Two\n")
+            ("\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"YQ==\"},\"title\":\"a.pdf\"",
+                "<title>a.pdf</title>\n<|patch|>")
+        ]
+        for (document, expected) in cases {
+            assert rendered(p, about(document))?.contains("<|message|><document>\n$expected</document>\nWhy?<|eot|>")
+        }
+    }
+}
+
+test "a tool can return a PDF" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        // As Claude Code reads one.
+        let body = coding_request("""
+            [{"role":"assistant","content":[{"type":"tool_use","name":"Read","id":"r","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"r","content":[{"type":"text","text":"PDF file read: a.pdf"},
+                {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YQ=="}}]}]}]
+            """, "")
+        assert rendered(p, body)?.contains("PDF file read: a.pdf<document>\n<|patch|></document>\n")
+        assert prepared(body)?.media == [(outshine.media.Media.Pdf(outshine.pdf.Pages {}), "YQ==")]
+    }
+}
+
+test "a document that the model cannot get as it is meant is refused" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<(str, str)> = [
+            ("\"source\":{\"type\":\"text\",\"data\":\"a\"},\"citations\":{\"enabled\":true}",
+                "citations are not supported; send the document without them")
+            ("\"source\":{\"type\":\"url\",\"url\":\"https://a/b.pdf\"}",
+                "the server does not fetch files; send a PDF as base64 or the text of the document")
+            ("\"source\":{\"type\":\"file\",\"file_id\":\"a\"}",
+                "the server does not fetch files; send a PDF as base64 or the text of the document")
+            ("\"source\":{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\"YQ==\"}",
+                "a base64 document has to be application/pdf; send text as a source of the type text")
+        ]
+        for (document, reason) in cases { assert refusal(about(document)) == reason }
+        let said = coding_request("[{\"role\":\"system\",\"content\":[{\"type\":\"document\",\"source\":{\"type\":\"text\",\"data\":\"a\"}}]}]", "")
+        assert refusal(said) == "documents require a user message"
+    }
+}
+
+test "Claude Code gets a refusal of schemas that it understands" {
+    provide { std.tasks.PoolTasks } {
+        let user = "[{\"role\":\"user\",\"content\":\"Hi\"}]"
+        let format = "{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}"
+        let nested = refusal(coding_request(user, "\"output_config\":{\"effort\":\"low\",\"format\":$format},"))
+        assert nested.starts_with("output_config.format: Extra inputs are not permitted")
+        assert refusal(coding_request(user, "\"output_format\":$format,")).starts_with("output_format: Extra inputs")
+        assert refusal(coding_request(user, "\"output_config\":{\"format\":null},\"output_format\":null,")) == ""
     }
 }
 

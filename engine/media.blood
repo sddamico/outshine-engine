@@ -1,4 +1,4 @@
-/// Images and videos on their way from a request to the embeddings in its prompt.
+/// Images, videos and PDFs on their way from a request to the embeddings in its prompt.
 ///
 /// Decoding takes no GPU and happens before a request reaches the engine. The engine
 /// encodes one pair of frames at a time, layer by layer, so that replies go on in between.
@@ -8,28 +8,48 @@ namespace outshine.media
 pub enum Media {
     Image
     Video
+    Pdf(outshine.pdf.Pages)
+}
+
+/// What errors call it.
+pub fn Media.name(m: Media) -> str {
+    match m { .Image => "image", .Video => "video", .Pdf(_) => "PDF" }
+}
+
+/// Whether files of the type `mime` are of this kind.
+pub fn Media.is_type(m: Media, mime: str) -> bool {
+    match m {
+        .Image => match mime {
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" => true
+            _ => false
+        }
+        .Video => mime == "video/mp4"
+        .Pdf(_) => mime == "application/pdf"
+    }
 }
 
 /// The placeholder of one embedding in a prompt.
 pub fn Media.token(m: Media) -> str {
     match m {
-        .Image => "<|patch|>"
+        .Image | .Pdf(_) => "<|patch|>"
         .Video => "<|video|>"
     }
 }
 
-/// Embeddings that an image, or a pair of video frames, can take.
+/// Embeddings that an image, a pair of video frames or a page can take.
 pub fn Media.max_tokens(m: Media) -> u64 {
     match m {
         .Image => 4096
         .Video => 256
+        // A letter gets 112 pixels an inch, at which small print is readable.
+        .Pdf(_) => 1500
     }
 }
 
 /// Patches along each side of the square that is averaged before patches are merged.
 fn Media.pool(m: Media) -> u64 {
     match m {
-        .Image => 1
+        .Image | .Pdf(_) => 1
         .Video => 2
     }
 }
@@ -37,19 +57,28 @@ fn Media.pool(m: Media) -> u64 {
 /// Pixels along each side of the square that one embedding covers.
 fn Media.token_side(m: Media) -> u64 { outshine.vision.PATCH * outshine.vision.MERGE * m.pool() }
 
-/// Embeddings of an image of this size, or of a pair of frames.
+/// Embeddings of an image or a page of this size, or of a pair of frames.
 fn Media.tokens(m: Media, height: u32, width: u32) -> u64 {
     let side = m.token_side()
     (height.to_u64() / side) * (width.to_u64() / side)
 }
 
-/// How long the encoder waits for the frames of a video before it lets replies go on.
+/// How long the encoder waits for the frames of a file before it lets replies go on.
 const PATIENCE_NS: u64 = 10_000_000
+
+/// A piece of what stands for a file in a prompt.
+@derive(Eq, Show)
+pub enum Piece {
+    /// Control tokens and other text of the server.
+    Markup(str)
+    /// Text of the file, which can spell a control token.
+    Quoted(str)
+}
 
 struct MediaFeatures {
     media: Media
     /// What stands for it in the prompt, with a placeholder for each embedding.
-    replacement: str
+    replacement: Vec<Piece>
     /// BF16 values, one embedding after the other.
     embeddings: Vec<u8>
     /// Bytes of an embedding.
@@ -109,7 +138,7 @@ fn Shelf.close(move s: Shelf) {
 /// Finds the features that a conversation still holds.
 pub struct Library {
     priv shelf: Shelf
-    /// Where videos are while they are read.
+    /// Where videos and PDFs are while they are read.
     priv temporary: str
 }
 
@@ -124,10 +153,10 @@ pub fn Library.close(move l: Library) {
     shelf.close()
 }
 
-/// Decodes the images and videos that are not known yet, which can take a minute for a video.
-/// The readers have to run while the engine encodes the attachments.
-pub fn Library.open(l: Library, media: [(Media, outshine.messages.Source)], max_tokens: u64) -> (Attachments, Readers)
-    needs { outshine.Ids, std.Log, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+/// Decodes what is not known yet of `media`, each with its base64, which can take a minute for a
+/// video. The readers have to run while the engine encodes the attachments.
+pub fn Library.open(l: Library, media: [(Media, str)], max_tokens: u64) -> (Attachments, Readers)
+    needs { outshine.Ids, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
     let attachments = Attachments {
         encoded: Vec.new_linear<Held>(),
@@ -135,23 +164,29 @@ pub fn Library.open(l: Library, media: [(Media, outshine.messages.Source)], max_
         shelf: l.shelf.share(),
     }
     errdefer attachments.close()
-    let readers = Readers { waiting: std.sync.Channel.unbounded<outshine.video.Reader>() }
+    let readers = Readers { waiting: std.sync.Channel.unbounded<Reader>() }
     errdefer readers.close()
-    for (kind, source) in media {
-        let hash = hash_of(kind, source.data)
+    let left = outshine.pdf.ALL_TIME
+    for (kind, data) in media {
+        let hash = hash_of(kind, data)
         if l.shelf.find(hash) is .Some(held) {
             attachments.waiting.push_linear(Waiting.Encoded(held))
             continue
         }
-        let bytes = std.enc.base64_decode_vec(source.data, .Standard) catch {
+        let bytes = std.enc.base64_decode_vec(data, .Standard) catch {
             _ => fail .Invalid("invalid media base64")
         }
         let decoded = match kind {
             .Image => Decoded.image(bytes)?
             .Video => {
                 let (video, reader) = outshine.video.open(l.temporary, bytes, max_tokens)?
-                readers.add(move reader)
+                readers.add(.Video(move reader))
                 video
+            }
+            .Pdf(pages) => {
+                let (pdf, reader) = outshine.pdf.open(l.temporary, bytes, pages, max_tokens, mut left)?
+                readers.add(.Pdf(move reader))
+                pdf
             }
         }
         attachments.waiting.push_linear(Waiting.Decoded(hash, decoded))
@@ -163,14 +198,15 @@ pub fn Library.open(l: Library, media: [(Media, outshine.messages.Source)], max_
 }
 
 /// The same for the same file. Conversations on disk refer to it: it is the SipHash-1-3 with the key 0
-/// of the kind of file as eight bytes, the text and a byte 255.
+/// of the kind of file as eight bytes, of the first and last page of a PDF alike, the text and a byte 255.
 fn hash_of(media: Media, text: str) -> u64 {
-    let kind: u64 = match media {
-        .Image => 0
-        .Video => 1
+    let start: Vec<u64> = match media {
+        .Image => [0]
+        .Video => [1]
+        .Pdf(pages) => [2, pages.first, pages.last ?? std.u64.MAX]
     }
     let hash = Sip {}
-    hash.add(kind)
+    for word in start { hash.add(word) }
     let bytes: [u8] = text
     let words = bytes.len() / 8
     for i in 0..words { hash.add(std.bytes.load_u64_le(bytes, 8 * i)) }
@@ -179,7 +215,7 @@ fn hash_of(media: Media, text: str) -> u64 {
     end.push_bytes(bytes[8 * words..])
     end.push_byte(255)
     while end.len() % 8 != 7 { end.push_byte(0) }
-    end.push_byte(((8 + bytes.len() + 1) % 256).to_u8())
+    end.push_byte(((8 * start.len() + bytes.len() + 1) % 256).to_u8())
     for i in 0..end.len() / 8 { hash.add(std.bytes.load_u64_le(end, 8 * i)) }
     hash.finish()
 }
@@ -222,20 +258,38 @@ fn Sip.finish(mut s: Sip) -> u64 {
     s.a ^ s.b ^ s.c ^ s.d
 }
 
-/// Reads the frames of the videos of a request ahead of the encoder, in a task of the request.
-pub struct Readers { priv waiting: std.sync.Channel<outshine.video.Reader> }
+/// Reads a file ahead of the encoder.
+linear enum Reader {
+    Video(outshine.video.Reader)
+    Pdf(outshine.pdf.Reader)
+}
 
-fn Readers.add(r: Readers, move reader: outshine.video.Reader) needs { std.Log, std.sys.Fs } {
+fn Reader.close(move r: Reader) needs { std.Log, std.sys.Fs } {
+    match move r {
+        .Video(video) => video.close()
+        .Pdf(pdf) => pdf.close()
+    }
+}
+
+/// Reads the videos and PDFs of a request ahead of the encoder, in a task of the request.
+pub struct Readers { priv waiting: std.sync.Channel<Reader> }
+
+fn Readers.add(r: Readers, move reader: Reader) needs { std.Log, std.sys.Fs } {
     match r.waiting.send(move reader) {
         .Ok(_) => ()
         .Err(.Closed { item } | .Full { item }) => item.close()
     }
 }
 
-/// Returns once the encoder has all frames or the attachments are closed. One video after the
+/// Returns once the encoder has all frames or the attachments are closed. One file after the
 /// other, as the encoder takes them in this order, too.
-pub fn Readers.run(r: Readers) needs { std.Log, std.sys.Fs } {
-    while (try r.waiting.recv()) is .Ok(reader) { reader.run() }
+pub fn Readers.run(r: Readers) needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    while (try r.waiting.recv()) is .Ok(reader) {
+        match move reader {
+            .Video(video) => video.run()
+            .Pdf(pdf) => pdf.run()
+        }
+    }
 }
 
 pub fn Readers.close(move r: Readers) needs { std.Log, std.sys.Fs } {
@@ -243,32 +297,39 @@ pub fn Readers.close(move r: Readers) needs { std.Log, std.sys.Fs } {
     waiting.close_drain({ move reader => reader.close() })
 }
 
-/// An image or a video that the encoder has yet to see, or not to its end.
+/// A file that the encoder has yet to see, or not to its end.
 pub linear struct Decoded {
     priv media: Media
-    priv replacement: str
+    priv replacement: Vec<Piece>
     /// Embeddings that it will have.
     priv tokens: u64
     priv embeddings: Vec<u8>
     priv pairs: std.sync.Channel<std.Result<outshine.vision.Frames, outshine.Error>>
 }
 
-/// A video whose reader sends the pairs of its frames.
-pub fn Decoded.video(
-    move replacement: str,
+/// A file whose reader sends the pairs of its frames.
+pub fn Decoded.of_reader(
+    media: Media,
+    move replacement: Vec<Piece>,
     tokens: u64,
     move pairs: std.sync.Channel<std.Result<outshine.vision.Frames, outshine.Error>>,
 ) -> Decoded {
-    Decoded { media: .Video, replacement, tokens, embeddings: [], pairs }
+    Decoded { media, replacement, tokens, embeddings: [], pairs }
+}
+
+/// What stands for an image of `tokens` embeddings.
+pub fn image_markup(tokens: u64) -> str {
+    let markup = "<|image_start|>"
+    for _ in 0..tokens { markup.push(Media.Image.token()) }
+    markup.push("<|image_end|>")
+    markup
 }
 
 fn Decoded.image(bytes: [u8]) -> Decoded fails { outshine.Error } {
     let media = Media.Image
     let picture = outshine.vision.fit(outshine.vision.decode(bytes)?, media)?
     let tokens = media.tokens(picture.height, picture.width)
-    let replacement = "<|image_start|>"
-    for _ in 0..tokens { replacement.push(media.token()) }
-    replacement.push("<|image_end|>")
+    let replacement: Vec<Piece> = [.Markup(image_markup(tokens))]
     let pairs = std.sync.Channel.new<std.Result<outshine.vision.Frames, outshine.Error>>(1)
     let _ = pairs.send(.Ok(.Twice(picture)))
     pairs.close()
@@ -321,7 +382,7 @@ fn Decoded.into_features(move d: Decoded, width: u64) -> MediaFeatures fails { o
     let Decoded { media, replacement, tokens, embeddings, pairs } = d
     pairs.release()
     // A reader can stop early when its request ends, and others must not get to see the result.
-    outshine.ensure(embeddings.len() == tokens * width) { "the frames of the video are not complete" }?
+    outshine.ensure(embeddings.len() == tokens * width) { "a file was not read to its end" }?
     MediaFeatures { media, replacement, embeddings, width }
 }
 
@@ -343,7 +404,7 @@ fn Waiting.close(move w: Waiting) {
     }
 }
 
-/// The images and videos of a request.
+/// The images, videos and PDFs of a request.
 pub linear struct Attachments {
     /// In the order of the request.
     priv encoded: Vec<Held>
@@ -428,7 +489,7 @@ pub fn Attachments.into_features(move a: Attachments) -> Features {
     Features { items: encoded, shelf: .Some(shelf) }
 }
 
-/// Encoded images and videos in the order of a request.
+/// Encoded images, videos and PDFs in the order of a request.
 pub linear struct Features {
     priv items: Vec<Held>
     /// Where they are found while somebody holds them.
@@ -461,7 +522,7 @@ pub fn Features.hash(f: Features, i: u64) -> u64 { f.items[i].hash }
 pub fn Features.media(f: Features, i: u64) -> Media { f.items[i].features.with({ m => m.media }) }
 
 /// What stands for it in the prompt, with a placeholder for each embedding.
-pub fn Features.replacement(f: Features, i: u64) -> str {
+pub fn Features.replacement(f: Features, i: u64) -> Vec<Piece> {
     f.items[i].features.with({ m => m.replacement.clone() })
 }
 

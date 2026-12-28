@@ -2,8 +2,12 @@ namespace outshine.gemini
 
 priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
 
+priv fn translated(body: str) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
+    Request.parse(body)?.translate(outshine.messages.MODEL)?.prepare(1.0)?.0
+}
+
 priv fn prepared(contents: str) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
-    let request = Request.parse("""
+    translated("""
         {"systemInstruction":{"parts":[{"text":"Be brief."}]},
          "generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},
          "tools":[{"functionDeclarations":[
@@ -11,7 +15,6 @@ priv fn prepared(contents: str) -> outshine.messages.Prepared needs { std.tasks.
             {"googleSearch":{}}],
          "contents":$contents}
         """)?
-    request.translate(outshine.messages.MODEL)?.prepare(1.0)?.0
 }
 
 /// The Messages events of a turn that thinks, answers and calls a tool.
@@ -102,6 +105,30 @@ test "reasoning without text or calls keeps its signature" {
     }
 }
 
+test "a reply in one piece has its text whole" {
+    let reply = whole(.Result { message: outshine.messages.Reply {
+        id: "msg_1"
+        content: [
+            .Thinking { thinking: "List it.", signature: "a" }
+            .Text { text: "One moment." }
+            .ToolUse { id: "toolu_1", name: "ls", input: std.json.decode("{\"n\":1}")? }
+            .Thinking { thinking: "", signature: "b" }
+        ]
+        stop_reason: .MaxTokens
+        stop_sequence: .None
+        usage: outshine.messages.Usage { input_tokens: 10, output_tokens: 7 }
+    } }) ?? .Null
+    assert reply == json("""
+        {"candidates":[{"index":0,"content":{"role":"model","parts":[
+            {"text":"List it.","thought":true},
+            {"text":"One moment.","thoughtSignature":"YQ=="},
+            {"functionCall":{"id":"toolu_1","name":"ls","args":{"n":1}}},
+            {"text":"","thoughtSignature":"Yg=="}]},"finishReason":"MAX_TOKENS"}],
+         "modelVersion":"${outshine.messages.MODEL}","responseId":"msg_1",
+         "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":7,"totalTokenCount":17}}
+        """)?
+}
+
 test "a cut off reply and an error say so" {
     let chunks = chunks([
         .MessageDelta {
@@ -114,17 +141,194 @@ test "a cut off reply and an error say so" {
     assert chunks[1].encode() == "{\"error\":{\"code\":500,\"message\":\"out of memory\",\"status\":\"INTERNAL\"}}"
 }
 
+test "a calling mode names the calls that a reply can and has to make" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<(str, outshine.messages.Calls)> = [
+            ("{}", .{})
+            ("{\"mode\":\"MODE_UNSPECIFIED\"}", .{})
+            ("{\"mode\":\"AUTO\"}", .{})
+            ("{\"mode\":\"NONE\"}", .{})
+            ("{\"mode\":\"VALIDATED\"}", .{})
+            ("{\"mode\":\"VALIDATED\",\"allowedFunctionNames\":[\"b\"]}", .{ allowed: ["b"] })
+            ("{\"mode\":\"ANY\"}", .{ allowed: ["a", "b"], required: true })
+            ("{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"b\"]}", .{ allowed: ["b"], required: true })
+        ]
+        for (calling, expected) in cases { assert calls(calling)? == expected }
+
+        let refused: Vec<(str, str)> = [
+            ("{\"mode\":\"SOME\"}", "toolConfig.functionCallingConfig.mode: ")
+            ("{\"allowedFunctionNames\":[\"b\"]}", "allowedFunctionNames requires the mode ANY or VALIDATED")
+            ("{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"c\"]}", "tool_choice names the unknown tool c")
+        ]
+        for (calling, reason) in refused {
+            let error = try { calls(calling)?; "" } catch { e => e.text() }
+            assert error.starts_with(reason)
+        }
+    }
+}
+
+/// The calls that a request with this `functionCallingConfig` asks for.
+priv fn calls(calling: str) -> outshine.messages.Calls needs { std.tasks.Tasks } fails { outshine.Error } {
+    translated("""
+        {"contents":[{"role":"user","parts":[{"text":"Go"}]}],"toolConfig":{"functionCallingConfig":$calling},
+         "tools":[{"functionDeclarations":[{"name":"a"},{"name":"b"}]}]}
+        """)?.generation.calls
+}
+
+/// The ids of the calls and results in `contents`.
+priv fn ids(contents: str) -> Vec<str> needs { std.tasks.Tasks } fails { outshine.Error } {
+    let ids: Vec<str> = []
+    for message in prepared(contents)?.messages {
+        for path in ["tool_calls.0.id", "tool_call_id"] {
+            if outshine.json.at(message, path).as_str() is .Some(id) { ids.push(id) }
+        }
+    }
+    ids
+}
+
+test "a result without an id answers the first open call of its name" {
+    provide { std.tasks.PoolTasks } {
+        let results = """
+            {"role":"user","parts":[{"functionResponse":{"name":"ls","response":{}}},{"functionResponse":{"name":"ls","response":{}}}]}
+            """
+        let named = ids("""
+            [{"role":"model","parts":[{"functionCall":{"id":"o","name":"cat"}},
+                {"functionCall":{"id":"a","name":"ls"}},{"functionCall":{"id":"b","name":"ls"}}]},$results]
+            """)?
+        assert named == ["o", "a", "b", "a", "b"]
+
+        // Nor do the calls have ids. The first two were never answered.
+        let round = """
+            {"role":"user","parts":[{"text":"Go"}]},
+            {"role":"model","parts":[{"functionCall":{"name":"ls"}},{"functionCall":{"name":"ls"}}]}
+            """
+        let unnamed = ids("[$round,$round,$results]")?
+        assert unnamed.len() == 6
+        assert unnamed[4..] == unnamed[2..4]
+        let calls: std.Set<str> = .new()
+        for id in unnamed[..4] { assert calls.insert(id.clone()) }
+    }
+}
+
+test "fields can be in snake case" {
+    provide { std.tasks.PoolTasks } {
+        let body = """
+            {"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"text/csv","data":"YSxi","displayName":"a.csv"}}]}],
+             "systemInstruction":{"parts":[{"text":"Be brief."}]},
+             "tools":[{"functionDeclarations":[{"name":"ls","parametersJsonSchema":{"type":"object","properties":{"a":{"type":"string"}}}}]}],
+             "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["ls"]}},
+             "generationConfig":{"maxOutputTokens":5,"stopSequences":["a"],"topK":3,"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}}}
+            """
+        let parts = body.split("\"")
+        for i in 0..parts.len() - 1 {
+            if parts[i + 1].starts_with(":") { parts[i] = std.text.camel_case(parts[i], '_') }
+        }
+        let snake = std.text.join(parts, "\"")
+        assert snake.contains("allowed_function_names") && snake.contains("YSxi")
+        let (one, other) = (translated(body)?, translated(snake)?)
+        assert one.messages == other.messages && one.tools == other.tools
+        assert (one.effort, other.effort) == (.Low, .Low)
+        let (one, other) = (one.generation, other.generation)
+        assert (one.max_tokens, one.stop_sequences, one.top_k) == (.Some(5), ["a"], 3)
+        assert (other.max_tokens, other.stop_sequences, other.top_k) == (.Some(5), ["a"], 3)
+        assert one.calls == other.calls && one.calls.required
+        assert (one.reasoning, other.reasoning) == (.Shown, .Shown)
+    }
+}
+
+test "base64 can be in the alphabet for URLs" {
+    provide { std.tasks.PoolTasks } {
+        // What `~~~???` is in both.
+        for data in ["fn5+Pz8/", "fn5-Pz8_"] {
+            assert returned_file("{\"inlineData\":{\"mimeType\":\"application/pdf\",\"data\":\"$data\"}}")?.media
+                == [(outshine.media.Media.Pdf(outshine.pdf.Pages {}), "fn5+Pz8/")]
+            assert signature(.Some(data.clone())) == "~~~???"
+        }
+    }
+}
+
+test "a schema of Google's own kind becomes a JSON schema" {
+    let cases: Vec<(str, str)> = [
+        ("""
+            {"type":"OBJECT","properties":{"any_of":{"type":"ARRAY","min_items":1,"items":{"type":"STRING","nullable":true,"enum":["x_y"]}}},
+             "required":["any_of"],"property_ordering":["any_of"],"additional_properties":false}
+            """, """
+            {"type":"object","properties":{"any_of":{"type":"array","minItems":1,"items":{"type":["string","null"],"enum":["x_y"]}}},
+             "required":["any_of"],"additionalProperties":false}
+            """)
+        ("""
+            {"nullable":true,"anyOf":[{"type":"INTEGER"},{"ref":"#/defs/a"}],"defs":{"a":{"type":"NUMBER"}}}
+            """, """
+            {"anyOf":[{"type":"integer"},{"$$ref":"#/$$defs/a"},{"type":"null"}],"$$defs":{"a":{"type":"number"}}}
+            """)
+    ]
+    for (schema, expected) in cases { assert json_schema(json(schema)?).encode() == json(expected)?.encode() }
+}
+
 test "what is wrong with a request is named" {
     provide { std.tasks.PoolTasks } {
         let cases: Vec<(str, str)> = [
-            ("{\"fileData\":{\"fileUri\":\"gs://a/b\"}}", "contents[1]: unsupported kind of part")
-            ("{\"functionCall\":{\"name\":\"ls\"}}", "contents[1].parts[0].functionCall: missing field `id`")
+            ("{\"fileData\":{\"fileUri\":\"gs://a/b\"}}", "contents[1]: fileData is not supported, as the server does not fetch files; send inlineData")
+            ("{\"executableCode\":{}}", "contents[1]: unsupported kind of part")
+            ("{\"inlineData\":{\"mimeType\":\"video/mp4\",\"data\":\"YQ==\"},\"videoMetadata\":{\"startOffset\":\"1s\"}}",
+                "contents[1]: videoMetadata is not supported; send only the part of the video to look at")
+            ("{\"inlineData\":{\"mimeType\":\"audio/wav\",\"data\":\"YQ==\"}}", "contents[1]: unsupported media type audio/wav; files can be PDFs or text")
+            ("{\"inlineData\":{\"mimeType\":\"text/csv\",\"data\":\"/w==\"}}", "contents[1]: a file of the type text/csv is not UTF-8")
+            ("{\"functionCall\":{\"id\":\"a\"}}", "contents[1].parts[0].functionCall: missing field `name`")
+            ("{\"functionResponse\":{\"name\":\"ls\"}}", "contents[1]: functionResponse has no preceding functionCall")
             ("{\"functionResponse\":{\"id\":\"a\",\"response\":[]}}", "contents[1]: functionResponse.response must be an object")
         ]
         for (part, expected) in cases {
             let contents = "[{\"role\":\"user\",\"parts\":[{\"text\":\"Go\"}]},{\"role\":\"user\",\"parts\":[$part]}]"
             let error = try { prepared(contents)?; "" } catch { e => e.text() }
             assert error == expected
+        }
+    }
+}
+
+/// `part` as a client reads a file with a tool, whose name it knows.
+priv fn returned_file(part: str) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
+    let result = "{\"id\":\"a\",\"name\":\"ls\",\"parts\":[$part],\"response\":{\"output\":\"Showing pages 2-3\"}}"
+    prepared("""
+        [{"role":"user","parts":[{"text":"Go"}]},
+         {"role":"model","parts":[{"functionCall":{"id":"a","name":"ls"}}]},
+         {"role":"model","parts":[{"functionResponse":$result}]}]
+        """)?
+}
+
+test "files are documents" {
+    provide { std.tasks.PoolTasks } {
+        let csv = "[{\"role\":\"user\",\"parts\":[{\"inlineData\":{\"mimeType\":\"text/csv\",\"data\":\"YSxi\",\"displayName\":\"a.csv\"}}]}]"
+        let messages = prepared(csv)?.messages
+        assert outshine.json.text(messages[1], "content") == .Some("<document>\n<title>a.csv</title>\na,b\n</document>\n")
+
+        // As Antigravity's CLI reads some pages of a PDF.
+        let blob = "\"inlineData\":{\"mimeType\":\"application/pdf\",\"data\":\"YQ==\"}"
+        let some = returned_file("{$blob,\"documentMetadata\":{\"contentLayers\":[\"PAGE_IMAGE\"],\"startPage\":2,\"endPage\":3}}")?
+        assert some.media == [(outshine.media.Media.Pdf(outshine.pdf.Pages { first: 2, last: .Some(3) }), "YQ==")]
+        assert returned_file("{$blob}")?.media == [(outshine.media.Media.Pdf(outshine.pdf.Pages {}), "YQ==")]
+        let error = try { returned_file("{$blob,\"documentMetadata\":{\"startPage\":0}}")?; "" } catch { e => e.text() }
+        assert error == "the pages of a PDF count from 1, and the last cannot come before the first"
+    }
+}
+
+test "what would change the reply is refused" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<(str, str)> = [
+            ("\"generationConfig\":{\"responseMimeType\":\"application/json\"}", "responseMimeType supports only text/plain")
+            ("\"generationConfig\":{\"responseJsonSchema\":{}}", "schemas of the reply are not supported; describe the format in the prompt")
+            ("\"generationConfig\":{\"responseModalities\":[\"TEXT\",\"IMAGE\"]}", "responseModalities supports only TEXT")
+            ("\"generationConfig\":{\"candidateCount\":2}", "candidateCount supports only 1")
+            ("\"generationConfig\":{\"frequencyPenalty\":0.5}", "frequencyPenalty supports only 0")
+            ("\"generationConfig\":{\"presencePenalty\":0.5}", "presencePenalty supports only 0")
+            ("\"generationConfig\":{\"responseLogprobs\":true}", "responseLogprobs is not supported")
+            ("\"cachedContent\":\"cachedContents/a\"", "cachedContent is not supported; send all contents, which the server caches by itself")
+            ("\"generationConfig\":{\"candidateCount\":1,\"presencePenalty\":0,\"responseModalities\":[\"TEXT\"],\"responseSchema\":null}", "")
+        ]
+        for (field, reason) in cases {
+            let body = "{$field,\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Go\"}]}]}"
+            let error = try { let _ = Request.parse(body)?.translate(outshine.messages.MODEL)?; "" } catch { e => e.text() }
+            assert error == reason
         }
     }
 }

@@ -111,8 +111,6 @@ pub fn Embeddings.push(mut e: Embeddings, row: u64, values: [u8]) {
     e.values.push_bytes(values)
 }
 
-pub fn Embeddings.len(e: Embeddings) -> u64 { e.rows.len() }
-
 fn Embeddings.write(e: Embeddings, x: outshine.gpu.Buffer, hidden: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
@@ -328,7 +326,14 @@ fn Model.project_logits(m: Model) needs { outshine.gpu.Kernels } fails { outshin
 /// Logits after the last token that `step` read.
 pub fn Model.step_logits(m: Model) -> Vec<f32> needs { outshine.gpu.Kernels } fails { outshine.Error } {
     m.project_logits()?
-    let logits = m.a.logits.read(m.config.vocab_size * 2)?
+    m.capped_logits(m.a.logits)?
+}
+
+/// A row of raw logits as the sampler takes them.
+fn Model.capped_logits(m: Model, raw: outshine.gpu.Buffer) -> Vec<f32>
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let logits = raw.read(m.config.vocab_size * 2)?
     let values: Vec<f32> = Vec.from_fn(m.config.vocab_size, { i =>
         m.capped[std.bytes.load_u16_le(logits, 2 * i).to_u64()]
     })
@@ -344,7 +349,12 @@ pub fn Model.draw(m: Model, mut sampler: outshine.sampling.Sampler) -> u32
     m.project_logits()?
     let ranked = m.rank(m.a.logits, 1)?
     let anchor = outshine.speculative.Tree.new(0)
-    sampler.walk(anchor, { row => ranked[row].clone() }, { row => ranked[row].clone() })?.next
+    sampler.walk(
+        anchor,
+        { row => ranked[row].clone() },
+        { row => ranked[row].clone() },
+        { _, ids => outshine.sampling.among(m.capped_logits(m.a.logits)?, ids) },
+    )?.next
 }
 
 fn Model.queue_greedy(mut m: Model, mut all: Sequences, sequence: u64, token: StepToken, step: u64)

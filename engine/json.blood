@@ -175,7 +175,7 @@ priv fn wanted(name: str) -> str {
     match name {
         "str" => "text"
         "bool" => "true or false"
-        "u64" => "a whole number"
+        "u64" | "i64" => "a whole number"
         "f32" | "f64" => "a number"
         "Vec" => "a list"
         other => other.clone()
@@ -209,6 +209,21 @@ impl<T: std.Json> std.Json for Placed<T> {
         Placed { place: std.json.skip_ws(bytes, at), value: std.Json.from_json_at(bytes, mut at, depth)? }
     }
     fn absent() -> Self fails { std.json.Bad } { Placed { place: 0, value: std.Json.absent()? } }
+}
+
+/// Whether a client set a field whose value is not read. Null sets nothing.
+@derive(Copy, Eq, Show)
+pub enum Presence { Absent, Present }
+
+impl std.Json for Presence {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x == .Present, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        std.json.skip_value_at(bytes, mut at, depth)?
+        if bytes[start] == 'n' { .Absent } else { .Present }
+    }
+    fn absent() -> Self fails { std.json.Bad } { .Absent }
 }
 
 /// A value that reads the same in every prompt however it was written: no key twice, and each

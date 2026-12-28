@@ -18,7 +18,7 @@ case ${1:-} in
     shift
     unset ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK \
       CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
-    export ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_API_KEY=local-outshine
+    export ANTHROPIC_BASE_URL="http://127.0.0.1:$port" ANTHROPIC_API_KEY="${OUTSHINE_API_KEY:-local-outshine}"
     export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
     export ANTHROPIC_MODEL=muse-glimmer-1.5-30b
     export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL

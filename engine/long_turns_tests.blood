@@ -8,8 +8,6 @@ namespace outshine.turns
 /// Bytes of a tool result. Short ones make many messages, as in real sessions.
 const RESULT: u64 = 2 << 10
 
-bundle Lab = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
-
 /// One step of an agent: it thinks, says something, calls a tool and gets a result.
 struct Step {
     id: str

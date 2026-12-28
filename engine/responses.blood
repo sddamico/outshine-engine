@@ -9,13 +9,19 @@ pub struct Request {
     priv instructions: Option<str>
     priv input: outshine.messages.Content<outshine.json.Placed<Entry>>
     priv tools: Vec<ToolEntry> = []
-    priv tool_choice: Option<std.json.Value>
+    priv tool_choice: Option<ToolChoice>
+    priv parallel_tool_calls: Option<bool>
     priv max_output_tokens: Option<u64>
     priv temperature: Option<f32>
     priv top_p: Option<f32>
     priv reasoning: Option<ReasoningConfig>
     priv text: Option<TextConfig>
     priv previous_response_id: Option<str>
+    priv conversation: outshine.json.Presence = .Absent
+    priv prompt: outshine.json.Presence = .Absent
+    priv background: Option<bool>
+    priv top_logprobs: Option<u64>
+    priv include: Option<Vec<str>>
     pub stream: bool = false
 }
 
@@ -78,7 +84,9 @@ priv enum Part {
     SummaryText { text: str }
     ReasoningText { text: str }
     Refusal { refusal: str }
-    InputImage { image_url: str }
+    /// Without a URL it names an image that OpenAI stores, as a file without data does.
+    InputImage { image_url: Option<str> }
+    InputFile { file_data: Option<str>, filename: Option<str> }
 }
 
 /// Servers of OpenAI run the tools of other types, such as `web_search`, or they are free-form.
@@ -92,6 +100,88 @@ priv struct ToolEntry {
     tools: Option<Vec<ToolEntry>>
 }
 
+/// Whether the reply calls tools: a word, or an object that names some.
+priv enum ToolChoice {
+    Mode(CallingMode)
+    Named(NamedTools)
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum CallingMode { None, Auto, Required }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum NamedTools {
+    Function { name: str, r#namespace: Option<str> }
+    AllowedTools { mode: CallingMode, tools: Vec<AllowedTool> }
+}
+
+@derive(std.Json)
+priv struct AllowedTool {
+    type: str
+    name: Option<str>
+    r#namespace: Option<str>
+}
+
+impl std.Json for ToolChoice {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Mode(mode) => std.Json.to_json(mode, mut out, mut at)
+            .Named(tools) => std.Json.to_json(tools, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            .Mode(std.Json.from_json_at(bytes, mut at, depth)?)
+        } else {
+            .Named(std.Json.from_json_at(bytes, mut at, depth)?)
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ToolChoice", found: .Missing }
+    }
+}
+
+priv fn ToolChoice.translate(
+    move c: ToolChoice,
+    disable_parallel_tool_use: bool,
+) -> outshine.messages.ToolChoice fails { outshine.Error } {
+    let (mode, names): (CallingMode, Vec<str>) = match move c {
+        .Mode(mode) => (mode, [])
+        // Such a choice asks for exactly one call.
+        .Named(.Function { name, r#namespace: space }) => {
+            return .Any { names: [qualified(space, name)], disable_parallel_tool_use: true }
+        }
+        .Named(.AllowedTools { mode, tools }) => (mode, function_names(tools)?)
+    }
+    match mode {
+        .None => .None
+        .Auto => .Auto { names, disable_parallel_tool_use }
+        .Required => .Any { names, disable_parallel_tool_use }
+    }
+}
+
+/// Those of the functions among `tools`. The prompt leaves out tools that OpenAI runs.
+priv fn function_names(move tools: Vec<AllowedTool>) -> Vec<str> fails { outshine.Error } {
+    let names: Vec<str> = []
+    for tool in move tools {
+        outshine.ensure(tool.type != "namespace") { "allowed_tools takes the functions of a namespace, not its name" }?
+        if tool.type != "function" { continue }
+        let .Some(name) = tool.name else { fail missing("name") }
+        names.push(qualified(tool.r#namespace, name))
+    }
+    outshine.ensure(!names.is_empty()) { "allowed_tools has no function" }?
+    names
+}
+
+/// Glimmer calls the functions of a namespace as `namespace.function`.
+priv fn qualified(within: Option<str>, name: str) -> str {
+    if within is .Some(space) { "$space.$name" } else { name.clone() }
+}
+
 priv fn missing(field: str) -> outshine.Error { .Invalid("missing field `$field`") }
 
 priv fn ToolEntry.into_tool(
@@ -100,8 +190,7 @@ priv fn ToolEntry.into_tool(
 ) -> outshine.messages.Tool fails { outshine.Error } {
     let .Some(name) = entry.name else { fail missing("name") }
     outshine.messages.Tool {
-        // Glimmer calls the functions of a namespace as `namespace.function`.
-        name: if within is .Named { name: space, .. } { "$space.$name" } else { name }
+        name: if within is .Named { name: space, .. } { qualified(.Some(space.clone()), name) } else { name }
         description: entry.description ?? ""
         input_schema: entry.parameters ?? outshine.json.Plain { value: outshine.json.empty_schema() }
         within
@@ -137,13 +226,27 @@ priv fn add_tool(mut tools: Vec<outshine.messages.Tool>, move entry: ToolEntry) 
     }
 }
 
-priv fn image(url: str) -> outshine.messages.Source fails { outshine.Error } {
+/// The media type and the base64 in a data URL.
+priv fn data_of(url: str) -> Option<(str, str)> {
     let data: Option<std.text.Pair> = try url.split_once(";base64,")
-    if url.starts_with("data:") && move data is .Some(data) {
-        let media_type = data.before[5..].clone()
-        return outshine.messages.Source { type: "base64", media_type, data: data.after }
+    if !url.starts_with("data:") { return .None }
+    if move data is .Some(data) { .Some((data.before[5..].clone(), data.after)) } else { .None }
+}
+
+/// The image of a data URL.
+pub fn image(url: str) -> outshine.messages.Source fails { outshine.Error } {
+    let .Some((media_type, data)) = move data_of(url) else {
+        fail .Invalid("image_url must be a base64 data URL, as the server does not fetch images")
     }
-    fail .Invalid("image_url must be a base64 data URL")
+    .Base64 { media_type, data }
+}
+
+/// The document of a file in a data URL.
+pub fn document(file_data: str, move filename: Option<str>) -> outshine.messages.Document fails { outshine.Error } {
+    let .Some((media_type, data)) = move data_of(file_data) else {
+        fail .Invalid("file_data must be a base64 data URL, as the server does not fetch files")
+    }
+    outshine.messages.Document.of_file(media_type, data, filename)?
 }
 
 priv fn into_parts(move content: outshine.messages.Content<Part>) -> Vec<Part> {
@@ -156,15 +259,16 @@ priv fn into_parts(move content: outshine.messages.Content<Part>) -> Vec<Part> {
 /// What a part has, whose type clients name in several ways.
 priv enum Said {
     Text(str)
-    /// The image's URL.
-    Image(str)
+    Image(outshine.messages.Source)
+    Document(outshine.messages.Document)
 }
 
-priv fn Part.into_said(move p: Part) -> Said {
+priv fn Part.into_said(move p: Part) -> Said fails { outshine.Error } {
     match move p {
         .Text { text } | .InputText { text } | .OutputText { text } | .SummaryText { text }
             | .ReasoningText { text } | .Refusal { refusal: text } => .Text(text)
-        .InputImage { image_url } => .Image(image_url)
+        .InputImage { image_url } => .Image(image(image_url ?? "")?)
+        .InputFile { file_data, filename } => .Document(document(file_data ?? "", filename)?)
     }
 }
 
@@ -176,9 +280,10 @@ priv fn Item.into_blocks(
         .Message { role, content } => {
             let blocks: Vec<outshine.messages.Block> = []
             for part in move into_parts(content) {
-                blocks.push(match move part.into_said() {
+                blocks.push(match move part.into_said()? {
                     .Text(text) => .Text { text }
-                    .Image(url) => .Image { source: image(url)? }
+                    .Image(source) => .Image { source }
+                    .Document(document) => .Document { document }
                 })
             }
             (role, blocks)
@@ -187,7 +292,7 @@ priv fn Item.into_blocks(
             let thinking = ""
             let parts = content ?? summary
             for part in move parts {
-                if move part.into_said() is .Text(text) { thinking.push(text) }
+                if move part.into_said()? is .Text(text) { thinking.push(text) }
             }
             (.Assistant, [.Thinking { thinking, signature: encrypted_content ?? "" }])
         }
@@ -195,14 +300,15 @@ priv fn Item.into_blocks(
             let input: outshine.json.Plain = std.json.decode(arguments) catch { bad =>
                 fail .Invalid("function_call arguments must be JSON: ${bad.format()}")
             }
-            (.Assistant, [.ToolUse { id: call_id, name: if space is .Some(space) { "$space.$name" } else { name }, input }])
+            (.Assistant, [.ToolUse { id: call_id, name: qualified(space, name), input }])
         }
         .FunctionCallOutput { call_id, output } => {
             let parts: Vec<outshine.messages.ResultPart> = []
             for part in move into_parts(output) {
-                parts.push(match move part.into_said() {
+                parts.push(match move part.into_said()? {
                     .Text(text) => .Text { text }
-                    .Image(url) => .Image { source: image(url)? }
+                    .Image(source) => .Image { source }
+                    .Document(document) => .Document { document }
                 })
             }
             (.User, [.ToolResult { tool_use_id: call_id, content: .Some(.Blocks(parts)), is_error: false }])
@@ -237,12 +343,16 @@ pub fn Request.parse(body: [u8]) -> Request needs { std.tasks.Tasks } fails { ou
 pub fn Request.translate(
     move r: Request,
 ) -> (outshine.messages.Request, Translator) needs { outshine.Ids, std.sys.Clock } fails { outshine.Error } {
-    outshine.ensure(r.previous_response_id.is_none()) {
+    outshine.ensure(r.previous_response_id.is_none() && r.conversation == .Absent) {
         "responses are not stored; send the whole conversation as input"
     }?
+    outshine.ensure(r.prompt == .Absent) { "prompts are not stored; send the text as instructions" }?
+    outshine.ensure(r.background != .Some(true)) { "background is not supported; wait for the reply or stream it" }?
+    let lists_logprobs = (r.include ?? []).contains("message.output_text.logprobs")
+    outshine.ensure((r.top_logprobs ?? 0) == 0 && !lists_logprobs) { "logprobs are not supported" }?
     if r.text is .Some(text) {
         outshine.ensure(text.format.is_null() || outshine.json.text(text.format, "type") == .Some("text")) {
-            "text.format supports only text"
+            "text.format supports only text; describe the format in the instructions"
         }?
     }
     let tools: Vec<outshine.messages.Tool> = []
@@ -265,11 +375,7 @@ pub fn Request.translate(
         temperature: r.temperature
         top_p: r.top_p
         top_k: .None
-        tool_choice: match move r.tool_choice {
-            .Some(.Str(choice)) => outshine.json.object([("type", .Str(choice))])
-            .Some(choice) => choice
-            .None => .Null
-        }
+        tool_choice: (r.tool_choice ?? .Mode(.Auto)).translate(r.parallel_tool_calls == .Some(false))?
         thinking: .Some(outshine.messages.Thinking { type: .Adaptive, display: .Some(display) })
         output_config: .Some(outshine.messages.OutputConfig { effort })
     }

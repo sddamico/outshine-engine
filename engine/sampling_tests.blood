@@ -33,6 +33,7 @@ test "a walk draws once per emitted token whatever was drafted" {
                     tree,
                     { _ => Ranked.exact(row.clone()) },
                     { _ => fail outshine.Error.Failed("the row settles every draw") },
+                    { _, _ => [] },
                 )?
                 assert walk == outshine.speculative.Walk { path, next: truth[n] }
                 assert sampler.sample(logits)? == truth[n + 1]

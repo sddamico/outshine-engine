@@ -1,0 +1,111 @@
+/// Keeps a reply to the calls that its request allows and requires.
+///
+/// Every message of Glimmer starts with its recipient. The model chooses among the permitted ones
+/// by its own probabilities, as all other tokens are left out of the draw. A tool is followed by
+/// the tags of its call up to the first argument, which leave no choice. The rest of a message is
+/// up to the model.
+///
+/// Recipients can share their first tokens, as `commentary` and `lookup` do with ` to=`. What the
+/// model gives to a forbidden one then counts for the others. So it can write the comment that it
+/// tends to make before a call, if it has to choose among tools after that.
+namespace outshine.calls
+
+pub struct CallGuard {
+    /// How a message can start.
+    priv starts: Vec<Start>
+    /// The tokens of the open message until they are one of `starts`.
+    priv written: Option<Vec<u32>>
+    /// Whether the reply still has to call a tool.
+    priv is_due: bool
+    /// Whether the model can reason before that call.
+    priv can_reason: bool
+    /// Whether it can comment before that call.
+    priv can_comment: bool
+    priv message_start: u32
+    priv body_start: u32
+    priv message_end: u32
+    priv turn_ends: [u32; 2]
+}
+
+priv struct Start {
+    to: Recipient
+    tokens: Vec<u32>
+}
+
+/// Whom a message is for. The model's messages to itself are its reasoning.
+@derive(Copy)
+priv enum Recipient { Itself, Commentary, User, Tool }
+
+/// For the reply to a prompt, which ends with the role of its first message.
+pub fn CallGuard.new(prompt: outshine.prompt.Prompt, calls: outshine.messages.Calls) -> CallGuard {
+    let texts: Vec<(Recipient, str)> = [(.Itself, "self"), (.Commentary, "commentary"), (.User, "user")]
+    for name in calls.allowed { texts.push((.Tool, name.clone())) }
+    let starts: Vec<Start> = []
+    for (to, name) in texts {
+        let call = if to is .Tool { "<atem:function_calls>\n<atem:invoke name=\"$name\">\n" } else { "" }
+        let tokens = prompt.tokenizer.encode("<|start|>assistant to=$name<|message|>$call")
+        starts.push(Start { to, tokens })
+    }
+    CallGuard {
+        starts
+        written: .Some([prompt.cuts[0], prompt.assistant])
+        is_due: calls.required
+        can_reason: true
+        can_comment: calls.allowed.len() > 1
+        message_start: prompt.cuts[0]
+        body_start: prompt.cuts[1]
+        message_end: prompt.cuts[2]
+        turn_ends: prompt.turn_ends
+    }
+}
+
+/// The model reasons and comments at most once before the call that is due, as it could put that
+/// off forever.
+priv fn CallGuard.permits(g: CallGuard, to: Recipient) -> bool {
+    match to {
+        .Itself => !g.is_due || g.can_reason
+        .Commentary => !g.is_due || g.can_comment
+        .User => !g.is_due
+        .Tool => true
+    }
+}
+
+/// The tokens of which the next one has to be one. None if that is up to the model.
+pub fn CallGuard.choices(g: CallGuard) -> Vec<u32> {
+    let choices: Vec<u32> = []
+    let .Some(written) = g.written else { return choices }
+    let n = written.len()
+    for s in g.starts {
+        if g.permits(s.to) && s.tokens.len() > n && s.tokens[..n] == written[..] && !choices.contains(s.tokens[n]) {
+            choices.push(s.tokens[n])
+        }
+    }
+    choices
+}
+
+/// What takes the place of `token` where the model is free. A message ends before the next one
+/// starts, and the turn goes on as long as a call is due.
+pub fn CallGuard.corrected(g: CallGuard, token: u32) -> u32 {
+    let starts_another = token == g.message_start || token == g.body_start
+    let ends_turn = token == g.turn_ends[0] || token == g.turn_ends[1]
+    if starts_another || g.is_due && ends_turn { g.message_end } else { token }
+}
+
+/// Takes the next token of the reply.
+pub fn CallGuard.observe(mut g: CallGuard, token: u32) {
+    let .Some(written) = g.written.take() else {
+        if token == g.message_end { g.written = .Some([]) }
+        return
+    }
+    written.push(token)
+    let .Some(at) = g.starts.view_of().find_index({ s => s.tokens == written }) else {
+        g.written = .Some(written)
+        return
+    }
+    match g.starts[at].to {
+        .Itself => { g.can_reason = false }
+        .Commentary => { g.can_comment = false }
+        .User => {}
+        .Tool => { g.is_due = false }
+    }
+}

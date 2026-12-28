@@ -11,18 +11,25 @@ The positional arguments are the checkpoint's directory, the port and the contex
 | Variable | Default | |
 | --- | --- | --- |
 | `OUTSHINE_DFLASH_DIR` | none | Directory of the [DFlash2](#dflash2) assistant. Without it replies are several times slower |
-| `OUTSHINE_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` opens the server to the network, without authentication |
+| `OUTSHINE_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` opens the server to the network, so set a key too |
+| `OUTSHINE_API_KEY` | none | [Key](#api-key) that clients have to send |
 | `OUTSHINE_CONVERSATIONS` | 1 | Requests answered [at a time](#several-conversations-at-once) |
 | `OUTSHINE_SHARED_CONTEXT` | the context | Tokens that all conversations can hold together |
 | `OUTSHINE_HOST_CACHE_MIB` | 8192 | Host memory for the [prompt cache](#prompt-cache). 0 turns it off |
 | `OUTSHINE_CACHE_FILE` | none | File that keeps the prompt cache over a restart |
 | `OUTSHINE_LOW_VRAM` | 0 | `1` or `embeddings` moves tables to host memory, for [very long contexts](#native-context-on-a-32-gib-rtx-5090) |
-| `OUTSHINE_DEFAULT_TEMPERATURE` | 1 | Temperature from 0 to 1 for requests without one |
+| `OUTSHINE_DEFAULT_TEMPERATURE` | 1 | Temperature from 0 to 2 for requests without one |
 | `OUTSHINE_SEED` | random | Seed of the first request. Each later request adds 1 |
 | `OUTSHINE_REASONING_GUARD` | 0 | `1` ends reasoning that [repeats itself](#claude-code) |
 | `OUTSHINE_ESCAPES` | `control` | `template` breaks up more of the text that looks like [control tokens](#claude-code) |
 | `OUTSHINE_PREFILL_CHUNK` | 1536 | Prompt tokens in a pass. At least 128 with DFlash2 |
 | `OUTSHINE_LOG` | `info` | `debug` shows where a prompt departs from the last conversation |
+
+## API key
+
+With `OUTSHINE_API_KEY` set, every request but `GET /health` needs the key, where the SDKs of Anthropic, OpenAI and Google put it: in `x-api-key`, `Authorization: Bearer`, `x-goog-api-key` or the query parameter `key`. Others get status 401. The server has no TLS, so on a network that you don't trust put a proxy with TLS in front of it.
+
+Without the variable the server serves everyone who reaches it, and logs a warning if that is more than this machine. On a loopback address it then takes only requests to an IP address or to `localhost`, so that no website can use the server through your browser by having its own name lead to your machine. A proxy that passes on another `Host` needs a key.
 
 ## Claude Code
 
@@ -32,8 +39,8 @@ starts Claude Code against it. Further arguments go to
 
 The launcher sets the [Messages endpoint](https://code.claude.com/docs/en/llm-gateway)
 to `http://127.0.0.1:8001` and routes the main, small and subagent model
-names to `muse-glimmer-1.5-30b`. It supplies a dummy API key for the local
-server. The client runs in the current directory with its usual tool
+names to `muse-glimmer-1.5-30b`. It passes on `OUTSHINE_API_KEY`, or a dummy key
+if there is none. The client runs in the current directory with its usual tool
 permissions.
 
 The coding server reserves 262,144 tokens by default. This accommodates
@@ -55,7 +62,8 @@ Explicit options win. Set `OUTSHINE_DEFAULT_TEMPERATURE=0` on the server for
 greedy decoding. The client asks for high reasoning effort unless `OUTSHINE_EFFORT`
 names another.
 
-For sampled turns the launcher enables a guard against repeated private
+For sampled turns, and for greedy ones whose tool choice is forced or limited
+to some tools, the launcher enables a guard against repeated private
 reasoning. Every 512 tokens it checks the last 2,048 private tokens. If
 at least a quarter belong to 16-token sequences seen at least three times
 in the last 8,192, it closes the private message. The model can still choose
@@ -85,9 +93,11 @@ base_url = "http://127.0.0.1:8001/v1"
 wire_api = "responses"
 ```
 
+If the server has a key, add `env_key = "OUTSHINE_API_KEY"` to the provider and export the variable for Codex too.
+
 ## Antigravity
 
-To use the server from Antigravity's CLI, export `GEMINI_API_KEY` with any value and `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8001`, add the model to `~/.gemini/antigravity-cli/settings.json`, and start `agy --model Outshine`:
+To use the server from Antigravity's CLI, export `GEMINI_API_KEY` with the server's key, or any value if it has none, and `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8001`, add the model to `~/.gemini/antigravity-cli/settings.json`, and start `agy --model Outshine`:
 
 ```json
 {
@@ -120,9 +130,9 @@ while the others leave room.
 - With DFlash2, replies share their passes: the drafter fills in two blocks at a time and the
   target verifies the drafts of up to four in one pass of 128 rows. Without it, or with `top_k` over
   64, replies take turns of 16 tokens
-- Images and videos are decoded before their request reaches the engine, four requests at a
+- Images, videos and PDFs are decoded before their request reaches the engine, four requests at a
   time. The engine then encodes them for about 50 ms between two rounds of the replies.
-  Requests with media take turns with each image or pair of video frames
+  Requests with media take turns with each image, page or pair of video frames
 - While a prompt is read, one chunk of it and one round of the replies alternate. A chunk of
   1,536 tokens takes 60 ms at the start of a conversation and 0.6 s after a million tokens.
   While others wait for it, the server reads as many tokens as take 100 ms by its last
@@ -150,7 +160,7 @@ higher. Logs report acceptance, tokens per verification and the copies drafted
 and accepted. The prefill chunk and the context must be at least 128. Omit `OUTSHINE_DFLASH_DIR`
 to run the target alone.
 
-The standalone server defaults to temperature 1. Set `OUTSHINE_DEFAULT_TEMPERATURE` from 0 through 1 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](benchmarking.md).
+The standalone server defaults to temperature 1. Set `OUTSHINE_DEFAULT_TEMPERATURE` from 0 through 2 to choose a fallback for requests that omit temperature. Batched verification changes floating-point reduction order, so a target with and without the assistant can produce different text. Compare on your workload with [the benchmark](benchmarking.md).
 
 ## Prompt cache
 
@@ -216,9 +226,10 @@ Run `python3 tests/native_context.py` from a checkout with commit `9389c01` avai
 A cold prompt of a million tokens takes minutes to read, and longer beside other requests.
 
 - Streams get a sign of life every 15 seconds: a `ping` in the Messages API, a `keepalive`
-  event in the Responses API and an empty chunk in the Gemini API. In a test with a server
-  that sent nothing else, Codex 0.179 and Antigravity's CLI waited for 16 minutes. Claude Code
-  2.1.358 gave up after 12.6, for which `CLAUDE_STREAM_IDLE_TIMEOUT_MS` sets the limit
+  event in the Responses API, an empty chunk in the Gemini API and a chunk with an empty
+  `delta` in the Chat Completions API. In a test with a server that sent nothing else, Codex
+  0.179 and Antigravity's CLI waited for 16 minutes. Claude Code 2.1.358 gave up after 12.6,
+  for which `CLAUDE_STREAM_IDLE_TIMEOUT_MS` sets the limit
 - A request without `"stream": true` gets its status after four minutes at the latest, then
   a line break every 15 seconds before the JSON. If it fails after that, the connection
   breaks off
@@ -226,13 +237,30 @@ A cold prompt of a million tokens takes minutes to read, and longer beside other
 - On a machine with up to 16 cores, 190 clients can be connected. Others wait until one leaves.
   The server hangs up on one that sends nothing for ten minutes when a request is due
 
+## Errors
+
+An error has the form of the API that its path belongs to. The Responses and Chat Completions APIs have the type `invalid_request_error` for a status below 500 and `server_error` for the others.
+
+| Status | Messages | Gemini | |
+| --- | --- | --- | --- |
+| 400 | `invalid_request_error` | `INVALID_ARGUMENT` | The message says what is wrong with the request |
+| 401 | `authentication_error` | `UNAUTHENTICATED` | The [key](#api-key) is missing or wrong |
+| 403 | `permission_error` | `PERMISSION_DENIED` | The request names another host than this machine, and the server has [no key](#api-key) |
+| 404 | `not_found_error` | `NOT_FOUND` | The path is not served, or names a model to look up that is not |
+| 405 | `invalid_request_error` | `INVALID_ARGUMENT` | The path takes another method, which `Allow` names |
+| 413 | `request_too_large` | `INVALID_ARGUMENT` | The body has more than 64 MiB |
+| 500 | `api_error` | `INTERNAL` | The engine failed |
+| 503 | `overloaded_error` | `UNAVAILABLE` | The queue is full. Try again later, as the SDKs of Anthropic and OpenAI do by themselves |
+
+A prompt that does not fit the context gets status 400 in a form that clients know, after which many shorten the conversation by themselves: the words of Anthropic in the Messages API, and the code `context_length_exceeded` in those of OpenAI.
+
 ## Messages API
 
 Use `"stream": true` for SSE. `output_config.effort` accepts `low`, `medium`, `high` and `xhigh`. The server maps Claude Code's `max` to `xhigh`, the highest level in Glimmer's template. That is also the default, or `low` for requests that disable `thinking`. Reasoning counts toward `max_tokens`. Requests that enable `thinking` get it back as a `thinking` block whose `signature` carries the text. Send the block back unchanged, as Claude Code does: the chat template keeps earlier reasoning in the prompt, and the prompt cache needs it to match. `"display": "omitted"` leaves the visible text empty. Use a sufficient token budget for reasoning-heavy requests.
 
-- `POST /v1/messages`: text, image input, tool declarations, tool-use/result history, temperature/top-p/top-k, stop sequences, and streaming
+- `POST /v1/messages`: text, image and document input, tool declarations, tool-use/result history, temperature/top-p/top-k, stop sequences, and streaming
 - `POST /v1/messages/count_tokens`: the same input format without required `max_tokens`
-- `GET /v1/models`: the served model
+- `GET /v1/models` and `GET /v1/models/{id}`: the served model with its context, in a form that also suits OpenAI's SDKs
 - `GET /health`: startup readiness
 
 Images use the standard content block:
@@ -240,6 +268,15 @@ Images use the standard content block:
 ```json
 {"type":"image","source":{"type":"base64","media_type":"image/png","data":"<base64>"}}
 ```
+
+Documents are `document` blocks, in messages and in tool results. The model gets the `title` and the `context` with them:
+
+```json
+{"type":"document","title":"report.pdf","source":{"type":"base64","media_type":"application/pdf","data":"<base64>"}}
+{"type":"document","title":"notes.txt","source":{"type":"text","media_type":"text/plain","data":"<text>"}}
+```
+
+A source of the type `content` holds text and image blocks. Of a PDF the model gets the text of each page and a picture of it, which takes up to 1,500 tokens. A request can have 100 pages of each PDF, and reading them all can take 120 s. Drawing a page takes about 50 ms. A PDF that a conversation still holds is not read again. PDFs need `pdfinfo`, `pdftotext` and `pdftoppm` of poppler, and `prlimit` of util-linux, which gives each 2 GiB of memory.
 
 Video is an explicit Glimmer extension, because the Anthropic Messages schema has no native video block:
 
@@ -249,24 +286,50 @@ Video is an explicit Glimmer extension, because the Anthropic Messages schema ha
 
 Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. An image takes up to 4,096 tokens of 28 × 28 pixels. A pair of frames takes up to 256 of 56 × 56 pixels, as Glimmer 1.5 averages every 2 × 2 patches of a video. Inputs are bounded by the 64 MiB HTTP body limit and the context budget. An image can have 67 megapixels, and one that is cut off is refused. `ffprobe` and `ffmpeg` get 30 seconds each for a video. An image that a conversation still holds is not encoded again when the client sends it with the next turn.
 
-Tool choice supports `auto` and `none`. Forced tool choice returns an error. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools.
+`tool_choice` takes `auto`, `any`, `tool` and `none`, and `disable_parallel_tool_use` ends a reply after its first call. Unlike Claude's, a reply that has to call a tool can reason once before that, and write one text if it can choose among several tools. It calls none if `max_tokens` runs out first, and ends after its calls. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools.
 
-The adapter preserves in-conversation `system` and `developer` turns. It accepts tool additions in those turns or the top-level system prompt. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks and base64 images.
+The adapter preserves in-conversation `system` and `developer` turns. It accepts tool additions in those turns or the top-level system prompt. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks, base64 images and documents.
 
-The server does not implement URL media, hosted tools, Files API references, documents, cache-control billing semantics, or JSON-schema-constrained decoding.
+The server fetches nothing and runs no tools. It refuses what it cannot do if that changes the reply: images and documents by `url` or `file`, `citations`, JSON schemas in `output_config.format`, Anthropic's own tools such as `web_search`, `mcp_servers`, `container`, and a conversation that ends with an assistant message to continue. These have no effect:
+
+- `context_management`: nothing is cleared from the conversation
+- `thinking.budget_tokens`: the effort decides
+- `strict` in a tool: calls are not held to the schema
+- `cache_control`, `metadata`, `service_tier` and other fields that do not change what a model says
 
 ## Responses API
 
-`POST /v1/responses` translates to the Messages contract and back, so both share the prompt cache and its limits. It takes text and base64 images, function tools, function calls with their outputs, `instructions`, `reasoning`, `max_output_tokens` and streaming. A request without `max_output_tokens` can fill the context.
+`POST /v1/responses` translates to the Messages contract and back, so both share the prompt cache and its limits. It takes text, images and files as base64 data URLs, function tools, function calls with their outputs, `instructions`, `reasoning`, `max_output_tokens` and streaming. A request without `max_output_tokens` can fill the context.
 
-- The server stores no responses. Each request carries the whole conversation in `input`, and `previous_response_id` returns an error
+- The server stores no responses. Each request carries the whole conversation in `input`, and `previous_response_id`, `conversation`, `prompt` and `background` return an error
+- An `input_file` in `file_data` can be a PDF or text, as in the Messages API. `file_id`, `file_url` and images by URL return an error, as do log probabilities and a `text.format` other than `text`
 - Reasoning comes back in `encrypted_content`, which is encoded but not encrypted. Send the item back unchanged. `reasoning.summary` adds the full reasoning as its summary
+- `text.verbosity` and `strict` have no effect
 - Functions in a `namespace` reach the model in Glimmer's own format for them. Other tools, such as `web_search`, are left out of the prompt
+- `tool_choice` takes `auto`, `required`, `none`, a function and `allowed_tools`, whose functions are the only ones that the reply can call. `parallel_tool_calls: false` ends a reply after its first call, and so does naming a function. A function in a namespace is named with `namespace`, or as `namespace.function`
+
+## Chat Completions API
+
+`POST /v1/chat/completions` serves tools that speak only OpenAI's older API. Set their base URL to `http://127.0.0.1:8001/v1`, the model to `muse-glimmer-1.5-30b` and the API key to the server's, or any value if it has none. It translates to the Messages contract in the same way and takes text, images and files as base64 data URLs, function tools, `tool_choice` with `allowed_tools`, `parallel_tool_calls`, `max_completion_tokens` or `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `reasoning_effort` and streaming with `stream_options.include_usage`. A request without a token limit can fill the context.
+
+- Reasoning comes in `reasoning_content` of the message or `delta`, as from DeepSeek and llama.cpp. Send it back unchanged with the message, under this name or as `reasoning`: the prompt cache needs it to match. A client that drops it gets correct replies too, but the server reads its last turn again. So it does after the rare reply that thinks twice or goes on after a call, as a message has only one field for each. The `.stream()` helper of OpenAI's Node library keeps only the last piece of it, so add the pieces up yourself or leave it out
+- `n` above 1, a `response_format` other than text, `logprobs`, `logit_bias`, penalties, audio, web search and the older `functions` return an error unless they are at their default
+- `strict` of a function, `verbosity`, `prediction`, the `name` of a message and the `detail` of an image have no effect
+- A `seed` repeats a reply as far as [rounding](#several-conversations-at-once) allows
 
 ## Gemini API
 
-`POST /v1beta/models/muse-glimmer-1.5-30b:streamGenerateContent` translates to the Messages contract in the same way. It takes text, base64 images and video in `inlineData`, function declarations with `parametersJsonSchema`, function calls with their responses, `systemInstruction` and `generationConfig`. The other methods return 404.
+- `POST /v1beta/models/muse-glimmer-1.5-30b:generateContent`: a reply in one piece
+- `POST /v1beta/models/muse-glimmer-1.5-30b:streamGenerateContent?alt=sse`: a stream. Without `alt=sse` it returns an error, as the server does not write streams as a JSON array
+- `POST /v1beta/models/muse-glimmer-1.5-30b:countTokens`: the tokens of `contents` or of a whole `generateContentRequest`
+- `GET /v1beta/models` and `GET /v1beta/models/muse-glimmer-1.5-30b`: the served model with its limits
+
+The same paths work under `/v1/`, which Google's SDK for Python uses, for clients that send `x-goog-api-client` or `x-goog-api-key` as Google's do. They translate to the Messages contract in the same way. A request takes text, base64 images, videos, PDFs and text files in `inlineData`, function declarations with `parametersJsonSchema` or `parameters`, function calls with their responses, `systemInstruction` and `generationConfig`. Fields can also be in snake case.
 
 - Thoughts come back in `thoughtSignature` of the next part, encoded but not encrypted. `thinkingConfig.includeThoughts` also shows them. Send the parts back unchanged
+- `startPage` and `endPage` in `documentMetadata` choose pages of a PDF, as Antigravity's CLI does. `videoMetadata` returns an error, and a function response cannot have a video
+- A function response without an `id` answers the first open call of its name
+- `fileData`, `cachedContent`, log probabilities, penalties, more than one candidate, and replies in another format than text return an error
 - `thinkingLevel` sets the effort. `thinkingBudget` has no effect
 - Google's tools, such as `googleSearch`, are left out of the prompt
+- `functionCallingConfig` takes every mode and `allowedFunctionNames`. `VALIDATED` works like `AUTO`, as nothing holds arguments to their schema

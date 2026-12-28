@@ -1,0 +1,256 @@
+namespace outshine.completions
+
+/// A request with `fields`, which are JSON without braces.
+priv fn prepared(
+    fields: str,
+) -> (outshine.messages.Prepared, Translator) needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let body = "{\"model\":\"${outshine.messages.MODEL}\",$fields}"
+    let (request, translator) = Request.parse(body)?.translate()?
+    (request.prepare(1.0)?.0, translator)
+}
+
+/// What is wrong with a request, or nothing.
+priv fn wrong(fields: str) -> str needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } {
+    try { prepared(fields)?; "" } catch { e => e.text() }
+}
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+const ASK: str = "\"messages\":[{\"role\":\"user\",\"content\":\"Go\"}]"
+const TOOLS: str = """
+    "tools":[{"type":"function","function":{"name":"ls","description":"List","strict":true,"parameters":{"type":"object","properties":{"n":{"type":"number"}}}}},
+             {"type":"function","function":{"name":"pwd"}}]
+    """
+
+test "a conversation becomes the turns that it stands for" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let (prepared, _) = prepared("""
+            $TOOLS,"messages":[
+                {"role":"system","content":"Be brief."},
+                {"role":"user","name":"ann","content":[{"type":"text","text":"See"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,YQ==","detail":"high"}},
+                    {"type":"file","file":{"filename":"a.txt","file_data":"data:text/plain;base64,SGk="}}]},
+                {"role":"assistant","content":null,"refusal":null,"annotations":[],"audio":null,"function_call":null,
+                 "reasoning_content":"List it.","tool_calls":[
+                    {"id":"a","type":"function","function":{"name":"ls","arguments":"{\\"n\\":1}"}},
+                    {"id":"b","type":"function","function":{"name":"pwd","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"b","content":"/"},
+                {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"a.txt"}]},
+                {"role":"assistant","reasoning":"Say no.","content":[{"type":"refusal","refusal":"No."}]},
+                {"role":"developer","content":"Be kind."},
+                {"role":"user","content":"Why?"}]
+            """)?
+        assert outshine.json.list(prepared.messages) == json("""
+            [{"role":"system","content":"Be brief."},
+             {"role":"user","content":[{"type":"text","text":"See"},{"type":"image"},
+                 {"type":"text","text":"<document>\\n<title>a.txt</title>\\nHi\\n</document>\\n"}]},
+             {"role":"assistant","reasoning_content":"List it."},
+             {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"ls","arguments":{"n":1}}}]},
+             {"role":"assistant","tool_calls":[{"id":"b","type":"function","function":{"name":"pwd","arguments":{}}}]},
+             {"role":"tool","tool_call_id":"b","name":"pwd","content":"/"},
+             {"role":"tool","tool_call_id":"a","name":"ls","content":"a.txt"},
+             {"role":"assistant","reasoning_content":"Say no."},
+             {"role":"assistant","content":"No.","recipient":"user"},
+             {"role":"developer","content":"Be kind."},
+             {"role":"user","content":"Why?"}]
+            """)?
+        assert outshine.json.at(prepared.tools, "1.function.parameters.type") == .Str("object")
+    }
+}
+
+test "options reach the engine" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let (all, _) = prepared("""
+            $ASK,"max_completion_tokens":7,"max_tokens":9,"temperature":2,"top_p":0.5,"stop":["a","b"],"seed":-1,
+            "reasoning_effort":"low","stream":true
+            """)?
+        assert all.generation.max_tokens == .Some(7)
+        assert all.generation.temperature == 2.0
+        assert all.generation.top_p == 0.5
+        assert all.generation.stop_sequences == ["a", "b"]
+        assert all.generation.seed == .Some(std.u64.MAX)
+        assert all.effort == .Low
+        assert all.generation.stream
+
+        let (older, _) = prepared("$ASK,\"max_tokens\":9,\"stop\":\"a\"")?
+        assert older.generation.max_tokens == .Some(9)
+        assert older.generation.stop_sequences == ["a"]
+        assert !older.generation.stream
+    }
+}
+
+test "a choice of tools becomes the calls that the reply has to make" {
+    let pick = "{\"type\":\"function\",\"function\":{\"name\":\"pwd\"}}"
+    let free = outshine.messages.Calls { at_most_one: true }
+    let all = outshine.messages.Calls { allowed: ["ls", "pwd"], required: true, at_most_one: true }
+    let one = outshine.messages.Calls { allowed: ["pwd"], required: true, at_most_one: true }
+    let cases = [
+        ("\"auto\"", free)
+        ("\"none\"", outshine.messages.Calls {})
+        ("\"required\"", all)
+        (pick.clone(), one.clone())
+        ("{\"type\":\"allowed_tools\",\"allowed_tools\":{\"mode\":\"required\",\"tools\":[$pick]}}", one.clone())
+        ("{\"type\":\"allowed_tools\",\"allowed_tools\":{\"mode\":\"auto\",\"tools\":[$pick]}}",
+            outshine.messages.Calls { required: false, ..one.clone() })
+    ]
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        for (choice, calls) in cases {
+            let (prepared, _) = prepared("$ASK,$TOOLS,\"tool_choice\":$choice,\"parallel_tool_calls\":false")?
+            assert prepared.generation.calls == calls
+        }
+        // Only a function by its name asks for no more than one call by itself.
+        assert prepared("$ASK,$TOOLS,\"tool_choice\":$pick")?.0.generation.calls == one
+        assert !prepared("$ASK,$TOOLS,\"tool_choice\":\"required\"")?.0.generation.calls.at_most_one
+    }
+}
+
+test "options at their default are accepted, others refused" {
+    let cases: Vec<(str, str, str)> = [
+        ("\"n\":1", "\"n\":2", "n supports only 1")
+        ("\"response_format\":{\"type\":\"text\"}", "\"response_format\":{\"type\":\"json_object\"}", "response_format supports only text")
+        ("\"logprobs\":false,\"top_logprobs\":0", "\"logprobs\":true", "logprobs is not supported")
+        ("\"logit_bias\":{}", "\"logit_bias\":{\"5\":1}", "logit_bias is not supported")
+        ("\"frequency_penalty\":0", "\"frequency_penalty\":0.1", "frequency_penalty supports only 0")
+        ("\"presence_penalty\":0.0", "\"presence_penalty\":-1", "presence_penalty supports only 0")
+        ("\"modalities\":[\"text\"]", "\"modalities\":[\"text\",\"audio\"]", "modalities supports only text")
+        ("\"web_search_options\":null", "\"web_search_options\":{}", "web_search_options is not supported")
+        ("\"functions\":[]", "\"functions\":[{\"name\":\"ls\"}]", "functions is not supported; use tools")
+    ]
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        for (default, other, error) in cases {
+            assert wrong("$ASK,$default") == ""
+            assert wrong("$ASK,$other") == error
+        }
+        assert wrong("""
+            $ASK,"n":null,"response_format":null,"logprobs":null,"top_logprobs":null,"logit_bias":null,"stop":null,
+            "seed":null,"tools":null,"tool_choice":null,"parallel_tool_calls":null,"functions":null,"modalities":null,
+            "stream":null,"stream_options":null,"max_tokens":null,"temperature":null,"reasoning_effort":null
+            """) == ""
+    }
+}
+
+test "what is wrong with a request is named" {
+    let cases: Vec<(str, str)> = [
+        ("{\"role\":\"function\",\"name\":\"ls\",\"content\":\"\"}", "messages[1].role: expected Message, found `function`")
+        ("{\"role\":\"user\"}", "messages[1]: missing field `content`")
+        ("{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\"}]}", "messages[1].content[0]: unknown variant `input_audio`")
+        ("{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"http://a\"}}]}", "messages[1]: image_url must be a base64 data URL, as the server does not fetch images")
+        ("{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"file_id\":\"a\"}}]}", "messages[1]: file_data must be a base64 data URL, as the server does not fetch files")
+        ("{\"role\":\"assistant\",\"function_call\":{\"name\":\"ls\",\"arguments\":\"{}\"}}", "messages[1]: function_call is not supported; use tool_calls")
+        ("{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\"}}]}", "messages[1]: arguments of the call a: ")
+    ]
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        for (message, expected) in cases {
+            let error = wrong("\"messages\":[{\"role\":\"user\",\"content\":\"Go\"},$message]")
+            assert error.starts_with(expected)
+        }
+        assert wrong("$ASK,$TOOLS,\"tool_choice\":{\"type\":\"custom\",\"custom\":{\"name\":\"a\"}}") == "tool_choice: unknown variant `custom`"
+        assert wrong("$ASK,\"tools\":[{\"type\":\"custom\",\"custom\":{\"name\":\"a\"}}]") == "tools[0]: unknown variant `custom`"
+    }
+}
+
+/// The Messages events of a turn that thinks, answers and calls two tools.
+priv fn turn() -> Vec<outshine.messages.Event> fails { std.json.Bad } {
+    let usage = outshine.messages.Usage { input_tokens: 10, output_tokens: 0 }
+    let events: Vec<outshine.messages.Event> = [.MessageStart(outshine.messages.Opening { id: "msg_1", usage })]
+    let rest = """
+        {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+        {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"List it."}}
+        {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"glimmer-reasoning.v1:TGlzdCBpdC4="}}
+        {"type":"content_block_stop","index":0}
+        {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+        {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"One moment."}}
+        {"type":"content_block_stop","index":1}
+        {"type":"ping"}
+        {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"a","name":"ls","input":{}}}
+        {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"n\\":1}"}}
+        {"type":"content_block_stop","index":2}
+        {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"b","name":"pwd","input":{}}}
+        {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+        {"type":"content_block_stop","index":3}
+        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}
+        {"type":"message_stop"}
+        """
+    for line in rest.lines() {
+        if !line.trim().is_empty() { events.push(std.json.decode(line)?) }
+    }
+    events
+}
+
+test "a stream has the chunks that clients add up" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let (_, translator) = prepared("$ASK,\"stream\":true,\"stream_options\":{\"include_usage\":true}")?
+        let sent: Vec<str> = []
+        for event in turn()? { sent.append_move(translator.data(event)) }
+        assert sent.pop()? == "[DONE]"
+
+        let chunks = [json(data)? for data in sent]
+        for chunk in chunks {
+            assert outshine.json.text(chunk, "object") == .Some("chat.completion.chunk")
+            assert outshine.json.text(chunk, "id") == outshine.json.text(chunks[0], "id")
+        }
+        let last = chunks.pop()?
+        assert outshine.json.at(last, "choices") == json("[]")?
+        assert outshine.json.at(last, "usage") == json("{\"prompt_tokens\":10,\"completion_tokens\":7,\"total_tokens\":17}")?
+
+        let choices = [outshine.json.at(chunk, "choices.0") for chunk in chunks]
+        assert outshine.json.list([outshine.json.at(choice, "delta") for choice in choices]) == json("""
+            [{"role":"assistant","content":""},
+             {"reasoning_content":"List it."},
+             {"content":"One moment."},
+             {},
+             {"tool_calls":[{"id":"a","type":"function","function":{"name":"ls","arguments":""},"index":0}]},
+             {"tool_calls":[{"function":{"arguments":"{\\"n\\":1}"},"index":0}]},
+             {"tool_calls":[{"id":"b","type":"function","function":{"name":"pwd","arguments":""},"index":1}]},
+             {"tool_calls":[{"function":{"arguments":"{}"},"index":1}]},
+             {}]
+            """)?
+        let ended = choices.pop()?
+        assert outshine.json.text(ended, "finish_reason") == .Some("tool_calls")
+        for choice in choices { assert outshine.json.at(choice, "finish_reason") == .Null }
+    }
+}
+
+priv fn reply(
+    move content: Vec<outshine.messages.Block>,
+    stop_reason: outshine.messages.StopReason,
+) -> std.json.Value needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let usage = outshine.messages.Usage { input_tokens: 10, output_tokens: 7 }
+    let reply = outshine.messages.Reply { id: "msg_1", content, stop_reason, stop_sequence: .None, usage }
+    prepared(ASK)?.1.completion(reply)
+}
+
+test "a whole reply is a chat completion" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let input = outshine.json.Plain { value: json("{\"n\":1}")? }
+        let calls = reply([
+            .Thinking { thinking: "List it.", signature: "" }
+            .ToolUse { id: "a", name: "ls", input }
+        ], .ToolUse)?
+        assert outshine.json.text(calls, "object") == .Some("chat.completion")
+        assert outshine.json.at(calls, "choices") == json("""
+            [{"index":0,"message":{"role":"assistant","content":null,"refusal":null,"reasoning_content":"List it.",
+                "tool_calls":[{"id":"a","type":"function","function":{"name":"ls","arguments":"{\\"n\\":1}"}}]},
+              "logprobs":null,"finish_reason":"tool_calls"}]
+            """)?
+        assert outshine.json.at(calls, "usage.total_tokens") == outshine.json.count(17)
+
+        // Clients expect text where there are no calls.
+        let cut = reply([], .MaxTokens)?
+        assert outshine.json.at(cut, "choices.0.message.content") == .Str("")
+        assert outshine.json.at(cut, "choices.0.finish_reason") == .Str("length")
+    }
+}
+
+test "errors have the form that OpenAI's clients raise" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let failed = outshine.messages.Failure { type: .ApiError, message: "out of memory" }
+        let (_, translator) = prepared(ASK)?
+        assert translator.data(.Error { error: failed }) == [
+            "{\"error\":{\"message\":\"out of memory\",\"type\":\"server_error\",\"param\":null,\"code\":null}}"
+        ]
+        let full = error(400, "too long", true)
+        assert outshine.json.at(full, "error.type") == .Str("invalid_request_error")
+        assert outshine.json.at(full, "error.code") == .Str("context_length_exceeded")
+    }
+}

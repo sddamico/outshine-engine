@@ -19,16 +19,17 @@
 - **Messages**: the Anthropic-compatible HTTP request and streaming response contract
 - **Responses**: the OpenAI-compatible contract that Codex uses, translated to and from Messages
 - **Gemini**: the Google-compatible contract that Antigravity's CLI uses, translated to and from Messages
+- **Chat Completions**: the older OpenAI-compatible contract that most open-source tools use, translated to and from Messages
 - **Property**: what has to hold for every input, such as "a returned reply repeats the sampled tokens". `engine/properties.blood` holds those that the property tests and the fuzzer share
 - **Recorded replies**: what the engine answers to 40 turns of coding sessions on an empty server at temperature 0. A change that alters them on purpose records them anew
 - **Namespace**: a named group of tools in a Responses request, which Glimmer calls as `namespace.function`
-- **Media features**: normalized vision encoder output replacing image/video placeholder embeddings
-- **Pair of frames**: what the vision encoder takes at a time: two frames of a video, or an image twice
-- **Attachment**: an image or a video of a request, decoded or already encoded. The **library** finds the features of those that a conversation still holds
+- **Media features**: normalized vision encoder output replacing the placeholder embeddings of images, videos and pages of PDFs
+- **Pair of frames**: what the vision encoder takes at a time: two frames of a video, or an image or a page of a PDF twice
+- **Attachment**: an image, a video or a PDF of a request, decoded or already encoded. The **library** finds the features of those that a conversation still holds
 - **Arrival**: a request whose attachments the encoder has not seen to the end. It waits for a slot after that
 
 - **Follow-up**: a request whose body repeats an earlier one up to that one's last reply. The server reads only the rest of it
-- **Settled messages**: the messages of a request before its last reply, or before an earlier one if images or videos follow that. A follow-up repeats them, so their part of the prompt is kept
+- **Settled messages**: the messages of a request before its last reply, or before an earlier one if images, videos or PDFs follow that. A follow-up repeats them, so their part of the prompt is kept
 - **Prefix reuse**: skipping prefill for leading prompt tokens that match a conversation still held on the GPU or in the host cache
 - **Cold request**: a benchmark request whose prompt shares only the chat template header with the previous request
 - **Warm request**: a benchmark request that repeats a primed document, so most of its prompt is reused
@@ -72,3 +73,5 @@
 - **Mapped storage** means pinned system memory visible to CUDA. Low VRAM mode uses it for sparse lookups and the prefix snapshot while attention reads active K/V from GPU memory
 - **Deferred tool** means a client tool whose schema becomes available to the model when a tool result or system instruction references it
 - **ATEM** is Glimmer's tool call format. A recipient selects a tool, and an invocation carries named parameters
+- **Recipient**: whom a message of the model is for, which its header names: `self` for reasoning, `user` or `commentary` for text, or a tool
+- **Call guard**: keeps a reply to the tools that its request allows or requires. Where a message starts, the draw is among the tokens of permitted recipients only

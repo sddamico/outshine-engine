@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install CUDA, LLVM and FFmpeg
+      - name: Install CUDA, LLVM, FFmpeg and poppler
         run: |
           nvidia=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64
           sudo curl -fsSL -o /usr/share/keyrings/nvidia.asc "$nvidia/3bf863cc.pub"
@@ -32,7 +32,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -qy --no-install-recommends \
             cuda-nvcc-13-5 cuda-nvml-dev-13-5 libcublas-dev-13-5 libcurand-dev-13-5 \
-            clang-23 clang-format-23 clang-tidy-23 ffmpeg
+            clang-23 clang-format-23 clang-tidy-23 ffmpeg poppler-utils
           for tool in clang clang-format clang-tidy; do
             sudo ln -sf "/usr/bin/$tool-23" "/usr/local/bin/$tool"
           done

@@ -1,0 +1,175 @@
+namespace outshine.calls
+
+fn guarded(p: outshine.prompt.Prompt, calls: outshine.messages.Calls, temperature: f32) -> outshine.sampling.Sampler {
+    let sampler = outshine.sampling.Sampler.new(temperature, 1.0, 64, 7)
+    sampler.call_guard = .Some(CallGuard.new(p, calls))
+    sampler
+}
+
+/// The reply of a model that ranks the tokens after token `i` as `rank` has them and gives any
+/// other token the logit that `score` has for it. It ends with the turn or after `limit` tokens.
+fn reply(
+    p: outshine.prompt.Prompt,
+    mut sampler: outshine.sampling.Sampler,
+    limit: u64,
+    rank: u64 -> Vec<outshine.gpu.Candidate>,
+    score: u32 -> f32,
+) -> str needs { std.Log } fails { outshine.Error } {
+    let ids: Vec<u32> = []
+    for i in 0..limit {
+        let id = draw(mut sampler, rank(i), score)?
+        ids.push(id)
+        if p.ends_turn(id) { break }
+    }
+    p.decode(ids)
+}
+
+/// What the sampler draws from `ranked`, the tokens with the best logits, and what `score` tells.
+fn draw(mut sampler: outshine.sampling.Sampler, ranked: [outshine.gpu.Candidate], score: u32 -> f32) -> u32
+    needs { std.Log } fails { outshine.Error }
+{
+    let row = outshine.sampling.Ranked.exact(ranked.to_vec())
+    sampler.walk(outshine.speculative.Tree.new(0), { _ => row.clone() }, { _ => row.clone() }, { _, choices =>
+        [outshine.gpu.Candidate { logit: score(choice), id: choice } for choice in choices]
+    })?.next
+}
+
+/// The ranked tokens of a model that is sure of `id`.
+fn sure(id: u32) -> Vec<outshine.gpu.Candidate> {
+    Vec.from_fn(outshine.gpu.TOP) { i =>
+        if i == 0 { outshine.gpu.Candidate { logit: 100.0, id } } else { outshine.gpu.Candidate { logit: -100.0, id: 1000 + i.to_u32() } }
+    }
+}
+
+fn call_of(name: str) -> str { "$name<|message|><atem:function_calls>\n<atem:invoke name=\"$name\">\n" }
+
+const START: str = "<|start|>assistant to="
+
+/// Whether `reply` keeps to `calls`: all recipients are permitted, calls start as they should, and
+/// the turn does not end before a call that is due.
+fn keeps_to(calls: outshine.messages.Calls, reply: str) -> bool {
+    let is_due = calls.required
+    let (reasoned, commented) = (false, false)
+    let is_over = reply.ends_with("<|eot|>") || reply.ends_with("<|end_of_text|>")
+    let messages = "<|start|>assistant$reply".split(START)
+    for i in 1..messages.len() {
+        let message = messages[i]
+        if calls.allowed.any({ name => message.starts_with(call_of(name)) }) {
+            is_due = false
+        } else if message.starts_with("self<|message|>") {
+            if is_due && reasoned { return false }
+            reasoned = true
+        } else if message.starts_with("commentary<|message|>") {
+            if is_due && (commented || calls.allowed.len() == 1) { return false }
+            commented = true
+        } else if message.starts_with("user<|message|>") {
+            if is_due { return false }
+        } else {
+            // The tokens ran out in a header or in the tags of a call.
+            return i + 1 == messages.len() && !is_over
+        }
+    }
+    !(is_due && is_over)
+}
+
+const NAMES: [str; 6] = ["get", "get_weather", "get.weather", "mcp__fff__grep", "9a", "self_test"]
+
+test "a reply calls a required tool or runs out of tokens whatever the logits are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        // What headers, calls and the ends of messages are made of, and some words.
+        let pool = p.encode("<|start|><|message|><|eom|><|eot|><|end_of_text|>assistant to=self to=user to=commentary to=get_weather to=other word <")
+        let met: u64 = 0
+        verify.property(seed: 1, trials: 400) { mut tape =>
+            let allowed: Vec<str> = []
+            for name in NAMES { if tape.pick(3) == 0 { allowed.push(name.clone()) } }
+            tape.assume(!allowed.is_empty())
+            let calls = outshine.messages.Calls { allowed, required: tape.pick(3) > 0 }
+            let sampler = guarded(p, calls, if tape.pick(2) == 0 { 0.0 } else { 1.0 })
+            let limit = tape.uint_span(1, 160)
+            let picks: Vec<u32> = []
+            for _ in 0..limit { picks.push(pool[tape.pick(pool.len())]) }
+            let salt = tape.pick(1000).to_u32()
+            let made = try reply(p, mut sampler, limit, { i => sure(picks[i]) }, { id => (id % 997 * salt % 101).to_f32() / 4.0 })
+            let .Ok(text) = made else { return false }
+            if calls.required && text.contains("<atem:invoke") { met += 1 }
+            keeps_to(calls, text)
+        }
+        assert met > 100
+    }
+}
+
+test "the model's own probabilities choose among the required tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let calls = outshine.messages.Calls { allowed: ["get", "get_weather", "mcp__fff__grep"], required: true }
+        let end = p.token("<|eot|>")?
+        for name in calls.allowed {
+            // The model would rather end its turn. Of the rest it prefers this header's tokens, the
+            // first ones most.
+            let wanted = p.encode(" to=${call_of(name)}")
+            let sampler = guarded(p, calls, 0.0)
+            let text = reply(p, mut sampler, 100, { _ => sure(end) }, { id =>
+                match wanted.view_of().find_index({ w => w == id }) {
+                    .Some(at) => -(at.to_f32())
+                    .None => -100.0
+                }
+            })?
+            assert text == " to=${call_of(name)}<|eot|>"
+        }
+        // `get` and `get_weather` part where a header ends or goes on, by e^1 to 1.
+        let ends = p.token("<|message|>")?
+        let counts: Vec<u64> = [0, 0]
+        let calls = outshine.messages.Calls { allowed: ["get", "get_weather"], required: true }
+        for seed in 0..2000u64 {
+            let sampler = outshine.sampling.Sampler.new(1.0, 1.0, 64, seed)
+            sampler.call_guard = .Some(CallGuard.new(p, calls))
+            for id in p.encode(" to=self<|message|>x<|eom|><|start|>assistant to=get") {
+                assert draw(mut sampler, sure(id), { choice => if choice == id { 50.0 } else { 0.0 } })? == id
+            }
+            let next = draw(mut sampler, sure(0), { choice => if choice == ends { 1.0 } else { 0.0 } })?
+            counts[if next == ends { 0 } else { 1 }] += 1
+        }
+        // 0.731 of 2000 is 1462, with a deviation of 20.
+        assert counts[0] > 1380 && counts[0] < 1545
+    }
+}
+
+test "a guard that closes looping reasoning leaves the call to the model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let calls = outshine.messages.Calls { allowed: ["get_weather"], required: true }
+        let header = p.encode(" to=self<|message|>")
+        for temperature in [0.0f32, 1.0] {
+            let sampler = guarded(p, calls, temperature)
+            sampler.reasoning_guard = .Some(outshine.reasoning.ReasoningGuard.new(p))
+            let text = reply(
+                p,
+                mut sampler,
+                2100,
+                { i => sure(if i < header.len() { header[i] } else { 50 + i.to_u32() % 111 }) },
+                { id => if header.contains(id) { 100.0 } else { 0.0 } },
+            )?
+            let after = text.split_once("<|eom|>")?.after
+            assert after.starts_with("$START${call_of("get_weather")}")
+        }
+    }
+}
+
+test "a call starts with the tokens that the prompt has for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        for name in NAMES {
+            for arguments in ["{}", "{\"a\":\"b\"}", "{\"a\":[1]}"] {
+                let messages: Vec<std.json.Value> = [
+                    std.json.decode("{\"role\":\"user\",\"content\":\"Hi\"}")?
+                    std.json.decode("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"type\":\"function\",\"id\":\"r\",\"function\":{\"name\":\"$name\",\"arguments\":$arguments}}]}")?
+                ]
+                let prompt = p.encode(p.render(messages, .Null, .Low)?)
+                let guard = CallGuard.new(p, .{ allowed: [name.clone()], required: true })
+                let call = guard.starts[guard.starts.len() - 1].tokens
+                assert Vec.from_fn(prompt.len() - call.len()) { at => at }.any({ at => prompt[at..at + call.len()] == call[..] })
+            }
+        }
+    }
+}

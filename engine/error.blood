@@ -5,13 +5,27 @@ namespace outshine
 pub enum Error {
     /// The input is at fault: a request, a setting or a checkpoint.
     Invalid(str)
+    /// Clients shorten the conversation then.
+    TooLong(Excess)
     /// The GPU, a file or a program failed, for which no client is to blame.
     Failed(str)
+}
+
+/// A prompt of `tokens` whose reply can take `reply` more, which together don't fit `limit`.
+@derive(Copy, Eq, Show)
+pub struct Excess {
+    pub tokens: u64
+    pub reply: u64
+    pub limit: u64
 }
 
 pub fn Error.text(e: Error) -> str {
     match e {
         .Invalid(text) | .Failed(text) => text.clone()
+        // Many clients look for these words, which are vLLM's.
+        .TooLong(Excess { tokens, reply, limit }) => {
+            "the maximum context length is $limit tokens, but the prompt contains $tokens input tokens and the reply can take $reply"
+        }
     }
 }
 
@@ -19,6 +33,7 @@ pub fn Error.text(e: Error) -> str {
 pub fn Error.during(e: Error, what: str) -> Error {
     match e {
         .Invalid(text) => .Invalid("$what: $text")
+        .TooLong(excess) => .TooLong(excess)
         .Failed(text) => .Failed("$what: $text")
     }
 }

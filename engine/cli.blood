@@ -53,7 +53,18 @@ fn host_cache() -> u64 needs { std.sys.Env } fails { outshine.Error } {
     mebibytes.checked_mul(1 << 20) catch { _ => fail .Invalid("OUTSHINE_HOST_CACHE_MIB is too large") }
 }
 
-/// The address to listen on. The server does not authenticate its clients.
+/// The key that clients have to send, if any.
+fn api_key() -> Option<std.Redacted<str>> needs { std.sys.Env } fails { outshine.Error } {
+    // One that is no text has to be refused too, or the server would be open.
+    let .Some(key) = std.sys.Env.var_strict("OUTSHINE_API_KEY") catch { std.Malformed { .. } => .Some("") } else { return .None }
+    let is_sendable = !key.is_empty() && std.bytes.of_str(key).all { byte => byte > ' ' && byte < 127 }
+    outshine.ensure(is_sendable) {
+        "OUTSHINE_API_KEY must be ASCII characters without spaces; unset it to serve without a key"
+    }?
+    .Some(.new(key))
+}
+
+/// The address to listen on.
 fn address(port: u16) -> std.sys.SocketAddr needs { std.sys.Env } fails { outshine.Error } {
     let host = std.sys.Env.var("OUTSHINE_HOST") ?? "127.0.0.1"
     std.sys.SocketAddr.parse_ip(host, port) catch { _ => fail .Invalid("OUTSHINE_HOST must be an IP address") }
@@ -110,14 +121,13 @@ fn encode(media: outshine.media.Media, args: Args) needs { Host } fails { outshi
     let base64: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
     let _ = std.enc.base64_encode_into(bytes, .Standard, mut base64)
     let data = std.text.from_utf8(base64) ?? ""
-    let source = outshine.messages.Source { type: "base64", media_type: "", data }
     let gpu = outshine.gpu.Gpu.new()?
     defer outshine.gpu.Gpu.close(move gpu)
     let vision = outshine.vision.Vision.load(args.checkpoint(), gpu)?
     defer outshine.vision.Vision.close(move vision)
     let library = outshine.media.Library.new()
     defer outshine.media.Library.close(move library)
-    let (attachments, readers) = library.open([(media, source)], 8192)?
+    let (attachments, readers) = library.open([(media, data)], 8192)?
     defer readers.close()
     let encoded: Result<(), outshine.Error> = scope {
         let reading = fork { readers.run() }
@@ -164,6 +174,7 @@ fn serve(args: Args) needs { Host } fails { outshine.Error } {
         }
         address: address(port.to_u16())?
         temperature: default_temperature()?
+        key: api_key()?
     })?
 }
 

@@ -21,7 +21,9 @@ type Json = dict[str, Any]
 ROOT = Path(__file__).resolve().parents[2]
 MESSAGES = "/v1/messages"
 RESPONSES = "/v1/responses"
-GEMINI = f"/v1beta/models/{MODEL}:streamGenerateContent"
+COMPLETIONS = "/v1/chat/completions"
+GEMINI_MODEL = f"/v1beta/models/{MODEL}"
+GEMINI = f"{GEMINI_MODEL}:streamGenerateContent?alt=sse"
 CONTEXT = 262_144
 COLD = 256
 """Prompts that share no text still begin with up to this many equal tokens."""
@@ -155,7 +157,8 @@ def assert_continued(first: Json, second: Json) -> None:
 
 def data(response: IO[bytes]) -> Iterator[Json]:
     for line in response:
-        if line.startswith(b"data: "):
+        # Chat Completions ends its streams with a word.
+        if line.startswith(b"data: ") and line != b"data: [DONE]\n":
             yield json.loads(line[6:])
 
 

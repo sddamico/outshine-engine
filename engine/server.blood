@@ -6,6 +6,8 @@ pub struct Settings {
     pub address: std.sys.SocketAddr
     /// Temperature of requests that name none.
     pub temperature: f32
+    /// What clients have to send with their requests, if anything.
+    pub key: Option<std.Redacted<str>>
 }
 
 /// Requests whose images and videos are decoded at the same time.
@@ -22,6 +24,8 @@ struct Pace {
     patience: u64 = 240_000_000_000
     /// How long a client can say nothing when it is its turn. One that vanished never hangs up.
     silence: u64 = 600_000_000_000
+    /// How long a client can go on sending a request that was refused before its end.
+    farewell: u64 = 30_000_000_000
 }
 
 /// What the tasks of all connections share.
@@ -32,6 +36,7 @@ struct App {
     earlier: std.sync.Mutex<outshine.followup.Earlier>
     context: u64
     temperature: f32
+    access: Access
 }
 
 fn App.close(move a: App) {
@@ -39,6 +44,22 @@ fn App.close(move a: App) {
     let _ = std.sync.Mutex.into_inner(move earlier)
     std.sync.Sink.release(move jobs)
     outshine.media.Library.close(move library)
+}
+
+/// Who is served.
+enum Access {
+    /// Those who send the key.
+    Keyed(std.Redacted<str>)
+    /// Programs on this machine. A website can have its own name lead here and then ask from the
+    /// browser as if it were the server's own page, so the request has to use a name of this machine.
+    Local
+    /// Everyone who reaches the address.
+    Open
+}
+
+fn Access.of(settings: Settings) -> Access {
+    if settings.key is .Some(key) { return .Keyed(key.clone()) }
+    if is_loopback(settings.address.ip()) { .Local } else { .Open }
 }
 
 /// What a connection needs.
@@ -53,23 +74,42 @@ pub bundle Host = { outshine.engine.Services, Connected, std.sys.Env, std.sys.Si
 struct Refusal {
     status: u16
     message: str
+    /// Lines that go with the status.
+    headers: str = ""
+    /// Why the prompt does not fit the context, if that is the reason.
+    excess: Option<outshine.Excess> = .None
 }
 
 fn invalid(error: outshine.Error) -> Refusal { Refusal { status: 400, message: error.text() } }
 
 fn refused(error: outshine.Error) -> Refusal needs { std.Log } {
-    let status: u16 = if error is .Invalid(_) { 400 } else { 500 }
+    let status: u16 = if error is .Failed(_) { 500 } else { 400 }
     std.Log.warn("request refused", [.Uint("status", status.to_u64()), .Str("error", error.text())])
-    Refusal { status, message: error.text() }
+    Refusal { status, message: error.text(), excess: if error is .TooLong(excess) { .Some(excess) } else { .None } }
 }
 
 fn unavailable() -> Refusal { Refusal { status: 500, message: "inference worker unavailable" } }
+
+fn unauthorized() -> Refusal {
+    Refusal {
+        status: 401
+        message: "send the API key of this server in `x-api-key`, `Authorization: Bearer` or `x-goog-api-key`"
+        headers: "WWW-Authenticate: Bearer\r\n"
+    }
+}
+
+fn foreign(host: str) -> Refusal {
+    Refusal {
+        status: 403
+        message: "$host is not a name of this machine; use localhost, or set OUTSHINE_API_KEY to serve other names"
+    }
+}
 
 /// Answers the requests of one client until it hangs up.
 fn App.connection(app: App, move socket: std.os.Fd) needs { Connected } {
     let peer = Peer.new(move socket, Pace {})
     loop {
-        match move try peer.request() {
+        match move try peer.request(app.access) {
             .Ok(.Some(request)) => {
                 let answered: Result<(), Lost> = try app.answer(mut peer, mut request)
                 if answered.is_err() || !request.keep_alive { break }
@@ -80,25 +120,91 @@ fn App.connection(app: App, move socket: std.os.Fd) needs { Connected } {
     peer.close()
 }
 
+/// The API that a path belongs to or looks like, whose clients read an error in its form. The paths
+/// that Anthropic and OpenAI share have the Messages form, in which OpenAI's clients find the message.
+fn api_of(path: str, is_google: bool) -> outshine.followup.Api {
+    if path.starts_with("/v1beta/") || is_google && path.starts_with("/v1/") { return .Gemini }
+    if path.starts_with("/v1/responses") { return .Responses }
+    if path.starts_with("/v1/chat/") { return .Completions }
+    .Messages
+}
+
+/// What a path stands for.
+enum Route {
+    /// Tells everyone whether the server is up.
+    Health
+    Messages
+    CountTokens
+    Responses
+    Completions
+    Models
+    Model(str)
+    GeminiModels
+    GeminiModel(str)
+    Gemini(str, outshine.gemini.Method)
+}
+
+fn Route.of(request: Request) -> Option<Route> {
+    if request.api == .Gemini { return Route.of_gemini(request.path) }
+    let listed: Option<str> = try request.path.strip_prefix("/v1/models/")
+    if listed is .Some(id) { return .Some(.Model(id)) }
+    match request.path {
+        "/health" => .Some(.Health)
+        "/v1/messages" => .Some(.Messages)
+        "/v1/messages/count_tokens" => .Some(.CountTokens)
+        "/v1/responses" => .Some(.Responses)
+        "/v1/chat/completions" => .Some(.Completions)
+        "/v1/models" => .Some(.Models)
+        _ => .None
+    }
+}
+
+/// Google's clients use `/v1/` as well as `/v1beta/`.
+fn Route.of_gemini(path: str) -> Option<Route> {
+    let within = path[path.find_from("/", 1) catch { NotFound { .. } => return .None }..]
+    if within == "/models" { return .Some(.GeminiModels) }
+    let .Some(id): Option<str> = try within.strip_prefix("/models/") else { return .None }
+    let .Some(called): Option<std.text.Pair> = try id.split_once(":") else { return .Some(.GeminiModel(id)) }
+    let .Some(method) = std.FromName.from_name<outshine.gemini.Method>(called.after) else { return .None }
+    .Some(.Gemini(called.before, method))
+}
+
+/// The method that it takes. HEAD goes wherever GET does.
+fn Route.method(r: Route) -> http.Method {
+    match r {
+        .Health | .Models | .Model(_) | .GeminiModels | .GeminiModel(_) => .Get
+        .Messages | .CountTokens | .Responses | .Completions | .Gemini(_, _) => .Post
+    }
+}
+
 fn App.answer(app: App, mut peer: Peer, mut request: Request) needs { Connected } fails { Lost } {
-    let is_post = request.method == .Post
-    let is_get = request.method == .Get || request.method == .Head
-    match request.path.clone() {
-        "/v1/messages" if is_post => app.messages(mut peer, mut request, false)?
-        "/v1/messages/count_tokens" if is_post => app.messages(mut peer, mut request, true)?
-        "/v1/responses" if is_post => app.responses(mut peer, mut request)?
-        "/health" if is_get => {
+    let api = request.api
+    let .Some(route) = Route.of(request) else {
+        return peer.refuse(request, api, Refusal { status: 404, message: "${request.path} is not served" })?
+    }
+    let method = route.method()
+    if request.method != method && !(request.method == .Head && method == .Get) {
+        let name = http.method_name(method)
+        return peer.refuse(request, api, Refusal {
+            status: 405
+            message: "${request.path} takes only $name"
+            headers: if method == .Get { "Allow: GET, HEAD\r\n" } else { "Allow: $name\r\n" }
+        })?
+    }
+    match route {
+        .Health => {
             let health = Health { status: "ok", model: outshine.messages.MODEL }
             peer.reply_json(request, 200, std.json.encode(health))?
         }
-        "/v1/models" if is_get => peer.reply_json(request, 200, models())?
-        path => {
-            if is_post && path.starts_with(GEMINI) {
-                app.gemini(mut peer, mut request, path[GEMINI.len()..])?
-                return
-            }
-            peer.reply_json(request, 404, failure(Refusal { status: 404, message: "not found" }))?
-        }
+        .Messages => app.messages(mut peer, mut request, false)?
+        .CountTokens => app.messages(mut peer, mut request, true)?
+        .Responses => app.responses(mut peer, mut request)?
+        .Completions => app.completions(mut peer, mut request)?
+        .Models => peer.reply_json(request, 200, models(app.context).encode())?
+        .GeminiModels => peer.reply_json(request, 200, outshine.gemini.models(app.context).encode())?
+        .Model(id) => app.model(mut peer, request, id, model(app.context))?
+        .GeminiModel(id) => app.model(mut peer, request, id, outshine.gemini.model(app.context))?
+        .Gemini(model, method) => app.gemini(mut peer, mut request, model, method)?
     }
 }
 
@@ -108,28 +214,85 @@ struct Health {
     model: str
 }
 
-fn models() -> str {
-    let model = outshine.json.object([
-        ("id", .Str(outshine.messages.MODEL))
-        ("type", .Str("model"))
-        ("display_name", .Str("Muse Glimmer 1.5"))
-    ])
-    outshine.json.object([("data", outshine.json.list([model])), ("has_more", .Bool(false))]).encode()
+/// Answers with `model` if that is what `id` names.
+fn App.model(app: App, mut peer: Peer, request: Request, id: str, model: std.json.Value)
+    needs { Connected } fails { Lost }
+{
+    match try outshine.messages.ensure_served(id) {
+        .Ok(_) => peer.reply_json(request, 200, model.encode())?
+        .Err(error) => peer.refuse(request, request.api, Refusal { status: 404, message: error.text() })?
+    }
 }
 
-fn Peer.reply_json(mut p: Peer, request: Request, status: u16, body: str)
+/// When the checkpoint came out, in seconds since 1970.
+const RELEASED: u64 = 1_796_860_800
+
+/// The model as both Anthropic's and OpenAI's clients read it. Its replies are part of the context.
+fn model(context: u64) -> std.json.Value {
+    let released = std.time.Timestamp { ns: RELEASED.to_i64() * 1_000_000_000 }
+    outshine.json.object([
+        ("id", .Str(outshine.messages.MODEL))
+        ("type", .Str("model"))
+        ("object", .Str("model"))
+        ("display_name", .Str(outshine.messages.MODEL_NAME))
+        ("created_at", .Str(std.time.format_rfc3339(released)))
+        ("created", outshine.json.count(RELEASED))
+        ("owned_by", .Str("meta"))
+        ("max_input_tokens", outshine.json.count(context))
+        ("max_tokens", outshine.json.count(context))
+    ])
+}
+
+fn models(context: u64) -> std.json.Value {
+    outshine.json.object([
+        ("object", .Str("list"))
+        ("data", outshine.json.list([model(context)]))
+        ("has_more", .Bool(false))
+        ("first_id", .Str(outshine.messages.MODEL))
+        ("last_id", .Str(outshine.messages.MODEL))
+    ])
+}
+
+fn json_response(status: u16, move body: str, headers: str = "") -> http.Response {
+    http.Response { status, content_type: "application/json", headers: headers.clone(), body: .Text(body) }
+}
+
+fn Peer.reply_json(mut p: Peer, request: Request, status: u16, move body: str)
     needs { std.sys.Net, std.sys.Clock } fails { Lost }
 {
-    let reply = p.whole_reply(status, body, request.keep_alive)
-    if request.method == .Head { reply.truncate(reply.len() - body.len()) }
-    p.send(reply)?
+    p.reply(request, json_response(status, body))?
+}
+
+/// A refusal in the form of `api`.
+fn Refusal.body(r: Refusal, api: outshine.followup.Api) -> str {
+    match api {
+        .Messages => failure(r)
+        .Responses | .Completions => {
+            outshine.completions.error(r.status.to_u64(), r.message, r.excess.is_some()).encode()
+        }
+        .Gemini => outshine.gemini.error(r.status.to_u64(), r.message).encode()
+    }
+}
+
+fn Peer.refuse(mut p: Peer, request: Request, api: outshine.followup.Api, refusal: Refusal)
+    needs { std.sys.Net, std.sys.Clock } fails { Lost }
+{
+    p.reply(request, json_response(refusal.status, refusal.body(api), refusal.headers))?
 }
 
 /// A refusal in the form of the Messages API.
 fn failure(refusal: Refusal) -> str {
-    let type: outshine.messages.FailureType = if refusal.status == 400 { .InvalidRequestError } else { .ApiError }
-    let event: outshine.messages.Event =
-        .Error { error: outshine.messages.Failure { type, message: refusal.message.clone() } }
+    let type: outshine.messages.FailureType = match refusal.status {
+        401 => .AuthenticationError
+        403 => .PermissionError
+        404 => .NotFoundError
+        413 => .RequestTooLarge
+        503 => .OverloadedError
+        status if status >= 400 && status < 500 => .InvalidRequestError
+        _ => .ApiError
+    }
+    let message = if refusal.excess is .Some(excess) { outshine.messages.too_long(excess) } else { refusal.message.clone() }
+    let event: outshine.messages.Event = .Error { error: outshine.messages.Failure { type, message } }
     std.json.encode(event)
 }
 
@@ -244,6 +407,7 @@ fn Peer.stream_parts(
 fn Peer.in_one_piece(
     mut p: Peer,
     request: Request,
+    api: outshine.followup.Api,
     answers: Answers,
     reply: [outshine.messages.Event] -> Result<str, str>,
 ) needs { Connected } fails { Lost } {
@@ -252,7 +416,7 @@ fn Peer.in_one_piece(
     if p.collect(answers, mut events, until)? {
         match reply(events) {
             .Ok(body) => p.reply_json(request, 200, body)?
-            .Err(message) => p.reply_json(request, 500, failure(Refusal { status: 500, message }))?
+            .Err(message) => p.refuse(request, api, Refusal { status: 500, message })?
         }
         return
     }
@@ -295,18 +459,26 @@ fn Peer.collect(mut p: Peer, answers: Answers, mut events: Vec<outshine.messages
     }
 }
 
-/// The body of a Messages reply or of a count.
-fn message_of(events: [outshine.messages.Event]) -> Result<str, str> {
+/// The body that `write` makes of the event with the whole reply or the count.
+fn outcome(
+    events: [outshine.messages.Event],
+    write: outshine.messages.Event -> Option<str>,
+) -> Result<str, str> {
     let reply: Result<str, str> = .Err("inference ended without a result")
     for event in events {
-        match event {
-            .Result { message } => { reply = .Ok(std.json.encode(message)) }
-            .Count { message } => { reply = .Ok(std.json.encode(message)) }
-            .Error { error } => return .Err(error.message.clone())
-            _ => {}
-        }
+        if event is .Error { error } { return .Err(error.message.clone()) }
+        if write(event) is .Some(body) { reply = .Ok(body) }
     }
     reply
+}
+
+/// The body of a Messages reply or of a count.
+fn message_of(event: outshine.messages.Event) -> Option<str> {
+    match event {
+        .Result { message } => .Some(std.json.encode(message))
+        .Count { message } => .Some(std.json.encode(message))
+        _ => .None
+    }
 }
 
 fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: bool)
@@ -315,17 +487,17 @@ fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: bool
     let parsed = try app.prepare(mut request, count_only)
     let (prepared, reading) = match move parsed {
         .Ok(parsed) => parsed
-        .Err(error) => return peer.reply_json(request, 400, failure(invalid(error)))?
+        .Err(error) => return peer.refuse(request, .Messages, invalid(error))?
     }
     let stream = prepared.generation.stream && !count_only
     let answers = match app.enqueue(mut peer, move prepared, move reading, count_only)? {
         .Ok(answers) => move answers
-        .Err(refusal) => return peer.reply_json(request, refusal.status, failure(refusal))?
+        .Err(refusal) => return peer.refuse(request, .Messages, refusal)?
     }
     let sent: Result<(), Lost> = if stream {
         try peer.stream(request, answers, { event => [(name(event), std.json.encode(event))] })
     } else {
-        try peer.in_one_piece(request, answers, { events => message_of(events) })
+        try peer.in_one_piece(request, .Messages, answers, { events => outcome(events, { event => message_of(event) }) })
     }
     peer.drop(move answers)
     sent?
@@ -393,11 +565,11 @@ fn App.responses(app: App, mut peer: Peer, mut request: Request) needs { Connect
     let translated = try app.translate(mut request)
     let ((prepared, translator, stream), reading) = match move translated {
         .Ok(translated) => translated
-        .Err(error) => return peer.reply_json(request, 400, failure(invalid(error)))?
+        .Err(error) => return peer.refuse(request, .Responses, invalid(error))?
     }
     let answers = match app.enqueue(mut peer, move prepared, move reading, false)? {
         .Ok(answers) => move answers
-        .Err(refusal) => return peer.reply_json(request, refusal.status, failure(refusal))?
+        .Err(refusal) => return peer.refuse(request, .Responses, refusal)?
     }
     let sent: Result<(), Lost> = if stream {
         try peer.stream(request, answers, { event =>
@@ -409,7 +581,7 @@ fn App.responses(app: App, mut peer: Peer, mut request: Request) needs { Connect
             frames
         })
     } else {
-        try peer.in_one_piece(request, answers, { events =>
+        try peer.in_one_piece(request, .Responses, answers, { events =>
             for event in events { let _ = translator.events(event) }
             match translator.failure() {
                 .Some(message) => .Err(message.clone())
@@ -436,61 +608,90 @@ fn App.translate(app: App, mut request: Request)
     }?
 }
 
-const GEMINI: str = "/v1beta/models/"
-
-const STREAM_GENERATE: str = ":streamGenerateContent"
-
-/// The streaming method of the model that the path names.
-fn App.gemini(app: App, mut peer: Peer, mut request: Request, call: str) needs { Connected } fails { Lost } {
-    let parsed = app.prepare_gemini(mut request, call)
-    let (prepared, reading) = match move parsed {
-        .Ok(parsed) => parsed
-        .Err(refusal) => return peer.refuse_gemini(request, refusal)?
+fn App.completions(app: App, mut peer: Peer, mut request: Request) needs { Connected } fails { Lost } {
+    let translated = try app.translate_completion(mut request)
+    let ((prepared, translator), reading) = match move translated {
+        .Ok(translated) => translated
+        .Err(error) => return peer.refuse(request, .Completions, invalid(error))?
     }
+    let stream = prepared.generation.stream
     let answers = match app.enqueue(mut peer, move prepared, move reading, false)? {
         .Ok(answers) => move answers
-        .Err(refusal) => return peer.refuse_gemini(request, refusal)?
+        .Err(refusal) => return peer.refuse(request, .Completions, refusal)?
     }
-    let translator = outshine.gemini.Translator.new()
-    let sent: Result<(), Lost> = try peer.stream(request, answers, { event =>
-        match translator.chunk(event) {
-            .Some(chunk) => [("", chunk.encode())]
-            .None => []
-        }
-    })
+    let sent: Result<(), Lost> = if stream {
+        try peer.stream(request, answers, { event => [("", data.clone()) for data in translator.data(event)] })
+    } else {
+        try peer.in_one_piece(request, .Completions, answers, { events =>
+            outcome(events, { event =>
+                if event is .Result { message } { .Some(translator.completion(message).encode()) } else { .None }
+            })
+        })
+    }
     peer.drop(move answers)
     sent?
 }
 
-fn App.prepare_gemini(app: App, mut request: Request, call: str)
-    -> Result<(outshine.messages.Prepared, outshine.followup.Reading), Refusal> needs { Connected }
+fn App.translate_completion(app: App, mut request: Request)
+    -> ((outshine.messages.Prepared, outshine.completions.Translator), outshine.followup.Reading)
+    needs { Connected } fails { outshine.Error }
 {
-    let path: str = ""
-    std.enc.push_percent_decode_lossy(mut path, call)
-    if !path.ends_with(STREAM_GENERATE) {
-        return .Err(Refusal { status: 404, message: "$path is not served; use streamGenerateContent" })
-    }
-    let model = path[..path.len() - STREAM_GENERATE.len()].clone()
-    let prepared: Result<(outshine.messages.Prepared, outshine.followup.Reading), outshine.Error> = try {
-        app.read(.Gemini, mut request) { body, move begun =>
-            try {
-                let parsed = outshine.gemini.Request.parse(body)?
-                let translated = outshine.gemini.Request.translate(move parsed, model)?
-                outshine.messages.Request.prepare(move translated, app.temperature, begun)?
-            }
-        }?
-    }
-    match move prepared {
-        .Ok(prepared) => .Ok(prepared)
-        .Err(error) => .Err(invalid(error))
-    }
+    app.read(.Completions, mut request) { body, move begun =>
+        try {
+            let (translated, translator) = outshine.completions.Request.parse(body)?.translate()?
+            let (prepared, next) = outshine.messages.Request.prepare(move translated, app.temperature, begun)?
+            ((prepared, translator), next)
+        }
+    }?
 }
 
-fn Peer.refuse_gemini(mut p: Peer, request: Request, refusal: Refusal)
-    needs { std.sys.Net, std.sys.Clock } fails { Lost }
+fn App.gemini(app: App, mut peer: Peer, mut request: Request, model: str, method: outshine.gemini.Method)
+    needs { Connected } fails { Lost }
 {
-    let body = outshine.gemini.error(refusal.status.to_u64(), refusal.message).encode()
-    p.reply_json(request, refusal.status, body)?
+    let parsed = try app.prepare_gemini(mut request, model, method)
+    let (prepared, reading) = match move parsed {
+        .Ok(parsed) => parsed
+        .Err(error) => return peer.refuse(request, .Gemini, invalid(error))?
+    }
+    let answers = match app.enqueue(mut peer, move prepared, move reading, method == .CountTokens)? {
+        .Ok(answers) => move answers
+        .Err(refusal) => return peer.refuse(request, .Gemini, refusal)?
+    }
+    let translator = outshine.gemini.Translator.new()
+    let sent: Result<(), Lost> = if method == .StreamGenerateContent {
+        try peer.stream(request, answers, { event =>
+            match translator.chunk(event) {
+                .Some(chunk) => [("", chunk.encode())]
+                .None => []
+            }
+        })
+    } else {
+        try peer.in_one_piece(request, .Gemini, answers, { events =>
+            outcome(events, { event => outshine.gemini.whole(event).map({ move body => body.encode() }) })
+        })
+    }
+    peer.drop(move answers)
+    sent?
+}
+
+fn App.prepare_gemini(app: App, mut request: Request, model: str, method: outshine.gemini.Method)
+    -> (outshine.messages.Prepared, outshine.followup.Reading) needs { Connected } fails { outshine.Error }
+{
+    let stream = method == .StreamGenerateContent
+    if stream {
+        let form: Option<str> = try std.url.query_param(request.query, "alt")
+        outshine.ensure(form == .Some("sse")) {
+            "streamGenerateContent needs `?alt=sse`; use generateContent for a reply in one piece"
+        }?
+    }
+    if method == .CountTokens { request.body = outshine.gemini.to_count(std.mem.take(mut request.body)) }
+    app.read(.Gemini, mut request) { body, move begun =>
+        try {
+            let parsed = outshine.gemini.Request.parse(body)?
+            let translated = outshine.gemini.Request.translate(move parsed, model, stream)?
+            outshine.messages.Request.prepare(move translated, app.temperature, begun)?
+        }
+    }?
 }
 
 fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { outshine.Error } {
@@ -501,7 +702,7 @@ fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails 
 
 /// Serves until SIGINT or SIGTERM, which cut off running requests, or until the GPU fails. A new
 /// process can serve again then.
-pub fn serve(settings: Settings)
+pub fn serve(move settings: Settings)
     needs { Host } fails { outshine.Error }
 {
     // All threads that start from here on leave these signals to `until_stopped`.
@@ -515,6 +716,7 @@ pub fn serve(settings: Settings)
     defer outshine.engine.Engine.close(move engine)
     let listener = listen(settings.address)?
     defer std.sys.Net.close_quiet(move listener)
+    log_ready(settings)
     let jobs: std.sync.Channel<outshine.engine.Job> = .new(outshine.engine.QUEUE)
     let app = App {
         jobs: jobs.sink()
@@ -523,8 +725,8 @@ pub fn serve(settings: Settings)
         earlier: .new(outshine.followup.Earlier.new())
         context: settings.engine.context
         temperature: settings.temperature
+        access: .of(settings)
     }
-    log_ready(settings)
     let ended: Result<(), outshine.Error> = scope {
         let server = fork { app.until_stopped(listener, jobs) }
         let ended = try engine.run(jobs)
@@ -552,6 +754,19 @@ fn log_ready(settings: Settings) needs { std.Log } {
         .Float("default_temperature", settings.temperature.to_f64()),
         .Bool("reasoning_guard", engine.reasoning_guard),
     ])
+    if Access.of(settings) is .Open {
+        std.Log.warn("anyone who reaches this address can use the server; OUTSHINE_API_KEY sets a key", [
+            .Str("address", settings.address.text()),
+        ])
+    }
+}
+
+/// Whether only programs on this machine reach the address.
+fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.octets()[0] == 127
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST
+    }
 }
 
 fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { outshine.Error } {

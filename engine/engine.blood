@@ -581,25 +581,29 @@ fn Engine.prompt_of(e: Engine, mut prepared: outshine.messages.Prepared, feature
     let (prompt, settled) = e.transcribe(mut prepared, features)?
     let limit = e.model.max_context
     let tokens = prompt.ids.len()
-    outshine.ensure(tokens <= limit && reply <= limit - tokens) {
-        "prompt plus max_tokens exceeds context limit $limit"
-    }?
+    if tokens > limit || reply > limit - tokens {
+        fail .TooLong(outshine.Excess { tokens, reply, limit })
+    }
     (prompt, settled)
 }
 
 fn Engine.sampler(mut e: Engine, request: outshine.messages.Generation) -> outshine.sampling.Sampler
     needs { outshine.Ids }
 {
-    let seed = match e.seed {
-        .Some(seed) => {
+    let seed = match (request.seed, e.seed) {
+        (.Some(seed), _) => seed
+        (.None, .Some(seed)) => {
             e.seed = .Some(seed.wrapping_add(1))
             seed
         }
-        .None => outshine.Ids.random()
+        (.None, .None) => outshine.Ids.random()
     }
     let sampler = outshine.sampling.Sampler.new(request.temperature, request.top_p, request.top_k, seed)
-    if e.reasoning_guard && !sampler.greedy() {
-        sampler.guard = .Some(outshine.reasoning.ReasoningGuard.new(e.prompt))
+    if !request.calls.allowed.is_empty() {
+        sampler.call_guard = .Some(outshine.calls.CallGuard.new(e.prompt, request.calls))
+    }
+    if e.reasoning_guard && !sampler.is_argmax() {
+        sampler.reasoning_guard = .Some(outshine.reasoning.ReasoningGuard.new(e.prompt))
     }
     sampler
 }
@@ -667,7 +671,7 @@ fn Engine.transcribe(e: Engine, mut prepared: outshine.messages.Prepared, featur
 {
     let start = std.sys.Clock.now()
     let (text, settled) = prepared.render(e.prompt)?
-    let rendered = with_media(text, features)?
+    let rendered = with_media(e.prompt, text, features)?
     let bytes = rendered.len()
     let render = std.sys.Clock.now()
     let transcript = match e.known(rendered) {
@@ -696,7 +700,9 @@ fn Engine.transcribe(e: Engine, mut prepared: outshine.messages.Prepared, featur
 }
 
 /// `text` with what stands for each of the media in place of its marker.
-fn with_media(move text: str, features: outshine.media.Features) -> str fails { outshine.Error } {
+fn with_media(prompt: outshine.prompt.Prompt, move text: str, features: outshine.media.Features) -> str
+    fails { outshine.Error }
+{
     if features.len() == 0 { return text }
     let out: std.bytes.Bytes = .with_capacity(text.len())
     let at: u64 = 0
@@ -704,7 +710,12 @@ fn with_media(move text: str, features: outshine.media.Features) -> str fails { 
         let marker = features.media(i).token()
         let next = text.find_from(marker, at) catch { _ => fail .Invalid("media placeholder missing") }
         out.push_str(text[at..next])
-        out.push_str(features.replacement(i))
+        for piece in features.replacement(i) {
+            match piece {
+                .Markup(markup) => out.push_str(markup)
+                .Quoted(quoted) => out.push_str(prompt.escape(quoted))
+            }
+        }
         at = next + marker.len()
     }
     out.push_str(text[at..])
@@ -1263,7 +1274,7 @@ fn burst(
     }
     let tokens = std.num.min(BURST, remaining)
     let went: Result<Option<outshine.speculative.End>, outshine.Error> = .Ok(.None)
-    if turn.sampler.greedy() {
+    if turn.sampler.is_argmax() {
         // The first token is the anchor again.
         let is_anchor = true
         model.greedy_tokens(mut all, sequence, anchor, tokens + 1, { token =>

@@ -1,8 +1,6 @@
 """The Gemini API, which Antigravity's CLI speaks."""
 
-import pytest
-
-from outshine import GEMINI, Json, Server, assert_continued
+from outshine import CONTEXT, GEMINI, GEMINI_MODEL, Json, Server, assert_continued
 
 LOOKUP = {
     "name": "lookup_order",
@@ -13,6 +11,8 @@ LOOKUP = {
         "required": ["code"],
     },
 }
+
+CANCEL = LOOKUP | {"name": "cancel_order", "description": "Cancel an order by its string code"}
 
 
 def request(*parts: Json, **config: object) -> Json:
@@ -71,6 +71,17 @@ def test_a_tool_call_and_its_result(server: Server) -> None:
     assert_continued(*server.completed(since, 2))
 
 
+def test_a_tool_is_called_when_one_has_to_be(server: Server) -> None:
+    body = request({"text": "Say hello."})
+    body["tools"] = [{"functionDeclarations": [LOOKUP, CANCEL]}]
+    calling = {"mode": "ANY", "allowedFunctionNames": ["cancel_order"]}
+    body["toolConfig"] = {"functionCallingConfig": calling}
+    chunks = server.events(body, GEMINI)
+    assert answer(chunks) == ""
+    called = {p["functionCall"]["name"] for p in parts(chunks) if "functionCall" in p}
+    assert called == {"cancel_order"}
+
+
 def test_an_image_is_seen(server: Server, media: dict[str, str]) -> None:
     image = {"inlineData": {"mimeType": "image/png", "data": media["image/png"]}}
     ask = {"text": "Name the two shapes and their colors. Be brief."}
@@ -78,18 +89,55 @@ def test_an_image_is_seen(server: Server, media: dict[str, str]) -> None:
     assert all(word in seen for word in ("red", "rectang", "blue", "circle")), seen
 
 
+def test_a_page_of_a_pdf_is_seen(server: Server, media: dict[str, str]) -> None:
+    pdf = {
+        "inlineData": {"mimeType": "application/pdf", "data": media["application/pdf"]},
+        "documentMetadata": {"startPage": 2, "endPage": 2},
+    }
+    ask = {"text": "What color is the square? Reply with only the color."}
+    assert "blue" in answer(server.events(request(pdf, ask), GEMINI)).lower()
+
+
 def test_a_bad_request_is_refused(server: Server) -> None:
     refusal = server.refusal(request({"fileData": {"fileUri": "gs://a/b"}}), GEMINI)
     assert refusal.status == 400
     assert refusal.body["error"] == {
         "code": 400,
-        "message": "contents[0]: unsupported kind of part",
+        "message": "contents[0]: fileData is not supported, as the server does not fetch files; "
+        "send inlineData",
         "status": "INVALID_ARGUMENT",
     }
 
 
-@pytest.mark.parametrize("method", ["generateContent", "countTokens"])
-def test_other_methods_are_not_found(server: Server, method: str) -> None:
-    path = GEMINI.replace("streamGenerateContent", method)
-    refusal = server.refusal(request({"text": "Go"}), path)
-    assert (refusal.status, refusal.body["error"]["status"]) == (404, "NOT_FOUND")
+def test_a_conversation_without_streams(server: Server) -> None:
+    path = f"{GEMINI_MODEL}:generateContent"
+    body = request({"text": "Use lookup_order to look up order code 00123."})
+    body["tools"] = [{"functionDeclarations": [LOOKUP]}]
+    since = server.mark()
+    reply = server.ask(body, path)
+    assert reply["candidates"][0]["finishReason"] == "STOP"
+    [call] = [p["functionCall"] for p in parts([reply]) if "functionCall" in p]
+    assert (call["name"], call["args"]) == ("lookup_order", {"code": "00123"})
+
+    result = {"id": call["id"], "name": call["name"], "response": {"output": "It has shipped."}}
+    body["contents"] += [
+        reply["candidates"][0]["content"],
+        {"role": "user", "parts": [{"functionResponse": result}]},
+    ]
+    assert "shipped" in answer([server.ask(body, path)]).lower()
+    assert_continued(*server.completed(since, 2))
+
+
+def test_a_count_is_what_a_reply_reads(server: Server) -> None:
+    body = request({"text": "Reply with exactly: counted"})
+    body["systemInstruction"] = {"parts": [{"text": "Be brief."}]}
+    count = f"{GEMINI_MODEL}:countTokens"
+    reply = server.ask(body, f"{GEMINI_MODEL}:generateContent")
+    expected = {"totalTokens": reply["usageMetadata"]["promptTokenCount"]}
+    assert server.ask(body, count) == expected
+    assert server.ask({"generateContentRequest": body}, count) == expected
+
+
+def test_the_model_says_how_much_it_reads(server: Server) -> None:
+    [model] = server.get("/v1beta/models")["models"]
+    assert (f"/v1beta/{model['name']}", model["inputTokenLimit"]) == (GEMINI_MODEL, CONTEXT)

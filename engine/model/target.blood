@@ -203,6 +203,10 @@ pub fn Model.walk(
         tree,
         { row => scores.row(first + row, m.config)? },
         { row => m.ranked(first + row, 1)?[0].clone() },
+        { row, ids =>
+            m.verify_logits(first + row, 1)?
+            outshine.sampling.among(m.capped_logits(m.target()?.logits)?, ids)
+        },
     )?
 }
 

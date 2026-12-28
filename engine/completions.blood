@@ -1,0 +1,458 @@
+/// The Chat Completions API of OpenAI, which most open-source tools speak, translated to and from
+/// the Messages contract that the engine implements.
+namespace outshine.completions
+
+/// Clients send many options that they leave at their default, some of them as null.
+@derive(std.Json)
+pub struct Request {
+    priv model: str
+    priv messages: Vec<outshine.json.Placed<Message>>
+    priv tools: Option<Vec<ToolEntry>>
+    priv tool_choice: Option<std.json.Value>
+    priv parallel_tool_calls: Option<bool>
+    priv max_completion_tokens: Option<u64>
+    /// The older name.
+    priv max_tokens: Option<u64>
+    priv temperature: Option<f32>
+    priv top_p: Option<f32>
+    /// Not OpenAI's, but other servers have it too.
+    priv top_k: Option<u64>
+    priv stop: Option<outshine.messages.Content<str>>
+    priv seed: Option<i64>
+    priv reasoning_effort: Option<str>
+    priv stream: Option<bool>
+    priv stream_options: Option<StreamOptions>
+    priv n: Option<u64>
+    priv response_format: Option<Format>
+    priv logprobs: Option<bool>
+    priv top_logprobs: Option<u64>
+    priv logit_bias: Option<std.json.Value>
+    priv frequency_penalty: Option<f32>
+    priv presence_penalty: Option<f32>
+    priv modalities: Option<Vec<str>>
+    priv web_search_options: Option<std.json.Value>
+    priv functions: Option<Vec<std.json.Value>>
+}
+
+@derive(Copy, std.Json)
+priv struct StreamOptions { include_usage: Option<bool> }
+
+@derive(std.Json)
+priv struct Format { type: str }
+
+@derive(std.Json)
+@std.Json(tag: "role", rename_all: "lowercase")
+priv enum Message {
+    System { content: outshine.messages.Content<Part> }
+    Developer { content: outshine.messages.Content<Part> }
+    User { content: outshine.messages.Content<Part> }
+    Assistant {
+        content: Option<outshine.messages.Content<Part>>
+        refusal: Option<str>
+        reasoning_content: Option<str>
+        /// The same as other servers name it.
+        reasoning: Option<str>
+        tool_calls: Option<Vec<Call>>
+        /// The older form of a call.
+        function_call: Option<std.json.Value>
+    }
+    Tool { tool_call_id: str, content: outshine.messages.Content<Part> }
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Part {
+    Text { text: str }
+    ImageUrl { image_url: ImageUrl }
+    Refusal { refusal: str }
+    File { file: File }
+}
+
+@derive(std.Json)
+priv struct ImageUrl { url: str }
+
+/// Without data it names a file that OpenAI stores.
+@derive(std.Json)
+priv struct File {
+    file_data: Option<str>
+    filename: Option<str>
+}
+
+priv fn File.into_document(move f: File) -> outshine.messages.Document fails { outshine.Error } {
+    outshine.responses.document(f.file_data ?? "", f.filename)?
+}
+
+@derive(std.Json)
+priv struct Call {
+    id: str
+    function: Called
+}
+
+@derive(std.Json)
+priv struct Called {
+    name: str
+    arguments: str
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ToolEntry {
+    Function { function: Function }
+}
+
+@derive(std.Json)
+priv struct Function {
+    name: str
+    description: Option<str>
+    parameters: Option<outshine.json.Plain>
+}
+
+/// A `tool_choice` that is more than a word.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Choice {
+    Function { function: Named }
+    AllowedTools { allowed_tools: Allowed }
+}
+
+@derive(std.Json)
+priv struct Allowed {
+    mode: Mode
+    tools: Vec<AllowedTool>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum Mode { Auto, Required }
+
+@derive(std.Json)
+priv struct AllowedTool { function: Named }
+
+@derive(std.Json)
+priv struct Named { name: str }
+
+priv fn ToolEntry.into_tool(move entry: ToolEntry) -> outshine.messages.Tool {
+    let .Function { function } = entry
+    outshine.messages.Tool {
+        name: function.name
+        description: function.description ?? ""
+        input_schema: function.parameters ?? outshine.json.Plain { value: outshine.json.empty_schema() }
+    }
+}
+
+priv fn into_blocks(move content: outshine.messages.Content<Part>) -> Vec<outshine.messages.Block> fails { outshine.Error } {
+    let parts = match move content {
+        .Text(text) => return [.Text { text }]
+        .Blocks(parts) => parts
+    }
+    let blocks: Vec<outshine.messages.Block> = []
+    for part in move parts {
+        blocks.push(match move part {
+            .Text { text } | .Refusal { refusal: text } => .Text { text }
+            .ImageUrl { image_url } => .Image { source: outshine.responses.image(image_url.url)? }
+            .File { file } => .Document { document: file.into_document()? }
+        })
+    }
+    blocks
+}
+
+/// What a tool returned.
+priv fn into_result(
+    move content: outshine.messages.Content<Part>,
+) -> outshine.messages.Content<outshine.messages.ResultPart> fails { outshine.Error } {
+    let parts = match move content {
+        .Text(text) => return .Text(text)
+        .Blocks(parts) => parts
+    }
+    let results: Vec<outshine.messages.ResultPart> = []
+    for part in move parts {
+        results.push(match move part {
+            .Text { text } | .Refusal { refusal: text } => .Text { text }
+            .ImageUrl { image_url } => .Image { source: outshine.responses.image(image_url.url)? }
+            .File { file } => .Document { document: file.into_document()? }
+        })
+    }
+    .Blocks(results)
+}
+
+priv fn Call.into_block(move c: Call) -> outshine.messages.Block fails { outshine.Error } {
+    let input: outshine.json.Plain = outshine.json.read(c.function.arguments) catch { e =>
+        fail e.during("arguments of the call ${c.id}")
+    }
+    .ToolUse { id: c.id, name: c.function.name, input }
+}
+
+/// The blocks of a message, and who wrote them.
+priv fn Message.into_blocks(
+    move message: Message,
+) -> (outshine.messages.Role, Vec<outshine.messages.Block>) fails { outshine.Error } {
+    match move message {
+        .System { content } => (.System, into_blocks(content)?)
+        .Developer { content } => (.Developer, into_blocks(content)?)
+        .User { content } => (.User, into_blocks(content)?)
+        .Assistant { content, refusal, reasoning_content, reasoning, tool_calls, function_call } => {
+            outshine.ensure(function_call.is_none()) { "function_call is not supported; use tool_calls" }?
+            let blocks: Vec<outshine.messages.Block> = []
+            let returned = if reasoning_content.is_some() { reasoning_content } else { reasoning }
+            if move returned is .Some(thinking) { blocks.push(.Thinking { thinking, signature: "" }) }
+            if move content is .Some(content) { blocks.append_move(into_blocks(content)?) }
+            if move refusal is .Some(text) { blocks.push(.Text { text }) }
+            let calls = tool_calls ?? []
+            for call in move calls { blocks.push(call.into_block()?) }
+            (.Assistant, blocks)
+        }
+        .Tool { tool_call_id, content } => {
+            let content = into_result(content)?
+            (.User, [.ToolResult { tool_use_id: tool_call_id, content: .Some(content), is_error: false }])
+        }
+    }
+}
+
+pub fn Request.parse(body: [u8]) -> Request needs { std.tasks.Tasks } fails { outshine.Error } {
+    outshine.json.read_long<Request, outshine.json.Placed<Message>>(body, "messages") { mut r, move messages =>
+        r.messages = messages
+    }?
+}
+
+/// Refuses options that would change the reply, unless they are at their default.
+priv fn Request.check_options(r: Request) fails { outshine.Error } {
+    outshine.ensure((r.n ?? 1) == 1) { "n supports only 1" }?
+    if r.response_format is .Some(format) {
+        outshine.ensure(format.type == "text") { "response_format supports only text" }?
+    }
+    outshine.ensure(r.logprobs != .Some(true) && (r.top_logprobs ?? 0) == 0) { "logprobs is not supported" }?
+    if r.logit_bias is .Some(bias) { outshine.ensure(bias.len() == 0) { "logit_bias is not supported" }? }
+    outshine.ensure((r.frequency_penalty ?? 0.0) == 0.0) { "frequency_penalty supports only 0" }?
+    outshine.ensure((r.presence_penalty ?? 0.0) == 0.0) { "presence_penalty supports only 0" }?
+    if r.modalities is .Some(kinds) {
+        outshine.ensure(kinds.all({ kind => kind == "text" })) { "modalities supports only text" }?
+    }
+    outshine.ensure(r.web_search_options.is_none()) { "web_search_options is not supported" }?
+    if r.functions is .Some(functions) {
+        outshine.ensure(functions.is_empty()) { "functions is not supported; use tools" }?
+    }
+}
+
+priv fn tool_choice(
+    choice: Option<std.json.Value>,
+    disable_parallel_tool_use: bool,
+) -> outshine.messages.ToolChoice fails { outshine.Error } {
+    let (mode, names): (Mode, Vec<str>) = match choice {
+        .None | .Some(.Str("auto")) => (.Auto, [])
+        .Some(.Str("none")) => return .None
+        .Some(.Str("required")) => (.Required, [])
+        .Some(object) => {
+            let named: Choice = outshine.json.read(object.encode()) catch { e => fail e.during("tool_choice") }
+            match move named {
+                // Such a choice asks for exactly one call.
+                .Function { function } => return .Any { names: [function.name], disable_parallel_tool_use: true }
+                .AllowedTools { allowed_tools: Allowed { mode, tools } } => {
+                    outshine.ensure(!tools.is_empty()) { "allowed_tools has no function" }?
+                    (mode, [tool.function.name.clone() for tool in tools])
+                }
+            }
+        }
+    }
+    match mode {
+        .Auto => .Auto { names, disable_parallel_tool_use }
+        .Required => .Any { names, disable_parallel_tool_use }
+    }
+}
+
+pub fn Request.translate(
+    move r: Request,
+) -> (outshine.messages.Request, Translator) needs { outshine.Ids, std.sys.Clock } fails { outshine.Error } {
+    r.check_options()?
+    let messages = outshine.messages.Turns.new()
+    let index: u64 = 0
+    for message in move r.messages {
+        let (role, blocks) = message.value.into_blocks() catch { e => fail e.during("messages[$index]") }
+        messages.add(message.place, role, blocks)
+        index += 1
+    }
+    let tools: Vec<outshine.messages.Tool> = []
+    let entries = r.tools ?? []
+    for entry in move entries { tools.push(entry.into_tool()) }
+    let effort: Option<outshine.prompt.Effort> = .None
+    if r.reasoning_effort is .Some(level) { effort = .Some(outshine.prompt.Effort.named(level)?) }
+    let stop_sequences: Vec<str> = match move r.stop {
+        .None => []
+        .Some(.Text(stop)) => [stop]
+        .Some(.Blocks(stops)) => stops
+    }
+    let includes_usage = r.stream_options is .Some(options) && options.include_usage == .Some(true)
+    let request = outshine.messages.Request {
+        model: r.model
+        messages
+        max_tokens: if r.max_completion_tokens.is_some() { r.max_completion_tokens } else { r.max_tokens }
+        system: .None
+        tools
+        stream: r.stream ?? false
+        temperature: r.temperature
+        top_p: r.top_p
+        top_k: r.top_k
+        seed: if r.seed is .Some(seed) { .Some(seed.cast_unsigned()) } else { .None }
+        stop_sequences
+        tool_choice: tool_choice(r.tool_choice, r.parallel_tool_calls == .Some(false))?
+        thinking: .Some(outshine.messages.Thinking { type: .Adaptive, display: .Some(.Summarized) })
+        output_config: .Some(outshine.messages.OutputConfig { effort })
+    }
+    (request, Translator.new(includes_usage))
+}
+
+/// Turns a reply of the Messages API, or the events of its stream, into those of this API.
+pub struct Translator {
+    priv id: str
+    priv created: u64
+    /// Whether the client asked for the usage at the end of the stream.
+    priv includes_usage: bool
+    priv input_tokens: u64 = 0
+    /// Calls that the stream has begun.
+    priv calls: u64 = 0
+}
+
+priv fn Translator.new(includes_usage: bool) -> Translator needs { outshine.Ids, std.sys.Clock } {
+    Translator {
+        id: "chatcmpl-${outshine.Ids.next()}"
+        created: (std.time.wall_ns() / 1000000000).to_u64()
+        includes_usage
+    }
+}
+
+/// An object of this reply.
+priv fn Translator.object(
+    t: Translator,
+    kind: str,
+    move choices: Vec<std.json.Value>,
+    move usage: Option<std.json.Value>,
+) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", .Str(t.id.clone()))
+        ("object", .Str(kind.clone()))
+        ("created", outshine.json.count(t.created))
+        ("model", .Str(outshine.messages.MODEL))
+        ("choices", outshine.json.list(choices))
+    ]
+    if move usage is .Some(tokens) { fields.push(("usage", tokens)) }
+    outshine.json.object(fields)
+}
+
+pub fn Translator.completion(t: Translator, reply: outshine.messages.Reply) -> std.json.Value {
+    let (text, reasoning): (str, str) = ("", "")
+    let calls: Vec<std.json.Value> = []
+    for block in reply.content {
+        match block {
+            .Text { text: more } => text.push(more)
+            .Thinking { thinking, .. } => reasoning.push(thinking)
+            .ToolUse { id, name, input } => calls.push(outshine.json.object(call(id, name, input.value.encode())))
+            _ => {}
+        }
+    }
+    let message: Vec<(str, std.json.Value)> = [
+        ("role", .Str("assistant"))
+        ("content", if text.is_empty() && !calls.is_empty() { .Null } else { .Str(text) })
+        ("refusal", .Null)
+    ]
+    if !reasoning.is_empty() { message.push(("reasoning_content", .Str(reasoning))) }
+    if !calls.is_empty() { message.push(("tool_calls", outshine.json.list(calls))) }
+    let choice = outshine.json.object([
+        ("index", outshine.json.count(0))
+        ("message", outshine.json.object(message))
+        ("logprobs", .Null)
+        ("finish_reason", .Str(finish_reason(reply.stop_reason)))
+    ])
+    t.object("chat.completion", [choice], .Some(usage(reply.usage.input_tokens, reply.usage.output_tokens)))
+}
+
+/// The data of the events that a streaming client gets for `event`.
+pub fn Translator.data(mut t: Translator, event: outshine.messages.Event) -> Vec<str> {
+    match event {
+        .MessageStart { message } => {
+            t.input_tokens = message.usage.input_tokens
+            [t.chunk([("role", .Str("assistant")), ("content", .Str(""))])]
+        }
+        .ContentBlockStart { content_block: .ToolUse { id, name, .. }, .. } => {
+            t.calls += 1
+            [t.call_chunk(call(id, name, ""))]
+        }
+        .ContentBlockDelta { delta, .. } => match delta {
+            .TextDelta { text } => [t.chunk([("content", .Str(text.clone()))])]
+            .ThinkingDelta { thinking } => [t.chunk([("reasoning_content", .Str(thinking.clone()))])]
+            .InputJsonDelta { partial_json } => {
+                [t.call_chunk([("function", outshine.json.object([("arguments", .Str(partial_json.clone()))]))])]
+            }
+            // The client gets the reasoning itself.
+            .SignatureDelta { .. } => []
+        }
+        .MessageDelta { delta, usage: written } => {
+            let ended = [t.choice_chunk([], .Str(finish_reason(delta.stop_reason)))]
+            if t.includes_usage {
+                let usage = usage(t.input_tokens, written.output_tokens)
+                ended.push(t.object("chat.completion.chunk", [], .Some(usage)).encode())
+            }
+            ended
+        }
+        // Some clients count only chunks as signs of life, and OpenAI's own drop comments.
+        .Ping => [t.chunk([])]
+        .MessageStop => ["[DONE]"]
+        .Error { error: failure } => [error(500, failure.message).encode()]
+        .ContentBlockStart { .. } | .ContentBlockStop { .. } | .Result { .. } | .Count { .. } => []
+    }
+}
+
+/// A chunk that adds `delta` to the message.
+priv fn Translator.chunk(t: Translator, move delta: Vec<(str, std.json.Value)>) -> str { t.choice_chunk(delta, .Null) }
+
+priv fn Translator.choice_chunk(
+    t: Translator,
+    move delta: Vec<(str, std.json.Value)>,
+    move finish_reason: std.json.Value,
+) -> str {
+    let choice = outshine.json.object([
+        ("index", outshine.json.count(0))
+        ("delta", outshine.json.object(delta))
+        ("finish_reason", finish_reason)
+    ])
+    t.object("chat.completion.chunk", [choice], if t.includes_usage { .Some(.Null) } else { .None }).encode()
+}
+
+/// A chunk that adds `fields` to the latest call.
+priv fn Translator.call_chunk(t: Translator, move fields: Vec<(str, std.json.Value)>) -> str {
+    fields.push(("index", outshine.json.count(t.calls - 1)))
+    t.chunk([("tool_calls", outshine.json.list([outshine.json.object(fields)]))])
+}
+
+priv fn call(id: str, name: str, move arguments: str) -> Vec<(str, std.json.Value)> {
+    [
+        ("id", .Str(id.clone()))
+        ("type", .Str("function"))
+        ("function", outshine.json.object([("name", .Str(name.clone())), ("arguments", .Str(arguments))]))
+    ]
+}
+
+priv fn finish_reason(reason: outshine.messages.StopReason) -> str {
+    match reason {
+        .EndTurn | .StopSequence => "stop"
+        .MaxTokens => "length"
+        .ToolUse => "tool_calls"
+    }
+}
+
+priv fn usage(input_tokens: u64, output_tokens: u64) -> std.json.Value {
+    outshine.json.object([
+        ("prompt_tokens", outshine.json.count(input_tokens))
+        ("completion_tokens", outshine.json.count(output_tokens))
+        ("total_tokens", outshine.json.count(input_tokens + output_tokens))
+    ])
+}
+
+/// An error in the form of OpenAI's APIs. Clients that see the code of a prompt that `is_too_long`
+/// shorten the conversation.
+pub fn error(status: u64, message: str, is_too_long: bool = false) -> std.json.Value {
+    outshine.json.object([("error", outshine.json.object([
+        ("message", .Str(message.clone()))
+        ("type", .Str(if status < 500 { "invalid_request_error" } else { "server_error" }))
+        ("param", .Null)
+        ("code", if is_too_long { .Str("context_length_exceeded") } else { .Null })
+    ]))])
+}

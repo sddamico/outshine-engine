@@ -29,21 +29,3 @@ test "a file without usable frames is refused" {
     let empty = r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"25/1"}]}"#
     for json in [sound, still, empty] { assert (try stream(json)) is .Err(.Invalid(_)) }
 }
-
-test "a program that reads a video ends with the scope" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
-        let clip = Clip.new("/tmp", [])?
-        defer clip.close()
-        let (dir, started) = (clip.dir.clone(), std.path.join(clip.dir, "started"))
-        let _ = run(dir, "mkfifo", [started.clone()])?
-        let start = std.sys.Clock.now()
-        scope {
-            let reading = fork { let _ = try run(dir, "sh", ["-c", "echo > $0; exec sleep 10", started.clone()]) }
-            // Returns once the program wrote to it.
-            let said = try std.sys.Fs.read(started)
-            reading.cancel()
-            assert said.is_ok()
-        }
-        assert std.sys.Clock.now() - start < 5_000_000_000
-    }
-}

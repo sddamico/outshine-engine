@@ -3,6 +3,11 @@
 namespace outshine.messages
 
 pub const MODEL: str = "muse-glimmer-1.5-30b"
+pub const MODEL_NAME: str = "Muse Glimmer 1.5"
+
+pub fn ensure_served(model: str) fails { outshine.Error } {
+    outshine.ensure(model == MODEL) { "unknown model; use $MODEL" }?
+}
 
 @derive(std.Json)
 pub struct Request {
@@ -16,15 +21,34 @@ pub struct Request {
     pub temperature: Option<f32>
     pub top_p: Option<f32>
     pub top_k: Option<u64>
+    /// Of the draws. The Messages API has none.
+    pub seed: Option<u64> = .None
     pub stop_sequences: Vec<str> = []
-    pub tool_choice: std.json.Value = .Null
+    pub tool_choice: ToolChoice = .Auto {}
     pub thinking: Option<Thinking>
     pub output_config: Option<OutputConfig>
+    /// The older place of `output_config.format`.
+    pub output_format: outshine.json.Presence = .Absent
+    pub mcp_servers: Vec<std.json.Value> = []
+    pub container: outshine.json.Presence = .Absent
+}
+
+/// Whether the reply calls tools. It can call only those in `names`, or all if that is empty. The
+/// Messages API has no `names`; other APIs do.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ToolChoice {
+    Auto { names: Vec<str> = [], disable_parallel_tool_use: bool = false }
+    None
+    /// It has to call one.
+    Any { names: Vec<str> = [], disable_parallel_tool_use: bool = false }
+    Tool { name: str, disable_parallel_tool_use: bool = false }
 }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct OutputConfig {
     pub effort: Option<outshine.prompt.Effort>
+    pub format: outshine.json.Presence = .Absent
 }
 
 /// The levels as the Messages API names them.
@@ -191,7 +215,14 @@ priv fn Message.has_media(m: Message) -> bool {
     blocks.any { block =>
         match block {
             .Image { .. } | .Video { .. } => true
-            .ToolResult { content: .Some(.Blocks(parts)), .. } => parts.any { part => part is .Image { .. } }
+            .Document { document } => document.has_media()
+            .ToolResult { content: .Some(.Blocks(parts)), .. } => parts.any { part =>
+                match part {
+                    .Image { .. } => true
+                    .Document { document } => document.has_media()
+                    _ => false
+                }
+            }
             _ => false
         }
     }
@@ -220,6 +251,7 @@ pub enum Block {
     Text { text: str }
     Image { source: Source }
     Video { source: Source }
+    Document { @std.Json(flatten: true) document: Document }
     ToolAddition { tool: ToolAddition }
     ToolUse { id: str, name: str, input: outshine.json.Plain }
     ToolResult { tool_use_id: str, content: Option<Content<ResultPart>>, is_error: bool = false }
@@ -232,6 +264,7 @@ pub enum Block {
 pub enum ResultPart {
     Text { text: str }
     Image { source: Source }
+    Document { @std.Json(flatten: true) document: Document }
     ToolReference { tool_name: str }
 }
 
@@ -242,18 +275,89 @@ pub enum ToolAddition {
     ToolDefinition { definition: Tool }
 }
 
+/// Where an image or a video is. The server fetches nothing, so it takes only what comes along.
 @derive(Eq, Show, std.Json)
-pub struct Source {
-    pub type: str
-    pub media_type: str
-    pub data: str
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Source {
+    Base64 { media_type: str, data: str }
+    Url
+    File
+}
+
+/// The base64 of an image or a video.
+priv fn Source.into_data(move s: Source, kind: outshine.media.Media) -> str fails { outshine.Error } {
+    let .Base64 { media_type, data } = move s else {
+        fail .Invalid("the server does not fetch files; send the ${kind.name()} as base64")
+    }
+    outshine.ensure(kind.is_type(media_type)) { "unsupported media type $media_type" }?
+    data
+}
+
+/// A text with its title, or a PDF.
+@derive(Eq, Show, std.Json)
+pub struct Document {
+    pub source: DocumentSource
+    pub title: Option<str>
+    /// What the client says about it.
+    pub context: Option<str> = .None
+    pub citations: Option<Citations> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum DocumentSource {
+    /// A PDF. The Messages API has no `pages`; other APIs do.
+    Base64 { media_type: str, data: str, pages: outshine.pdf.Pages = outshine.pdf.Pages {} }
+    Text { data: str }
+    Content { content: Content<DocumentPart> }
+    Url
+    File
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum DocumentPart {
+    Text { text: str }
+    Image { source: Source }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Citations { enabled: Option<bool> }
+
+/// The document in a file that a client of another API sends as base64.
+pub fn Document.of_file(
+    media_type: str,
+    move data: str,
+    move title: Option<str>,
+    pages: outshine.pdf.Pages = outshine.pdf.Pages {},
+) -> Document fails { outshine.Error } {
+    if outshine.media.Media.Pdf(pages).is_type(media_type) {
+        let source: DocumentSource = .Base64 { media_type: media_type.clone(), data, pages }
+        return Document { source, title }
+    }
+    outshine.ensure(media_type.starts_with("text/") || media_type == "application/json") {
+        "unsupported media type $media_type; files can be PDFs or text"
+    }?
+    let bytes = std.enc.base64_decode_vec(data, .Standard) catch { _ => fail .Invalid("invalid base64 of a file") }
+    let text = bytes.into_str() catch { _ => fail .Invalid("a file of the type $media_type is not UTF-8") }
+    Document { source: .Text { data: text }, title }
+}
+
+priv fn Document.has_media(d: Document) -> bool {
+    match d.source {
+        .Base64 { .. } => true
+        .Content { content: .Blocks(parts) } => parts.any { part => part is .Image { .. } }
+        _ => false
+    }
 }
 
 @derive(Eq, Show, std.Json)
 pub struct Tool {
     pub name: str
     pub description: str = ""
-    pub input_schema: outshine.json.Plain
+    /// Tools of other types than `custom` are Anthropic's own and have no schema.
+    pub type: Option<str> = .None
+    pub input_schema: outshine.json.Plain = outshine.json.Plain { value: .Null }
     pub defer_loading: bool = false
     pub within: Namespace = .None
 }
@@ -293,7 +397,8 @@ pub struct Prepared {
     /// How many of `messages` the next request repeats, if it goes on from this one.
     pub settled: u64
     pub tools: std.json.Value
-    pub media: Vec<(outshine.media.Media, Source)>
+    /// Each with its base64.
+    pub media: Vec<(outshine.media.Media, str)>
     pub effort: outshine.prompt.Effort
     pub generation: Generation
 }
@@ -351,13 +456,48 @@ pub struct Generation {
     pub temperature: f32
     pub top_p: f32
     pub top_k: u64
+    pub seed: Option<u64> = .None
     pub stop_sequences: Vec<str>
     pub tools: Vec<Tool>
+    pub calls: Calls
     pub reasoning: Reasoning
 }
 
+/// The calls that a reply can and has to make.
+@derive(Eq, Show)
+pub struct Calls {
+    /// The only tools that it can call. Empty if it is free to call any or none.
+    pub allowed: Vec<str> = []
+    /// Whether it has to call one of them.
+    pub required: bool = false
+    /// Whether it ends after its first call.
+    pub at_most_one: bool = false
+}
+
+/// What the choice asks of a reply that can call `tools`.
+priv fn ToolChoice.calls(move c: ToolChoice, tools: [Tool]) -> Calls fails { outshine.Error } {
+    let calls = match move c {
+        .None => return Calls {}
+        .Auto { names, disable_parallel_tool_use } => {
+            Calls { allowed: names, at_most_one: disable_parallel_tool_use }
+        }
+        .Any { names, disable_parallel_tool_use } => {
+            let allowed = if names.is_empty() { [tool.name.clone() for tool in tools] } else { names }
+            outshine.ensure(!allowed.is_empty()) { "tool_choice requires a tool, but the request has none" }?
+            Calls { allowed, required: true, at_most_one: disable_parallel_tool_use }
+        }
+        .Tool { name, disable_parallel_tool_use } => {
+            Calls { allowed: [name], required: true, at_most_one: disable_parallel_tool_use }
+        }
+    }
+    for name in calls.allowed {
+        outshine.ensure(position(tools, name).is_some()) { "tool_choice names the unknown tool $name" }?
+    }
+    calls
+}
+
 pub fn validate_temperature(t: f32) -> f32 fails { outshine.Error } {
-    outshine.ensure(t >= 0.0 && t <= 1.0) { "temperature must be between 0 and 1" }?
+    outshine.ensure(t >= 0.0 && t <= 2.0) { "temperature must be between 0 and 2" }?
     t
 }
 
@@ -372,6 +512,12 @@ priv fn is_valid_name(name: str) -> bool {
 
 priv fn Tool.validate(t: Tool) fails { outshine.Error } {
     outshine.ensure(is_valid_name(t.name)) { "invalid tool name" }?
+    outshine.ensure(!is_recipient(t.name)) { "a tool cannot have the name ${t.name}, which has another meaning for the model" }?
+    let type = t.type ?? "custom"
+    outshine.ensure(type == "custom") {
+        "the server has no tools of its own such as $type; describe ${t.name} with an input_schema, and run it in the client"
+    }?
+    outshine.ensure(!t.input_schema.value.is_null()) { "the tool ${t.name} has no input_schema" }?
     outshine.ensure(outshine.json.text(t.input_schema.value, "type") == .Some("object")) {
         "tool input schema must be an object"
     }?
@@ -507,7 +653,8 @@ priv fn Parts.push_text(mut p: Parts, move more: str) {
 }
 
 priv fn Parts.push_media(mut p: Parts, kind: outshine.media.Media) {
-    let name = match kind { .Image => "image", .Video => "video" }
+    // The template has the same marker for a PDF as for an image.
+    let name = match kind { .Image | .Pdf(_) => "image", .Video => "video" }
     p.close_text()
     p.closed.push(outshine.json.object([("type", .Str(name))]))
 }
@@ -526,18 +673,6 @@ priv fn Parts.take(mut p: Parts) -> Option<std.json.Value> {
     }
     p.close_text()
     .Some(outshine.json.list(std.mem.take(mut p.closed)))
-}
-
-priv fn check_media(source: Source, kind: outshine.media.Media) fails { outshine.Error } {
-    outshine.ensure(source.type == "base64") { "media source must use base64" }?
-    let is_supported = match kind {
-        .Image => match source.media_type {
-            "image/png" | "image/jpeg" | "image/webp" | "image/gif" => true
-            _ => false
-        }
-        .Video => source.media_type == "video/mp4"
-    }
-    outshine.ensure(is_supported) { "unsupported media type" }?
 }
 
 /// Arguments of recent tool calls as the model wrote them. Clients fill in
@@ -677,7 +812,7 @@ priv fn without_billing(move blocks: Vec<Block>) -> Vec<Block> {
     kept
 }
 
-priv fn is_blank(text: str) -> bool {
+pub fn is_blank(text: str) -> bool {
     for c in text.chars() {
         if !std.text.is_whitespace(std.text.Char(c)) { return false }
     }
@@ -721,7 +856,7 @@ priv fn assistant_turn(
                 calls_left -= 1
                 .Some(call(id, name, input.value))
             }
-            .Image { .. } | .Video { .. } | .ToolResult { .. } | .ToolAddition { .. } => {
+            .Image { .. } | .Video { .. } | .Document { .. } | .ToolResult { .. } | .ToolAddition { .. } => {
                 fail .Invalid("assistant messages take text, thinking and tool_use")
             }
         })
@@ -732,7 +867,7 @@ priv fn assistant_turn(
 /// The turns of a request as the chat template takes them.
 priv struct Conversation {
     messages: Vec<std.json.Value> = []
-    media: Vec<(outshine.media.Media, Source)> = []
+    media: Vec<(outshine.media.Media, str)> = []
     context: Context
 }
 
@@ -754,8 +889,9 @@ priv fn Conversation.add_blocks(mut c: Conversation, role: Role, move blocks: Ve
     for block in move blocks {
         match move block {
             .Text { text } => content.push_text(text)
-            .Image { source } => c.add_media(role, source, .Image, mut content)?
-            .Video { source } => c.add_media(role, source, .Video, mut content)?
+            .Image { source } => c.add_media(role, source.into_data(.Image)?, .Image, mut content)?
+            .Video { source } => c.add_media(role, source.into_data(.Video)?, .Video, mut content)?
+            .Document { document } => c.add_document(role, document, mut content)?
             .ToolAddition { tool } => {
                 outshine.ensure(role == .System || role == .Developer) {
                     "tool_addition requires a system or developer message"
@@ -800,7 +936,8 @@ priv fn Conversation.add_result(
     for part in move parts {
         match move part {
             .Text { text } => content.push_text(text)
-            .Image { source } => c.add_media(.User, source, .Image, mut content)?
+            .Image { source } => c.add_media(.User, source.into_data(.Image)?, .Image, mut content)?
+            .Document { document } => c.add_document(.User, document, mut content)?
             .ToolReference { tool_name } => {
                 let at = c.context.tools.load(tool_name)?
                 content.push_text(c.context.tools.available[at].search_result())
@@ -812,14 +949,49 @@ priv fn Conversation.add_result(
 priv fn Conversation.add_media(
     mut c: Conversation,
     role: Role,
-    move source: Source,
+    move data: str,
     kind: outshine.media.Media,
     mut content: Parts,
 ) fails { outshine.Error } {
     outshine.ensure(role == .User) { "media requires a user message" }?
-    check_media(source, kind)?
-    c.media.push((kind, source))
+    c.media.push((kind, data))
     content.push_media(kind)
+}
+
+priv fn Conversation.add_document(
+    mut c: Conversation,
+    role: Role,
+    move document: Document,
+    mut content: Parts,
+) fails { outshine.Error } {
+    outshine.ensure(role == .User) { "documents require a user message" }?
+    let Document { source, title, context, citations } = document
+    let cites = citations is .Some(citations) && citations.enabled == .Some(true)
+    outshine.ensure(!cites) { "citations are not supported; send the document without them" }?
+    content.push_text("<document>\n")
+    if title is .Some(title) { content.push_text("<title>$title</title>\n") }
+    if context is .Some(context) { content.push_text("<context>$context</context>\n") }
+    match move source {
+        .Text { data } | .Content { content: .Text(data) } => content.push_text("$data\n")
+        .Content { content: .Blocks(parts) } => for part in move parts {
+            match move part {
+                .Text { text } => content.push_text("$text\n")
+                .Image { source } => c.add_media(role, source.into_data(.Image)?, .Image, mut content)?
+            }
+        }
+        .Base64 { media_type, data, pages } => {
+            let kind: outshine.media.Media = .Pdf(pages)
+            outshine.ensure(kind.is_type(media_type)) {
+                "a base64 document has to be application/pdf; send text as a source of the type text"
+            }?
+            pages.validate()?
+            c.add_media(role, data, kind, mut content)?
+        }
+        .Url | .File => {
+            fail .Invalid("the server does not fetch files; send a PDF as base64 or the text of the document")
+        }
+    }
+    content.push_text("</document>\n")
 }
 
 /// Adds the message of `role` that `content` has, if any, and empties `content`.
@@ -837,7 +1009,13 @@ priv fn Conversation.push(mut c: Conversation, role: Role, mut content: Parts) {
 /// Reads the body of a Messages request.
 pub fn Request.parse(body: [u8]) -> Request needs { std.tasks.Tasks } fails { outshine.Error } {
     let request = Request.read(body)?
+    let temperature = request.temperature ?? 0.0
+    outshine.ensure(temperature >= 0.0 && temperature <= 1.0) { "temperature must be between 0 and 1" }?
     outshine.ensure(request.max_tokens.is_some()) { "missing field `max_tokens`" }?
+    let count = request.messages.list.len()
+    outshine.ensure(count == 0 || request.messages.list[count - 1].role != .Assistant) {
+        "assistant prefill is not supported; the conversation has to end with a user message"
+    }?
     request
 }
 
@@ -855,13 +1033,23 @@ priv fn Request.read(body: [u8]) -> Request needs { std.tasks.Tasks } fails { ou
 }
 
 priv fn Request.validate(r: Request) fails { outshine.Error } {
-    outshine.ensure(r.model == MODEL) { "unknown model; use $MODEL" }?
+    ensure_served(r.model)?
     outshine.ensure(!r.messages.list.is_empty()) { "messages cannot be empty" }?
     outshine.ensure(r.max_tokens != .Some(0)) { "max_tokens must be positive" }?
     let top_p = r.top_p ?? 1.0
     outshine.ensure(top_p > 0.0 && top_p <= 1.0) { "top_p must be in (0,1]" }?
     outshine.ensure(r.top_k != .Some(0)) { "top_k must be positive" }?
     outshine.ensure(!r.stop_sequences.any({ stop => stop.is_empty() })) { "stop sequences cannot be empty" }?
+    outshine.ensure(!(r.output_config is .Some(config) && config.format == .Present)) { no_schemas("output_config.format") }?
+    outshine.ensure(r.output_format == .Absent) { no_schemas("output_format") }?
+    outshine.ensure(r.mcp_servers.is_empty()) { "mcp_servers is not supported; the client has to run the tools" }?
+    outshine.ensure(r.container == .Absent) { "container is not supported; the client has to run the tools" }?
+}
+
+/// Claude Code asks for the title of a session with a schema. If the refusal starts with these words,
+/// it asks again without one and sends none for the rest of the session.
+priv fn no_schemas(field: str) -> str {
+    "$field: Extra inputs are not permitted, as the server does not support schemas yet; describe the format in the prompt"
 }
 
 /// How much to think, which without an effort depends on whether to think at all.
@@ -879,11 +1067,7 @@ pub fn Request.prepare(
 ) -> (Prepared, Option<Begun>) fails { outshine.Error } {
     r.validate()?
     let temperature = validate_temperature(r.temperature ?? default_temperature)?
-    let shows_tools = match outshine.json.text(r.tool_choice, "type") {
-        .None | .Some("auto") => true
-        .Some("none") => false
-        .Some(_) => fail .Invalid("tool_choice currently supports auto and none")
-    }
+    let shows_tools = r.tool_choice != .None
     let reasoning = if r.thinking is .Some(thinking) { thinking.reasoning() } else { Reasoning.Dropped }
     let effort = r.effort()
     let system: Vec<Block> = if move r.system is .Some(content) { without_billing(into_blocks(content)) } else { [] }
@@ -931,7 +1115,9 @@ pub fn Request.prepare(
             temperature
             top_p: r.top_p ?? 0.95
             top_k: r.top_k ?? 64
+            seed: r.seed
             stop_sequences: r.stop_sequences
+            calls: r.tool_choice.calls(tools.available)?
             tools: if shows_tools { tools.available } else { [] }
             reasoning
         }
@@ -1152,12 +1338,30 @@ pub struct Failure {
 
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
-pub enum FailureType { ApiError, InvalidRequestError }
+pub enum FailureType {
+    ApiError
+    AuthenticationError
+    InvalidRequestError
+    NotFoundError
+    OverloadedError
+    PermissionError
+    RequestTooLarge
+}
+
+/// Says so in Anthropic's words, which Claude Code looks for to shorten the conversation or the reply.
+pub fn too_long(e: outshine.Excess) -> str {
+    if e.tokens >= e.limit { return "prompt is too long: ${e.tokens} tokens > ${e.limit} maximum" }
+    "input length and `max_tokens` exceed context limit: ${e.tokens} + ${e.reply} > ${e.limit}"
+}
 
 /// Turns the tokens of a reply into the events of a Messages stream.
 pub struct Output {
     priv stream: bool
     priv reasoning: Reasoning
+    /// Whether the client asked for a call, which ends the reply unless others follow.
+    priv must_call: bool
+    /// Whether the reply ends after its first call.
+    priv at_most_one_call: bool
     /// Every token of the turn.
     pub ids: Vec<u32> = []
     /// Ends of the messages that the client can send back, and their blocks.
@@ -1175,7 +1379,9 @@ pub struct Output {
     priv is_open: bool = false
 }
 
-pub fn Output.new(stream: bool, reasoning: Reasoning) -> Output { Output { stream, reasoning } }
+pub fn Output.new(stream: bool, reasoning: Reasoning, calls: Calls) -> Output {
+    Output { stream, reasoning, must_call: calls.required, at_most_one_call: calls.at_most_one }
+}
 
 /// Takes the next token of the reply. Returns whether the reply ends with it.
 pub fn Output.feed(
@@ -1214,10 +1420,23 @@ pub fn Output.feed(
     if starts { o.header.clear() }
     if opens && o.stop.is_none() {
         let named: Option<std.text.Pair> = try o.header.split_once("to=")
-        o.recipient = .Some(if move named is .Some(named) { named.after.trim() } else { "user" })
+        let recipient = if move named is .Some(named) { named.after.trim() } else { "user" }
+        // A model that had to call a tool against the user's wish can answer the user without end.
+        if o.must_call && o.has_called() && is_recipient(recipient) { return true }
+        o.recipient = .Some(recipient)
         o.body.clear()
     }
-    o.stop.is_some() || turn_ends
+    o.stop.is_some() || turn_ends || o.at_most_one_call && o.has_called()
+}
+
+priv fn Output.has_called(o: Output) -> bool { o.blocks.any { block => block is .ToolUse { .. } } }
+
+/// Whether `name` in a header is whom the model speaks to, instead of a tool.
+priv fn is_recipient(name: str) -> bool {
+    match name {
+        "self" | "user" | "commentary" => true
+        _ => false
+    }
 }
 
 /// Hands on what is new in the open message.

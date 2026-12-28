@@ -9,7 +9,7 @@ extern service Fuzzer {
     fn fail(why: [u8]) = "fuzz_fail"
 }
 
-const APIS: [outshine.followup.Api; 3] = [.Messages, .Responses, .Gemini]
+const APIS: [outshine.followup.Api; 4] = [.Messages, .Responses, .Gemini, .Completions]
 
 /// `FUZZ_TARGET` names the target, and the arguments are those of libFuzzer.
 pub fn main() needs { std.sys.Host } fails { outshine.Error, std.os.Errno } {
@@ -32,10 +32,11 @@ fn check(prompt: outshine.prompt.Prompt, target: str, input: [u8])
         // A byte picks the API, and the rest is the body.
         "request" => {
             if input.is_empty() { return }
-            let _ = outshine.properties.request(prompt, APIS[input[0].to_u64() % 3], input[1..])?
+            let _ = outshine.properties.request(prompt, APIS[input[0].to_u64() % APIS.len()], input[1..])?
         }
-        // Three bytes pick the API, what the client sees of the reasoning and the stop
-        // sequences. The rest is what the model samples, as `properties.sampled` reads it.
+        // Three bytes pick the API, what the client sees of the reasoning, the stop sequences and
+        // the calls that it asks for. The rest is what the model samples, as `properties.sampled`
+        // reads it.
         "reply" => {
             if input.len() < 3 { return }
             let reasoning = if input[1] % 2 == 0 { "updates" } else { "summarized" }
@@ -45,7 +46,8 @@ fn check(prompt: outshine.prompt.Prompt, target: str, input: [u8])
                 2 => ["🦀", "</atem"]
                 _ => ["a <", "<|"]
             }
-            outshine.properties.reply(prompt, APIS[input[0].to_u64() % 3], reasoning, stops, input[3..])?
+            let calls = outshine.messages.Calls { required: input[2] / 8 % 2 == 1, at_most_one: input[2] / 4 % 2 == 1 }
+            outshine.properties.reply(prompt, APIS[input[0].to_u64() % APIS.len()], reasoning, stops, calls, input[3..])?
         }
         "image" => outshine.properties.image(input)?
         // Eight bytes are the size of the data, and the rest is the header.

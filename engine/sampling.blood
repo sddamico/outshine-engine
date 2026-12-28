@@ -18,7 +18,8 @@ pub fn Ranked.exact(move top: Vec<outshine.gpu.Candidate>) -> Ranked {
 /// which takes each token with its probability. The noise depends only on the seed, the number of
 /// the draw and the token, so a drafter can read it before the target has any logits.
 pub struct Sampler {
-    pub guard: Option<outshine.reasoning.ReasoningGuard>
+    pub reasoning_guard: Option<outshine.reasoning.ReasoningGuard>
+    pub call_guard: Option<outshine.calls.CallGuard>
     priv noise: Noise
     priv top_p: f32
     priv top_k: u64
@@ -63,7 +64,8 @@ pub fn likeliest(logits: [f32]) -> u32 fails { outshine.Error } {
 }
 
 pub fn Sampler.new(temperature: f32, top_p: f32, top_k: u64, seed: u64) -> Sampler {
-    Sampler { guard: .None, noise: Noise { temperature, seed, drawn: 0 }, top_p, top_k }
+    let noise = Noise { temperature, seed, drawn: 0 }
+    Sampler { reasoning_guard: .None, call_guard: .None, noise, top_p, top_k }
 }
 
 /// What the draw `ahead` draws from now adds to the logit of `token` before it takes the largest
@@ -76,6 +78,9 @@ pub fn Noise.of(n: Noise, ahead: u64, token: u32) -> f32 {
 pub fn Sampler.noise(s: Sampler) -> Noise { s.noise }
 
 pub fn Sampler.greedy(s: Sampler) -> bool { s.noise.temperature == 0.0 }
+
+/// Whether every draw takes the likeliest token.
+pub fn Sampler.is_argmax(s: Sampler) -> bool { s.greedy() && s.reasoning_guard.is_none() && s.call_guard.is_none() }
 
 pub fn Sampler.can_verify(s: Sampler) -> bool { s.greedy() || s.top_k <= outshine.gpu.TOP }
 
@@ -137,42 +142,82 @@ fn sink(mut heap: Vec<outshine.gpu.Candidate>) {
 
 pub fn Sampler.sample(mut s: Sampler, logits: [f32]) -> u32 needs { std.Log } fails { outshine.Error } {
     outshine.ensure(!logits.is_empty() && all_finite(logits)) { "invalid logits" }?
-    if s.greedy() { return likeliest(logits)? }
-    outshine.ensure(s.top_k > 0 && s.noise.temperature > 0.0 && s.top_p > 0.0 && s.top_p <= 1.0) {
+    outshine.ensure(s.greedy() || s.top_k > 0 && s.noise.temperature > 0.0 && s.top_p > 0.0 && s.top_p <= 1.0) {
         "invalid sampling settings"
     }?
-    let ranked = best_of(logits, std.num.min(s.top_k, logits.len()))
-    s.draw({ sampler => settled(sampler.settle(ranked, std.f32.NEG_INFINITY))? })?
+    s.draw(
+        { sampler =>
+            if sampler.greedy() {
+                likeliest(logits)?
+            } else {
+                let ranked = best_of(logits, std.num.min(sampler.top_k, logits.len()))
+                settled(sampler.settle(ranked, std.f32.NEG_INFINITY))?
+            }
+        },
+        { ids => among(logits, ids) },
+    )?
 }
 
-/// Takes the token that `settle` finds. A control token of the guard takes a draw too, so that
-/// draw `n` always decides token `n`.
-fn Sampler.draw(mut s: Sampler, settle: Sampler -> u32 fails E) -> u32 needs { std.Log } fails E {
+/// The tokens `ids` with their logits.
+pub fn among(logits: [f32], ids: [u32]) -> Vec<outshine.gpu.Candidate> {
+    [outshine.gpu.Candidate { logit: logits[id.to_u64()], id } for id in ids]
+}
+
+/// Takes the token that `settle` finds, unless a guard decides or leaves only some, whose logits
+/// `score` tells. Each token takes a draw, so that draw `n` always decides token `n`.
+fn Sampler.draw(
+    mut s: Sampler,
+    settle: Sampler -> u32 fails E,
+    score: [u32] -> Vec<outshine.gpu.Candidate> fails E,
+) -> u32 needs { std.Log } fails { E, outshine.Error } {
     let control: Option<u32> = .None
-    if s.guard is .Some(_) { control = s.guard_control() }
+    if s.reasoning_guard is .Some(_) { control = s.reasoning_control() }
     let token = match control {
         .Some(id) => id
         .None => {
-            let id = settle(s)?
-            s.observe(id)
+            let id = if s.call_guard is .Some(guard) {
+                let choices = guard.choices()
+                match choices.len() {
+                    0 => guard.corrected(settle(s)?)
+                    1 => choices[0]
+                    _ => s.choose(score(choices)?)?
+                }
+            } else {
+                settle(s)?
+            }
+            s.observe_reasoning(id)
             id
         }
     }
+    if s.call_guard is .Some(_) { s.observe_call(token) }
     s.noise.drawn += 1
     token
 }
 
-fn Sampler.guard_control(mut s: Sampler) -> Option<u32> {
-    let .Some(guard) = std.mem.replace(mut s.guard, .None) else { return .None }
+/// The token that a draw from only `candidates` takes.
+fn Sampler.choose(s: Sampler, move candidates: Vec<outshine.gpu.Candidate>) -> u32 fails { outshine.Error } {
+    candidates.sort_by { a, b => if better(a, b) { Ordering.Less } else { Ordering.Greater } }
+    if !s.greedy() { candidates.truncate(s.top_k) }
+    settled(s.settle(candidates, std.f32.NEG_INFINITY))?
+}
+
+fn Sampler.reasoning_control(mut s: Sampler) -> Option<u32> {
+    let .Some(guard) = std.mem.replace(mut s.reasoning_guard, .None) else { return .None }
     let control = guard.next_control()
-    s.guard = .Some(move guard)
+    s.reasoning_guard = .Some(move guard)
     control
 }
 
-fn Sampler.observe(mut s: Sampler, token: u32) needs { std.Log } {
-    let .Some(guard) = std.mem.replace(mut s.guard, .None) else { return }
+fn Sampler.observe_reasoning(mut s: Sampler, token: u32) needs { std.Log } {
+    let .Some(guard) = std.mem.replace(mut s.reasoning_guard, .None) else { return }
     guard.observe(token)
-    s.guard = .Some(move guard)
+    s.reasoning_guard = .Some(move guard)
+}
+
+fn Sampler.observe_call(mut s: Sampler, token: u32) {
+    let .Some(guard) = std.mem.replace(mut s.call_guard, .None) else { return }
+    guard.observe(token)
+    s.call_guard = .Some(move guard)
 }
 
 /// The token that the next draw takes from candidates ranked by falling logit: the one of the
@@ -230,15 +275,18 @@ fn Sampler.noisiest(s: Sampler, nucleus: [outshine.gpu.Candidate]) -> Option<u32
 
 /// Walks the tree by this sampler's draws from the target's rows. Each walked row is drawn once,
 /// in output order; other rows consume no draws. `ranked` ranks tokens after a row, `exact` the
-/// whole vocabulary where that leaves the draw open.
+/// whole vocabulary where that leaves the draw open, and `score` tells the logits of some tokens.
 pub fn Sampler.walk(
     mut s: Sampler,
     tree: outshine.speculative.Tree,
     ranked: u64 -> Ranked fails E,
     exact: u64 -> Ranked fails E,
+    score: (u64, [u32]) -> Vec<outshine.gpu.Candidate> fails E,
 ) -> outshine.speculative.Walk needs { std.Log } fails { E, outshine.Error } {
     outshine.ensure(s.can_verify()) { "invalid verification settings" }?
-    tree.walk({ row => s.draw({ sampler => sampler.settle_row(row, ranked, exact)? })? })?
+    tree.walk({ row =>
+        s.draw({ sampler => sampler.settle_row(row, ranked, exact)? }, { ids => score(row, ids)? })?
+    })?
 }
 
 fn Sampler.settle_row(

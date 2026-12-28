@@ -4,7 +4,7 @@ Outshine serves one model on one card, and is tuned for coding agents on it. Cha
 
 ## Checks
 
-Once, with [mise](https://mise.jdx.dev), Clang, clang-tidy, clang-format and FFmpeg installed:
+Once, with [mise](https://mise.jdx.dev), Clang, clang-tidy, clang-format, FFmpeg and poppler installed:
 
 ```sh
 mise install                          # Blood and the other linters
@@ -24,7 +24,7 @@ GitHub runs `tools/check.sh` for each pull request. It covers everything that ne
 `tools/gpu-tests.sh` runs three suites. Give it a name to run only one. It builds to `target/tests`, so a server that runs from `target` keeps its binary.
 
 - `integration` starts a server and talks to it over HTTP, in three minutes:
-  - The three APIs: replies, streams, token counts, stop reasons, tool calls, images, video, and refused or damaged requests
+  - The four APIs: replies, streams, token counts, stop reasons, tool calls, images, video, PDFs, and refused or damaged requests
   - 40 turns of recorded coding sessions, whose replies must stay the same to the letter
   - Four conversations at once, follow-ups that reuse the cache, clients that hang up or say nothing, and a full queue
   - The cache file over a restart, and damaged or foreign ones
@@ -37,7 +37,7 @@ After a change that is meant to alter replies or speed, `tools/gpu-tests.sh inte
 
 Many unit tests are properties checked on random inputs. A failure prints the smallest input that shows it. Turn it into a plain test. `blood test -k reply` runs the tests with "reply" in their name, and `blood test engine/messages_tests.blood` those of a file.
 
-`tools/fuzz.sh` searches for inputs that break the checks in `engine/properties.blood`, guided by the code they reach. It covers what reads input from outside: `request` for the bodies of the three APIs, `reply` for any tokens the model could sample, `image` for image files and `safetensors` for headers of checkpoints. It builds `fuzz/main.blood` with Clang's libFuzzer. What it learns stays in `fuzz/corpus`. An input that fails goes to `fuzz/artifacts`, and `FUZZ_TARGET=TARGET target/fuzz/fuzz FILE` repeats it.
+`tools/fuzz.sh` searches for inputs that break the checks in `engine/properties.blood`, guided by the code they reach. It covers what reads input from outside: `request` for the bodies of the four APIs, `reply` for any tokens the model could sample, `image` for image files and `safetensors` for headers of checkpoints. It builds `fuzz/main.blood` with Clang's libFuzzer. What it learns stays in `fuzz/corpus`. An input that fails goes to `fuzz/artifacts`, and `FUZZ_TARGET=TARGET target/fuzz/fuzz FILE` repeats it.
 
 Performance is measured with `tests/benchmark.py` against a running server and compared between commits; see [docs/benchmarking.md](docs/benchmarking.md) and the [optimization ledger](docs/optimization-ledger.md).
 

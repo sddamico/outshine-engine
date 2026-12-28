@@ -67,7 +67,7 @@ fn walk_exact(
     tree: outshine.speculative.Tree,
     rows: [outshine.sampling.Ranked],
 ) -> outshine.speculative.Walk needs { std.Log } fails { outshine.Error } {
-    sampler.walk(tree, { row => rows[row].clone() }, { _ => fail .Failed("the rows are exact") })?
+    sampler.walk(tree, { row => rows[row].clone() }, { _ => fail .Failed("the rows are exact") }, { _, _ => [] })?
 }
 
 pub fn chain(tokens: [u32]) -> outshine.speculative.Tree { .chain(tokens[0], tokens[1..]) }
@@ -472,7 +472,7 @@ test "the copy of the head ranks as the head above its limits" {
                     let _ = sampler.walk(outshine.speculative.Tree.new(0), { _ => listed.clone() }, { _ =>
                         open[i] += 1
                         exact[row].clone()
-                    })?
+                    }, { _, _ => [] })?
                 }
             }
             b.keep(first(COPIED))?

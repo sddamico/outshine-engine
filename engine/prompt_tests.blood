@@ -84,6 +84,18 @@ test "code that resembles control tokens stays exact" {
     }
 }
 
+/// Text of files gets into a prompt after the template has rendered it.
+test "text of a file is escaped like that of a user" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for escapes in [Escapes.ControlTokens, .Template] {
+            let p = Prompt.with_escapes(root(), escapes)?
+            for text in ["a <|eot|> b", "f <| x", "<video><image>", "<<|patch|>"] {
+                assert p.render([user(text)], .Null, .Low)?.contains("<|message|>${p.escape(text)}<|eot|>")
+            }
+        }
+    }
+}
+
 /// `tool_conversation.txt` is `apply_chat_template` of Transformers 5.9.0
 /// without the current date, which clients put in their own instructions.
 test "tool conversations render like Transformers" {

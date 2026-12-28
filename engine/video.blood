@@ -13,38 +13,16 @@ const READ_AHEAD: u64 = 2
 /// In seconds, for each program that reads a video, as other videos can wait for it.
 const TIME_LIMIT: u64 = 30
 
-/// Only this user can open it.
-const PRIVATE: u32 = 0o700
-
 /// A video and the frames of it that the encoder takes, as files in a directory of its own.
 linear struct Clip {
-    dir: str
+    workdir: outshine.programs.Workdir
     frames: u64
 }
 
-fn Clip.new(temporary: str, bytes: [u8]) -> Clip
-    needs { outshine.Ids, std.Log, std.sys.Fs } fails { outshine.Error }
-{
-    let dir = std.path.join(temporary, "outshine-${outshine.Ids.next()}")
-    std.sys.Fs.create_dir_mode(dir, PRIVATE) catch { e => fail .Failed("cannot store the video: $e") }
-    let clip = Clip { dir, frames: 0 }
-    errdefer clip.close()
-    try {
-        let input = std.sys.Fs.open(clip.input(), .Truncate)?
-        defer std.sys.Fs.close_quiet(move input)
-        std.sys.Fs.write_all(input, bytes)?
-    } catch { e => fail .Failed("cannot store the video: $e") }
-    clip
-}
-
 fn Clip.close(move c: Clip) needs { std.Log, std.sys.Fs } {
-    let Clip { dir, .. } = c
-    std.sys.Fs.remove_tree(dir) catch { e =>
-        std.Log.warn("a video stays on disk", [.Str("error", e.kind.message()), .Str("dir", dir)])
-    }
+    let Clip { workdir, .. } = c
+    workdir.close()
 }
-
-fn Clip.input(c: Clip) -> str { std.path.join(c.dir, "input.mp4") }
 
 fn Clip.frame(c: Clip, i: u64) -> outshine.vision.Picture
     needs { std.sys.Fs } fails { outshine.Error }
@@ -52,7 +30,7 @@ fn Clip.frame(c: Clip, i: u64) -> outshine.vision.Picture
     let name = "frame-"
     // ffmpeg counts from one.
     std.text.push_u64_pad_start(mut name, i + 1, 4, std.text.Char('0'))
-    let png = std.sys.Fs.read(std.path.join(c.dir, "$name.png")) catch { e => fail .Invalid("a frame is missing: $e") }
+    let png = std.sys.Fs.read(c.workdir.path("$name.png")) catch { e => fail .Invalid("a frame is missing: $e") }
     outshine.vision.decode(png)?
 }
 
@@ -98,7 +76,7 @@ pub fn open(temporary: str, bytes: [u8], max_tokens: u64) -> (outshine.media.Dec
     needs { outshine.Ids, std.Log, std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
     let media = outshine.media.Media.Video
-    let clip = Clip.new(temporary, bytes)?
+    let clip = Clip { workdir: outshine.programs.Workdir.new(temporary, "input.mp4", bytes)?, frames: 0 }
     errdefer clip.close()
     let stream = clip.probe()?
     let chosen = sample(stream.frames, stream.fps)
@@ -119,7 +97,7 @@ pub fn open(temporary: str, bytes: [u8], max_tokens: u64) -> (outshine.media.Dec
     replacement.push("<|vid_end|>")
     let channel = std.sync.Channel.new<std.Result<outshine.vision.Frames, outshine.Error>>(READ_AHEAD)
     let reader = Reader { clip, pairs: channel.sink() }
-    (outshine.media.Decoded.video(replacement, pairs * tokens, move channel), reader)
+    (outshine.media.Decoded.of_reader(media, [.Markup(replacement)], pairs * tokens, move channel), reader)
 }
 
 /// The time of a frame, to a tenth.
@@ -137,11 +115,11 @@ struct ProbedStream {
 }
 
 fn Clip.probe(c: Clip) -> Stream needs { std.sys.Fs, std.sys.Process } fails { outshine.Error } {
-    let json = run(c.dir, "ffprobe", [
+    let json = c.run("ffprobe", [
         "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "v:0", "-count_frames",
-        "-show_entries", "stream=nb_read_frames,avg_frame_rate,width,height", "-of", "json", c.input(),
+        "-show_entries", "stream=nb_read_frames,avg_frame_rate,width,height", "-of", "json", c.workdir.input.clone(),
     ])?
-    stream(json)?
+    stream(std.sys.decode_utf8_lossy(json))?
 }
 
 /// What `ffprobe` found out about the first video stream.
@@ -188,41 +166,21 @@ fn sample(frames: u64, fps: f64) -> Vec<u64> {
 fn extract(clip: Clip, frames: [u64], height: u32, width: u32)
     needs { std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
-    let _ = run(clip.dir, "ffmpeg", [
-        "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", clip.input(), "-vf",
+    let _ = clip.run("ffmpeg", [
+        "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", clip.workdir.input.clone(), "-vf",
         "select=${any_of(frames)},scale=$width:$height:flags=lanczos", "-fps_mode", "passthrough",
-        "-frames:v", "${frames.len()}", std.path.join(clip.dir, "frame-%04d.png"),
+        "-frames:v", "${frames.len()}", clip.workdir.path("frame-%04d.png"),
     ])?
 }
 
-/// What a program that reads a video writes to its output. That goes to files in `dir`, as
-/// `std.sys.run_bytes`, which collects it, doesn't end the program with the scope.
-fn run(dir: str, program: str, move args: Vec<str>) -> str
+/// What a program that reads a video writes to its output.
+fn Clip.run(c: Clip, program: str, move args: Vec<str>) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
-    let (output, errors) = (std.path.join(dir, "output"), std.path.join(dir, "errors"))
-    let command = std.sys.Command { args, timeout_ns: TIME_LIMIT * 1_000_000_000, ..std.sys.command(program) }
-    let options = std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .File { path: output.clone() },
-        stderr: .File { path: errors.clone() },
-        own_group: false,
-        reset_sigpipe: false,
-        detached: false,
-    }
-    try {
-        let exit = std.sys.IoChild.wait(std.sys.spawn_io(command, options)?)?
-        if exit is .Code { code: 0 } { return std.sys.decode_utf8_lossy(std.sys.Fs.read(output)?) }
-        let said = std.sys.decode_utf8_lossy(std.sys.Fs.read(errors)?)
-        fail outshine.Error.Invalid("$program cannot read the video: $said")
-    } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => {
-            fail .Invalid("the video takes $program more than $TIME_LIMIT seconds")
-        }
-        std.sys.IoError { path, kind } => {
-            fail .Failed("cannot run $program, which videos need: ${std.sys.IoError { path, kind }}")
-        }
-        e => fail e
+    c.workdir.run(program, args, TIME_LIMIT * 1_000_000_000) catch {
+        outshine.programs.Failure.Ended { said, .. } => fail .Invalid("$program cannot read the video: $said")
+        outshine.programs.Failure.TimedOut => fail .Invalid("the video takes $program more than $TIME_LIMIT seconds")
+        outshine.programs.Failure.Broken(e) => fail .Failed("cannot run $program, which videos need: $e")
     }
 }
 

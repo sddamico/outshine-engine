@@ -11,8 +11,12 @@ struct Lost {}
 
 struct Request {
     method: http.Method
-    /// Without the query.
+    /// Decoded, and without the query.
     path: str
+    /// The API that it belongs to.
+    api: outshine.followup.Api = .Messages
+    /// As it was sent.
+    query: str = ""
     body: std.bytes.Bytes
     /// Whether the client says that the body is JSON.
     is_json: bool
@@ -44,77 +48,138 @@ fn Peer.close(move p: Peer) needs { std.Log, std.sys.Net, std.sys.Poll } {
     std.sys.Net.close_quiet(move socket)
 }
 
-/// The next request, or none if the client has no more. One that breaks the rules of HTTP is
-/// answered here.
-fn Peer.request(mut p: Peer) -> Option<Request> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+/// The next request, or none if the client has no more. One that breaks the rules of HTTP, or has no
+/// access, is answered here.
+fn Peer.request(mut p: Peer, access: Access) -> Option<Request>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
     let scanned: u64 = 0
     let (head, start) = loop {
         match http.next_head(p.received, mut scanned, LIMITS) {
             .Whole { head, end } => break (head, end)
             .More => if !p.fill()? { return .None }
-            .Refused { status, .. } => return p.reject(status)?
+            .Refused { status, .. } => {
+                let unread = Request { method: .Get, path: "", body: .new(), is_json: false, keep_alive: false, minor: 1 }
+                return p.reject(unread, Refusal { status, message: http.reason(status) })?
+            }
         }
     }
-    if head.content_length > MAX_BODY { return p.reject(413)? }
-    let path = http.path(p.received, head)
-    let is_json = names_json(p.received, head)
+    let wire = http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, http.path(p.received, head))
+    // Only programs of Google send these.
+    let is_google = ["x-goog-api-client", "x-goog-api-key"].any { name =>
+        http.request_header(wire, p.received, name).is_some()
+    }
+    let request = Request {
+        method: head.method
+        api: api_of(path, is_google)
+        path
+        query: http.query_text(p.received, head)
+        body: .new()
+        is_json: names_json(http.request_header(wire, p.received, "content-type") ?? "")
+        keep_alive: head.keep_alive && head.minor > 0
+        minor: head.minor
+    }
+    let has_body = head.content_length > 0 || head.chunked
+    let is_public = head.method == .Get && !has_body && Route.of(request) is .Some(.Health)
+    if !is_public && access.denies(wire, p.received, request.query) is .Some(refusal) {
+        return p.reject(request, refusal)?
+    }
+    if head.content_length > MAX_BODY { return p.reject(request, too_large())? }
     if head.expect_continue { p.send(b"HTTP/1.1 100 Continue\r\n\r\n")? }
     p.received.consume(start)
-    let body = if head.chunked {
-        let .Some(body) = p.chunks()? else { return .None }
-        body
+    if head.chunked {
+        match p.chunks()? {
+            .Ok(body) => { request.body = body }
+            .Err(refusal) => return p.reject(request, refusal)?
+        }
     } else {
         while p.received.len() < head.content_length { if !p.fill()? { fail Lost {} } }
-        let body = std.mem.replace(mut p.received, .new())
-        p.received.push_bytes(body.view_range(head.content_length, body.len()))
-        body.truncate(head.content_length)
-        body
+        request.body = std.mem.replace(mut p.received, .new())
+        p.received.push_bytes(request.body.view_range(head.content_length, request.body.len()))
+        request.body.truncate(head.content_length)
     }
-    .Some(Request { method: head.method, path, body, is_json, keep_alive: head.keep_alive && head.minor > 0, minor: head.minor })
+    .Some(request)
 }
 
 /// Whether a `Content-Type` is `application/json`, or a type that is written in JSON.
-fn names_json(received: [u8], head: http.RequestHead) -> bool {
-    let value = try {
-        let at = http.header(received, head, "content-type")?
-        http.text(received, at.off.to_u64(), (at.off + at.len).to_u64())?
-    } catch { std.NotFound { .. } | std.Malformed { .. } => return false }
-    let type = std.text.ascii_lower_str(value.split(";")[0].trim())
+fn names_json(content_type: str) -> bool {
+    let type = std.text.ascii_lower_str(content_type.split(";")[0].trim())
     type == "application/json" || (type.starts_with("application/") && type.ends_with("+json"))
 }
 
-/// A body that comes in chunks, or none if it was refused.
-fn Peer.chunks(mut p: Peer) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+fn Access.denies(a: Access, wire: http.WireRequest, received: [u8], query: str) -> Option<Refusal> {
+    match a {
+        .Keyed(key) => if carries(key, wire, received, query) { .None } else { .Some(unauthorized()) }
+        .Local => match http.request_header(wire, received, "host") {
+            .Some(host) if !is_local(host) => .Some(foreign(host))
+            _ => .None
+        }
+        .Open => .None
+    }
+}
+
+/// Whether a `Host` is an address or `localhost`, which no website can have as its name.
+fn is_local(host: str) -> bool {
+    let after_bracket: Option<str> = try host.strip_prefix("[")
+    let name = match after_bracket {
+        .Some(rest) => rest.split("]")[0].clone()
+        .None => std.text.ascii_lower_str(host.split(":")[0])
+    }
+    name == "localhost" || name.ends_with(".localhost") || (try std.sys.IpAddr.parse(name)).is_ok()
+}
+
+/// Whether a request has `key` where the SDKs of Anthropic, OpenAI or Google put theirs.
+fn carries(key: std.Redacted<str>, wire: http.WireRequest, received: [u8], query: str) -> bool {
+    let sent: [Option<str>; 4] = [
+        http.request_header(wire, received, "x-api-key")
+        http.bearer_token(wire, received)
+        http.request_header(wire, received, "x-goog-api-key")
+        try std.url.query_param(query, "key")
+    ]
+    sent.any { sent => sent is .Some(sent) && key.eq_str(sent) }
+}
+
+/// A body that comes in chunks.
+fn Peer.chunks(mut p: Peer) -> Result<std.bytes.Bytes, Refusal> needs { std.sys.Net, std.sys.Poll } fails { Lost } {
     let decoder = http.ChunkedDecoder.new()
     let body: std.bytes.Bytes = .new()
     loop {
         let taken = decoder.feed_bounded(p.received, mut body, MAX_BODY) catch {
-            http.BodyTooLarge { .. } => {
-                let _ = p.reject(413)?
-                return .None
-            }
-            http.BadReply { .. } => {
-                let _ = p.reject(400)?
-                return .None
-            }
+            http.BodyTooLarge { .. } => return .Err(too_large())
+            http.BadReply { .. } => return .Err(Refusal { status: 400, message: http.reason(400) })
         }
         p.received.consume(taken)
-        if decoder.is_done() { return .Some(body) }
+        if decoder.is_done() { return .Ok(body) }
         if !p.fill()? { fail Lost {} }
     }
 }
 
-fn Peer.reject(mut p: Peer, status: u16) -> Option<Request> needs { std.sys.Net, std.sys.Clock } fails { Lost } {
-    let message = if status == 413 { "a request can have ${MAX_BODY >> 20} MiB" } else { http.reason(status) }
-    let reply = p.whole_reply(status, failure(Refusal { status, message }), false)
-    p.send(reply)?
-    .None
+fn too_large() -> Refusal { Refusal { status: 413, message: "a request can have ${MAX_BODY >> 20} MiB" } }
+
+/// Refuses a request that is not read to its end, after which there is no other. If the connection
+/// closed while the client still sends, it might never see why.
+fn Peer.reject(mut p: Peer, move request: Request, refusal: Refusal) -> Option<Request>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    request.keep_alive = false
+    p.refuse(request, request.api, refusal)?
+    std.sys.Net.shutdown_write(p.socket) catch { _ => fail Lost {} }
+    let until = std.sync.wait_clock_ns() + p.pace.farewell
+    loop {
+        p.received.clear()
+        if !p.fill_until(until)? { return .None }
+    }
 }
 
 /// Waits for more of a request. False once the client sends no more.
 fn Peer.fill(mut p: Peer) -> bool needs { std.sys.Net, std.sys.Poll } fails { Lost } {
+    p.fill_until(std.sync.wait_clock_ns() + p.pace.silence)?
+}
+
+fn Peer.fill_until(mut p: Peer, until: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { Lost } {
     p.watch()?
-    let until = std.sync.wait_clock_ns() + p.pace.silence
     let ready = std.sync.wait_any(mut p.slot, [p.readable], .Some(until)) catch { _ => fail Lost {} }
     if ready.is_none() { fail Lost {} }
     p.receive()?
@@ -136,14 +201,15 @@ fn Peer.send(p: Peer, bytes: [u8]) needs { std.sys.Net } fails { Lost } {
     std.sys.Net.send(p.socket, bytes) catch { _ => fail Lost {} }
 }
 
-/// A reply in JSON with its head.
-fn Peer.whole_reply(mut p: Peer, status: u16, body: str, keep_alive: bool) -> std.bytes.Bytes
-    needs { std.sys.Clock }
+/// Sends a whole reply, or only its head if the client asked for no more.
+fn Peer.reply(mut p: Peer, request: Request, move response: http.Response)
+    needs { std.sys.Net, std.sys.Clock } fails { Lost }
 {
-    let out: std.bytes.Bytes = .with_capacity(body.len() + 256)
+    let out: std.bytes.Bytes = .new()
     let now = p.dates.now()
-    http.write_bytes_response(mut out, status, "application/json", std.bytes.of_str(body), now.date, !keep_alive)
-    out
+    let mode: http.BodyMode = if request.method == .Head { .HeadOnly } else { .Full }
+    http.write_response(mut out, response, now.date, !request.keep_alive, mode)
+    p.send(out)?
 }
 
 /// Begins a reply that comes in parts. Breaking it off closes the connection, so that no client

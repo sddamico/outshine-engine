@@ -8,7 +8,17 @@ from typing import Any
 import pytest
 
 from benchmark import MODEL
-from outshine import MESSAGES, THINKING, Json, Server, assert_continued, question, text, user
+from outshine import (
+    CONTEXT,
+    MESSAGES,
+    THINKING,
+    Json,
+    Server,
+    assert_continued,
+    question,
+    text,
+    user,
+)
 
 SUM = "What is 19 + 23? Reply with only the number."
 LOOKUP = {
@@ -21,6 +31,8 @@ LOOKUP = {
         "additionalProperties": False,
     },
 }
+
+CANCEL = LOOKUP | {"name": "cancel_order", "description": "Cancel an order by its string code"}
 
 
 def media_block(kind: str, media_type: str, data: str) -> Json:
@@ -144,6 +156,68 @@ def test_no_tool_is_called_when_none_may_be(server: Server) -> None:
     assert server.ask(body)["stop_reason"] != "tool_use"
 
 
+def calls(reply: Json) -> list[tuple[str, Json]]:
+    return [(b["name"], b["input"]) for b in reply["content"] if b["type"] == "tool_use"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"thinking": THINKING}, {"temperature": 1}, {"temperature": 1, "top_k": 65}],
+    ids=["greedy", "thinking", "sampled", "without-drafts"],
+)
+def test_a_tool_is_called_when_one_has_to_be(server: Server, options: Json) -> None:
+    ask = "Say hello. Do not use any tools."
+    choice = {"type": "tool", "name": "cancel_order"}
+    body = question(ask, tools=[LOOKUP, CANCEL], **options)
+    assert calls(server.ask(body)) == []
+    reply = server.ask(body | {"tool_choice": choice})
+    assert reply["stop_reason"] == "tool_use"
+    kinds = [b["type"] for b in reply["content"]]
+    assert kinds[kinds.count("thinking")] == "tool_use"
+    assert {name for name, _ in calls(reply)} == {"cancel_order"}
+
+
+@pytest.mark.parametrize(
+    ("ask", "name"),
+    [
+        ("Look up order 00123.", "lookup_order"),
+        ("Cancel order 00123. Do not look it up.", "cancel_order"),
+    ],
+)
+def test_a_required_call_is_the_one_that_the_model_would_make(
+    server: Server, ask: str, name: str
+) -> None:
+    body = question(ask, tools=[LOOKUP, CANCEL], thinking=THINKING)
+    server.ask(body)  # Both of the next find the prompt read, and so round alike.
+    free = server.ask(body)
+    required = server.ask(body | {"tool_choice": {"type": "any"}})
+    assert calls(required) == calls(free) == [(name, {"code": "00123"})]
+    assert required["usage"] == free["usage"]
+
+
+def test_a_reply_ends_after_the_only_call_that_it_may_make(server: Server) -> None:
+    ask = "Look up the orders 00123 and 00456, both at once."
+    body = question(ask, tools=[LOOKUP], thinking=THINKING)
+    assert len(calls(server.ask(body))) == 2
+    since = server.mark()
+    body["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
+    reply = server.ask(body)
+    assert calls(reply) == [("lookup_order", {"code": "00123"})]
+    assert reply["stop_reason"] == "tool_use"
+
+    [call] = [b for b in reply["content"] if b["type"] == "tool_use"]
+    result = {"type": "tool_result", "tool_use_id": call["id"], "content": "It has shipped."}
+    body["messages"] += [{"role": "assistant", "content": reply["content"]}, user([result])]
+    assert calls(server.ask(body)) == [("lookup_order", {"code": "00456"})]
+    assert_continued(*server.completed(since, 2))
+
+
+def test_the_tokens_run_out_before_a_required_call(server: Server) -> None:
+    body = question("Say hello.", tools=[LOOKUP], tool_choice={"type": "any"}, max_tokens=3)
+    reply = server.ask(body)
+    assert (reply["stop_reason"], calls(reply)) == ("max_tokens", [])
+
+
 def test_an_image_is_seen(server: Server, media: dict[str, str]) -> None:
     image = media_block("image", "image/png", media["image/png"])
     ask = {"type": "text", "text": "Name the two shapes and their colors. Be brief."}
@@ -159,6 +233,33 @@ def test_a_video_is_seen(server: Server, media: dict[str, str]) -> None:
     assert "right" in answer
 
 
+def test_a_pdf_is_read_and_seen(server: Server, media: dict[str, str]) -> None:
+    pdf = media_block("document", "application/pdf", media["application/pdf"])
+    ask = "What is the access word, and what color is the stripe at the bottom of page 1? Be brief."
+    history = [user([pdf, {"type": "text", "text": ask}])]
+    body = question("", messages=history, thinking=THINKING)
+    since = server.mark()
+    reply = server.ask(body)
+    assert all(word in text(reply).lower() for word in ("amber", "red")), text(reply)
+
+    history += [
+        {"role": "assistant", "content": reply["content"]},
+        user("What color is the square on page 2? Reply with only the color."),
+    ]
+    assert "blue" in text(server.ask(body)).lower()
+    assert_continued(*server.completed(since, 2))
+
+
+def test_a_text_document_is_read(server: Server) -> None:
+    source = {"type": "text", "media_type": "text/plain", "data": "The access word is cobalt."}
+    document = {"type": "document", "source": source, "title": "notes.txt"}
+    ask = "What is the access word, and which file has it? Be brief."
+    answer = text(server.ask(question([document, {"type": "text", "text": ask}]))).lower()
+    assert all(word in answer for word in ("cobalt", "notes.txt")), answer
+
+
+SCHEMA = {"type": "json_schema", "schema": {"type": "object"}}
+REMOTE = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
 TOOL_RESULT = {"type": "tool_result", "tool_use_id": "nope", "content": "x"}
 
 
@@ -173,10 +274,16 @@ TOOL_RESULT = {"type": "tool_result", "tool_use_id": "nope", "content": "x"}
         ({"top_p": 0}, "top_p must be in (0,1]"),
         ({"top_k": 0}, "top_k must be positive"),
         ({"stop_sequences": [""]}, "stop sequences cannot be empty"),
-        ({"tool_choice": {"type": "any"}}, "tool_choice currently supports auto and none"),
+        ({"tool_choice": {"type": "any"}}, "tool_choice requires a tool, but the request has none"),
         ({"tools": [LOOKUP, LOOKUP]}, "duplicate tool name"),
         ({"messages": [user([TOOL_RESULT])]}, "tool_result has no preceding tool_use"),
         ({"messages": [user([media_block("image", "image/png", "AAAA")])]}, ""),
+        ({"messages": [user([REMOTE])]}, "send the image as base64"),
+        (
+            {"messages": [user([media_block("document", "application/pdf", "AAAA")])]},
+            "pdfinfo cannot read the PDF",
+        ),
+        ({"output_config": {"format": SCHEMA}}, "output_config.format"),
         ({"messages": [user(" filler" * 270_000)]}, ""),
     ],
 )
@@ -199,4 +306,5 @@ def test_a_website_cannot_ask(server: Server) -> None:
 
 
 def test_the_model_is_listed(server: Server) -> None:
-    assert [m["id"] for m in server.get("/v1/models")["data"]] == [MODEL]
+    [model] = server.get("/v1/models")["data"]
+    assert (model["id"], model["max_input_tokens"]) == (MODEL, CONTEXT)

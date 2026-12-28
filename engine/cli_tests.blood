@@ -1,0 +1,20 @@
+namespace outshine.cli
+
+/// The key that the server takes from its environment, or why it has none.
+priv fn key(value: [u8]) -> str fails { std.Malformed } {
+    let environment = std.sys.EnvMap.empty().set_bytes(b"OUTSHINE_API_KEY", value)?
+    provide { std.sys.Env.Fixed(environment) } {
+        match try api_key() {
+            .Ok(.Some(key)) => key.expose().to_owned()
+            .Ok(.None) => "none"
+            .Err(_) => "refused"
+        }
+    }
+}
+
+test "a key that no client could send does not open the server" {
+    assert key(b"se&cret")? == "se&cret"
+    let unusable: Vec<Vec<u8>> = [[], [' '], ['a', ' ', 'b'], ['a', '\n'], [0xc3, 0xbc], [0xff]]
+    for value in unusable { assert key(value)? == "refused" }
+    provide { std.sys.Env.Empty } { assert api_key()?.is_none() }
+}

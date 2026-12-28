@@ -1,0 +1,37 @@
+namespace outshine.programs
+
+const SECOND: u64 = 1_000_000_000
+
+test "a program ends with the scope" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        let workdir = Workdir.new("/tmp", "input", [])?
+        defer workdir.close()
+        let (dir, started) = (workdir.dir.clone(), workdir.path("started"))
+        let _ = workdir.run("mkfifo", [started.clone()], SECOND)?
+        let start = std.sys.Clock.now()
+        scope {
+            let reading = fork {
+                let same = Workdir { dir: dir.clone(), input: "" }
+                let _ = try same.run("sh", ["-c", "echo > $0; exec sleep 10", started.clone()], 20 * SECOND)
+                let Workdir { .. } = same
+            }
+            // Returns once the program wrote to it.
+            let said = try std.sys.Fs.read(started)
+            reading.cancel()
+            assert said.is_ok()
+        }
+        assert std.sys.Clock.now() - start < 5 * SECOND
+    }
+}
+
+test "a program tells what it makes of a file, or why it makes nothing" {
+    provide { std.sys.Host, std.Log.Null, outshine.Ids.Live } {
+        let workdir = Workdir.new("/tmp", "input", [1, 2, 3])?
+        defer workdir.close()
+        assert workdir.run("cat", [workdir.input.clone()], SECOND)? == [1u8, 2, 3]
+        let refused = try workdir.run("sh", ["-c", "echo no >&2; exit 3"], SECOND)
+        assert refused is .Err(.Ended { exit: .Code { code: 3 }, said: "no" })
+        assert (try workdir.run("sleep", ["10"], SECOND / 100)) is .Err(.TimedOut)
+        assert (try workdir.run("no-such-program", [], SECOND)) is .Err(.Broken(_))
+    }
+}

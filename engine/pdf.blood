@@ -1,0 +1,231 @@
+/// Reads PDFs with the programs of poppler. The model gets the text of each page and a picture of it.
+namespace outshine.pdf
+
+/// Pages of one PDF that a request can have.
+const MAX_PAGES: u64 = 100
+
+/// Pixels per inch of a page at most. Most pages have fewer, to fit `Media.max_tokens`.
+const MAX_RESOLUTION: f64 = 150.0
+
+/// Points per inch, in which PDFs measure.
+const POINTS: f64 = 72.0
+
+/// In seconds, for all programs that read the PDFs of a request. A scanned page can take one.
+const TIME_LIMIT: u64 = 120
+
+/// The same in nanoseconds.
+const ALL_TIME: u64 = TIME_LIMIT * 1_000_000_000
+
+/// Bytes of memory that a program can use.
+const MEMORY: u64 = 2 << 30
+
+/// Bytes that a program can write, which is more than the largest page and any text that fits a context.
+const OUTPUT: u64 = 16 << 20
+
+/// Pictures of pages in memory that wait for the encoder, 4 MiB each.
+const READ_AHEAD: u64 = 2
+
+/// The exit code of `prlimit` if there is no such program.
+const NO_PROGRAM: u8 = 127
+
+/// Which pages of a PDF the model gets. They count from 1.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct Pages {
+    pub first: u64 = 1
+    /// The last page of the PDF if there is none, or if that comes earlier.
+    pub last: Option<u64> = .None
+}
+
+pub fn Pages.validate(p: Pages) fails { outshine.Error } {
+    outshine.ensure(p.first > 0 && (p.last ?? p.first) >= p.first) {
+        "the pages of a PDF count from 1, and the last cannot come before the first"
+    }?
+}
+
+/// The last page that has to be looked at, one more than a request can have.
+fn Pages.end(p: Pages) -> u64 {
+    let most = p.first.saturating_add(MAX_PAGES)
+    std.num.min(std.num.min(p.last ?? most, most), std.i32.MAX.to_u64())
+}
+
+/// A page, with the size in pixels that its picture gets.
+@derive(Copy, Eq, Show)
+struct Page {
+    number: u64
+    height: u32
+    width: u32
+    /// Whether it is shown on its side, while poppler measures it upright.
+    is_turned: bool
+}
+
+/// A PDF in a directory of its own, and the nanoseconds that are left to read it.
+linear struct Document {
+    workdir: outshine.programs.Workdir
+    left: u64
+}
+
+fn Document.close(move d: Document) needs { std.Log, std.sys.Fs } {
+    let Document { workdir, .. } = d
+    workdir.close()
+}
+
+fn Document.run(mut d: Document, program: str, move args: Vec<str>) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let limited: Vec<str> = ["--as=$MEMORY", "--fsize=$OUTPUT", program.clone()]
+    limited.append_move(args)
+    let start = std.sys.Clock.now()
+    let output = try d.workdir.run("prlimit", limited, d.left)
+    // A limit of 0 would be none.
+    d.left = std.num.max(d.left.saturating_sub(std.sys.Clock.now() - start), 1)
+    match move output {
+        .Ok(output) => output
+        .Err(.TimedOut) => {
+            fail .Invalid("the PDFs take more than $TIME_LIMIT seconds to read; send fewer pages")
+        }
+        .Err(.Ended { exit: .Code { code }, .. }) if code == NO_PROGRAM => {
+            fail .Failed("cannot run $program, which PDFs need; install poppler (poppler-utils on Debian and Ubuntu)")
+        }
+        .Err(.Ended { said, .. }) => {
+            let why = if said.is_empty() { "it needs too much memory or has too much text" } else { said }
+            fail .Invalid("$program cannot read the PDF: $why")
+        }
+        .Err(.Broken(e)) => fail .Failed("cannot run $program, which PDFs need: $e")
+    }
+}
+
+fn Document.pages(mut d: Document, pages: Pages) -> Vec<Page>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let output = d.run("pdfinfo", ["-enc", "UTF-8", "-f", "1", "-l", "${pages.end()}", d.workdir.input.clone()])?
+    chosen(std.sys.decode_utf8_lossy(output), pages)?
+}
+
+/// Those of `pages` that the PDF has, by what `pdfinfo` says about it. The lines on the pages come
+/// after all that the PDF itself can spell.
+fn chosen(info: str, pages: Pages) -> Vec<Page> fails { outshine.Error } {
+    let count: u64 = 0
+    let sizes: Map<u64, (f64, f64)> = .new()
+    let turned: Map<u64, bool> = .new()
+    for line in info.lines() {
+        let words = [word.clone() for word in line.split(" ") if !word.is_empty()]
+        if words.len() == 2 && words[0] == "Pages:" { count = std.num.parse_u64(words[1]) ?? 0 }
+        if words.len() < 4 || words[0] != "Page" { continue }
+        let number: Option<u64> = try std.num.parse_u64(words[1])
+        let .Some(number) = number else { continue }
+        if words[2] == "rot:" { turned.insert(number, words[3] == "90" || words[3] == "270") }
+        if words[2] == "size:" && words.len() >= 6 {
+            let size: Option<(f64, f64)> = try { (std.num.parse_f64(words[3])?, std.num.parse_f64(words[5])?) }
+            if size is .Some(size) { sizes.insert(number, size) }
+        }
+    }
+    outshine.ensure(pages.first <= count) { "the PDF has $count pages, and the first to send is ${pages.first}" }?
+    let last = std.num.min(pages.last ?? count, count)
+    outshine.ensure(last - pages.first < MAX_PAGES) {
+        "the PDF has ${last - pages.first + 1} pages, and a request can have $MAX_PAGES of it; split it"
+    }?
+    let chosen: Vec<Page> = []
+    for number in pages.first..=last {
+        let (across, down) = sizes.lookup(number) ?? (0.0, 0.0)
+        let is_turned = turned.lookup(number) ?? false
+        let (h, w) = if is_turned { (across, down) } else { (down, across) }
+        let (height, width) = outshine.vision.smart_resize(pixels(h), pixels(w), .Pdf(pages)) catch {
+            e => fail e.during("page $number of the PDF")
+        }
+        chosen.push(Page { number, height, width, is_turned })
+    }
+    chosen
+}
+
+/// The most pixels that a side of `points` gets. 0 for one that no page has.
+fn pixels(points: f64) -> u32 {
+    if !(points > 0.0 && points < 1e6) { return 0 }
+    std.f64.ceil(points * MAX_RESOLUTION / POINTS).to_u32()
+}
+
+/// The text of each page.
+fn Document.texts(mut d: Document, pages: [Page]) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let (first, last) = (pages[0].number, pages[pages.len() - 1].number)
+    let output = d.run("pdftotext", [
+        "-enc", "UTF-8", "-eol", "unix", "-f", "$first", "-l", "$last", d.workdir.input.clone(), "-",
+    ])?
+    // Each page ends with a form feed, which poppler drops from the text of a page.
+    let texts = std.sys.decode_utf8_lossy(output).split("\u{c}")
+    outshine.ensure(texts.len() == pages.len() + 1) { "pdftotext mixes up the pages of the PDF" }?
+    texts.truncate(pages.len())
+    [text.trim() for text in texts]
+}
+
+fn Document.picture(mut d: Document, page: Page) -> outshine.vision.Picture
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let (x, y) = if page.is_turned { (page.height, page.width) } else { (page.width, page.height) }
+    let output = d.run("pdftoppm", [
+        "-f", "${page.number}", "-l", "${page.number}", "-cropbox", "-scale-to-x", "$x", "-scale-to-y", "$y",
+        d.workdir.input.clone(),
+    ])?
+    // PNG would take several times as long.
+    let header = "P6\n${page.width} ${page.height}\n255\n"
+    let size = header.len() + 3 * page.width.to_u64() * page.height.to_u64()
+    outshine.ensure(output.len() == size && output.view_of().starts_with(header)) {
+        "pdftoppm draws page ${page.number} of the PDF in another size"
+    }?
+    outshine.vision.Picture { height: page.height, width: page.width, pixels: output[header.len()..].to_vec() }
+}
+
+/// Draws the pages of a PDF ahead of the encoder.
+pub linear struct Reader {
+    priv document: Document
+    priv pages: Vec<Page>
+    priv pictures: std.sync.Sink<std.Result<outshine.vision.Frames, outshine.Error>>
+}
+
+/// Draws until all pages are taken or nobody takes them any more, then removes the files.
+pub fn Reader.run(move r: Reader) needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let Reader { document, pages, pictures } = r
+    for page in pages {
+        let picture = try { outshine.vision.Frames.Twice(document.picture(page)?) }
+        let is_last = picture.is_err()
+        // The request is gone, or it fails with this page.
+        if pictures.send(move picture) is .Err(_) || is_last { break }
+    }
+    pictures.release()
+    document.close()
+}
+
+pub fn Reader.close(move r: Reader) needs { std.Log, std.sys.Fs } {
+    let Reader { document, pictures, .. } = r
+    pictures.release()
+    document.close()
+}
+
+/// Reads the text of `pages`, below the directory `temporary`, and takes that from the nanoseconds
+/// that are `left`. `Reader.run` has to draw the pages while the encoder runs.
+pub fn open(temporary: str, bytes: [u8], pages: Pages, max_tokens: u64, mut left: u64) -> (outshine.media.Decoded, Reader)
+    needs { outshine.Ids, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let media: outshine.media.Media = .Pdf(pages)
+    let workdir = outshine.programs.Workdir.new(temporary, "input.pdf", bytes)?
+    let document = Document { workdir, left }
+    errdefer document.close()
+    let chosen = document.pages(pages)?
+    let tokens = chosen.fold(0, { sum, page => sum + media.tokens(page.height, page.width) })
+    outshine.ensure(tokens <= max_tokens) {
+        "the pages of the PDF take $tokens tokens, and the context has $max_tokens; send fewer of them"
+    }?
+    let texts = document.texts(chosen)?
+    left = document.left
+    let replacement: Vec<outshine.media.Piece> = []
+    for i in 0..chosen.len() {
+        let page = chosen[i]
+        replacement.push(.Markup("<page number=\"${page.number}\">\n"))
+        if !texts[i].is_empty() { replacement.push(.Quoted("${texts[i]}\n")) }
+        let picture = outshine.media.image_markup(media.tokens(page.height, page.width))
+        replacement.push(.Markup("$picture\n</page>\n"))
+    }
+    let channel = std.sync.Channel.new<std.Result<outshine.vision.Frames, outshine.Error>>(READ_AHEAD)
+    let reader = Reader { document, pages: chosen, pictures: channel.sink() }
+    (outshine.media.Decoded.of_reader(media, replacement, tokens, move channel), reader)
+}

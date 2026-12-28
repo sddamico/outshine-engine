@@ -150,6 +150,7 @@ priv fn is_control(tokenizer: bpe.Tokenizer, token: str) -> bool {
 pub struct Prompt {
     pub tokenizer: bpe.Tokenizer
     priv template: jinja.Template
+    priv escapes: Escapes
     priv cuts: [u32; 4]
     priv assistant: u32
     /// Every control token comes after the plain ones.
@@ -312,12 +313,21 @@ pub fn Prompt.with_escapes(root: str, escapes: Escapes) -> Prompt needs { std.sy
     for i in 0..CUTS.len() { cuts[i] = token_id(tokenizer, CUTS[i])? }
     Prompt {
         template
+        escapes
         cuts
         assistant: token_id(tokenizer, ASSISTANT)?
         first_control: tokenizer.vocab_size().to_u32()
         placeholders: [token_id(tokenizer, outshine.media.Media.Image.token())?, token_id(tokenizer, outshine.media.Media.Video.token())?]
         turn_ends: [token_id(tokenizer, "<|eot|>")?, token_id(tokenizer, "<|end_of_text|>")?]
         tokenizer
+    }
+}
+
+/// `text` without control tokens, as the template would show it.
+pub fn Prompt.escape(p: Prompt, text: str) -> str {
+    match p.escapes {
+        .ControlTokens => break_control_tokens(p.tokenizer, text) ?? text.clone()
+        .Template => text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
     }
 }
 

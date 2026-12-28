@@ -1,0 +1,79 @@
+/// Runs programs on the files of clients, which nobody has checked.
+namespace outshine.programs
+
+/// Only this user can open it.
+const PRIVATE: u32 = 0o700
+
+/// Bytes of an error output that are read, as a broken file can fill megabytes with it.
+const MOST_SAID: u64 = 1000
+
+/// A directory for one file of a client and what programs make of it.
+pub linear struct Workdir {
+    priv dir: str
+    /// The client's file.
+    pub input: str
+}
+
+/// Why a program made nothing of a file.
+@derive(Eq)
+pub enum Failure {
+    /// How it ended, and what it said.
+    Ended { exit: std.sys.Exit, said: str }
+    TimedOut
+    /// It could not be started, or its output not be read.
+    Broken(std.sys.IoError)
+}
+
+/// Stores `bytes` as the file `name` in a new directory below `temporary`.
+pub fn Workdir.new(temporary: str, name: str, bytes: [u8]) -> Workdir
+    needs { outshine.Ids, std.Log, std.sys.Fs } fails { outshine.Error }
+{
+    let dir = std.path.join(temporary, "outshine-${outshine.Ids.next()}")
+    std.sys.Fs.create_dir_mode(dir, PRIVATE) catch { e => fail .Failed("cannot store a file of the request: $e") }
+    let workdir = Workdir { input: std.path.join(dir, name), dir }
+    errdefer workdir.close()
+    try {
+        let input = std.sys.Fs.open(workdir.input, .Truncate)?
+        defer std.sys.Fs.close_quiet(move input)
+        std.sys.Fs.write_all(input, bytes)?
+    } catch { e => fail .Failed("cannot store a file of the request: $e") }
+    workdir
+}
+
+pub fn Workdir.close(move w: Workdir) needs { std.Log, std.sys.Fs } {
+    let Workdir { dir, .. } = w
+    std.sys.Fs.remove_tree(dir) catch { e =>
+        std.Log.warn("a file of a request stays on disk", [.Str("error", e.kind.message()), .Str("dir", dir)])
+    }
+}
+
+pub fn Workdir.path(w: Workdir, name: str) -> str { std.path.join(w.dir, name) }
+
+/// What `program` writes to its output within `time_ns`. That goes to files, as
+/// `std.sys.run_bytes`, which collects it, doesn't end the program with the scope.
+pub fn Workdir.run(w: Workdir, program: str, move args: Vec<str>, time_ns: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let (output, errors) = (w.path("output"), w.path("errors"))
+    let command = std.sys.Command { args, timeout_ns: time_ns, ..std.sys.command(program) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: output.clone() },
+        stderr: .File { path: errors.clone() },
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    try {
+        let exit = std.sys.IoChild.wait(std.sys.spawn_io(command, options)?)?
+        if exit is .Code { code: 0 } { return std.sys.Fs.read(output)? }
+        let said = std.sys.Fs.read(errors)?
+        said.truncate(MOST_SAID)
+        // Where the server keeps its files is no concern of the client.
+        fail Failure.Ended { exit, said: std.sys.decode_utf8_lossy(said).replace("${w.dir}/", "").trim() }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .TimedOut
+        std.sys.IoError { path, kind } => fail .Broken(std.sys.IoError { path, kind })
+        e => fail e
+    }
+}

@@ -112,13 +112,56 @@ test "functions keep their namespace in the prompt" {
     }
 }
 
+/// The calls that a request with these fields asks for.
+priv fn calls(more: str) -> outshine.messages.Calls
+    needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error }
+{
+    let body = "{\"model\":\"${outshine.messages.MODEL}\",\"input\":\"Go\",\"tools\":$AGENTS,$more}"
+    Request.parse(body)?.translate()?.0.prepare(1.0)?.0.generation.calls
+}
+
+test "a tool choice can name functions and their namespace" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let all: Vec<str> = ["exec", "agents.spawn", "agents.wait"]
+        let functions = """
+            {"type":"function","name":"exec"},{"type":"function","namespace":"agents","name":"wait"},{"type":"web_search"}
+            """
+        let cases: Vec<(str, outshine.messages.Calls)> = [
+            ("\"tool_choice\":null,\"parallel_tool_calls\":true", .{})
+            ("\"tool_choice\":\"auto\",\"parallel_tool_calls\":false", .{ at_most_one: true })
+            ("\"tool_choice\":\"none\"", .{})
+            ("\"tool_choice\":\"required\"", .{ allowed: all, required: true })
+            ("\"tool_choice\":{\"type\":\"function\",\"name\":\"exec\"}", .{ allowed: ["exec"], required: true, at_most_one: true })
+            ("\"tool_choice\":{\"type\":\"function\",\"name\":\"agents.spawn\"}", .{ allowed: ["agents.spawn"], required: true, at_most_one: true })
+            ("\"tool_choice\":{\"type\":\"allowed_tools\",\"mode\":\"auto\",\"tools\":[$functions]}", .{ allowed: ["exec", "agents.wait"] })
+            ("\"tool_choice\":{\"type\":\"allowed_tools\",\"mode\":\"required\",\"tools\":[$functions]}", .{ allowed: ["exec", "agents.wait"], required: true })
+        ]
+        for (more, expected) in cases { assert calls(more)? == expected }
+
+        let refused: Vec<(str, str)> = [
+            ("\"any\"", "tool_choice: ")
+            ("{\"type\":\"web_search_preview\"}", "tool_choice: ")
+            ("{\"type\":\"function\",\"name\":\"spawn\"}", "tool_choice names the unknown tool spawn")
+            ("{\"type\":\"allowed_tools\",\"mode\":\"auto\",\"tools\":[{\"type\":\"web_search\"}]}", "allowed_tools has no function")
+            ("{\"type\":\"allowed_tools\",\"mode\":\"auto\",\"tools\":[{\"type\":\"namespace\",\"name\":\"agents\"}]}", "allowed_tools takes the functions")
+        ]
+        for (choice, reason) in refused {
+            let error = try { calls("\"tool_choice\":$choice")?; "" } catch { e => e.text() }
+            assert error.starts_with(reason)
+        }
+    }
+}
+
 test "what is wrong with a request is named" {
     let cases: Vec<(str, str)> = [
         ("[{\"role\":\"user\",\"content\":\"Go\"},{\"type\":\"computer_call\"}]", "input[1]: unknown variant `computer_call`")
         ("[{\"role\":\"user\"}]", "input[0]: missing field `content`")
         ("[{\"role\":\"nobody\",\"content\":\"\"}]", "input[0].role: expected Role, found `nobody`")
         ("[{\"type\":\"function_call\",\"call_id\":\"a\",\"name\":\"b\",\"arguments\":\"{\"}]", "input[0]: function_call arguments must be JSON: ")
-        ("[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"http://a\"}]}]", "input[0]: image_url must be a base64 data URL")
+        ("[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"http://a\"}]}]", "input[0]: image_url must be a base64 data URL, as the server does not fetch images")
+        ("[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":null,\"file_id\":\"a\"}]}]", "input[0]: image_url must be a base64 data URL, as the server does not fetch images")
+        ("[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"file_url\":\"http://a\"}]}]", "input[0]: file_data must be a base64 data URL, as the server does not fetch files")
+        ("[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"file_data\":\"data:application/zip;base64,YQ==\"}]}]", "input[0]: unsupported media type application/zip; files can be PDFs or text")
         ("7", "input: expected a list, found a number")
     ]
     provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
@@ -127,6 +170,42 @@ test "what is wrong with a request is named" {
                 .Ok(_) => assert false
                 .Err(error) => assert error.text().starts_with(expected)
             }
+        }
+    }
+}
+
+test "files are documents, in messages and in what a function returns" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let pdf = "{\"type\":\"input_file\",\"filename\":\"a.pdf\",\"file_data\":\"data:application/pdf;base64,YQ==\"}"
+        let text = "{\"type\":\"input_file\",\"filename\":\"a.txt\",\"file_data\":\"data:text/plain;charset=utf-8;base64,SGk=\"}"
+        let input = json("""
+            [{"role":"user","content":[$text]},
+             {"type":"function_call","call_id":"a","name":"exec","arguments":"{}"},
+             {"type":"function_call_output","call_id":"a","output":[$pdf]}]
+            """)?
+        let prepared = translated(request(input)?)?.0
+        assert outshine.json.text(prepared.messages[0], "content") == .Some("<document>\n<title>a.txt</title>\nHi\n</document>\n")
+        assert prepared.media == [(outshine.media.Media.Pdf(outshine.pdf.Pages {}), "YQ==")]
+    }
+}
+
+test "what would change the reply is refused" {
+    let stored = "responses are not stored; send the whole conversation as input"
+    let cases: Vec<(str, str)> = [
+        ("\"previous_response_id\":\"a\"", stored.clone())
+        ("\"conversation\":{\"id\":\"a\"}", stored)
+        ("\"prompt\":{\"id\":\"a\"}", "prompts are not stored; send the text as instructions")
+        ("\"background\":true", "background is not supported; wait for the reply or stream it")
+        ("\"top_logprobs\":2", "logprobs are not supported")
+        ("\"include\":[\"message.output_text.logprobs\"]", "logprobs are not supported")
+        ("\"text\":{\"format\":{\"type\":\"json_object\"}}", "text.format supports only text; describe the format in the instructions")
+        ("\"background\":false,\"conversation\":null,\"prompt\":null,\"include\":[\"reasoning.encrypted_content\"],\"top_logprobs\":0", "")
+    ]
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        for (field, reason) in cases {
+            let body = "{$field,\"model\":\"${outshine.messages.MODEL}\",\"input\":\"Go\"}"
+            let error = try { let _ = Request.parse(body)?.translate()?; "" } catch { e => e.text() }
+            assert error == reason
         }
     }
 }

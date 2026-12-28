@@ -38,10 +38,13 @@ def record(request: pytest.FixtureRequest) -> bool:
 
 @pytest.fixture(scope="session")
 def media() -> dict[str, str]:
-    """Return the pictures and the video that the tests ask about, as base64."""
+    """Return the picture, the video and the PDF that the tests ask about, as base64."""
     subprocess.run([sys.executable, ROOT / "tests/prepare_media.py"], check=True)
-    files = {"image/png": "shapes.png", "video/mp4": "moving-ball.mp4"}
+    files = {
+        "image/png": "artifacts/shapes.png",
+        "video/mp4": "artifacts/moving-ball.mp4",
+        "application/pdf": "engine/testdata/pages.pdf",
+    }
     return {
-        kind: base64.b64encode((ROOT / "artifacts" / name).read_bytes()).decode()
-        for kind, name in files.items()
+        kind: base64.b64encode((ROOT / name).read_bytes()).decode() for kind, name in files.items()
     }
