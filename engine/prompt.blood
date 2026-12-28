@@ -348,10 +348,17 @@ priv fn is_spelled_as_control(token: str) -> bool {
     true
 }
 
-/// The prompt for a list of messages.
-pub fn Prompt.render(p: Prompt, messages: [std.json.Value], tools: std.json.Value, effort: Effort) -> str needs { std.tasks.Tasks } fails { outshine.Error } {
+/// The prompt for a list of messages. It asks for replies that keep to the schema `format` if there
+/// is one.
+pub fn Prompt.render(
+    p: Prompt,
+    messages: [std.json.Value],
+    tools: std.json.Value,
+    effort: Effort,
+    format: std.json.Value = .Null,
+) -> str needs { std.tasks.Tasks } fails { outshine.Error } {
     let text = ""
-    p.render_more(mut text, messages, tools, effort, 0, messages.len(), PART)?
+    p.render_more(mut text, messages, tools, effort, format, 0, messages.len())?
     text
 }
 
@@ -364,6 +371,7 @@ pub fn Prompt.render_more(
     messages: [std.json.Value],
     tools: std.json.Value,
     effort: Effort,
+    format: std.json.Value,
     from: u64,
     to: u64,
     size: u64 = PART,
@@ -372,14 +380,23 @@ pub fn Prompt.render_more(
     let starts = Vec.from_fn((to - from + size - 1) / size, { i => from + i * size })
     let parts = std.tasks.par_map_dynamic(starts, 1) { start =>
         let end = std.num.min(start + size, to)
-        try p.render_part(messages, tools, effort, start, end, is_first && start == from)
+        try p.render_part(messages, tools, effort, format, start, end, is_first && start == from)
     }
     for part in move parts { text.push((move part)?) }
 }
 
-/// The part of the prompt that `messages[from..to]` make, which has the instructions and the
-/// tools if it is the first, and the opening of the reply if it is the last.
-priv fn Prompt.render_part(p: Prompt, messages: [std.json.Value], tools: std.json.Value, effort: Effort, from: u64, to: u64, is_first: bool) -> str fails { outshine.Error } {
+/// The part of the prompt that `messages[from..to]` make, which has the instructions, the tools
+/// and the format if it is the first, and the opening of the reply if it is the last.
+priv fn Prompt.render_part(
+    p: Prompt,
+    messages: [std.json.Value],
+    tools: std.json.Value,
+    effort: Effort,
+    format: std.json.Value,
+    from: u64,
+    to: u64,
+    is_first: bool,
+) -> str fails { outshine.Error } {
     // Another part opens with a system message of its own, which is cut off again.
     let system = placeholder("\"system\"")
     let opening: view std.json.Value = system
@@ -406,7 +423,10 @@ priv fn Prompt.render_part(p: Prompt, messages: [std.json.Value], tools: std.jso
     let begin: std.json.Value = .Str("<|begin_of_text|>")
     let context = jinja.Context.new()
     context.set_list("messages", move shown)
+    let schema = outshine.json.object([("schema", format.clone())])
+    let response_format = outshine.json.object([("type", .Str("json_schema")), ("json_schema", schema)])
     if is_first { context.set("tools", tools) } else { context.set("tools", nothing) }
+    if is_first && !format.is_null() { context.set("response_format", response_format) }
     context.set("reasoning_effort", level)
     context.set("add_generation_prompt", is_last)
     context.set("bos_token", begin)

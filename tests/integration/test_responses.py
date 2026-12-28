@@ -111,7 +111,7 @@ def test_a_cut_off_reply_is_incomplete(server: Server) -> None:
     [
         ({"model": "other"}, f"unknown model; use {MODEL}"),
         ({"previous_response_id": "resp_1"}, "responses are not stored"),
-        ({"text": {"format": {"type": "json_object"}}}, "text.format supports only text"),
+        ({"text": {"format": {"type": "grammar"}}}, "text.format: unknown variant `grammar`"),
         (
             {"tool_choice": {"type": "function", "name": "cancel_order"}},
             "tool_choice names the unknown tool cancel_order",

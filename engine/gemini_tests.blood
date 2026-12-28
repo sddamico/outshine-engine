@@ -143,13 +143,15 @@ test "a cut off reply and an error say so" {
 
 test "a calling mode names the calls that a reply can and has to make" {
     provide { std.tasks.PoolTasks } {
+        let none = outshine.schema.compile_call(outshine.json.empty_schema())?
+        let strict: Vec<(str, outshine.grammar.Grammar)> = [("a", none.clone()), ("b", none)]
         let cases: Vec<(str, outshine.messages.Calls)> = [
             ("{}", .{})
             ("{\"mode\":\"MODE_UNSPECIFIED\"}", .{})
             ("{\"mode\":\"AUTO\"}", .{})
             ("{\"mode\":\"NONE\"}", .{})
-            ("{\"mode\":\"VALIDATED\"}", .{})
-            ("{\"mode\":\"VALIDATED\",\"allowedFunctionNames\":[\"b\"]}", .{ allowed: ["b"] })
+            ("{\"mode\":\"VALIDATED\"}", .{ allowed: ["a", "b"], strict: strict.clone() })
+            ("{\"mode\":\"VALIDATED\",\"allowedFunctionNames\":[\"b\"]}", .{ allowed: ["b"], strict })
             ("{\"mode\":\"ANY\"}", .{ allowed: ["a", "b"], required: true })
             ("{\"mode\":\"ANY\",\"allowedFunctionNames\":[\"b\"]}", .{ allowed: ["b"], required: true })
         ]
@@ -253,7 +255,7 @@ test "a schema of Google's own kind becomes a JSON schema" {
             {"type":"OBJECT","properties":{"any_of":{"type":"ARRAY","min_items":1,"items":{"type":"STRING","nullable":true,"enum":["x_y"]}}},
              "required":["any_of"],"property_ordering":["any_of"],"additional_properties":false}
             """, """
-            {"type":"object","properties":{"any_of":{"type":"array","minItems":1,"items":{"type":["string","null"],"enum":["x_y"]}}},
+            {"type":"object","properties":{"any_of":{"type":"array","minItems":1,"items":{"type":["string","null"],"enum":["x_y",null]}}},
              "required":["any_of"],"additionalProperties":false}
             """)
         ("""
@@ -312,11 +314,28 @@ test "files are documents" {
     }
 }
 
+test "a reply is JSON or keeps to a schema" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<(str, str)> = [
+            ("", "{}")
+            (",\"responseJsonSchema\":{\"type\":\"integer\"}", "{\"type\":\"integer\"}")
+            (",\"responseSchema\":{\"type\":\"OBJECT\",\"properties\":{\"a\":{\"type\":\"STRING\"},\"b\":{\"type\":\"NUMBER\"}},\"propertyOrdering\":[\"b\",\"a\"]}",
+                "{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"number\"},\"a\":{\"type\":\"string\"}}}")
+        ]
+        for (field, schema) in cases {
+            let prepared = translated("{\"generationConfig\":{\"responseMimeType\":\"application/json\"$field},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Go\"}]}]}")?
+            assert prepared.format.encode() == schema
+            assert prepared.generation.format == .Some(outshine.schema.compile(json(schema)?)?)
+        }
+    }
+}
+
 test "what would change the reply is refused" {
     provide { std.tasks.PoolTasks } {
         let cases: Vec<(str, str)> = [
-            ("\"generationConfig\":{\"responseMimeType\":\"application/json\"}", "responseMimeType supports only text/plain")
-            ("\"generationConfig\":{\"responseJsonSchema\":{}}", "schemas of the reply are not supported; describe the format in the prompt")
+            ("\"generationConfig\":{\"responseMimeType\":\"text/x.enum\"}", "responseMimeType supports only text/plain and application/json")
+            ("\"generationConfig\":{\"responseJsonSchema\":{}}", "a schema of the reply requires the responseMimeType application/json")
+            ("\"generationConfig\":{\"responseFormat\":{}}", "responseFormat is not supported; use responseJsonSchema")
             ("\"generationConfig\":{\"responseModalities\":[\"TEXT\",\"IMAGE\"]}", "responseModalities supports only TEXT")
             ("\"generationConfig\":{\"candidateCount\":2}", "candidateCount supports only 1")
             ("\"generationConfig\":{\"frequencyPenalty\":0.5}", "frequencyPenalty supports only 0")

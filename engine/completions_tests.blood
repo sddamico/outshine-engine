@@ -18,7 +18,7 @@ priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Valu
 
 const ASK: str = "\"messages\":[{\"role\":\"user\",\"content\":\"Go\"}]"
 const TOOLS: str = """
-    "tools":[{"type":"function","function":{"name":"ls","description":"List","strict":true,"parameters":{"type":"object","properties":{"n":{"type":"number"}}}}},
+    "tools":[{"type":"function","function":{"name":"ls","description":"List","strict":false,"parameters":{"type":"object","properties":{"n":{"type":"number"}}}}},
              {"type":"function","function":{"name":"pwd"}}]
     """
 
@@ -104,10 +104,30 @@ test "a choice of tools becomes the calls that the reply has to make" {
     }
 }
 
+test "a format and strict functions hold the reply" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}"
+        let (held, _) = prepared("""
+            $ASK,"response_format":{"type":"json_schema","json_schema":{"name":"x","strict":true,"schema":$schema}},
+            "tools":[{"type":"function","function":{"name":"ls","strict":true,"parameters":$schema}},{"type":"function","function":{"name":"pwd"}}]
+            """)?
+        assert held.format == json(schema)?
+        assert held.generation.format == .Some(outshine.schema.compile(json(schema)?)?)
+        assert held.generation.calls == outshine.messages.Calls {
+            allowed: ["ls", "pwd"]
+            strict: [("ls", outshine.schema.compile_call(json(schema)?)?)]
+        }
+
+        let (object, _) = prepared("$ASK,\"response_format\":{\"type\":\"json_object\"}")?
+        assert object.format.is_null() && object.generation.format == .Some(outshine.schema.any_object()?)
+    }
+}
+
 test "options at their default are accepted, others refused" {
     let cases: Vec<(str, str, str)> = [
         ("\"n\":1", "\"n\":2", "n supports only 1")
-        ("\"response_format\":{\"type\":\"text\"}", "\"response_format\":{\"type\":\"json_object\"}", "response_format supports only text")
+        ("\"response_format\":{\"type\":\"text\"}", "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"not\":{}}}}",
+            "the schema has `not`, which is not supported")
         ("\"logprobs\":false,\"top_logprobs\":0", "\"logprobs\":true", "logprobs is not supported")
         ("\"logit_bias\":{}", "\"logit_bias\":{\"5\":1}", "logit_bias is not supported")
         ("\"frequency_penalty\":0", "\"frequency_penalty\":0.1", "frequency_penalty supports only 0")

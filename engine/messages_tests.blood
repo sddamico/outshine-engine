@@ -179,6 +179,22 @@ test "tool parameters keep the schema's types and white space" {
     assert arguments(body, "lookup", [lookup])?.encode() == "{\"code\":\" 123 \",\"count\":2,\"options\":{\"a\":true}}"
 }
 
+test "a parameter can hold the tags of a call" {
+    let edit = tool("Edit", """
+        {"type":"object","properties":{"edits":{"type":"array","items":{"type":"string"}},"count":{"type":"integer"}}}
+        """)?
+    let body: fn(str) -> str = { edits => """
+        <atem:invoke name="Edit">
+        <atem:parameter name="edits">$edits</atem:parameter>
+        <atem:parameter name="count">2</atem:parameter>
+        </atem:invoke>
+        """ }
+    let edits = "[\"</atem:parameter>\\n</atem:invoke>\",\"</atem:parameter>\"]"
+    assert arguments(body(edits), "Edit", [edit.clone()])?.encode() == "{\"edits\":$edits,\"count\":2}"
+    let .Err(.Failed(why)) = try arguments(body("[1"), "Edit", [edit]) else { assert false; return }
+    assert why == "invalid parameter edits"
+}
+
 test "a repeated tool namespace must be unambiguous" {
     let schema = """
         {"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}
@@ -221,6 +237,21 @@ test "a string reaches every tool that takes one" {
         let .Ok(edit) = try tool("Edit", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"code\":$schema}}") else { return false }
         let .Ok(found) = try arguments(outshine.properties.edit("", value), "Edit", [edit]) else { return false }
         outshine.json.at(found, "code") == .Str(value)
+    }
+}
+
+test "a parameter has one of the types that its schema names" {
+    let edit = tool("Edit", """
+        {"$$defs":{"Count":{"type":"integer"}},"properties":{
+            "either":{"type":["integer","string"]},"count":{"$$ref":"#/$$defs/Count"},"mode":{"enum":["1","b"]},"level":{"enum":[1,"b"]},"any":{}}}
+        """)?
+    for (name, written, read) in [
+        ("either", "12", "12"), ("either", "true", "\"true\""), ("either", "[1]", "\"[1]\"")
+        ("count", "12", "12"), ("mode", "1", "\"1\""), ("level", "1", "1"), ("level", "b", "\"b\"")
+        ("any", "true", "true"), ("any", "yes", "\"yes\"")
+    ] {
+        let body = "<atem:invoke name=\"Edit\">\n<atem:parameter name=\"$name\">$written</atem:parameter>\n</atem:invoke>"
+        assert outshine.json.at(arguments(body, "Edit", [edit.clone()])?, name).encode() == read
     }
 }
 
@@ -500,14 +531,37 @@ test "a document that the model cannot get as it is meant is refused" {
     }
 }
 
-test "Claude Code gets a refusal of schemas that it understands" {
+test "a format reaches the prompt and holds the reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let user = "[{\"role\":\"user\",\"content\":\"Hi\"}]"
+        let schema = "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"required\":[\"title\"]}"
+        let format = "{\"type\":\"json_schema\",\"schema\":$schema}"
+        for fields in ["\"output_config\":{\"effort\":\"low\",\"format\":$format},", "\"output_format\":$format,"] {
+            let request = prepared(coding_request(user, fields))?
+            assert request.generation.format == .Some(outshine.schema.compile(std.json.Value.parse(schema)?)?)
+            let text = request.render(p)?.0
+            let system = text.split_once("<|start|>user")?.before
+            assert system.contains("must adhere to the following json schema") && system.contains("\"title\"")
+        }
+        let free = prepared(coding_request(user, "\"output_config\":{\"format\":null},\"output_format\":null,"))?
+        assert free.generation.format.is_none() && free.format.is_null()
+        assert !free.render(p)?.0.contains("json schema")
+    }
+}
+
+test "a strict tool holds the calls of all" {
     provide { std.tasks.PoolTasks } {
         let user = "[{\"role\":\"user\",\"content\":\"Hi\"}]"
-        let format = "{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}"
-        let nested = refusal(coding_request(user, "\"output_config\":{\"effort\":\"low\",\"format\":$format},"))
-        assert nested.starts_with("output_config.format: Extra inputs are not permitted")
-        assert refusal(coding_request(user, "\"output_format\":$format,")).starts_with("output_format: Extra inputs")
-        assert refusal(coding_request(user, "\"output_config\":{\"format\":null},\"output_format\":null,")) == ""
+        let schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}"
+        let tools = "\"tools\":[{\"name\":\"a\",\"strict\":true,\"input_schema\":$schema},{\"name\":\"b\",\"input_schema\":{\"type\":\"object\"}}],"
+        let strict: Vec<(str, outshine.grammar.Grammar)> = [("a", outshine.schema.compile_call(std.json.Value.parse(schema)?)?)]
+        assert prepared(coding_request(user, tools))?.generation.calls == Calls { allowed: ["a", "b"], strict: strict.clone() }
+        let one = coding_request(user, "$tools\"tool_choice\":{\"type\":\"tool\",\"name\":\"b\"},")
+        assert prepared(one)?.generation.calls == Calls { allowed: ["b"], required: true, strict }
+        assert prepared(coding_request(user, "$tools\"tool_choice\":{\"type\":\"none\"},"))?.generation.calls == Calls {}
+        let wrong = refusal(coding_request(user, tools.replace("\"integer\"", "\"text\"")))
+        assert wrong == "tool a: the schema of a has the type \"text\", which is unknown"
     }
 }
 

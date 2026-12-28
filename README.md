@@ -51,7 +51,7 @@ curl http://127.0.0.1:8001/v1/messages -H 'content-type: application/json' -d '{
 - The server listens on `127.0.0.1` unless `OUTSHINE_HOST` says otherwise, and serves every program that reaches it unless `OUTSHINE_API_KEY` sets a key
 - The model's weights run as published, without further quantization. Only the drafter runs on 3-bit and 4-bit copies of its own, and the model checks what it drafts. The keys and values of the context are kept in 8 bits, and prompts round differently from single tokens. [Results](docs/results.md) has the effect on the likelihood of text; no benchmark has compared the quality of the engines' answers
 - The same request can give a different text beside other conversations than alone, because the size of a pass changes how it rounds
-- There is no constrained decoding for JSON schemas and no fetching of media by URL
+- Images, videos and documents have to come with the request, as the server fetches nothing
 
 ## How it works
 

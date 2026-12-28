@@ -84,6 +84,14 @@ and the chunk has 64 rows, which take 2 ms longer than 32 after 8K tokens and
 
 The logits of a verify pass come from the checkpoint's weights. They can differ from single-token decode in the last bit, but round to the wrong BF16 value less often.
 
+## Schemas
+
+A request's JSON schema is compiled to a [grammar](../GLOSSARY.md), which reads the reply byte by byte and knows after each one what can follow. A token fits if the grammar can read all its bytes. The drafter knows nothing of it: a draft that does not fit is never drawn, so the walk ends there, as at any other wrong draft.
+
+The guard asks about the likeliest tokens of a row first, one, two, four and so on, until no other token could change the draw. The first one nearly always fits, as the prompt has the schema too. If the best 64 leave it open, the whole head scores the row, and then every token of the vocabulary is tried, which takes 0.3 to 1.2 ms where few fit. No greedy reply needed that in our tests. At temperature 1 up to 4% of the tokens did, mostly in numbers.
+
+Without a schema the guard costs nothing. With one, a request takes 0.07 ms more to copy the vocabulary's bytes, and each question about a token 50 ns.
+
 ## Decoding without a drafter
 
 The ordinary text server builds optional GPU caches for single-token decode in this order, each if 1 GiB stays free for CUDA allocations. DFlash2 needs none of them, and mapped-memory modes skip them all. The first media request releases them before loading the vision encoder.

@@ -140,7 +140,7 @@ priv enum CallingMode {
     Auto
     Any
     None
-    /// Text or calls that fit their schema.
+    /// Text or calls that keep to their schema.
     Validated
 }
 
@@ -172,9 +172,9 @@ priv struct GenerationConfig {
     @std.Json(alias: "response_mime_type")
     response_mime_type: Option<str> = .None
     @std.Json(alias: "response_schema")
-    response_schema: outshine.json.Presence = .Absent
+    response_schema: Option<outshine.json.Plain> = .None
     @std.Json(alias: "response_json_schema")
-    response_json_schema: outshine.json.Presence = .Absent
+    response_json_schema: Option<outshine.json.Plain> = .None
     @std.Json(alias: "response_format")
     response_format: outshine.json.Presence = .Absent
     @std.Json(alias: "response_modalities")
@@ -193,16 +193,29 @@ priv struct GenerationConfig {
 
 /// Refuses what would change the reply, unless it is at its default.
 priv fn GenerationConfig.check(c: GenerationConfig) fails { outshine.Error } {
-    outshine.ensure((c.response_mime_type ?? "text/plain") == "text/plain") {
-        "responseMimeType supports only text/plain"
-    }?
-    let has_schema = c.response_schema == .Present || c.response_json_schema == .Present || c.response_format == .Present
-    outshine.ensure(!has_schema) { "schemas of the reply are not supported; describe the format in the prompt" }?
+    outshine.ensure(c.response_format == .Absent) { "responseFormat is not supported; use responseJsonSchema" }?
     outshine.ensure((c.response_modalities ?? []).all({ kind => kind == "TEXT" })) { "responseModalities supports only TEXT" }?
     outshine.ensure(c.response_logprobs != .Some(true)) { "responseLogprobs is not supported" }?
     outshine.ensure((c.candidate_count ?? 1) == 1) { "candidateCount supports only 1" }?
     outshine.ensure((c.presence_penalty ?? 0.0) == 0.0) { "presencePenalty supports only 0" }?
     outshine.ensure((c.frequency_penalty ?? 0.0) == 0.0) { "frequencyPenalty supports only 0" }?
+}
+
+/// What the reply has to be. JSON without a schema can be any value.
+priv fn GenerationConfig.format(c: GenerationConfig) -> Option<outshine.messages.Format> fails { outshine.Error } {
+    outshine.ensure(c.response_schema.is_none() || c.response_json_schema.is_none()) {
+        "generationConfig has both responseSchema and responseJsonSchema"
+    }?
+    let schema = c.response_json_schema.clone()
+    if c.response_schema is .Some(of_google) { schema = .Some(outshine.json.Plain { value: json_schema(of_google.value) }) }
+    match c.response_mime_type ?? "text/plain" {
+        "application/json" => {
+            .Some(.JsonSchema { schema: schema.clone() ?? outshine.json.Plain { value: outshine.json.object([]) } })
+        }
+        "text/plain" if schema.is_none() => .None
+        "text/plain" => fail .Invalid("a schema of the reply requires the responseMimeType application/json")
+        _ => fail .Invalid("responseMimeType supports only text/plain and application/json")
+    }
 }
 
 @derive(std.Json)
@@ -372,7 +385,7 @@ priv fn Turn.append(
     }
 }
 
-priv fn Function.into_tool(move f: Function) -> outshine.messages.Tool fails { outshine.Error } {
+priv fn Function.into_tool(move f: Function, is_strict: bool) -> outshine.messages.Tool fails { outshine.Error } {
     outshine.ensure(f.parameters.is_none() || f.parameters_json_schema.is_none()) {
         "function ${f.name} has both parameters and parametersJsonSchema"
     }?
@@ -382,6 +395,7 @@ priv fn Function.into_tool(move f: Function) -> outshine.messages.Tool fails { o
         name: f.name
         description: f.description
         input_schema: f.parameters_json_schema ?? of_google ?? outshine.json.Plain { value: outshine.json.empty_schema() }
+        strict: .Some(is_strict)
     }
 }
 
@@ -396,6 +410,8 @@ const SCHEMA_FIELDS: [str; 10] = [
 priv fn json_schema(schema: std.json.Value) -> std.json.Value {
     let .Object { keys, values } = schema else { return schema.clone() }
     let is_nullable = schema.get_view("nullable") is .Some(.Bool { value: true })
+    let camel = schema.get_view("propertyOrdering")
+    let order = if camel.is_some() { camel } else { schema.get_view("property_ordering") }
     let fields: Vec<(str, std.json.Value)> = []
     for i in 0..keys.len() {
         let key = keys.get(i).clone()
@@ -403,11 +419,17 @@ priv fn json_schema(schema: std.json.Value) -> std.json.Value {
         let value = values.get(i)
         match key {
             "nullable" | "propertyOrdering" => {}
+            "enum" if is_nullable => {
+                let names: Vec<std.json.Value> = []
+                for i in 0..value.len() { if value.at_view(i) is .Some(name) { names.push(name.to_owned()) } }
+                names.push(.Null)
+                fields.push((key, outshine.json.list(names)))
+            }
             "type" => {
                 let type: std.json.Value = if value is .Str(name) { .Str(name.lower()) } else { value.clone() }
                 fields.push((key, if is_nullable { outshine.json.list([type, .Str("null")]) } else { type }))
             }
-            "properties" => fields.push((key, each(value)))
+            "properties" => fields.push((key, in_order(each(value), order)))
             "defs" => fields.push(("$$defs", each(value)))
             "ref" => if value is .Str(at) { fields.push(("$$ref", .Str(at.replace("#/defs/", "#/$$defs/")))) }
             "items" | "additionalProperties" => fields.push((key, json_schema(value)))
@@ -420,6 +442,20 @@ priv fn json_schema(schema: std.json.Value) -> std.json.Value {
         }
     }
     outshine.json.object(fields)
+}
+
+/// `properties` in the `order` of their names, before those that it leaves out.
+priv fn in_order(properties: std.json.Value, order: Option<view std.json.Value>) -> std.json.Value {
+    let .Object { keys, values } = properties else { return properties.clone() }
+    let .Some(.List { items }) = order else { return properties.clone() }
+    let places: Vec<(u64, u64)> = []
+    for i in 0..keys.len() {
+        let place = items.len()
+        for j in 0..items.len() { if items.get(j) is .Str(name) && name == keys.get(i) { place = j } }
+        places.push((place, i))
+    }
+    places.sort()
+    outshine.json.object([(keys.get(at.1).clone(), values.get(at.1).clone()) for at in places])
 }
 
 /// The object `schemas` with each of its members as a JSON schema.
@@ -472,14 +508,16 @@ pub fn Request.translate(move r: Request, model: str, stream: bool = true) -> ou
         for part in turn.parts { text.push(part.text ?? "") }
         system = .Some(.Text(text))
     }
+    let is_strict = r.tool_config.function_calling_config.mode == .Validated
     let tools: Vec<outshine.messages.Tool> = []
     for entry in move r.tools {
-        for function in move entry.function_declarations { tools.push(function.into_tool()?) }
+        for function in move entry.function_declarations { tools.push(function.into_tool(is_strict)?) }
     }
     let effort: Option<outshine.prompt.Effort> = .None
     if config.thinking_config.thinking_level is .Some(level) {
         effort = .Some(outshine.prompt.Effort.named(level.lower())?)
     }
+    let format = config.format()?
     let display: outshine.messages.ThinkingDisplay =
         if config.thinking_config.include_thoughts { .Summarized } else { .Omitted }
     outshine.messages.Request {
@@ -496,7 +534,7 @@ pub fn Request.translate(move r: Request, model: str, stream: bool = true) -> ou
         stop_sequences: config.stop_sequences
         tool_choice: r.tool_config.function_calling_config.into_choice()?
         thinking: .Some(outshine.messages.Thinking { type: .Adaptive, display: .Some(display) })
-        output_config: .Some(outshine.messages.OutputConfig { effort })
+        output_config: .Some(outshine.messages.OutputConfig { effort, format })
     }
 }
 

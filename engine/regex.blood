@@ -1,0 +1,490 @@
+/// Regular expressions of JSON schemas, matched a character at a time, so that a text can be told
+/// to have no future before it ends.
+namespace outshine.regex
+
+/// Characters from the first to the last one, both included.
+@derive(Copy, Eq, Show)
+priv struct Range {
+    first: u32
+    last: u32
+}
+
+const LAST: u32 = 0x10_ffff
+
+/// Copies of a part that `{n,m}` stands for, and steps of a whole expression, at most.
+const MOST_COPIES: u64 = 1000
+
+const MOST_STEPS: u64 = 5000
+
+/// Steps that follow others and parts, all together, that an expression is built from at most.
+const MOST_WORK: u64 = 300_000
+
+/// Groups inside each other at most.
+const MOST_DEPTH: u64 = 100
+
+/// Lengths that are tried for all steps that follow others at most.
+const MOST_LENGTHS: u64 = 50_000_000
+
+/// What stands in a set of steps where a text can end.
+const END: u32 = std.u32.MAX
+
+/// An expression as the characters that can follow each other. A text goes through sets of steps,
+/// each of which takes one character.
+@derive(Eq, Show)
+pub struct Regex {
+    priv steps: Vec<Step>
+    /// The steps of the first character.
+    priv starts: Vec<u32>
+    /// How many characters a text can have.
+    priv least: u64
+    priv most: Option<u64>
+}
+
+@derive(Eq, Show)
+priv struct Step {
+    /// By rising characters, without overlaps.
+    takes: Vec<Range>
+    /// The steps of the next character. A text can end after each of them.
+    next: Vec<u32>
+    /// How many characters can come from this one on, itself included, until a text ends: bit `n`
+    /// for `n` of them. The last bit stands for more too if a text can have any length. Empty if
+    /// the length does not matter.
+    lengths: Vec<u64>
+}
+
+/// The parts that an expression is written in.
+priv enum Part {
+    One(Vec<Range>)
+    Row(Vec<Part>)
+    Either(Vec<Part>)
+    Repeat { part: Part, least: u64, most: Option<u64> }
+}
+
+/// Reads `pattern`, which can match anywhere in a text unless `^` and `$` hold it to the ends. The
+/// text has `least` characters or more, and `most` at most.
+pub fn Regex.parse(pattern: str, least: u64 = 0, most: Option<u64> = .None) -> Regex fails { outshine.Error } {
+    let reader = Reader { chars: characters(pattern), at: 0, depth: 0, pattern: pattern.clone() }
+    let whole = reader.whole()?
+    let builder = Builder { steps: [], work: 0 }
+    let starts = builder.add(whole, [END])
+    outshine.ensure(!builder.is_full()) { "the pattern ${excerpt(pattern)} is too long" }?
+    let r = Regex { steps: builder.steps, starts, least, most }
+    r.drop_dead_ends()
+    if least > 0 || most.is_some() {
+        let bits = (most ?? least).saturating_add(1)
+        let followers = r.steps.len()
+        for step in r.steps { followers += step.next.len() }
+        outshine.ensure(bits <= MOST_LENGTHS / std.num.max(followers, 1)) {
+            "the pattern ${excerpt(pattern)} is too long together with the limits of the text's length"
+        }?
+        r.measure(bits)
+    }
+    outshine.ensure(r.starts.any({ i => r.leads_on(i, 0) })) { "no text of the asked length matches the pattern ${excerpt(pattern)}" }?
+    r
+}
+
+/// The beginning of `pattern` for a message.
+priv fn excerpt(pattern: str) -> str {
+    if pattern.len() <= 100 { return pattern.clone() }
+    "${pattern[..pattern.floor_char_boundary(100)]}…"
+}
+
+priv fn characters(text: str) -> Vec<u32> {
+    let all = Vec.with_capacity<u32>(text.len())
+    for c in text.chars() {
+        let code: u32 = c
+        all.push(code)
+    }
+    all
+}
+
+/// The steps that a text starts with.
+pub fn Regex.start(r: Regex) -> [u32] { r.starts }
+
+/// Whether a text of `count` characters can end at `steps`.
+pub fn Regex.can_end(r: Regex, steps: [u32], count: u64) -> bool {
+    steps.any({ i => i == END }) && r.leads_on(END, count)
+}
+
+/// The steps after `c`, which follows a text of `count` characters at `steps`. None if no text goes
+/// on like that.
+pub fn Regex.after(r: Regex, steps: [u32], count: u64, c: u32) -> Vec<u32> {
+    let next: Vec<u32> = []
+    for i in steps {
+        if i == END || !r.steps[i.to_u64()].takes_any(c, c) { continue }
+        for n in r.steps[i.to_u64()].next { if !next.contains(n) && r.leads_on(n, count + 1) { next.push(n) } }
+    }
+    next.sort()
+    next
+}
+
+/// Whether a character from `first` to `last` can follow a text of `count` characters at `steps`.
+pub fn Regex.takes(r: Regex, steps: [u32], count: u64, first: u32, last: u32) -> bool {
+    steps.any({ i => i != END && r.steps[i.to_u64()].takes_any(first, last) && r.leads_on(i, count) })
+}
+
+priv fn Step.takes_any(s: Step, first: u32, last: u32) -> bool {
+    s.takes.any({ range => range.first <= last && first <= range.last })
+}
+
+/// Whether a text of `count` characters at the step `i` can end with a length that is asked for.
+priv fn Regex.leads_on(r: Regex, i: u32, count: u64) -> bool {
+    if r.least == 0 && r.most.is_none() { return true }
+    if r.most is .Some(most) && count > most { return false }
+    let least = r.least.saturating_sub(count)
+    if i == END { return least == 0 }
+    let step: view Step = r.steps[i.to_u64()]
+    let last = if r.most is .Some(most) { most - count } else { r.least }
+    for n in least..=last { if step.allows(n) { return true } }
+    false
+}
+
+/// Leaves out the steps from which no text ends.
+priv fn Regex.drop_dead_ends(mut r: Regex) {
+    let ends: Vec<bool> = Vec.filled(r.steps.len(), false)
+    let has_changed = true
+    while has_changed {
+        has_changed = false
+        for i in 0..r.steps.len() {
+            let is_open = !ends[i] && !r.steps[i].takes.is_empty()
+            if is_open && r.steps[i].next.any({ n => n == END || ends[n.to_u64()] }) {
+                ends[i] = true
+                has_changed = true
+            }
+        }
+    }
+    for step in mut r.steps { step.next.retain({ n => n == END || ends[n.to_u64()] }) }
+    r.starts.retain({ n => n == END || ends[n.to_u64()] })
+}
+
+/// Fills in the `lengths`, of which `bits` matter.
+priv fn Regex.measure(mut r: Regex, bits: u64) {
+    for step in mut r.steps { step.lengths = Vec.filled((bits + 63) / 64, 0) }
+    // Whether a text can end `n` characters from each step on.
+    let ends = [step.next.contains(END) for step in r.steps]
+    for n in 1..bits {
+        for i in 0..ends.len() { if ends[i] { r.steps[i].allow(n) } }
+        ends = [step.next.any({ i => i != END && ends[i.to_u64()] }) for step in r.steps]
+    }
+    if r.most.is_some() { return }
+    let last = bits - 1
+    let has_changed = true
+    while has_changed {
+        has_changed = false
+        for i in 0..r.steps.len() {
+            let leads = r.steps[i].next.any({ n => n != END && r.steps[n.to_u64()].allows(last) })
+            if leads && !r.steps[i].allows(last) {
+                r.steps[i].allow(last)
+                has_changed = true
+            }
+        }
+    }
+}
+
+priv fn Step.allows(s: Step, length: u64) -> bool { s.lengths[length / 64] >> (length % 64) & 1 == 1 }
+
+priv fn Step.allow(mut s: Step, length: u64) { s.lengths[length / 64] |= 1 << (length % 64) }
+
+priv struct Builder {
+    steps: Vec<Step>
+    work: u64
+}
+
+priv fn Builder.is_full(b: Builder) -> bool { b.steps.len() > MOST_STEPS || b.work > MOST_WORK }
+
+/// Adds the steps of `part`, which `next` follow, and returns its first ones.
+priv fn Builder.add(mut b: Builder, part: Part, next: Vec<u32>) -> Vec<u32> {
+    // Whoever asks refuses what is too long, so that nothing here can fail.
+    b.work += 1 + next.len()
+    if b.is_full() { return [] }
+    match part {
+        .One(takes) => {
+            b.steps.push(Step { takes: takes.clone(), next: next.clone(), lengths: [] })
+            [(b.steps.len() - 1).to_u32()]
+        }
+        .Row(parts) => {
+            let first = next.clone()
+            for i in 0..parts.len() { first = b.add(parts[parts.len() - 1 - i], first) }
+            first
+        }
+        .Either(parts) => {
+            let first: Vec<u32> = []
+            for p in parts { join(mut first, b.add(p, next)) }
+            first
+        }
+        .Repeat { part: repeated, least, most } => {
+            let first = next.clone()
+            match most {
+                .Some(most) => for _ in least..most {
+                    first = b.add(repeated, first)
+                    join(mut first, next)
+                }
+                .None => {
+                    // The steps of the loop are not known before it is built, so they are added to
+                    // whatever ends in its mark.
+                    let mark = std.u32.MAX - 1 - b.steps.len().to_u32()
+                    let from = b.steps.len()
+                    let again = next.clone()
+                    again.push(mark)
+                    first = b.add(repeated, again)
+                    let entry = [i for i in first if i != mark]
+                    for i in from..b.steps.len() {
+                        if b.steps[i].next.contains(mark) {
+                            b.steps[i].next.retain({ n => n != mark })
+                            join(mut b.steps[i].next, entry)
+                        }
+                    }
+                    first = entry
+                    join(mut first, next)
+                }
+            }
+            for _ in 0..least { first = b.add(repeated, first) }
+            first
+        }
+    }
+}
+
+priv fn join(mut all: Vec<u32>, more: [u32]) {
+    for i in more { if !all.contains(i) { all.push(i) } }
+}
+
+priv struct Reader {
+    chars: Vec<u32>
+    at: u64
+    /// Groups that are open.
+    depth: u64
+    pattern: str
+}
+
+priv fn Reader.refuse(r: Reader, problem: str) -> outshine.Error {
+    .Invalid("the pattern ${excerpt(r.pattern)} has $problem")
+}
+
+priv fn Reader.peek(r: Reader) -> Option<u32> { r.chars.get_cloned(r.at) }
+
+/// Whether `c` comes next, which is then read.
+priv fn Reader.skip(mut r: Reader, c: u32) -> bool {
+    if r.peek() != .Some(c) { return false }
+    r.at += 1
+    true
+}
+
+priv fn Reader.next(mut r: Reader) -> u32 fails { outshine.Error } {
+    let .Some(c) = r.peek() else { fail r.refuse("an end that is too early") }
+    r.at += 1
+    c
+}
+
+/// Each alternative of the whole expression can have its own anchors.
+priv fn Reader.whole(mut r: Reader) -> Part fails { outshine.Error } {
+    let anything: Part = .Repeat { part: .One([to(0, LAST)]), least: 0, most: .None }
+    let all: Vec<Part> = []
+    loop {
+        let row: Vec<Part> = []
+        if !r.skip('^') { row.push(anything.clone()) }
+        row.push(r.row()?)
+        if !r.skip('$') { row.push(anything.clone()) }
+        all.push(.Row(row))
+        if !r.skip('|') { break }
+    }
+    if r.at < r.chars.len() { fail r.refuse("a `)` or an anchor in a place that is not supported") }
+    .Either(all)
+}
+
+priv fn Reader.alternatives(mut r: Reader) -> Part fails { outshine.Error } {
+    let all: Vec<Part> = [r.row()?]
+    while r.skip('|') { all.push(r.row()?) }
+    .Either(all)
+}
+
+priv fn Reader.row(mut r: Reader) -> Part fails { outshine.Error } {
+    let parts: Vec<Part> = []
+    loop {
+        match r.peek() {
+            .None | .Some('|') | .Some(')') | .Some('$') => return .Row(parts)
+            .Some('^') => fail r.refuse("an anchor in a place that is not supported")
+            .Some(_) => {}
+        }
+        let part = r.one()?
+        parts.push(r.repeated(part)?)
+    }
+}
+
+priv fn Reader.repeated(mut r: Reader, move part: Part) -> Part fails { outshine.Error } {
+    let (least, most): (u64, Option<u64>) = match r.peek() {
+        .Some('*') => (0, .None)
+        .Some('+') => (1, .None)
+        .Some('?') => (0, .Some(1))
+        .Some('{') => {
+            r.at += 1
+            let least = r.count()?
+            let most: Option<u64> = if !r.skip(',') { .Some(least) } else if r.peek() == .Some('}') { .None } else { .Some(r.count()?) }
+            if r.peek() != .Some('}') || most is .Some(most) && most < least { fail r.refuse("an invalid number of repeats") }
+            (least, most)
+        }
+        _ => return part
+    }
+    r.at += 1
+    // Whether as few or as many as possible are wanted changes no text that matches.
+    let _ = r.skip('?')
+    match r.peek() {
+        .Some('*') | .Some('+') | .Some('?') | .Some('{') => fail r.refuse("a repeat of a repeat")
+        _ => {}
+    }
+    .Repeat { part, least, most }
+}
+
+priv fn Reader.count(mut r: Reader) -> u64 fails { outshine.Error } {
+    let n: u64 = 0
+    let digits: u64 = 0
+    while r.peek() is .Some(c) && c >= '0' && c <= '9' {
+        n = std.num.min(10 * n + (c - '0').to_u64(), MOST_COPIES + 1)
+        digits += 1
+        r.at += 1
+    }
+    if digits == 0 { fail r.refuse("an invalid number of repeats") }
+    if n > MOST_COPIES { fail r.refuse("more than $MOST_COPIES repeats") }
+    n
+}
+
+priv fn Reader.one(mut r: Reader) -> Part fails { outshine.Error } {
+    match r.next()? {
+        '(' => {
+            if r.skip('?') {
+                let is_named = r.skip('<') && r.peek() != .Some('=') && r.peek() != .Some('!')
+                if is_named { while r.next()? != '>' {} } else if !r.skip(':') {
+                    fail r.refuse("a group that looks around, which is not supported")
+                }
+            }
+            r.depth += 1
+            if r.depth > MOST_DEPTH { fail r.refuse("too many groups inside each other") }
+            let inside = r.alternatives()?
+            r.depth -= 1
+            if !r.skip(')') { fail r.refuse("a group without its end, or an anchor in one") }
+            inside
+        }
+        '[' => .One(r.class()?)
+        '.' => .One(others([to(0x0a, 0x0a), to(0x0d, 0x0d), to(0x2028, 0x2029)]))
+        '\\' => .One(r.escape(false)?)
+        '*' | '+' | '?' => fail r.refuse("a repeat of nothing")
+        c => .One([to(c, c)])
+    }
+}
+
+/// The characters of a class, after its `[`.
+priv fn Reader.class(mut r: Reader) -> Vec<Range> fails { outshine.Error } {
+    let is_negated = r.skip('^')
+    let all: Vec<Range> = []
+    while !r.skip(']') {
+        let first = r.member()?
+        let is_range = r.peek() == .Some('-') && r.chars.get_cloned(r.at + 1) != .Some(']')
+        if !is_range {
+            all.append_cloned(first)
+            continue
+        }
+        r.at += 1
+        let last = r.member()?
+        let (.Some(from), .Some(end)) = (single(first), single(last)) else { fail r.refuse("an invalid range") }
+        if end < from { fail r.refuse("a range whose end comes first") }
+        all.push(to(from, end))
+    }
+    if is_negated { others(ordered(all)) } else { ordered(all) }
+}
+
+priv fn Reader.member(mut r: Reader) -> Vec<Range> fails { outshine.Error } {
+    let c = r.next()?
+    if c == '\\' { r.escape(true)? } else { [to(c, c)] }
+}
+
+priv fn single(ranges: [Range]) -> Option<u32> {
+    if ranges.len() == 1 && ranges[0].first == ranges[0].last { .Some(ranges[0].first) } else { .None }
+}
+
+/// What the escape after a `\` stands for.
+priv fn Reader.escape(mut r: Reader, in_class: bool) -> Vec<Range> fails { outshine.Error } {
+    let c = r.next()?
+    let one = match c {
+        'd' => return digits()
+        'D' => return others(digits())
+        'w' => return word()
+        'W' => return others(word())
+        's' => return space()
+        'S' => return others(space())
+        'n' => 0x0a
+        'r' => 0x0d
+        't' => 0x09
+        'f' => 0x0c
+        'v' => 0x0b
+        '0' => 0
+        'b' if in_class => 0x08
+        'x' => r.hex(2)?
+        'u' => if r.skip('{') {
+            let from = r.at
+            while r.peek() is .Some(c) && c != '}' { r.at += 1 }
+            let length = r.at - from
+            r.at = from
+            let code = if length >= 1 && length <= 6 { r.hex(length)? } else { LAST + 1 }
+            if !r.skip('}') || code > LAST { fail r.refuse("an invalid character") }
+            code
+        } else {
+            r.hex(4)?
+        }
+        _ => {
+            let is_letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '1' && c <= '9'
+            if is_letter { fail r.refuse("the escape \\${std.text.from_scalar(c)}, which is not supported") }
+            c
+        }
+    }
+    [to(one, one)]
+}
+
+priv fn Reader.hex(mut r: Reader, count: u64) -> u32 fails { outshine.Error } {
+    let code: u32 = 0
+    for _ in 0..count {
+        let c = r.next()?
+        let digit: Option<u8> = if c < 0x80 { std.enc.hex_nibble(c.to_u8()) } else { .None }
+        let .Some(digit) = digit else { fail r.refuse("an invalid character") }
+        code = 16 * code + digit.to_u32()
+    }
+    code
+}
+
+priv fn to(first: u32, last: u32) -> Range { Range { first, last } }
+
+priv fn digits() -> Vec<Range> { [to('0', '9')] }
+
+priv fn word() -> Vec<Range> { [to('0', '9'), to('A', 'Z'), to('_', '_'), to('a', 'z')] }
+
+priv fn space() -> Vec<Range> {
+    [
+        to(0x09, 0x0d), to(0x20, 0x20), to(0xa0, 0xa0), to(0x1680, 0x1680), to(0x2000, 0x200a), to(0x2028, 0x2029)
+        to(0x202f, 0x202f), to(0x205f, 0x205f), to(0x3000, 0x3000), to(0xfeff, 0xfeff)
+    ]
+}
+
+/// The same characters by rising ranges without overlaps.
+priv fn ordered(move ranges: Vec<Range>) -> Vec<Range> {
+    ranges.sort_by { a, b => std.Ord.cmp(a.first, b.first) }
+    let all: Vec<Range> = []
+    for range in ranges {
+        let n = all.len()
+        if n > 0 && range.first <= all[n - 1].last {
+            all[n - 1].last = std.num.max(all[n - 1].last, range.last)
+        } else {
+            all.push(range)
+        }
+    }
+    all
+}
+
+/// All characters but those of `ranges`, which are in order.
+priv fn others(ranges: [Range]) -> Vec<Range> {
+    let all: Vec<Range> = []
+    let from: u32 = 0
+    for range in ranges {
+        if range.first > from { all.push(to(from, range.first - 1)) }
+        from = range.last + 1
+    }
+    if from <= LAST { all.push(to(from, LAST)) }
+    all
+}

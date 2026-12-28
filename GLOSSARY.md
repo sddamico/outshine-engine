@@ -74,4 +74,8 @@
 - **Deferred tool** means a client tool whose schema becomes available to the model when a tool result or system instruction references it
 - **ATEM** is Glimmer's tool call format. A recipient selects a tool, and an invocation carries named parameters
 - **Recipient**: whom a message of the model is for, which its header names: `self` for reasoning, `user` or `commentary` for text, or a tool
-- **Call guard**: keeps a reply to the tools that its request allows or requires. Where a message starts, the draw is among the tokens of permitted recipients only
+- **Reply guard**: keeps a reply to the tools that its request allows or requires, and to its schemas. Where a message starts, the draw is among the tokens of permitted recipients only. In a message with a grammar it is among the tokens that fit
+- **Format**: the JSON schema that a request sets for what the reply says to the user, or that it is any JSON object
+- **Strict tool**: a tool whose calls have to keep to its schema
+- **Grammar**: the texts that a JSON schema allows, as nodes for objects, lists, texts, numbers, fixed words and choices. The parameters of a strict tool have one too, in ATEM
+- **Reading**: how far a grammar has read a message, which tells the bytes that can come next

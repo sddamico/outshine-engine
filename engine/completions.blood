@@ -38,7 +38,23 @@ pub struct Request {
 priv struct StreamOptions { include_usage: Option<bool> }
 
 @derive(std.Json)
-priv struct Format { type: str }
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Format {
+    Text
+    JsonObject
+    JsonSchema { json_schema: Schema }
+}
+
+@derive(std.Json)
+priv struct Schema { schema: outshine.json.Plain }
+
+priv fn Format.translate(f: Format) -> Option<outshine.messages.Format> {
+    match f {
+        .Text => .None
+        .JsonObject => .Some(.JsonObject)
+        .JsonSchema { json_schema } => .Some(.JsonSchema { schema: json_schema.schema.clone() })
+    }
+}
 
 @derive(std.Json)
 @std.Json(tag: "role", rename_all: "lowercase")
@@ -105,6 +121,7 @@ priv struct Function {
     name: str
     description: Option<str>
     parameters: Option<outshine.json.Plain>
+    strict: Option<bool>
 }
 
 /// A `tool_choice` that is more than a word.
@@ -137,6 +154,7 @@ priv fn ToolEntry.into_tool(move entry: ToolEntry) -> outshine.messages.Tool {
         name: function.name
         description: function.description ?? ""
         input_schema: function.parameters ?? outshine.json.Plain { value: outshine.json.empty_schema() }
+        strict: function.strict
     }
 }
 
@@ -217,9 +235,6 @@ pub fn Request.parse(body: [u8]) -> Request needs { std.tasks.Tasks } fails { ou
 /// Refuses options that would change the reply, unless they are at their default.
 priv fn Request.check_options(r: Request) fails { outshine.Error } {
     outshine.ensure((r.n ?? 1) == 1) { "n supports only 1" }?
-    if r.response_format is .Some(format) {
-        outshine.ensure(format.type == "text") { "response_format supports only text" }?
-    }
     outshine.ensure(r.logprobs != .Some(true) && (r.top_logprobs ?? 0) == 0) { "logprobs is not supported" }?
     if r.logit_bias is .Some(bias) { outshine.ensure(bias.len() == 0) { "logit_bias is not supported" }? }
     outshine.ensure((r.frequency_penalty ?? 0.0) == 0.0) { "frequency_penalty supports only 0" }?
@@ -280,6 +295,7 @@ pub fn Request.translate(
         .Some(.Text(stop)) => [stop]
         .Some(.Blocks(stops)) => stops
     }
+    let format: Option<outshine.messages.Format> = if r.response_format is .Some(format) { format.translate() } else { .None }
     let includes_usage = r.stream_options is .Some(options) && options.include_usage == .Some(true)
     let request = outshine.messages.Request {
         model: r.model
@@ -295,7 +311,7 @@ pub fn Request.translate(
         stop_sequences
         tool_choice: tool_choice(r.tool_choice, r.parallel_tool_calls == .Some(false))?
         thinking: .Some(outshine.messages.Thinking { type: .Adaptive, display: .Some(.Summarized) })
-        output_config: .Some(outshine.messages.OutputConfig { effort })
+        output_config: .Some(outshine.messages.OutputConfig { effort, format })
     }
     (request, Translator.new(includes_usage))
 }

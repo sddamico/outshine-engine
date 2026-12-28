@@ -599,8 +599,8 @@ fn Engine.sampler(mut e: Engine, request: outshine.messages.Generation) -> outsh
         (.None, .None) => outshine.Ids.random()
     }
     let sampler = outshine.sampling.Sampler.new(request.temperature, request.top_p, request.top_k, seed)
-    if !request.calls.allowed.is_empty() {
-        sampler.call_guard = .Some(outshine.calls.CallGuard.new(e.prompt, request.calls))
+    if !request.calls.allowed.is_empty() || request.format.is_some() {
+        sampler.reply_guard = .Some(outshine.replies.ReplyGuard.new(e.prompt, request.calls, request.format))
     }
     if e.reasoning_guard && !sampler.is_argmax() {
         sampler.reasoning_guard = .Some(outshine.reasoning.ReasoningGuard.new(e.prompt))

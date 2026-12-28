@@ -1,0 +1,60 @@
+namespace outshine.regex
+
+/// Whether all of `text` matches. None if a part of it already cannot.
+fn matches(r: Regex, text: str) -> Option<bool> {
+    let steps = r.start().to_vec()
+    let count: u64 = 0
+    for c in text.chars() {
+        assert r.takes(steps, count, c, c) == !r.after(steps, count, c).is_empty()
+        steps = r.after(steps, count, c)
+        if steps.is_empty() { return .None }
+        count += 1
+    }
+    .Some(r.can_end(steps, count))
+}
+
+test "patterns match what they do elsewhere" {
+    for (pattern, text) in [
+        ("^a|b$", "ax"), ("^a|b$", "xb"), ("b", "abc"), ("", "anything\n"), ("^$", ""), ("^(a|bc)+$", "abcbca")
+        ("^a{2,3}$", "aaa"), ("^a{2,}$", "aaaaa"), ("^a{0}b$", "b"), ("^(ab?)*$", "aaba"), ("^(a*)*$", "aa")
+        ("^[^\\d-]$", "x"), ("^[a\\-z]+$", "a-z"), ("^[]$|^\\]$", "]"), ("^[\\w.+-]+@\\w+\\.com$", "a.b+c@d.com")
+        ("^\\u00e9\\x41\\u{1F600}$", "éA😀"), ("^(?:x|(?<name>y))\\/$", "y/"), ("^a+?b*?$", "aab"), ("^.$", "é"), ("^\\S\\s$", "a ")
+    ] {
+        assert matches(Regex.parse(pattern)?, text) == .Some(true)
+    }
+    for (pattern, text) in [("^a{2,3}$", "a"), ("b", "ac"), ("^a|b$", "xa"), ("^(ab)+$", "aba")] {
+        assert matches(Regex.parse(pattern)?, text) == .Some(false)
+    }
+    for (pattern, text) in [("^a{2,3}$", "aaaa"), ("^[^\\d-]$", "5"), ("^.$", "\n"), ("^\\d+$", "1a"), ("^$", "a")] {
+        assert matches(Regex.parse(pattern)?, text).is_none()
+    }
+}
+
+test "patterns that cannot be followed are refused" {
+    for (pattern, problem) in [
+        ("(?=a)", "looks around"), ("(?<!a)b", "looks around"), ("\\bword", "the escape"), ("(a)\\1", "the escape")
+        ("a(^b)", "an anchor"), ("(a$)b", "an anchor"), ("a$$b", "an anchor"), ("a)", "a `)`"), ("(a", "without its end")
+        ("[a", "too early"), ("a{3,2}", "number of repeats"), ("a{2000}", "repeats"), ("*", "a repeat of nothing")
+        ("a**", "a repeat of a repeat"), ("[z-a]", "whose end"), ("\\p{L}", "the escape"), ("(a{900}){900}", "too long")
+    ] {
+        let .Err(.Invalid(text)) = try Regex.parse(pattern) else { assert false; return }
+        assert text.contains(problem)
+    }
+}
+
+test "the length of a text counts beside the pattern" {
+    let pairs = Regex.parse("^(ab)*$", 3, .Some(5))?
+    assert matches(pairs, "abab") == .Some(true) && matches(pairs, "ab") == .Some(false)
+    // A fifth character would leave the last pair open.
+    assert matches(pairs, "ababa").is_none()
+    let slug = Regex.parse("^[a-z]+(-[a-z]+)*$", 2, .Some(4))?
+    assert matches(slug, "a-bc") == .Some(true) && matches(slug, "abc-").is_none() && matches(slug, "a") == .Some(false)
+    let long = Regex.parse("^x+$", 70)?
+    assert matches(long, std.text.repeat("x", 69)) == .Some(false) && matches(long, std.text.repeat("x", 300)) == .Some(true)
+    assert (try Regex.parse("^(ab)*$", 3, .Some(3))).is_err() && (try Regex.parse("^a[]$")).is_err()
+}
+
+test "a pattern leads into no dead end" {
+    let r = Regex.parse("^(a|b[])c$")?
+    assert matches(r, "ac") == .Some(true) && matches(r, "b").is_none()
+}

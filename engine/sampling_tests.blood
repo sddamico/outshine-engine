@@ -81,6 +81,34 @@ test "a draw settled without all logits is the draw from all" {
     }
 }
 
+test "a draw among fitting tokens is the draw from all of them" {
+    let settings: Vec<(f32, f32, u64)> = [(1.0, 0.95, 64), (0.8, 0.7, 20), (1.0, 1.0, 64), (0.0, 1.0, 1)]
+    for (temperature, top_p, top_k) in settings {
+        let counts: Vec<u64> = [0, 0]
+        for case in 0..4000u64 {
+            let spread = 4.0 + 40.0 * random(0, case)
+            let logits: Vec<f32> = Vec.from_fn(300) { i =>
+                let x = spread * random(i, case + 5000)
+                (x * x / 40.0 * 4.0).round() / 4.0
+            }
+            let share = random(1, case)
+            let fits: fn(u32, u64, f32) -> bool = { id, case, share => random(id.to_u64(), case + 9000) < share }
+            let order = sorted(logits)
+            let sampler = Sampler.new(temperature, top_p, top_k, case)
+            let fitting = [c for c in order if fits(c.id, case, share)]
+            let listed = order[..1 + noise_bits(case, 0, 1) % 100].to_vec()
+            match sampler.settle_among(.exact(listed), { id => fits(id, case, share) }) {
+                .Some(token) => {
+                    counts[1] += 1
+                    assert token == sampler.choose(fitting)?
+                }
+                .None => { counts[0] += 1 }
+            }
+        }
+        assert counts[0] > 100 && counts[1] > 200
+    }
+}
+
 /// Fails if `count` of `draws` is too far from the share `p`.
 fn near(count: u64, draws: u64, p: f64) -> bool {
     let expected = draws.to_f64() * p

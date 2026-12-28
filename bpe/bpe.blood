@@ -63,6 +63,27 @@ pub fn Tokenizer.bytes_of(t: Tokenizer, id: u32) -> [u8] {
     if i < t.added.texts.len() { t.added.texts[i] } else { b"" }
 }
 
+/// The bytes that each token of a vocabulary stands for.
+pub struct Spellings {
+    priv bytes: std.bytes.Bytes
+    /// Where each starts, and where the last one ends.
+    priv starts: Vec<u32>
+}
+
+/// Those of no tokens.
+pub fn Spellings.new() -> Spellings { Spellings { bytes: .new(), starts: [0] } }
+
+/// A copy for whoever outlives the tokenizer. It leaves out the added tokens.
+pub fn Tokenizer.spellings(t: Tokenizer) -> Spellings {
+    Spellings { bytes: t.vocabulary.bytes.clone(), starts: t.vocabulary.starts.clone() }
+}
+
+pub fn Spellings.len(s: Spellings) -> u64 { s.starts.len() - 1 }
+
+pub fn Spellings.at(s: Spellings, id: u32) -> [u8] {
+    s.bytes.view_of()[s.starts[id].to_u64()..s.starts[id.to_u64() + 1].to_u64()]
+}
+
 /// The text that `ids` stand for, with a replacement character for what isn't UTF-8.
 /// It leaves out unknown ids.
 pub fn Tokenizer.decode(t: Tokenizer, ids: [u32]) -> str {

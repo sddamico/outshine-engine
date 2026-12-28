@@ -290,21 +290,49 @@ Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames,
 
 The adapter preserves in-conversation `system` and `developer` turns. It accepts tool additions in those turns or the top-level system prompt. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks, base64 images and documents.
 
-The server fetches nothing and runs no tools. It refuses what it cannot do if that changes the reply: images and documents by `url` or `file`, `citations`, JSON schemas in `output_config.format`, Anthropic's own tools such as `web_search`, `mcp_servers`, `container`, and a conversation that ends with an assistant message to continue. These have no effect:
+The server fetches nothing and runs no tools. It refuses what it cannot do if that changes the reply: images and documents by `url` or `file`, `citations`, [schemas that it cannot keep to](#json-schemas), Anthropic's own tools such as `web_search`, `mcp_servers`, `container`, and a conversation that ends with an assistant message to continue. These have no effect:
 
 - `context_management`: nothing is cleared from the conversation
 - `thinking.budget_tokens`: the effort decides
-- `strict` in a tool: calls are not held to the schema
 - `cache_control`, `metadata`, `service_tier` and other fields that do not change what a model says
+
+## JSON schemas
+
+A reply can have to keep to a JSON schema, and so can the arguments of a tool with `strict: true`. The server then draws only among tokens that fit, so that every reply that ends by itself is valid. One that runs into `max_tokens` is cut off. Reasoning stays free, and a reply with a schema can still call tools first.
+
+| API | Schema of the reply | Any JSON | Strict calls |
+|---|---|---|---|
+| Messages | `output_config.format` | – | `strict` of a tool |
+| Responses | `text.format` | `json_object` | `strict` of a function |
+| Chat Completions | `response_format` | `json_object` | `strict` of a function |
+| Gemini | `responseJsonSchema`, `responseSchema` | `application/json` without a schema | the mode `VALIDATED` |
+
+These keywords are kept to:
+
+- `type`, `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `nullable`, and `$ref` within the schema, also to itself
+- `properties`, `required`, `additionalProperties`, `items`, `prefixItems`, `minItems`, `maxItems`
+- `minLength`, `maxLength`, `pattern` without lookaround, backreferences, word boundaries and inner `^` or `$`, and `format` with `date-time`, `date`, `time`, `duration`, `email`, `hostname`, `uri`, `ipv4`, `ipv6` or `uuid`
+- `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`
+
+Any other keyword that restricts values, such as `not` or `uniqueItems`, returns an error that names it. The reading differs from the standard in these ways:
+
+- An object has only the fields of `properties`, in their order, unless `additionalProperties` allows more
+- `oneOf` works like `anyOf`: the value can fit several of its schemas
+- `allOf` merges its schemas and refuses those that restrict the same keyword in different ways
+- A `format` has no effect beside a `pattern`
+- Numbers have at most 19 digits before the point and 15 after it, and an exponent only without limits
+
+The schema of the reply becomes a part of the system prompt, so a request with another one shares only the prompt cache before it. The schemas of tools are always there.
 
 ## Responses API
 
 `POST /v1/responses` translates to the Messages contract and back, so both share the prompt cache and its limits. It takes text, images and files as base64 data URLs, function tools, function calls with their outputs, `instructions`, `reasoning`, `max_output_tokens` and streaming. A request without `max_output_tokens` can fill the context.
 
 - The server stores no responses. Each request carries the whole conversation in `input`, and `previous_response_id`, `conversation`, `prompt` and `background` return an error
-- An `input_file` in `file_data` can be a PDF or text, as in the Messages API. `file_id`, `file_url` and images by URL return an error, as do log probabilities and a `text.format` other than `text`
+- An `input_file` in `file_data` can be a PDF or text, as in the Messages API. `file_id`, `file_url` and images by URL return an error, as do log probabilities
 - Reasoning comes back in `encrypted_content`, which is encoded but not encrypted. Send the item back unchanged. `reasoning.summary` adds the full reasoning as its summary
-- `text.verbosity` and `strict` have no effect
+- `text.format` and `strict` of a function keep to [schemas](#json-schemas). Without `strict`, a call is free, while OpenAI's default is to keep to the schema
+- `text.verbosity` has no effect
 - Functions in a `namespace` reach the model in Glimmer's own format for them. Other tools, such as `web_search`, are left out of the prompt
 - `tool_choice` takes `auto`, `required`, `none`, a function and `allowed_tools`, whose functions are the only ones that the reply can call. `parallel_tool_calls: false` ends a reply after its first call, and so does naming a function. A function in a namespace is named with `namespace`, or as `namespace.function`
 
@@ -313,8 +341,9 @@ The server fetches nothing and runs no tools. It refuses what it cannot do if th
 `POST /v1/chat/completions` serves tools that speak only OpenAI's older API. Set their base URL to `http://127.0.0.1:8001/v1`, the model to `muse-glimmer-1.5-30b` and the API key to the server's, or any value if it has none. It translates to the Messages contract in the same way and takes text, images and files as base64 data URLs, function tools, `tool_choice` with `allowed_tools`, `parallel_tool_calls`, `max_completion_tokens` or `max_tokens`, `temperature`, `top_p`, `top_k`, `stop`, `seed`, `reasoning_effort` and streaming with `stream_options.include_usage`. A request without a token limit can fill the context.
 
 - Reasoning comes in `reasoning_content` of the message or `delta`, as from DeepSeek and llama.cpp. Send it back unchanged with the message, under this name or as `reasoning`: the prompt cache needs it to match. A client that drops it gets correct replies too, but the server reads its last turn again. So it does after the rare reply that thinks twice or goes on after a call, as a message has only one field for each. The `.stream()` helper of OpenAI's Node library keeps only the last piece of it, so add the pieces up yourself or leave it out
-- `n` above 1, a `response_format` other than text, `logprobs`, `logit_bias`, penalties, audio, web search and the older `functions` return an error unless they are at their default
-- `strict` of a function, `verbosity`, `prediction`, the `name` of a message and the `detail` of an image have no effect
+- `response_format` and `strict` of a function keep to [schemas](#json-schemas). The type `json_object` keeps to any JSON object, and the prompt has to ask for one
+- `n` above 1, `logprobs`, `logit_bias`, penalties, audio, web search and the older `functions` return an error unless they are at their default
+- `verbosity`, `prediction`, the `name` of a message and the `detail` of an image have no effect
 - A `seed` repeats a reply as far as [rounding](#several-conversations-at-once) allows
 
 ## Gemini API
@@ -329,7 +358,8 @@ The same paths work under `/v1/`, which Google's SDK for Python uses, for client
 - Thoughts come back in `thoughtSignature` of the next part, encoded but not encrypted. `thinkingConfig.includeThoughts` also shows them. Send the parts back unchanged
 - `startPage` and `endPage` in `documentMetadata` choose pages of a PDF, as Antigravity's CLI does. `videoMetadata` returns an error, and a function response cannot have a video
 - A function response without an `id` answers the first open call of its name
-- `fileData`, `cachedContent`, log probabilities, penalties, more than one candidate, and replies in another format than text return an error
+- `fileData`, `cachedContent`, log probabilities, penalties, more than one candidate, `responseFormat`, and a `responseMimeType` other than `text/plain` and `application/json` return an error
+- With `application/json`, `responseJsonSchema` or `responseSchema` sets the [schema](#json-schemas) of the reply. Without one it is any JSON
 - `thinkingLevel` sets the effort. `thinkingBudget` has no effect
 - Google's tools, such as `googleSearch`, are left out of the prompt
-- `functionCallingConfig` takes every mode and `allowedFunctionNames`. `VALIDATED` works like `AUTO`, as nothing holds arguments to their schema
+- `functionCallingConfig` takes every mode and `allowedFunctionNames`. `VALIDATED` keeps calls to their [schemas](#json-schemas)

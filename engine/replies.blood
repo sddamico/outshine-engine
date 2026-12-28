@@ -1,0 +1,194 @@
+/// Keeps a reply to the calls that its request allows and requires, and to its schemas.
+///
+/// Every message of Glimmer starts with its recipient. The model chooses among the permitted ones
+/// by its own probabilities, as all other tokens are left out of the draw. A tool is followed by
+/// the tags of its call up to the first argument, which leave no choice. The rest of a message is
+/// up to the model.
+///
+/// Recipients can share their first tokens, as `commentary` and `lookup` do with ` to=`. What the
+/// model gives to a forbidden one then counts for the others. So it can write the comment that it
+/// tends to make before a call, if it has to choose among tools after that.
+///
+/// Where a schema decides what a message says, only tokens that fit it can be drawn, and those that
+/// end the message once it is whole.
+namespace outshine.replies
+
+pub struct ReplyGuard {
+    /// How a message can start.
+    priv starts: Vec<Start>
+    /// The tokens of the open message until they are one of `starts`.
+    priv written: Option<Vec<u32>>
+    /// Whether the reply still has to call a tool.
+    priv is_due: bool
+    /// Whether the model can reason before that call.
+    priv can_reason: bool
+    /// Whether it can comment before that call.
+    priv can_comment: bool
+    /// Whether what it says to the user has a schema, which a comment would not keep to.
+    priv has_format: bool
+    /// The open message if it has a schema.
+    priv bound: Option<Bound>
+    /// Empty without schemas.
+    priv vocabulary: bpe.Spellings
+    priv message_start: u32
+    priv body_start: u32
+    priv message_end: u32
+    priv turn_ends: [u32; 2]
+}
+
+priv struct Start {
+    to: Recipient
+    tokens: Vec<u32>
+    /// What the message can say after `tokens`, unless that is up to the model.
+    grammar: Option<outshine.grammar.Grammar>
+}
+
+/// How far a message with a schema is written.
+priv struct Bound {
+    /// Which of the starts it has.
+    start: u64
+    reading: outshine.grammar.Reading
+}
+
+/// Whom a message is for. The model's messages to itself are its reasoning.
+@derive(Copy)
+priv enum Recipient { Itself, Commentary, User, Tool }
+
+/// For the reply to a prompt, which ends with the role of its first message. What it says to the
+/// user keeps to `format`.
+pub fn ReplyGuard.new(
+    prompt: outshine.prompt.Prompt,
+    calls: outshine.messages.Calls,
+    format: Option<outshine.grammar.Grammar> = .None,
+) -> ReplyGuard {
+    let texts: Vec<(Recipient, str)> = [(.Itself, "self"), (.Commentary, "commentary"), (.User, "user")]
+    for name in calls.allowed { texts.push((.Tool, name.clone())) }
+    let starts: Vec<Start> = []
+    for (to, name) in texts {
+        let call = if to is .Tool { "<atem:function_calls>\n<atem:invoke name=\"$name\">\n" } else { "" }
+        let tokens = prompt.tokenizer.encode("<|start|>assistant to=$name<|message|>$call")
+        let grammar: Option<outshine.grammar.Grammar> = match to {
+            .User => format.clone()
+            .Tool => if calls.strict.view_of().find_index({ tool => tool.0 == name }) is .Some(at) {
+                .Some(calls.strict[at].1.clone())
+            } else {
+                .None
+            }
+            .Itself | .Commentary => .None
+        }
+        starts.push(Start { to, tokens, grammar })
+    }
+    let has_schemas = starts.any({ start => start.grammar.is_some() })
+    ReplyGuard {
+        starts
+        written: .Some([prompt.cuts[0], prompt.assistant])
+        is_due: calls.required
+        can_reason: true
+        can_comment: calls.allowed.len() > 1
+        has_format: format.is_some()
+        bound: .None
+        vocabulary: if has_schemas { prompt.tokenizer.spellings() } else { .new() }
+        message_start: prompt.cuts[0]
+        body_start: prompt.cuts[1]
+        message_end: prompt.cuts[2]
+        turn_ends: prompt.turn_ends
+    }
+}
+
+/// The model reasons and comments at most once before the call that is due, as it could put that
+/// off forever.
+priv fn ReplyGuard.permits(g: ReplyGuard, to: Recipient) -> bool {
+    match to {
+        .Itself => !g.is_due || g.can_reason
+        .Commentary => !g.has_format && (!g.is_due || g.can_comment)
+        .User => !g.is_due
+        .Tool => true
+    }
+}
+
+/// The tokens of which the next one has to be one. None if that is up to the model.
+pub fn ReplyGuard.choices(g: ReplyGuard) -> Vec<u32> {
+    let choices: Vec<u32> = []
+    let .Some(written) = g.written else { return choices }
+    let n = written.len()
+    for s in g.starts {
+        if g.permits(s.to) && s.tokens.len() > n && s.tokens[..n] == written[..] && !choices.contains(s.tokens[n]) {
+            choices.push(s.tokens[n])
+        }
+    }
+    choices
+}
+
+/// What takes the place of `token` where the model is free. A message ends before the next one
+/// starts, and the turn goes on as long as a call is due.
+pub fn ReplyGuard.corrected(g: ReplyGuard, token: u32) -> u32 {
+    let starts_another = token == g.message_start || token == g.body_start
+    let ends_turn = token == g.turn_ends[0] || token == g.turn_ends[1]
+    if starts_another || g.is_due && ends_turn { g.message_end } else { token }
+}
+
+/// Whether a schema decides what comes next.
+pub fn ReplyGuard.is_bound(g: ReplyGuard) -> bool { g.bound.is_some() }
+
+/// Whether `token` can come next in a message with a schema.
+pub fn ReplyGuard.fits(g: ReplyGuard, token: u32) -> bool {
+    let .Some(bound) = g.bound else { return true }
+    let start: view Start = g.starts[bound.start]
+    let .Some(grammar) = start.grammar else { return true }
+    if token.to_u64() < g.vocabulary.len() {
+        let bytes = g.vocabulary.at(token)
+        return !bytes.is_empty() && grammar.read(bound.reading, bytes).is_some()
+    }
+    // Other messages can follow a call, but not the answer.
+    let is_end = g.turn_ends.any({ end => end == token }) || token == g.message_end && start.to is .Tool
+    is_end && grammar.can_end(bound.reading)
+}
+
+/// All tokens that can come next in a message with a schema.
+pub fn ReplyGuard.fitting(g: ReplyGuard) -> Vec<u32> {
+    let .Some(bound) = g.bound else { return [] }
+    let .Some(grammar) = g.starts[bound.start].grammar else { return [] }
+    // Most tokens do not fit from their first or second byte on.
+    let starts: Vec<Option<Vec<bool>>> = Vec.from_fn(256) { b =>
+        let .Some(reading) = grammar.read(bound.reading, [b.to_u8()]) else { return .None }
+        .Some(Vec.from_fn(256) { next => grammar.read(reading, [next.to_u8()]).is_some() })
+    }
+    let all: Vec<u32> = []
+    for id in 0..g.vocabulary.len().to_u32() {
+        let bytes = g.vocabulary.at(id)
+        if bytes.is_empty() { continue }
+        let .Some(seconds) = starts[bytes[0].to_u64()] else { continue }
+        if bytes.len() == 1 || seconds[bytes[1].to_u64()] && g.fits(id) { all.push(id) }
+    }
+    for end in [g.message_end, g.turn_ends[0], g.turn_ends[1]] { if g.fits(end) { all.push(end) } }
+    all
+}
+
+/// Takes the next token of the reply.
+pub fn ReplyGuard.observe(mut g: ReplyGuard, token: u32) {
+    if g.bound.take() is .Some(bound) {
+        if token.to_u64() < g.vocabulary.len() {
+            if g.starts[bound.start].grammar is .Some(grammar) {
+                let next = grammar.read(bound.reading, g.vocabulary.at(token))
+                if next is .Some(reading) { g.bound = .Some(Bound { start: bound.start, reading }) }
+            }
+            return
+        }
+    }
+    let .Some(written) = g.written.take() else {
+        if token == g.message_end { g.written = .Some([]) }
+        return
+    }
+    written.push(token)
+    let .Some(at) = g.starts.view_of().find_index({ s => s.tokens == written }) else {
+        g.written = .Some(written)
+        return
+    }
+    if g.starts[at].grammar is .Some(grammar) { g.bound = .Some(Bound { start: at, reading: grammar.start() }) }
+    match g.starts[at].to {
+        .Itself => { g.can_reason = false }
+        .Commentary => { g.can_comment = false }
+        .User => {}
+        .Tool => { g.is_due = false }
+    }
+}

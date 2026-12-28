@@ -1,0 +1,575 @@
+/// What a reply can say where a schema decides, read a byte at a time.
+///
+/// A text can be read in several ways until it has said more: as one of two objects that start
+/// alike, or as a number that has ended or goes on. A `Reading` has all of them. Every way that it
+/// has leads to an end, so that a reply never gets stuck.
+namespace outshine.grammar
+
+@derive(Eq, Show)
+pub struct Grammar {
+    pub nodes: Vec<Node>
+    pub root: u64
+}
+
+/// A kind of value. Others are named by where they are in `nodes`.
+@derive(Eq, Show)
+pub enum Node {
+    /// One of these texts, which are in order.
+    Words(Vec<str>)
+    /// A text in quotes.
+    Quoted(Text)
+    /// A text as it is, before the end of a parameter.
+    Raw(Text)
+    Number(outshine.ranges.Range)
+    List(List)
+    Object(Object)
+    /// Any of these, none of which is another choice.
+    Either(Vec<u64>)
+}
+
+@derive(Eq, Show)
+pub struct Text {
+    pub pattern: Option<outshine.regex.Regex> = .None
+    /// The fewest and the most characters, which a pattern knows itself.
+    pub least: u64 = 0
+    pub most: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct List {
+    /// The kinds of the first items.
+    pub first: Vec<u64>
+    /// The kind of all others.
+    pub rest: Option<u64>
+    pub least: u64
+    pub most: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct Object {
+    /// In the order in which they are written.
+    pub fields: Vec<Field>
+    /// The kind of fields with other names, which come last.
+    pub rest: Option<u64>
+    /// Whether these are the parameters of a call. The end of the call is the last of them, which it
+    /// requires.
+    pub is_call: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    /// What stands before the value.
+    pub opening: str
+    pub node: u64
+    pub is_required: bool
+}
+
+/// What ends a parameter of a call.
+pub const PARAMETER_END: str = "</atem:parameter>"
+
+/// What ends the last parameter and the call.
+const CALL_END: str = "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+
+/// Field of an object of JSON.
+pub fn Field.quoted(move name: str, node: u64, is_required: bool) -> Field {
+    let opening = "${std.json.encode(name)}:"
+    Field { name, opening, node, is_required }
+}
+
+/// A parameter of a call, whose opening ends the one before.
+pub fn Field.parameter(move name: str, node: u64, is_required: bool) -> Field {
+    let opening = "$PARAMETER_END\n<atem:parameter name=\"$name\">"
+    Field { name, opening, node, is_required }
+}
+
+/// The end of a call, which has no value.
+pub fn Field.call_end() -> Field { Field { name: "", opening: CALL_END, node: 0, is_required: true } }
+
+/// Where a text is in a grammar.
+@derive(Eq)
+pub struct Reading {
+    priv ways: Vec<Way>
+}
+
+/// One way to read a text.
+@derive(Eq)
+priv struct Way {
+    /// The lists and objects that are open, the innermost last.
+    open: Vec<Place>
+    spot: Spot
+    /// Blanks that `spot` already has before it.
+    blanks: u64
+}
+
+/// A node, and how many items or fields of it are written or left out.
+@derive(Copy, Eq)
+priv struct Place {
+    node: u64
+    at: u64
+}
+
+@derive(Eq)
+priv enum Spot {
+    /// Before a value of this node.
+    Value(u64)
+    /// After the bracket that opens the innermost list or object.
+    Opened
+    /// After a comma.
+    Next
+    /// After an item or a field.
+    Written
+    /// In the word `at` or a later one that starts with the same `length` bytes.
+    Word { node: u64, at: u64, length: u64 }
+    /// In the opening of the field `at` or a later one, in the same way.
+    Name { at: u64, length: u64 }
+    /// In the name of a field that the schema does not have.
+    Other { name: Vec<u8>, said: Said, part: Part }
+    /// After such a name.
+    Colon
+    Quoted { node: u64, said: Said, part: Part }
+    /// What the text has said, unless only its end can follow, and what it had said before the
+    /// `matched` bytes of an end.
+    Raw { node: u64, said: Option<Said>, part: Part, before: Said, matched: u64 }
+    Number { node: u64, text: str }
+    End
+}
+
+/// The characters of a text so far.
+@derive(Eq)
+priv struct Said {
+    count: u64
+    /// Those of the pattern.
+    steps: Vec<u32>
+}
+
+/// What of a character is written.
+@derive(Copy, Eq)
+priv enum Part {
+    None
+    /// The first bits of its code, and how many of its `size` bytes are left.
+    Bytes { code: u32, left: u32, size: u32 }
+    Backslash
+    /// The first digits of an escape after `\u`, which `high` can come before.
+    Digits { code: u32, left: u32, high: Option<u32> }
+    /// Between both halves of a pair, after `backslashes` of the second one's.
+    Half { high: u32, has_backslash: bool }
+}
+
+/// Spaces that indent a line at most, so that no reply goes on with them forever.
+const INDENT: u64 = 64
+
+pub fn Grammar.start(g: Grammar) -> Reading {
+    let way = if g.is_call(g.root) {
+        // The tags before the first parameter end as the end of a parameter does.
+        Way { open: [Place { node: g.root, at: 0 }], spot: .Name { at: 0, length: PARAMETER_END.len() + 1 }, blanks: 0 }
+    } else {
+        Way { open: [], spot: .Value(g.root), blanks: 0 }
+    }
+    Reading { ways: [way] }
+}
+
+/// The reading after `bytes`. None if no text goes on like that.
+pub fn Grammar.read(g: Grammar, reading: Reading, bytes: [u8]) -> Option<Reading> {
+    let ways = reading.ways.clone()
+    let at: u64 = 0
+    while at < bytes.len() {
+        if ways.len() == 1 && g.is_plain(ways[0]) {
+            let plain = plain_bytes(bytes, at, ways[0].spot is .Quoted { .. })
+            if plain > 0 {
+                at += plain
+                continue
+            }
+        }
+        let next: Vec<Way> = []
+        for way in move ways { g.step(way, bytes[at], mut next) }
+        if next.is_empty() { return .None }
+        ways = next
+        at += 1
+    }
+    .Some(Reading { ways })
+}
+
+/// Whether the text can end here.
+pub fn Grammar.can_end(g: Grammar, reading: Reading) -> bool {
+    reading.ways.any({ way =>
+        way.open.is_empty() && match way.spot {
+            .End => true
+            .Word { node, at, length } => g.nodes[node] is .Words(words) && words[at].len() == length
+            .Number { node, text } => g.nodes[node] is .Number(range) && range.can_end(text)
+            _ => false
+        }
+    })
+}
+
+/// Whether `way` is between two characters of a text that takes any.
+priv fn Grammar.is_plain(g: Grammar, way: Way) -> bool {
+    match way.spot {
+        .Quoted { node, part, .. } => part == .None && g.nodes[node] is .Quoted(text) && text.is_free()
+        .Raw { node, part, matched, .. } => {
+            part == .None && matched == 0 && g.nodes[node] is .Raw(text) && text.is_free()
+        }
+        _ => false
+    }
+}
+
+/// How many bytes from `at` on are characters of their own that mean nothing else.
+priv fn plain_bytes(bytes: [u8], at: u64, is_quoted: bool) -> u64 {
+    let end = at
+    while end < bytes.len() && bytes[end] < 0x80 {
+        let b = bytes[end]
+        if if is_quoted { b < ' ' || b == '"' || b == '\\' } else { b == '<' } { break }
+        end += 1
+    }
+    end - at
+}
+
+/// Adds the ways that `way` goes on with `b` to `next`.
+priv fn Grammar.step(g: Grammar, move way: Way, b: u8, mut next: Vec<Way>) {
+    let Way { open, spot, blanks } = way
+    if g.takes_blanks(open, spot) && more_blanks(blanks, b) is .Some(blanks) {
+        add(mut next, Way { open, spot, blanks })
+        return
+    }
+    match move spot {
+        .Value(node) => g.enter(open, node, b, mut next)
+        .Opened => if g.closes(open, b) { g.leave(open, mut next) } else { g.go_on(open, b, mut next) }
+        .Next => g.go_on(open, b, mut next)
+        .Written => if b == ',' {
+            if g.has_more(open) { add(mut next, at_spot(open, .Next)) }
+        } else if g.closes(open, b) {
+            g.leave(open, mut next)
+        }
+        .Word { node, at, length } => {
+            let .Words(words) = g.nodes[node] else { return }
+            if words[at].len() == length { g.step(g.after_value(open.clone()), b, mut next) }
+            for i in at..words.len() {
+                if goes_on(words[i], words[at], length, b) {
+                    add(mut next, at_spot(open, .Word { node, at: i, length: length + 1 }))
+                    break
+                }
+            }
+        }
+        .Name { at, length } => g.step_name(open, at, length, b, mut next)
+        .Other { name, said, part } => {
+            if part == .None && b == '"' {
+                if !g.has_field(open, name) { add(mut next, at_spot(open, .Colon)) }
+            } else if (Text {}).step_quoted(said, part, b) is .Some((said, part)) {
+                name.push(b)
+                add(mut next, at_spot(open, .Other { name, said, part }))
+            }
+        }
+        .Colon => if b == ':' && g.nodes[open[open.len() - 1].node] is .Object(object) && object.rest is .Some(node) {
+            let last = open.len() - 1
+            open[last].at = object.fields.len()
+            add(mut next, at_spot(open, .Value(node)))
+        }
+        .Quoted { node, said, part } => {
+            let .Quoted(text) = g.nodes[node] else { return }
+            if part == .None && b == '"' {
+                if text.can_end(said) { add(mut next, g.after_value(open)) }
+            } else if text.step_quoted(said, part, b) is .Some((said, part)) {
+                add(mut next, at_spot(open, .Quoted { node, said, part }))
+            }
+        }
+        .Raw { node, said, part, before, matched } => {
+            let .Raw(text) = g.nodes[node] else { return }
+            if matched > 0 && b == PARAMETER_END.byte(matched) {
+                matched += 1
+            } else if b == '<' && part == .None && said is .Some(said) {
+                matched = 1
+                before = said.clone()
+            } else {
+                matched = 0
+            }
+            if matched == PARAMETER_END.len() {
+                // Whoever reads the call ends the text here too, whatever it could still say.
+                if text.can_end(before) {
+                    let at = open[open.len() - 1].at
+                    add(mut next, at_spot(open, .Name { at, length: matched }))
+                }
+                return
+            }
+            let went_on: Option<(Said, Part)> = .None
+            if move said is .Some(said) { went_on = text.step(said, part, b) }
+            match move went_on {
+                .Some((said, part)) => {
+                    add(mut next, at_spot(open, .Raw { node, said: .Some(said), part, before, matched }))
+                }
+                .None => if matched > 0 && text.can_end(before) {
+                    add(mut next, at_spot(open, .Raw { node, said: .None, part: .None, before, matched }))
+                }
+            }
+        }
+        .Number { node, text } => {
+            let .Number(range) = g.nodes[node] else { return }
+            if range.can_end(text) { g.step(g.after_value(open.clone()), b, mut next) }
+            if b < 0x80 {
+                text.push_scalar(b.to_u32())
+                if range.goes_on(text) { add(mut next, at_spot(open, .Number { node, text })) }
+            }
+        }
+        .End => {}
+    }
+}
+
+priv fn at_spot(move open: Vec<Place>, move spot: Spot) -> Way { Way { open, spot, blanks: 0 } }
+
+/// Two ways that have become the same go on as one.
+priv fn add(mut next: Vec<Way>, move way: Way) { if !next.contains(way) { next.push(way) } }
+
+/// Whether `b` follows the first `length` bytes of `text`, which are those of `other`.
+priv fn goes_on(text: [u8], other: [u8], length: u64, b: u8) -> bool {
+    text.len() > length && text[length] == b && text[..length] == other[..length]
+}
+
+/// Whether blanks change nothing here. A reply has none around its value.
+priv fn Grammar.takes_blanks(g: Grammar, open: [Place], spot: Spot) -> bool {
+    match spot {
+        .Opened | .Next | .Written => true
+        .Value(_) => !open.is_empty() && !g.is_call(open[open.len() - 1].node)
+        _ => false
+    }
+}
+
+/// How many `blanks` there are with `b`, if it can be one: a space alone, or a line's end and the
+/// indent of the next line.
+priv fn more_blanks(blanks: u64, b: u8) -> Option<u64> {
+    if blanks == 0 { return if b == '\n' { .Some(1) } else if b == ' ' { .Some(INDENT + 1) } else { .None } }
+    if blanks <= INDENT && (b == ' ' || b == '\t') { .Some(blanks + 1) } else { .None }
+}
+
+/// Adds the ways that a value of `node` starts with `b`.
+priv fn Grammar.enter(g: Grammar, move open: Vec<Place>, node: u64, b: u8, mut next: Vec<Way>) {
+    match g.nodes[node] {
+        .Either(nodes) => for i in nodes { g.enter(open.clone(), i, b, mut next) }
+        .Words(words) => {
+            if words[0].is_empty() { g.step(g.after_value(open.clone()), b, mut next) }
+            for i in 0..words.len() {
+                if goes_on(words[i], "", 0, b) {
+                    add(mut next, at_spot(open, .Word { node, at: i, length: 1 }))
+                    break
+                }
+            }
+        }
+        .Quoted(text) => if b == '"' {
+            add(mut next, at_spot(open, .Quoted { node, said: text.nothing_said(), part: .None }))
+        }
+        .Raw(text) => {
+            let said = text.nothing_said()
+            let start: Spot = .Raw { node, said: .Some(said.clone()), part: .None, before: said, matched: 0 }
+            g.step(at_spot(open, start), b, mut next)
+        }
+        .Number(range) => {
+            if b >= 0x80 { return }
+            let text = std.text.from_scalar(b.to_u32())
+            if range.goes_on(text) { add(mut next, at_spot(open, .Number { node, text })) }
+        }
+        .List(_) => if b == '[' {
+            open.push(Place { node, at: 0 })
+            add(mut next, at_spot(open, .Opened))
+        }
+        .Object(_) => if b == '{' {
+            open.push(Place { node, at: 0 })
+            add(mut next, at_spot(open, .Opened))
+        }
+    }
+}
+
+priv fn Grammar.is_call(g: Grammar, node: u64) -> bool { g.nodes[node] is .Object(object) && object.is_call }
+
+priv fn Grammar.after_value(g: Grammar, move open: Vec<Place>) -> Way {
+    if open.is_empty() { return at_spot(open, .End) }
+    let place = open[open.len() - 1]
+    if g.is_call(place.node) { return at_spot(open, .Name { at: place.at, length: 0 }) }
+    at_spot(open, .Written)
+}
+
+/// Whether `b` closes the innermost list or object.
+priv fn Grammar.closes(g: Grammar, open: [Place], b: u8) -> bool {
+    let place = open[open.len() - 1]
+    match g.nodes[place.node] {
+        .List(list) => b == ']' && place.at >= list.least
+        .Object(object) => b == '}' && next_required(object.fields, place.at).is_none()
+        _ => false
+    }
+}
+
+priv fn Grammar.leave(g: Grammar, move open: Vec<Place>, mut next: Vec<Way>) {
+    open.truncate(open.len() - 1)
+    add(mut next, g.after_value(open))
+}
+
+/// Whether the innermost list or object can have another item or field.
+priv fn Grammar.has_more(g: Grammar, open: [Place]) -> bool {
+    let place = open[open.len() - 1]
+    match g.nodes[place.node] {
+        .List(list) => list.item(place.at).is_some()
+        .Object(object) => place.at < object.fields.len() || object.rest.is_some()
+        _ => false
+    }
+}
+
+/// Adds the ways that the next item or field starts with `b`.
+priv fn Grammar.go_on(g: Grammar, move open: Vec<Place>, b: u8, mut next: Vec<Way>) {
+    let last = open.len() - 1
+    let place = open[last]
+    match g.nodes[place.node] {
+        .List(list) => if list.item(place.at) is .Some(node) {
+            open[last].at += 1
+            g.enter(open, node, b, mut next)
+        }
+        .Object(object) => if b == '"' {
+            if object.rest.is_some() && next_required(object.fields, place.at).is_none() {
+                let other: Spot = .Other { name: [], said: Said { count: 0, steps: [] }, part: .None }
+                add(mut next, at_spot(open.clone(), other))
+            }
+            if place.at < object.fields.len() { add(mut next, at_spot(open, .Name { at: place.at, length: 1 })) }
+        }
+        _ => {}
+    }
+}
+
+priv fn List.item(l: List, at: u64) -> Option<u64> {
+    if l.most is .Some(most) && at >= most { return .None }
+    if at < l.first.len() { .Some(l.first[at]) } else { l.rest }
+}
+
+priv fn next_required(fields: [Field], from: u64) -> Option<u64> {
+    for i in from..fields.len() { if fields[i].is_required { return .Some(i) } }
+    .None
+}
+
+/// Whether the innermost object names the field that `name` spells in JSON.
+priv fn Grammar.has_field(g: Grammar, open: [Place], name: [u8]) -> bool {
+    let .Object(object) = g.nodes[open[open.len() - 1].node] else { return false }
+    let quoted: std.bytes.Bytes = .with_capacity(name.len() + 2)
+    quoted.push_byte('"')
+    quoted.push_bytes(name)
+    quoted.push_byte('"')
+    let read: Option<str> = try std.json.decode_bytes(quoted)
+    let .Some(read) = read else { return true }
+    object.fields.any({ field => field.name == read })
+}
+
+priv fn Grammar.step_name(g: Grammar, move open: Vec<Place>, at: u64, length: u64, b: u8, mut next: Vec<Way>) {
+    let last = open.len() - 1
+    let .Object(object) = g.nodes[open[last].node] else { return }
+    let end = if next_required(object.fields, open[last].at) is .Some(i) { i + 1 } else { object.fields.len() }
+    for i in at..end {
+        if !goes_on(object.fields[i].opening, object.fields[at].opening, length, b) { continue }
+        if length + 1 < object.fields[i].opening.len() {
+            add(mut next, at_spot(open, .Name { at: i, length: length + 1 }))
+        } else if object.is_call && i + 1 == object.fields.len() {
+            add(mut next, at_spot([], .End))
+        } else {
+            open[last].at = i + 1
+            add(mut next, at_spot(open, .Value(object.fields[i].node)))
+        }
+        return
+    }
+}
+
+/// Whether any text will do.
+priv fn Text.is_free(t: Text) -> bool { t.pattern.is_none() && t.least == 0 && t.most.is_none() }
+
+priv fn Text.nothing_said(t: Text) -> Said {
+    Said { count: 0, steps: if t.pattern is .Some(pattern) { pattern.start().to_vec() } else { [] } }
+}
+
+priv fn Text.can_end(t: Text, said: Said) -> bool {
+    if t.pattern is .Some(pattern) { return pattern.can_end(said.steps, said.count) }
+    said.count >= t.least
+}
+
+/// Whether a character from `first` to `last` can come next.
+priv fn Text.takes(t: Text, said: Said, first: u32, last: u32) -> bool {
+    if t.pattern is .Some(pattern) { return pattern.takes(said.steps, said.count, first, last) }
+    !(t.most is .Some(most) && said.count >= most)
+}
+
+/// What is said with the character `c`, if it can come next.
+priv fn Text.after(t: Text, said: Said, c: u32) -> Option<(Said, Part)> {
+    if !t.takes(said, c, c) { return .None }
+    let steps = if t.pattern is .Some(pattern) { pattern.after(said.steps, said.count, c) } else { [] }
+    .Some((Said { count: said.count + 1, steps }, .None))
+}
+
+const LAST: u32 = 0x10_ffff
+
+/// Takes a byte of UTF-8.
+priv fn Text.step(t: Text, move said: Said, part: Part, b: u8) -> Option<(Said, Part)> {
+    let byte = b.to_u32()
+    let (code, left, size): (u32, u32, u32) = match part {
+        .Bytes { code, left, size } if byte & 0xc0 == 0x80 => (code << 6 | byte & 0x3f, left - 1, size)
+        .None if byte < 0x80 => (byte, 0, 1)
+        .None if byte & 0xe0 == 0xc0 => (byte & 0x1f, 1, 2)
+        .None if byte & 0xf0 == 0xe0 => (byte & 0x0f, 2, 3)
+        .None if byte & 0xf8 == 0xf0 => (byte & 0x07, 3, 4)
+        _ => return .None
+    }
+    // The characters that start like this and could not be written with fewer bytes.
+    let shortest: u32 = match size { 1 => 0, 2 => 0x80, 3 => 0x800, _ => 0x1_0000 }
+    let first = std.num.max(code << (6 * left), shortest)
+    let last = std.num.min((code << (6 * left)) + ((1u32 << (6 * left)) - 1), LAST)
+    if first > last || first >= 0xd800 && last <= 0xdfff { return .None }
+    if left == 0 { return t.after(said, code) }
+    if t.takes(said, first, last) { .Some((said, .Bytes { code, left, size })) } else { .None }
+}
+
+/// Takes a byte of a text in quotes that does not end it.
+priv fn Text.step_quoted(t: Text, move said: Said, part: Part, b: u8) -> Option<(Said, Part)> {
+    match part {
+        .None if b == '\\' => if t.takes(said, 0, LAST) { .Some((said, .Backslash)) } else { .None }
+        .None if b < ' ' => .None
+        .None | .Bytes { .. } => t.step(said, part, b)
+        .Backslash => {
+            let c: u32 = match b {
+                '"' | '\\' | '/' => b.to_u32()
+                'b' => 0x08
+                'f' => 0x0c
+                'n' => 0x0a
+                'r' => 0x0d
+                't' => 0x09
+                'u' => return .Some((said, .Digits { code: 0, left: 4, high: .None }))
+                _ => return .None
+            }
+            t.after(said, c)
+        }
+        .Digits { code, left, high } => {
+            let .Some(digit) = std.enc.hex_nibble(b) else { return .None }
+            t.step_digits(said, code << 4 | digit.to_u32(), left - 1, high)
+        }
+        .Half { high, has_backslash: false } if b == '\\' => .Some((said, .Half { high, has_backslash: true }))
+        .Half { high, has_backslash: true } if b == 'u' => {
+            .Some((said, .Digits { code: 0, left: 4, high: .Some(high) }))
+        }
+        .Half { .. } => .None
+    }
+}
+
+/// Takes an escape whose first digits are `code`. A character beyond 16 bits has two of them, the
+/// first from d800 to dbff and the second from dc00 to dfff.
+priv fn Text.step_digits(t: Text, move said: Said, code: u32, left: u32, high: Option<u32>) -> Option<(Said, Part)> {
+    let first = code << (4 * left)
+    let last = first + ((1u32 << (4 * left)) - 1)
+    if high is .Some(half) {
+        let from = std.num.max(first, 0xdc00)
+        let to = std.num.min(last, 0xdfff)
+        if from > to || !t.takes(said, pair(half, from), pair(half, to)) { return .None }
+        if left == 0 { return t.after(said, pair(half, code)) }
+        return .Some((said, .Digits { code, left, high }))
+    }
+    let highs = (std.num.max(first, 0xd800), std.num.min(last, 0xdbff))
+    let can_be_pair = highs.0 <= highs.1 && t.takes(said, pair(highs.0, 0xdc00), pair(highs.1, 0xdfff))
+    if left == 0 {
+        if can_be_pair { return .Some((said, .Half { high: code, has_backslash: false })) }
+        return if code >= 0xd800 && code <= 0xdfff { .None } else { t.after(said, code) }
+    }
+    let is_single = first <= 0xd7ff && t.takes(said, first, std.num.min(last, 0xd7ff))
+        || last >= 0xe000 && t.takes(said, std.num.max(first, 0xe000), last)
+    if can_be_pair || is_single { .Some((said, .Digits { code, left, high: .None })) } else { .None }
+}
+
+/// The character of two escapes.
+priv fn pair(high: u32, low: u32) -> u32 { 0x1_0000 + ((high - 0xd800) << 10) + (low - 0xdc00) }

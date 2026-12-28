@@ -1,0 +1,289 @@
+/// Decimal numbers written a digit at a time, so that one can be told to miss its range before it
+/// ends.
+namespace outshine.ranges
+
+/// Digits before the point. All numbers that long fit in 64 bits.
+const WHOLE_DIGITS: u64 = 19
+
+/// Digits after the point, without which a number could go on forever.
+const PLACES: u64 = 15
+
+/// The digits after the point that an `Amount` keeps.
+const KEPT: u64 = 18
+
+/// A number without its sign. `part` counts in 10^-18.
+@derive(Copy, Eq, Ord, Show)
+priv struct Amount {
+    whole: u64
+    part: u64
+}
+
+/// From the least to the most, both included. Each is written with the digits that are allowed.
+@derive(Copy, Eq, Show)
+priv struct Span {
+    least: Amount
+    most: Amount
+}
+
+/// The numbers that a schema allows.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    /// Without their signs.
+    priv negative: Option<Span>
+    priv positive: Option<Span>
+    /// The most digits after the point.
+    priv places: u64
+    /// What the numbers are multiples of, if they are whole.
+    priv step: u64
+    priv has_exponent: bool
+}
+
+/// A limit as a schema has it.
+@derive(Copy, Eq, Show)
+pub struct Bound {
+    priv is_negative: bool
+    priv amount: Amount
+    /// Whether the numbers go up to it without reaching it.
+    priv is_open: bool
+}
+
+/// Reads the JSON number `text`.
+pub fn Bound.parse(text: str, is_open: bool) -> Bound {
+    let is_negative = text.starts_with("-")
+    let digits: Vec<u64> = []
+    let point: Option<u64> = .None
+    let exponent: i64 = 0
+    let from: u64 = if is_negative { 1 } else { 0 }
+    for at in from..text.len() {
+        match text.byte(at) {
+            '.' => { point = .Some(digits.len()) }
+            'e' | 'E' => {
+                let far: i64 = if text.byte(at + 1) == '-' { -1000 } else { 1000 }
+                let written = if text.byte(at + 1) == '+' { at + 2 } else { at + 1 }
+                let read: Option<i64> = try std.num.parse_i64(text[written..])
+                exponent = std.num.clamp(read ?? far, -1000, 1000)
+                break
+            }
+            digit => digits.push((digit - '0').to_u64())
+        }
+    }
+    let end = (point ?? digits.len()).to_i64() + exponent
+    let amount = Amount { whole: 0, part: 0 }
+    for i in 0..digits.len() {
+        let place = end - i.to_i64() - 1
+        if digits[i] == 0 || place < -KEPT.to_i64() { continue }
+        if place >= WHOLE_DIGITS.to_i64() {
+            amount = Amount { whole: std.u64.MAX, part: 0 }
+            break
+        }
+        if place >= 0 {
+            amount.whole += digits[i] * ten_to(place.to_u64())
+        } else {
+            amount.part += digits[i] * ten_to((KEPT.to_i64() + place).to_u64())
+        }
+    }
+    Bound { is_negative, amount, is_open }
+}
+
+priv fn ten_to(n: u64) -> u64 {
+    let power: u64 = 1
+    for _ in 0..n { power *= 10 }
+    power
+}
+
+/// The numbers from `least` to `most` that are multiples of `step`. None if there are none, or if
+/// `step` is neither whole nor a power of ten.
+pub fn Range.new(is_whole: bool, least: Option<Bound>, most: Option<Bound>, step: Option<Bound>) -> Option<Range> {
+    let places = if is_whole { 0 } else { PLACES }
+    let multiple: u64 = 1
+    if step is .Some(Bound { is_negative, amount, .. }) {
+        if is_negative || amount.whole == std.u64.MAX { return .None }
+        if amount.part == 0 {
+            if amount.whole == 0 { return .None }
+            places = 0
+            multiple = amount.whole
+        } else {
+            let digits: u64 = 1
+            while digits < PLACES && ten_to(KEPT - digits) != amount.part { digits += 1 }
+            if amount.whole != 0 || ten_to(KEPT - digits) != amount.part { return .None }
+            places = std.num.min(places, digits)
+        }
+    }
+    let unit = unit(places)
+    let all = Span { least: Amount { whole: 0, part: 0 }, most: Amount { whole: ten_to(WHOLE_DIGITS) - 1, part: ones(places) } }
+    let positive: Option<Span> = .Some(all)
+    // Zero has no sign.
+    let negative: Option<Span> = .Some(Span { least: unit, most: all.most })
+    if least is .Some(bound) {
+        if bound.is_negative {
+            negative = up_to(negative, bound, places)
+        } else {
+            negative = .None
+            positive = from(positive, bound, places)
+        }
+    }
+    if most is .Some(bound) {
+        if bound.is_negative {
+            positive = .None
+            negative = from(negative, bound, places)
+        } else {
+            positive = up_to(positive, bound, places)
+        }
+    }
+    let r = Range {
+        negative
+        positive
+        places
+        step: multiple
+        has_exponent: !is_whole && least.is_none() && most.is_none() && step.is_none()
+    }
+    if r.goes_on("") || r.goes_on("-") { .Some(r) } else { .None }
+}
+
+/// The smallest number above zero with `places` digits after the point.
+priv fn unit(places: u64) -> Amount {
+    if places == 0 { Amount { whole: 1, part: 0 } } else { Amount { whole: 0, part: ten_to(KEPT - places) } }
+}
+
+/// `.999` with `places` digits.
+priv fn ones(places: u64) -> u64 { if places == 0 { 0 } else { ten_to(KEPT) - ten_to(KEPT - places) } }
+
+/// `span` without what is below `bound`.
+priv fn from(span: Option<Span>, bound: Bound, places: u64) -> Option<Span> {
+    let .Some(old) = span else { return .None }
+    let floor = floor(bound.amount, places)
+    let least = if floor == bound.amount && !bound.is_open { floor } else { after(floor, places) }
+    let least = if least > old.least { least } else { old.least }
+    if least > old.most { .None } else { .Some(Span { least, most: old.most }) }
+}
+
+/// `span` without what is above `bound`.
+priv fn up_to(span: Option<Span>, bound: Bound, places: u64) -> Option<Span> {
+    let .Some(old) = span else { return .None }
+    let most = floor(bound.amount, places)
+    if bound.is_open && most == bound.amount {
+        if most.whole == 0 && most.part == 0 { return .None }
+        most = before(most, places)
+    }
+    let most = if most < old.most { most } else { old.most }
+    if old.least > most { .None } else { .Some(Span { least: old.least, most }) }
+}
+
+/// The largest number with `places` digits after the point that is not above `a`.
+priv fn floor(a: Amount, places: u64) -> Amount {
+    let part = if places == 0 { 0 } else { a.part - a.part % ten_to(KEPT - places) }
+    Amount { whole: a.whole, part }
+}
+
+priv fn after(a: Amount, places: u64) -> Amount {
+    if places > 0 && a.part < ones(places) { return Amount { whole: a.whole, part: a.part + ten_to(KEPT - places) } }
+    Amount { whole: a.whole.saturating_add(1), part: 0 }
+}
+
+priv fn before(a: Amount, places: u64) -> Amount {
+    if a.part > 0 { return Amount { whole: a.whole, part: a.part - ten_to(KEPT - places) } }
+    Amount { whole: a.whole - 1, part: ones(places) }
+}
+
+/// A number as far as it is written.
+@derive(Copy)
+priv struct Written {
+    is_negative: bool
+    whole: u64
+    whole_digits: u64
+    has_point: bool
+    part: u64
+    places: u64
+    exponent: Option<Exponent>
+}
+
+@derive(Copy)
+priv struct Exponent {
+    has_sign: bool
+    digits: u64
+}
+
+/// Digits of an exponent. With one more, a number could be too large for clients.
+const EXPONENT_DIGITS: u64 = 2
+
+/// None if JSON has no number that starts with `text`.
+priv fn Range.written(r: Range, text: str) -> Option<Written> {
+    let w = Written {
+        is_negative: false, whole: 0, whole_digits: 0, has_point: false, part: 0, places: 0, exponent: .None
+    }
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        if c == '-' && at == 0 {
+            w.is_negative = true
+        } else if c >= '0' && c <= '9' {
+            let digit = (c - '0').to_u64()
+            if w.exponent is .Some(e) {
+                if e.digits == EXPONENT_DIGITS { return .None }
+                w.exponent = .Some(Exponent { has_sign: e.has_sign, digits: e.digits + 1 })
+            } else if w.has_point {
+                if w.places == r.places { return .None }
+                w.places += 1
+                w.part += digit * ten_to(KEPT - w.places)
+            } else {
+                if w.whole_digits == WHOLE_DIGITS || w.whole_digits == 1 && w.whole == 0 { return .None }
+                w.whole_digits += 1
+                w.whole = 10 * w.whole + digit
+            }
+        } else if c == '.' {
+            if w.whole_digits == 0 || w.has_point || w.exponent.is_some() || r.places == 0 { return .None }
+            w.has_point = true
+        } else if c == 'e' || c == 'E' {
+            let is_due = w.whole_digits == 0 || w.has_point && w.places == 0
+            if !r.has_exponent || is_due || w.exponent.is_some() { return .None }
+            w.exponent = .Some(Exponent { has_sign: false, digits: 0 })
+        } else if (c == '-' || c == '+') && w.exponent is .Some(e) && !e.has_sign && e.digits == 0 {
+            w.exponent = .Some(Exponent { has_sign: true, digits: 0 })
+        } else {
+            return .None
+        }
+    }
+    .Some(w)
+}
+
+/// Whether a number of the range starts with `text`.
+pub fn Range.goes_on(r: Range, text: str) -> bool {
+    let .Some(w) = r.written(text) else { return false }
+    let .Some(span) = if w.is_negative { r.negative } else { r.positive } else { return false }
+    if w.exponent.is_some() { return true }
+    if w.whole_digits == 0 {
+        for digit in 0u64..10 { if r.goes_on("$text$digit") { return true } }
+        return false
+    }
+    if w.has_point {
+        let open = if w.places == r.places { 0 } else { ten_to(KEPT - w.places) - ten_to(KEPT - r.places) }
+        return span.meets(Amount { whole: w.whole, part: w.part }, Amount { whole: w.whole, part: w.part + open })
+    }
+    let most_digits = if w.whole == 0 { 0 } else { WHOLE_DIGITS - w.whole_digits }
+    for digits in 0..=most_digits {
+        let first = w.whole * ten_to(digits)
+        let last = Amount { whole: first + (ten_to(digits) - 1), part: ones(r.places) }
+        if r.has_multiple(span, Amount { whole: first, part: 0 }, last) { return true }
+    }
+    false
+}
+
+/// Whether `text` is a number of the range.
+pub fn Range.can_end(r: Range, text: str) -> bool {
+    let .Some(w) = r.written(text) else { return false }
+    let .Some(span) = if w.is_negative { r.negative } else { r.positive } else { return false }
+    if w.whole_digits == 0 || w.has_point && w.places == 0 { return false }
+    if w.exponent is .Some(e) { return e.digits > 0 }
+    let value = Amount { whole: w.whole, part: w.part }
+    r.has_multiple(span, value, value)
+}
+
+priv fn Span.meets(s: Span, first: Amount, last: Amount) -> bool { s.least <= last && first <= s.most }
+
+/// Whether `span` has a multiple of the step from `first` to `last`.
+priv fn Range.has_multiple(r: Range, span: Span, first: Amount, last: Amount) -> bool {
+    if !span.meets(first, last) { return false }
+    if r.step == 1 { return true }
+    let least = std.num.max(span.least.whole, first.whole)
+    let most = std.num.min(span.most.whole, last.whole)
+    most - most % r.step >= least
+}

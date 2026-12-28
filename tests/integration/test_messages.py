@@ -258,7 +258,7 @@ def test_a_text_document_is_read(server: Server) -> None:
     assert all(word in answer for word in ("cobalt", "notes.txt")), answer
 
 
-SCHEMA = {"type": "json_schema", "schema": {"type": "object"}}
+SCHEMA = {"type": "json_schema", "schema": {"type": "object", "minProperties": 1}}
 REMOTE = {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
 TOOL_RESULT = {"type": "tool_result", "tool_use_id": "nope", "content": "x"}
 
@@ -283,7 +283,7 @@ TOOL_RESULT = {"type": "tool_result", "tool_use_id": "nope", "content": "x"}
             {"messages": [user([media_block("document", "application/pdf", "AAAA")])]},
             "pdfinfo cannot read the PDF",
         ),
-        ({"output_config": {"format": SCHEMA}}, "output_config.format"),
+        ({"output_config": {"format": SCHEMA}}, "the schema has `minProperties`, which is not"),
         ({"messages": [user(" filler" * 270_000)]}, ""),
     ],
 )

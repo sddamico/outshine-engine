@@ -1,0 +1,714 @@
+/// Turns the JSON schemas of clients into grammars.
+///
+/// A keyword that no grammar can keep to is an error, as the client counts on it. Objects have only
+/// the fields that their schema names, unless it asks for others, and these in its order.
+namespace outshine.schema
+
+/// Keywords that allow and forbid nothing.
+const NOTES: [str; 16] = [
+    "title", "description", "default", "examples", "example", "deprecated", "readOnly", "writeOnly"
+    "$$schema", "$$id", "$$comment", "$$defs", "definitions", "discriminator", "contentMediaType", "contentEncoding"
+]
+
+/// The others that are read.
+const KEYWORDS: [str; 28] = [
+    "$$ref", "allOf", "anyOf", "oneOf", "type", "nullable", "enum", "const"
+    "properties", "required", "additionalProperties", "propertyOrdering"
+    "items", "prefixItems", "additionalItems", "minItems", "maxItems"
+    "pattern", "format", "minLength", "maxLength"
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "uniqueItems", "minProperties"
+]
+
+/// Schemas inside each other at most. One that contains itself without a reference has no end.
+const MOST_DEPTH: u64 = 100
+
+/// Nodes of a grammar at most.
+const MOST_NODES: u64 = 20_000
+
+/// Bytes of schemas that are put together at most. References can make a small schema endless.
+const MOST_WORK: u64 = 64 << 20
+
+/// The grammar of a value.
+pub fn compile(schema: std.json.Value) -> outshine.grammar.Grammar fails { outshine.Error } {
+    let c = Compiler { schema: schema.clone(), nodes: [], references: .new(), anything: .None }
+    let root = c.node(schema, Place { path: "", depth: 0, is_raw: false })?
+    c.finish(root)?
+}
+
+/// The grammar of the parameters of a call to a tool that takes `schema`, to the end of the call.
+pub fn compile_call(schema: std.json.Value) -> outshine.grammar.Grammar fails { outshine.Error } {
+    let c = Compiler { schema: schema.clone(), nodes: [], references: .new(), anything: .None }
+    let root = c.parameters(schema)?
+    c.finish(root)?
+}
+
+/// The grammar of any object.
+pub fn any_object() -> outshine.grammar.Grammar fails { outshine.Error } {
+    compile(outshine.json.object([("type", .Str("object"))]))?
+}
+
+priv struct Compiler {
+    /// The whole schema, which references are paths into.
+    schema: std.json.Value
+    nodes: Vec<outshine.grammar.Node>
+    /// The nodes of the references so far.
+    references: std.BTreeMap<str, u64>
+    /// The node of any value.
+    anything: Option<u64>
+    /// Bytes of schemas that were put together.
+    work: u64 = 0
+}
+
+/// Where in a schema a part of it is.
+priv struct Place {
+    /// The keys on the way to it, for messages.
+    path: str
+    depth: u64
+    /// Whether it is a parameter of a call, whose texts have no quotes.
+    is_raw: bool
+}
+
+priv fn Place.to(p: Place, step: str) -> Place {
+    Place { path: if p.path.is_empty() { step.clone() } else { "${p.path}.$step" }, depth: p.depth + 1, is_raw: false }
+}
+
+/// The same value further down in the schema.
+priv fn Place.inside(p: Place) -> Place { Place { path: p.path.clone(), depth: p.depth + 1, is_raw: p.is_raw } }
+
+priv fn Place.refuse(p: Place, problem: str) -> outshine.Error {
+    if p.path.is_empty() { .Invalid("the schema $problem") } else { .Invalid("the schema of ${p.path} $problem") }
+}
+
+priv fn is_note(key: str) -> bool { key.starts_with("x-") || NOTES.any({ note => note == key }) }
+
+priv fn Compiler.push(mut c: Compiler, move node: outshine.grammar.Node) -> u64 {
+    c.nodes.push(node)
+    c.nodes.len() - 1
+}
+
+/// Fails if there was too much to put together before `schema`.
+priv fn Compiler.spend(mut c: Compiler, schema: std.json.Value) fails { outshine.Error } {
+    c.work += outshine.json.memory(schema)
+    outshine.ensure(c.work <= MOST_WORK) { "the schema is too large" }?
+}
+
+/// The node of `schema`.
+priv fn Compiler.node(mut c: Compiler, schema: std.json.Value, place: Place) -> u64 fails { outshine.Error } {
+    outshine.ensure(place.depth <= MOST_DEPTH && c.nodes.len() <= MOST_NODES) { "the schema is too large" }?
+    match schema {
+        .Bool { value: true } => return c.anything(place)
+        .Object { .. } => {}
+        _ => fail place.refuse("has to be an object")
+    }
+    let keys = keywords(schema, place)?
+    if keys.is_empty() { return c.anything(place) }
+    if keys.len() == 1 {
+        if schema.get_view("$$ref") is .Some(reference) { return c.reference(reference, place)? }
+        if schema.get_view("allOf") is .Some(all) && all.len() == 1 && all.at_view(0) is .Some(only) {
+            return c.node(only, place.inside())?
+        }
+    }
+    let flat = c.flat(schema, place)?
+    for key in ["anyOf", "oneOf"] {
+        let .Some(choices) = flat.get_view(key) else { continue }
+        if !choices.is_array() || choices.len() == 0 { fail place.refuse("needs a list in `$key`") }
+        let rest = without(flat, key)
+        let nodes: Vec<u64> = []
+        for i in 0..choices.len() {
+            let .Some(choice) = choices.at_view(i) else { break }
+            let node = if keywords(rest, place)?.is_empty() {
+                c.node(choice, place.inside())?
+            } else {
+                let inside = c.flat(choice, place.inside())?
+                let both = c.merged(rest, inside, place)?
+                c.node(both, place.inside())?
+            }
+            nodes.push(node)
+        }
+        return c.push(.Either(nodes))
+    }
+    let types = types_of(flat, place)?
+    if flat.get_view("enum").is_some() || flat.get_view("const").is_some() {
+        return c.words(flat, types, place)?
+    }
+    let nodes: Vec<u64> = []
+    for type in types { nodes.push(c.typed(flat, type, place)?) }
+    if nodes.is_empty() { return c.anything(place) }
+    if nodes.len() == 1 { nodes[0] } else { c.push(.Either(nodes)) }
+}
+
+/// The keys of `schema` that say something about a value. Fails if one cannot be kept to.
+priv fn keywords(schema: std.json.Value, place: Place) -> Vec<str> fails { outshine.Error } {
+    let .Object { keys, .. } = schema else { return [] }
+    let all: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if is_note(key) { continue }
+        let is_kept = KEYWORDS.any({ keyword => keyword == key })
+            && !(key == "uniqueItems" && schema.get_view(key) is .Some(value) && value.as_bool() != .Some(false))
+            && !(key == "minProperties" && schema.get_view(key) is .Some(value) && value.as_u64() != .Some(0))
+        if !is_kept { fail place.refuse("has `$key`, which is not supported") }
+        all.push(key.clone())
+    }
+    all
+}
+
+priv fn without(schema: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let fields: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() { if keys.get(i) != key { fields.push((keys.get(i).clone(), values.get(i).clone())) } }
+    outshine.json.object(fields)
+}
+
+/// The node of what `reference` points to, which can be the schema that has it.
+priv fn Compiler.reference(mut c: Compiler, reference: std.json.Value, place: Place) -> u64
+    fails { outshine.Error }
+{
+    let target = c.target(reference, place)?
+    let name = if place.is_raw { "raw ${reference.encode()}" } else { reference.encode() }
+    if c.references.get_cloned(name) is .Some(node) { return node }
+    let node = c.push(.Either([]))
+    c.references.insert(name, node)
+    let to = c.node(target, place.inside())?
+    c.nodes[node] = .Either([to])
+    node
+}
+
+priv fn Compiler.target(c: Compiler, reference: std.json.Value, place: Place) -> std.json.Value
+    fails { outshine.Error }
+{
+    let .Some(text) = reference.as_str() else { fail place.refuse("needs a text in `$$ref`") }
+    let .Some(target) = target(c.schema, text) else {
+        fail place.refuse("refers to `$text`, which it does not have")
+    }
+    target
+}
+
+/// What `reference` points to in `schema`, if that is a path in it.
+pub fn target(schema: std.json.Value, reference: str) -> Option<std.json.Value> {
+    if !reference.starts_with("#") { return .None }
+    follow(schema, reference.split("/"), 1)
+}
+
+/// What the `steps` of a path from `at` on lead to.
+priv fn follow(value: std.json.Value, steps: [str], at: u64) -> Option<std.json.Value> {
+    if at >= steps.len() { return .Some(value.clone()) }
+    let key = steps[at].replace("~1", "/").replace("~0", "~")
+    let next: Option<view std.json.Value> = if value.is_array() {
+        let index: Option<u64> = try std.num.parse_u64(key)
+        value.at_view(index ?? value.len())
+    } else {
+        value.get_view(key)
+    }
+    if next is .Some(inside) { follow(inside, steps, at + 1) } else { .None }
+}
+
+/// `schema` with what it refers to and with all of `allOf` in it, and without its notes.
+priv fn Compiler.flat(mut c: Compiler, schema: std.json.Value, place: Place) -> std.json.Value fails { outshine.Error } {
+    if place.depth > MOST_DEPTH { fail place.refuse("contains itself") }
+    if schema is .Bool { value: true } { return outshine.json.object([]) }
+    if !schema.is_object() { fail place.refuse("has to be an object") }
+    c.spend(schema)?
+    let flat = outshine.json.object([])
+    for key in keywords(schema, place)? {
+        let .Some(value) = schema.get_view(key) else { continue }
+        match key {
+            "$$ref" => {
+                let target = c.target(value, place)?
+                let inside = c.flat(target, place.inside())?
+                flat = c.merged(flat, inside, place)?
+            }
+            "allOf" => for i in 0..value.len() {
+                let .Some(part) = value.at_view(i) else { break }
+                let inside = c.flat(part, place.inside())?
+                flat = c.merged(flat, inside, place)?
+            }
+            _ => {
+                let own = outshine.json.object([(key.clone(), value.to_owned())])
+                flat = if flat.get_view(key).is_some() { c.merged(flat, own, place)? } else { with(flat, key, value) }
+            }
+        }
+    }
+    flat
+}
+
+priv fn with(schema: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let fields: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() { if keys.get(i) != key { fields.push((keys.get(i).clone(), values.get(i).clone())) } }
+    fields.push((key.clone(), value.clone()))
+    outshine.json.object(fields)
+}
+
+/// The schema of what both `a` and `b` allow.
+priv fn Compiler.merged(
+    mut c: Compiler,
+    a: std.json.Value,
+    b: std.json.Value,
+    place: Place,
+) -> std.json.Value fails { outshine.Error } {
+    c.spend(a)?
+    c.spend(b)?
+    let .Object { keys, values } = b else { return a.clone() }
+    let both = a.clone()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let value = values.get(i)
+        let .Some(own) = a.get_view(key) else {
+            both = with(both, key, value)
+            continue
+        }
+        if own == value { continue }
+        let joined: Option<std.json.Value> = match key {
+            "properties" => .Some(joined_fields(own, value))
+            "required" => .Some(joined_lists(own, value))
+            "type" => common_types(own, value)
+            _ => .None
+        }
+        let .Some(joined) = joined else { fail place.refuse("has several `$key`, which is not supported") }
+        both = with(both, key, joined)
+    }
+    allows_fields_of(a, b, place)?
+    allows_fields_of(b, a, place)?
+    both
+}
+
+/// Fails if `closed` forbids a field that `other` has.
+priv fn allows_fields_of(closed: std.json.Value, other: std.json.Value, place: Place) fails { outshine.Error } {
+    if !(closed.get_view("additionalProperties") is .Some(.Bool { value: false })) { return }
+    let .Some(.Object { keys, .. }) = other.get_view("properties") else { return }
+    for i in 0..keys.len() {
+        let is_known = closed.get_view("properties") is .Some(own) && own.get_view(keys.get(i)).is_some()
+        if !is_known { fail place.refuse("forbids `${keys.get(i)}` in one part and has it in another") }
+    }
+}
+
+priv fn joined_fields(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = a else { return b.clone() }
+    let .Object { keys: others, values: their } = b else { return a.clone() }
+    let fields: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        let own = values.get(i).clone()
+        let both = if b.get_view(keys.get(i)) is .Some(other) {
+            outshine.json.object([("allOf", outshine.json.list([own, other.to_owned()]))])
+        } else {
+            own
+        }
+        fields.push((keys.get(i).clone(), both))
+    }
+    for i in 0..others.len() {
+        if a.get_view(others.get(i)).is_none() { fields.push((others.get(i).clone(), their.get(i).clone())) }
+    }
+    outshine.json.object(fields)
+}
+
+/// The items of a list, or a value that stands for a list of only that.
+priv fn items_of(value: std.json.Value) -> Vec<std.json.Value> {
+    if !value.is_array() { return [value.clone()] }
+    let items: Vec<std.json.Value> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(item) { items.push(item.to_owned()) } }
+    items
+}
+
+priv fn joined_lists(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let all = items_of(a)
+    for item in items_of(b) { if !all.contains(item) { all.push(item.clone()) } }
+    outshine.json.list(all)
+}
+
+priv fn common_types(a: std.json.Value, b: std.json.Value) -> Option<std.json.Value> {
+    let theirs = items_of(b)
+    let number: std.json.Value = .Str("number")
+    let integer: std.json.Value = .Str("integer")
+    let common: Vec<std.json.Value> = []
+    for type in items_of(a) {
+        if theirs.contains(type) {
+            common.push(type.clone())
+        } else if type == number && theirs.contains(integer) || type == integer && theirs.contains(number) {
+            common.push(integer.clone())
+        }
+    }
+    if common.is_empty() { .None } else { .Some(outshine.json.list(common)) }
+}
+
+@derive(Copy, Eq)
+priv enum Type { Null, Bool, Integer, Number, String, List, Object }
+
+priv fn Type.named(name: str) -> Option<Type> {
+    match name {
+        "null" => .Some(.Null)
+        "boolean" => .Some(.Bool)
+        "integer" => .Some(.Integer)
+        "number" => .Some(.Number)
+        "string" => .Some(.String)
+        "array" => .Some(.List)
+        "object" => .Some(.Object)
+        _ => .None
+    }
+}
+
+/// The types that `schema` allows. None if it does not say so, and then the one that its keywords
+/// are about.
+priv fn types_of(schema: std.json.Value, place: Place) -> Vec<Type> fails { outshine.Error } {
+    let types: Vec<Type> = []
+    if schema.get_view("type") is .Some(type) {
+        for name in items_of(type) {
+            let .Some(type) = Type.named(name.as_str() ?? "") else {
+                fail place.refuse("has the type ${name.encode()}, which is unknown")
+            }
+            if !types.contains(type) { types.push(type) }
+        }
+        if types.is_empty() { fail place.refuse("allows no type") }
+    } else if schema.get_view("enum").is_none() && schema.get_view("const").is_none() {
+        let about: Vec<(Type, Vec<str>)> = [
+            (.Object, ["properties", "required", "additionalProperties"])
+            (.List, ["items", "prefixItems", "minItems", "maxItems"])
+            (.String, ["pattern", "format", "minLength", "maxLength"])
+            (.Number, ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"])
+        ]
+        for (type, keys) in about {
+            if keys.any({ key => schema.get_view(key).is_some() }) { types.push(type) }
+        }
+        if types.len() > 1 { fail place.refuse("needs a `type`") }
+    }
+    let can_be_null = schema.get_view("nullable") is .Some(nullable) && nullable.as_bool() == .Some(true)
+    if can_be_null && !types.is_empty() && !types.contains(.Null) { types.push(.Null) }
+    types
+}
+
+priv fn Type.has(t: Type, value: std.json.Value) -> bool {
+    match value {
+        .Null => t == .Null
+        .Bool { .. } => t == .Bool
+        .Number { value: number } => t == .Number || t == .Integer && is_whole(number.text)
+        .Str { .. } => t == .String
+        .List { .. } => t == .List
+        .Object { .. } => t == .Object
+    }
+}
+
+priv fn is_whole(number: str) -> bool { !number.contains(".") && !number.contains("e") && !number.contains("E") }
+
+/// The node of the values that `schema` lists.
+priv fn Compiler.words(mut c: Compiler, schema: std.json.Value, types: [Type], place: Place) -> u64
+    fails { outshine.Error }
+{
+    let words: Vec<str> = []
+    for key in keywords(schema, place)? {
+        let is_known = key == "enum" || key == "const" || key == "type" || key == "nullable" || key == "format"
+        if !is_known { fail place.refuse("has `$key` beside a list of values, which is not supported") }
+    }
+    let constant = schema.get_view("const")
+    let values = if schema.get_view("enum") is .Some(all) {
+        items_of(all)
+    } else if constant is .Some(only) {
+        [only.to_owned()].to_vec()
+    } else {
+        []
+    }
+    if schema.get_view("nullable") is .Some(nullable) && nullable.as_bool() == .Some(true) { values.push(.Null) }
+    for value in values {
+        let is_allowed = (types.is_empty() || types.any({ type => type.has(value) }))
+            && (constant.is_none() || constant == .Some(value))
+        if !is_allowed { continue }
+        let word = if place.is_raw && value.as_str() is .Some(text) { text } else { value.encode() }
+        if !words.contains(word) { words.push(word) }
+    }
+    if words.is_empty() { fail place.refuse("lists no value that it allows") }
+    words.sort()
+    c.push(.Words(words))
+}
+
+/// The node of the values of `type`.
+priv fn Compiler.typed(mut c: Compiler, schema: std.json.Value, type: Type, place: Place) -> u64
+    fails { outshine.Error }
+{
+    match type {
+        .Null => c.push(.Words(["null"]))
+        .Bool => c.push(.Words(["false", "true"]))
+        .Integer | .Number => c.number(schema, type == .Integer, place)?
+        .String => c.text(schema, place)?
+        .List => c.list(schema, place)?
+        .Object => c.object(schema, place)?
+    }
+}
+
+priv fn Compiler.number(mut c: Compiler, schema: std.json.Value, is_whole: bool, place: Place) -> u64
+    fails { outshine.Error }
+{
+    let bounds: Vec<Option<outshine.ranges.Bound>> = []
+    for (key, open_key) in [("minimum", "exclusiveMinimum"), ("maximum", "exclusiveMaximum"), ("multipleOf", "")] {
+        let closed = schema.get_view(key)
+        let open = schema.get_view(open_key)
+        // An older form has a flag here.
+        let is_flag = open is .Some(.Bool { .. })
+        if closed.is_some() && open.is_some() && !is_flag { fail place.refuse("has both `$key` and `$open_key`, which is not supported") }
+        let is_open = if is_flag { open is .Some(.Bool { value: true }) } else { open.is_some() }
+        let bound = if is_flag || open.is_none() { closed } else { open }
+        match bound {
+            .None => bounds.push(.None)
+            .Some(.Number { value }) => bounds.push(.Some(outshine.ranges.Bound.parse(value.text, is_open)))
+            .Some(_) => fail place.refuse("needs a number in `$key`")
+        }
+    }
+    let .Some(range) = outshine.ranges.Range.new(is_whole, bounds[0], bounds[1], bounds[2]) else {
+        fail place.refuse("allows no number that the server can write")
+    }
+    c.push(.Number(range))
+}
+
+priv fn size(schema: std.json.Value, key: str, place: Place) -> Option<u64> fails { outshine.Error } {
+    let .Some(value) = schema.get_view(key) else { return .None }
+    let .Some(size) = value.as_u64() else { fail place.refuse("needs a whole number in `$key`") }
+    .Some(size)
+}
+
+priv fn Compiler.text(mut c: Compiler, schema: std.json.Value, place: Place) -> u64 fails { outshine.Error } {
+    let least = size(schema, "minLength", place)? ?? 0
+    let most = size(schema, "maxLength", place)?
+    if most is .Some(most) && most < least { fail place.refuse("allows no text") }
+    let pattern: Option<str> = .None
+    if schema.get_view("pattern") is .Some(value) {
+        let .Some(text) = value.as_str() else { fail place.refuse("needs a text in `pattern`") }
+        pattern = .Some(text)
+    }
+    // Beside a pattern a format is only a note, as it is to most validators.
+    if pattern.is_none() && schema.get_view("format") is .Some(value) && value != std.json.Value.Str("enum") {
+        let .Some(known) = format(value.as_str() ?? "") else {
+            fail place.refuse("has the format ${value.encode()}, which is not supported")
+        }
+        pattern = .Some(known)
+    }
+    let text = match pattern {
+        .Some(pattern) => match try outshine.regex.Regex.parse(pattern, least, most) {
+            .Ok(pattern) => outshine.grammar.Text { pattern: .Some(pattern) }
+            .Err(error) => fail place.refuse("has a problem: ${error.text()}")
+        }
+        .None => outshine.grammar.Text { least, most }
+    }
+    c.push(if place.is_raw { .Raw(text) } else { .Quoted(text) })
+}
+
+/// A pattern of the texts in the format `name`.
+priv fn format(name: str) -> Option<str> {
+    let year = "\\d{4}"
+    let leap_year = "(\\d\\d(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)"
+    let days = "(0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)|02-(0[1-9]|1\\d|2[0-8])"
+    let date = "($year-($days)|$leap_year-02-29)"
+    let hour = "([01]\\d|2[0-3])"
+    let time = "$hour:[0-5]\\d:[0-5]\\d(\\.\\d{1,9})?(Z|[+-]$hour:[0-5]\\d)"
+    let count = "\\d{1,9}"
+    let clock = "T(${count}H(${count}M(${count}S)?)?|${count}M(${count}S)?|${count}S)"
+    let days_on = "(${count}Y(${count}M(${count}D)?)?|${count}M(${count}D)?|${count}D)"
+    let label = "[A-Za-z0-9]+(-+[A-Za-z0-9]+)*"
+    let byte = "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)"
+    let group = "[0-9A-Fa-f]{1,4}"
+    let hex = "[0-9A-Fa-f]"
+    let letter = "([A-Za-z0-9._~!$$&'()*+,;=:@-]|%$hex$hex)"
+    let pattern = match name {
+        "date" => date
+        "time" => time
+        "date-time" => "${date}T$time"
+        "duration" => "P(${count}W|$days_on($clock)?|$clock)"
+        "email" => "[A-Za-z0-9_+-]+(\\.[A-Za-z0-9_+-]+)*@($label\\.)+[A-Za-z]{2,24}"
+        "hostname" => "$label(\\.$label)*"
+        "uri" => {
+            "[A-Za-z][A-Za-z0-9+.-]*:(//$letter+(/($letter|/)*)?|$letter($letter|/)*)(\\?($letter|[/?])*)?(#($letter|[/?])*)?"
+        }
+        "ipv4" => "$byte(\\.$byte){3}"
+        "ipv6" => {
+            let g = group
+            let forms = [
+                "($g:){7}$g", "($g:){1,7}:", "($g:){1,6}:$g", "($g:){1,5}(:$g){1,2}", "($g:){1,4}(:$g){1,3}"
+                "($g:){1,3}(:$g){1,4}", "($g:){1,2}(:$g){1,5}", "$g:(:$g){1,6}", ":((:$g){1,7}|:)"
+            ]
+            "(${std.text.join(forms.to_vec(), "|")})"
+        }
+        "uuid" => "$hex{8}-$hex{4}-$hex{4}-$hex{4}-$hex{12}"
+        _ => return .None
+    }
+    .Some("^$pattern$$")
+}
+
+priv fn Compiler.list(mut c: Compiler, schema: std.json.Value, place: Place) -> u64 fails { outshine.Error } {
+    let least = size(schema, "minItems", place)? ?? 0
+    let most = size(schema, "maxItems", place)?
+    let inside = place.to("items")
+    // An older form has the kinds of the first items in `items`.
+    let items = schema.get_view("items")
+    let is_older = items is .Some(items) && items.is_array()
+    let kinds = if is_older { items } else { schema.get_view("prefixItems") }
+    let others = if is_older { schema.get_view("additionalItems") } else { items }
+    let first: Vec<u64> = []
+    if kinds is .Some(kinds) { for kind in items_of(kinds) { first.push(c.node(kind, inside)?) } }
+    let rest = c.others(others, inside)?
+    let is_impossible = most is .Some(most) && most < least || rest.is_none() && first.len() < least
+    if is_impossible { fail place.refuse("allows no list") }
+    c.push(.List(outshine.grammar.List { first, rest, least, most }))
+}
+
+/// The node of items or fields that have no schema of their own, unless `schema` forbids them.
+priv fn Compiler.others(mut c: Compiler, schema: Option<view std.json.Value>, place: Place) -> Option<u64>
+    fails { outshine.Error }
+{
+    match schema {
+        .None => .Some(c.anything(place))
+        .Some(.Bool { value: false }) => .None
+        .Some(own) => .Some(c.node(own, place)?)
+    }
+}
+
+/// The names of the fields of `schema` with what it says about each, in the order that it asks for.
+priv fn fields_of(schema: std.json.Value, place: Place) -> Vec<(str, std.json.Value)> fails { outshine.Error } {
+    let fields: Vec<(str, std.json.Value)> = []
+    if schema.get_view("properties") is .Some(properties) {
+        let .Object { keys, values } = properties else { fail place.refuse("needs an object in `properties`") }
+        if schema.get_view("propertyOrdering") is .Some(order) {
+            for name in items_of(order) {
+                let name = name.as_str() ?? ""
+                if properties.get_view(name) is .Some(value) && !fields.any({ field => field.0 == name }) {
+                    fields.push((name.clone(), value.to_owned()))
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if !fields.any({ field => field.0 == name }) { fields.push((name.clone(), values.get(i).clone())) }
+        }
+    }
+    fields
+}
+
+/// The names in `required`.
+priv fn required_of(schema: std.json.Value, place: Place) -> Vec<str> fails { outshine.Error } {
+    let names: Vec<str> = []
+    if schema.get_view("required") is .Some(required) {
+        if !required.is_array() { fail place.refuse("needs a list in `required`") }
+        for name in items_of(required) {
+            let .Some(name) = name.as_str() else { fail place.refuse("needs texts in `required`") }
+            names.push(name)
+        }
+    }
+    names
+}
+
+priv fn Compiler.object(mut c: Compiler, schema: std.json.Value, place: Place) -> u64 fails { outshine.Error } {
+    let known = fields_of(schema, place)?
+    let required = required_of(schema, place)?
+    let more = schema.get_view("additionalProperties")
+    let rest: Option<u64> = if more.is_none() && !known.is_empty() { .None } else { c.others(more, place.to("additionalProperties"))? }
+    let fields: Vec<outshine.grammar.Field> = []
+    for (name, kind) in known {
+        let node = c.node(kind, place.to(name))?
+        fields.push(.quoted(name.clone(), node, required.contains(name)))
+    }
+    for name in required {
+        if known.any({ field => field.0 == name }) { continue }
+        let .Some(node) = rest else { fail place.refuse("requires `$name`, which it does not have") }
+        fields.push(.quoted(name.clone(), node, true))
+    }
+    c.push(.Object(outshine.grammar.Object { fields, rest }))
+}
+
+priv fn Compiler.parameters(mut c: Compiler, schema: std.json.Value) -> u64 fails { outshine.Error } {
+    let place = Place { path: "", depth: 0, is_raw: false }
+    let flat = c.flat(schema, place)?
+    if types_of(flat, place)? != [.Object] || flat.get_view("anyOf").is_some() || flat.get_view("oneOf").is_some() {
+        fail place.refuse("of a strict tool has to be one of an object, without alternatives")
+    }
+    let known = fields_of(flat, place)?
+    let required = required_of(flat, place)?
+    let fields: Vec<outshine.grammar.Field> = []
+    for (name, kind) in known {
+        for char in name.chars() {
+            let is_plain = char >= 0x80 || std.text.is_ascii_alnum(char.to_u8()) || "_.- $$".contains(std.text.from_scalar(char))
+            if !is_plain { fail place.refuse("has the parameter `$name`, whose name is not supported") }
+        }
+        let inside = place.to(name)
+        let node = c.node(kind, Place { path: inside.path, depth: 1, is_raw: true })?
+        fields.push(.parameter(name.clone(), node, required.contains(name)))
+    }
+    for name in required {
+        if !known.any({ field => field.0 == name }) { fail place.refuse("requires `$name`, which it does not have") }
+    }
+    fields.push(.call_end())
+    c.push(.Object(outshine.grammar.Object { fields, rest: .None, is_call: true }))
+}
+
+/// The node of any value.
+priv fn Compiler.anything(mut c: Compiler, place: Place) -> u64 {
+    // Whoever reads a call takes a text for what it spells.
+    if place.is_raw { return c.push(.Raw(outshine.grammar.Text {})) }
+    if c.anything is .Some(node) { return node }
+    let any = c.push(.Either([]))
+    c.anything = .Some(any)
+    let choices: Vec<u64> = [c.push(.Quoted(outshine.grammar.Text {}))]
+    if outshine.ranges.Range.new(false, .None, .None, .None) is .Some(range) { choices.push(c.push(.Number(range))) }
+    choices.push(c.push(.Words(["false", "null", "true"])))
+    choices.push(c.push(.List(outshine.grammar.List { first: [], rest: .Some(any), least: 0, most: .None })))
+    choices.push(c.push(.Object(outshine.grammar.Object { fields: [], rest: .Some(any) })))
+    c.nodes[any] = .Either(choices)
+    any
+}
+
+/// Leaves out what no text can end, such as an object that needs another one of its kind inside.
+priv fn Compiler.finish(move c: Compiler, root: u64) -> outshine.grammar.Grammar fails { outshine.Error } {
+    let nodes = c.nodes
+    let ends: Vec<bool> = Vec.filled(nodes.len(), false)
+    let has_changed = true
+    while has_changed {
+        has_changed = false
+        for i in 0..nodes.len() {
+            if ends[i] { continue }
+            ends[i] = match nodes[i] {
+                .Words(_) | .Quoted(_) | .Raw(_) | .Number(_) => true
+                .List(list) => {
+                    let required = list.first[..std.num.min(list.least, list.first.len())]
+                    let rest = list.least <= list.first.len() || list.rest is .Some(node) && ends[node]
+                    rest && required.all({ node => ends[node] })
+                }
+                .Object(object) => {
+                    let last = object.fields.len() - if object.is_call { 1 } else { 0 }
+                    object.fields[..last].all({ field => !field.is_required || ends[field.node] })
+                }
+                .Either(choices) => choices.any({ node => ends[node] })
+            }
+            if ends[i] { has_changed = true }
+        }
+    }
+    if !ends[root] { fail .Invalid("the schema allows no value that ends") }
+    let finished = Vec.with_capacity<outshine.grammar.Node>(nodes.len())
+    for i in 0..nodes.len() {
+        finished.push(match nodes[i] {
+            .Either(_) => .Either(choices_of(nodes, ends, i))
+            .List(list) => {
+                let fitting = list.first.view_of().find_index({ node => !ends[node] }) ?? list.first.len()
+                let rest: Option<u64> = if list.rest is .Some(node) && ends[node] && fitting == list.first.len() { list.rest } else { .None }
+                .List(outshine.grammar.List { first: list.first[..fitting].to_vec(), rest, least: list.least, most: list.most })
+            }
+            .Object(object) => {
+                let fields = [f.clone() for f in object.fields if object.is_call && f.name.is_empty() || ends[f.node]]
+                let rest: Option<u64> = if object.rest is .Some(node) && ends[node] { object.rest } else { .None }
+                .Object(outshine.grammar.Object { fields, rest, is_call: object.is_call })
+            }
+            node => node.clone()
+        })
+    }
+    outshine.grammar.Grammar { nodes: finished, root }
+}
+
+/// The nodes that the choice `from` leads to through other choices.
+priv fn choices_of(nodes: [outshine.grammar.Node], ends: [bool], from: u64) -> Vec<u64> {
+    let seen: Vec<u64> = [from]
+    let found: Vec<u64> = []
+    let at: u64 = 0
+    while at < seen.len() {
+        if nodes[seen[at]] is .Either(choices) {
+            for node in choices { if ends[node] && !seen.contains(node) { seen.push(node) } }
+        } else {
+            found.push(seen[at])
+        }
+        at += 1
+    }
+    found
+}

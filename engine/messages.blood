@@ -28,7 +28,7 @@ pub struct Request {
     pub thinking: Option<Thinking>
     pub output_config: Option<OutputConfig>
     /// The older place of `output_config.format`.
-    pub output_format: outshine.json.Presence = .Absent
+    pub output_format: Option<Format> = .None
     pub mcp_servers: Vec<std.json.Value> = []
     pub container: outshine.json.Presence = .Absent
 }
@@ -45,10 +45,26 @@ pub enum ToolChoice {
     Tool { name: str, disable_parallel_tool_use: bool = false }
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct OutputConfig {
     pub effort: Option<outshine.prompt.Effort>
-    pub format: outshine.json.Presence = .Absent
+    pub format: Option<Format> = .None
+}
+
+/// What a reply has to be when it speaks to the user.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Format {
+    JsonSchema { schema: outshine.json.Plain }
+    /// Any object. Others than the Messages API have this, and do not tell the model about it.
+    JsonObject
+}
+
+priv fn Format.grammar(f: Format) -> outshine.grammar.Grammar fails { outshine.Error } {
+    match f {
+        .JsonSchema { schema } => outshine.schema.compile(schema.value)?
+        .JsonObject => outshine.schema.any_object()?
+    }
 }
 
 /// The levels as the Messages API names them.
@@ -359,6 +375,8 @@ pub struct Tool {
     pub type: Option<str> = .None
     pub input_schema: outshine.json.Plain = outshine.json.Plain { value: .Null }
     pub defer_loading: bool = false
+    /// Whether calls have to keep to `input_schema`.
+    pub strict: Option<bool> = .None
     pub within: Namespace = .None
 }
 
@@ -397,6 +415,8 @@ pub struct Prepared {
     /// How many of `messages` the next request repeats, if it goes on from this one.
     pub settled: u64
     pub tools: std.json.Value
+    /// The schema of the reply for the chat template, or null.
+    pub format: std.json.Value = .Null
     /// Each with its base64.
     pub media: Vec<(outshine.media.Media, str)>
     pub effort: outshine.prompt.Effort
@@ -408,9 +428,9 @@ pub fn Prepared.render(mut p: Prepared, prompt: outshine.prompt.Prompt) -> (str,
     needs { std.tasks.Tasks } fails { outshine.Error }
 {
     let Settled { text, calls } = std.mem.replace(mut p.before, Settled {})
-    prompt.render_more(mut text, p.messages, p.tools, p.effort, 0, p.settled)?
+    prompt.render_more(mut text, p.messages, p.tools, p.effort, p.format, 0, p.settled)?
     let settled = Settled { text: text.clone(), calls }
-    prompt.render_more(mut text, p.messages, p.tools, p.effort, p.settled, p.messages.len())?
+    prompt.render_more(mut text, p.messages, p.tools, p.effort, p.format, p.settled, p.messages.len())?
     (text, settled)
 }
 
@@ -440,6 +460,7 @@ priv struct Instructions {
     system: Vec<Block>
     tools: Vec<Tool>
     shows_tools: bool
+    format: Option<Format>
     effort: outshine.prompt.Effort
 }
 
@@ -460,6 +481,8 @@ pub struct Generation {
     pub stop_sequences: Vec<str>
     pub tools: Vec<Tool>
     pub calls: Calls
+    /// What the reply says to the user, unless that is up to the model.
+    pub format: Option<outshine.grammar.Grammar> = .None
     pub reasoning: Reasoning
 }
 
@@ -472,10 +495,12 @@ pub struct Calls {
     pub required: bool = false
     /// Whether it ends after its first call.
     pub at_most_one: bool = false
+    /// The parameters of the tools that a call has to keep to.
+    pub strict: Vec<(str, outshine.grammar.Grammar)> = []
 }
 
-/// What the choice asks of a reply that can call `tools`.
-priv fn ToolChoice.calls(move c: ToolChoice, tools: [Tool]) -> Calls fails { outshine.Error } {
+/// What the choice asks of a reply that can call `tools`, and whose answer can have a format.
+priv fn ToolChoice.calls(move c: ToolChoice, tools: [Tool], has_format: bool) -> Calls fails { outshine.Error } {
     let calls = match move c {
         .None => return Calls {}
         .Auto { names, disable_parallel_tool_use } => {
@@ -492,6 +517,15 @@ priv fn ToolChoice.calls(move c: ToolChoice, tools: [Tool]) -> Calls fails { out
     }
     for name in calls.allowed {
         outshine.ensure(position(tools, name).is_some()) { "tool_choice names the unknown tool $name" }?
+    }
+    for tool in tools {
+        if tool.strict != .Some(true) { continue }
+        let grammar = outshine.schema.compile_call(tool.input_schema.value) catch { e => fail e.during("tool ${tool.name}") }
+        calls.strict.push((tool.name.clone(), grammar))
+    }
+    // Who holds the reply to a schema has to know every message that it can have.
+    if calls.allowed.is_empty() && (has_format || !calls.strict.is_empty()) {
+        calls.allowed = [tool.name.clone() for tool in tools]
     }
     calls
 }
@@ -1040,16 +1074,8 @@ priv fn Request.validate(r: Request) fails { outshine.Error } {
     outshine.ensure(top_p > 0.0 && top_p <= 1.0) { "top_p must be in (0,1]" }?
     outshine.ensure(r.top_k != .Some(0)) { "top_k must be positive" }?
     outshine.ensure(!r.stop_sequences.any({ stop => stop.is_empty() })) { "stop sequences cannot be empty" }?
-    outshine.ensure(!(r.output_config is .Some(config) && config.format == .Present)) { no_schemas("output_config.format") }?
-    outshine.ensure(r.output_format == .Absent) { no_schemas("output_format") }?
     outshine.ensure(r.mcp_servers.is_empty()) { "mcp_servers is not supported; the client has to run the tools" }?
     outshine.ensure(r.container == .Absent) { "container is not supported; the client has to run the tools" }?
-}
-
-/// Claude Code asks for the title of a session with a schema. If the refusal starts with these words,
-/// it asks again without one and sends none for the rest of the session.
-priv fn no_schemas(field: str) -> str {
-    "$field: Extra inputs are not permitted, as the server does not support schemas yet; describe the format in the prompt"
 }
 
 /// How much to think, which without an effort depends on whether to think at all.
@@ -1070,8 +1096,11 @@ pub fn Request.prepare(
     let shows_tools = r.tool_choice != .None
     let reasoning = if r.thinking is .Some(thinking) { thinking.reasoning() } else { Reasoning.Dropped }
     let effort = r.effort()
+    let format = if r.output_config is .Some(config) && config.format.is_some() { config.format.clone() } else { r.output_format }
+    let grammar: Option<outshine.grammar.Grammar> = if format is .Some(format) { .Some(format.grammar()?) } else { .None }
+    let schema: std.json.Value = if format is .Some(.JsonSchema { schema }) { schema.value.clone() } else { .Null }
     let system: Vec<Block> = if move r.system is .Some(content) { without_billing(into_blocks(content)) } else { [] }
-    let instructions = Instructions { system, tools: r.tools, shows_tools, effort }
+    let instructions = Instructions { system, tools: r.tools, shows_tools, format, effort }
     let is_begun = begun.is_some()
     let (before, conversation) = match move begun {
         .Some(Begun { settled, instructions: earlier, context, .. }) => {
@@ -1107,6 +1136,7 @@ pub fn Request.prepare(
         messages
         settled
         tools: if shows_tools && !is_begun { tools.definitions() } else { .Null }
+        format: schema
         media
         effort
         generation: Generation {
@@ -1117,7 +1147,8 @@ pub fn Request.prepare(
             top_k: r.top_k ?? 64
             seed: r.seed
             stop_sequences: r.stop_sequences
-            calls: r.tool_choice.calls(tools.available)?
+            calls: r.tool_choice.calls(tools.available, grammar.is_some())?
+            format: grammar
             tools: if shows_tools { tools.available } else { [] }
             reasoning
         }
@@ -1138,47 +1169,61 @@ priv fn Conversation.is_settled(c: Conversation) -> bool {
     count == 0 || outshine.json.text(c.messages[count - 1], "role") != .Some("assistant")
 }
 
-/// What a JSON schema allows, as far as the reading of a parameter depends on it.
+/// The types that a JSON schema allows, as far as the reading of a parameter depends on them.
 @derive(Copy, Default)
 priv struct Types {
     string: bool
     null: bool
-    /// Any other type that the schema names.
-    other: bool
+    bool: bool
+    number: bool
+    list: bool
+    object: bool
     /// It can allow types that it does not name.
     unnamed: bool
 }
+
+/// References that lead to each other at most. More of them go in circles.
+const REFERENCES: u64 = 16
 
 /// Those of the parameter `name` of a tool.
 priv fn Types.of(input_schema: std.json.Value, name: str) -> Types {
     let types: Types = std.Default.default()
     if input_schema.get_view("properties") is .Some(all) && all.get_view(name) is .Some(schema) {
-        types.add(schema)
+        types.add(schema, input_schema, REFERENCES)
     } else {
         types.unnamed = true
     }
     types
 }
 
-priv fn Types.add(mut t: Types, schema: std.json.Value) {
+/// Adds those of `schema`, which is a part of `whole`.
+priv fn Types.add(mut t: Types, schema: std.json.Value, whole: std.json.Value, references: u64) {
+    if outshine.json.text(schema, "$$ref") is .Some(reference) && references > 0 {
+        if outshine.schema.target(whole, reference) is .Some(target) {
+            t.add(target, whole, references - 1)
+            return
+        }
+    }
     for key in ["anyOf", "oneOf"] {
         if schema.get_view(key) is .Some(members) && members.is_array() {
             for i in 0..members.len() {
-                if members.at_view(i) is .Some(member) { t.add(member) }
+                if members.at_view(i) is .Some(member) { t.add(member, whole, references) }
             }
             return
         }
     }
-    let .Some(type) = schema.get_view("type") else {
-        t.unnamed = true
-        return
-    }
-    match type {
-        .Str { value } => t.add_name(value)
-        .List { items } => for i in 0..items.len() {
+    match schema.get_view("type") {
+        .Some(.Str { value }) => t.add_name(value)
+        .Some(.List { items }) => for i in 0..items.len() {
             if items.get(i) is .Str(name) { t.add_name(name) }
         }
-        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => { t.unnamed = true }
+        _ => if schema.get_view("enum") is .Some(.List { items }) {
+            for i in 0..items.len() { t.add_kind(items.get(i)) }
+        } else if schema.get_view("const") is .Some(value) {
+            t.add_kind(value)
+        } else {
+            t.unnamed = true
+        }
     }
 }
 
@@ -1186,18 +1231,43 @@ priv fn Types.add_name(mut t: Types, name: str) {
     match name {
         "string" => { t.string = true }
         "null" => { t.null = true }
-        _ => { t.other = true }
+        "boolean" => { t.bool = true }
+        "integer" | "number" => { t.number = true }
+        "array" => { t.list = true }
+        "object" => { t.object = true }
+        _ => { t.unnamed = true }
     }
 }
 
-/// ATEM leaves strings unquoted. Where the schema also allows other types, what is no JSON
-/// is a string.
-priv fn atem_parameter(types: Types, move raw: str) -> std.json.Value fails { std.json.Bad } {
-    if types.string && !types.other && !types.unnamed && !(types.null && raw == "null") {
-        return .Str(raw)
+priv fn Types.add_kind(mut t: Types, value: std.json.Value) {
+    match value {
+        .Str { .. } => { t.string = true }
+        .Null => { t.null = true }
+        .Bool { .. } => { t.bool = true }
+        .Number { .. } => { t.number = true }
+        .List { .. } => { t.list = true }
+        .Object { .. } => { t.object = true }
     }
+}
+
+priv fn Types.has(t: Types, value: std.json.Value) -> bool {
+    t.unnamed || match value {
+        .Str { .. } => t.string
+        .Null => t.null
+        .Bool { .. } => t.bool
+        .Number { .. } => t.number
+        .List { .. } => t.list
+        .Object { .. } => t.object
+    }
+}
+
+/// ATEM leaves strings unquoted. Where the schema also allows other types, what is no JSON of
+/// these is a string.
+priv fn atem_parameter(types: Types, move raw: str) -> std.json.Value fails { std.json.Bad } {
+    let has_other = types.bool || types.number || types.list || types.object || types.unnamed
+    if types.string && !has_other && !(types.null && raw == "null") { return .Str(raw) }
     match try std.json.decode<outshine.json.Plain>(raw) {
-        .Ok(parsed) => parsed.value
+        .Ok(parsed) => if types.string && !types.has(parsed.value) { .Str(raw) } else { parsed.value }
         .Err(bad) => if types.string || types.unnamed { .Str(raw) } else { fail bad }
     }
 }
@@ -1234,13 +1304,17 @@ pub fn tool_block(body: str, recipient: str, tools: [Tool], move id: str) -> Blo
         }
         let .Some(start) = std.text.find_sub_in(body, at, end, PARAMETER) else { break }
         let (name, from) = until(body, start + PARAMETER.len(), "\">", "invalid tool parameter")?
-        let (value, next) = until(body, from, "</atem:parameter>", "incomplete tool parameter")?
-        at = next
         if fields.any({ field => field.0 == name }) { fail .Failed("duplicate tool parameter") }
-        match try atem_parameter(Types.of(schema, name), value.to_owned()) {
-            .Ok(parsed) => fields.push((name.to_owned(), parsed))
-            .Err(_) => fail .Failed("invalid parameter $name")
+        let types = Types.of(schema, name)
+        let (value, next) = until(body, from, outshine.grammar.PARAMETER_END, "incomplete tool parameter")?
+        let parsed = try atem_parameter(types, value.to_owned())
+        // A text in JSON can hold the end tag too.
+        while parsed.is_err() {
+            next = until(body, next, outshine.grammar.PARAMETER_END, "invalid parameter $name")?.1
+            parsed = try atem_parameter(types, body[from..next - outshine.grammar.PARAMETER_END.len()].clone())
         }
+        at = next
+        if move parsed is .Ok(parsed) { fields.push((name.to_owned(), parsed)) }
     }
     if schema.get_view("required") is .Some(required) {
         for i in 0..required.len() {

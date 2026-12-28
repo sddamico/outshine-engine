@@ -152,8 +152,8 @@ test "threads that share a prompt write what one would" {
             let size = tape.uint_span(1, 4)
             let parts = ""
             let rendered: Result<(), outshine.Error> = try {
-                p.render_more(mut parts, turns, tools, .Medium, 0, cut, size)?
-                p.render_more(mut parts, turns, tools, .Medium, cut, turns.len(), size)?
+                p.render_more(mut parts, turns, tools, .Medium, .Null, 0, cut, size)?
+                p.render_more(mut parts, turns, tools, .Medium, .Null, cut, turns.len(), size)?
             }
             let .Ok(whole) = try p.render(turns, tools, .Medium) else { return false }
             rendered.is_ok() && parts == whole

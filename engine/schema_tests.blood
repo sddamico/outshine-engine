@@ -1,0 +1,272 @@
+namespace outshine.schema
+
+/// JSON with `'` for its quotes.
+fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text.replace("'", "\""))? }
+
+fn grammar(schema: str) -> outshine.grammar.Grammar fails { outshine.Error, std.json.Bad } { compile(json(schema)?)? }
+
+/// Whether `text` can be written to its end, and then ends.
+fn takes(g: outshine.grammar.Grammar, text: str) -> bool {
+    let reading = g.start()
+    for i in 0..text.len() {
+        let .Some(next) = g.read(reading, std.bytes.of_str(text)[i..i + 1]) else { return false }
+        reading = next
+    }
+    // Pieces of any length read the same.
+    let whole = g.read(g.start(), text)
+    whole is .Some(whole) && whole == reading && g.can_end(reading)
+}
+
+test "values of every type are written" {
+    let cases: Vec<(str, Vec<str>, Vec<str>)> = [
+        ("{'type':'string'}", ["\"a \\\"b\\\" \\u00e9 \\ud83d\\ude00 é😀\"", "\"\""], ["\"a", "a", "\"\\x\"", "\"\\ud83d\""])
+        ("{'type':'integer'}", ["12", "-3"], ["1.5", "\"1\""])
+        ("{'type':'number','minimum':0}", ["0.5", "7"], ["-1", "1e2"])
+        ("{'type':'boolean'}", ["true", "false"], ["null", "truth"])
+        ("{'type':['string','null']}", ["null", "\"null\""], ["1", "nul"])
+        ("{'type':'integer','nullable':true}", ["null", "1"], ["\"\"", "nil"])
+        ("{'enum':['a','ab',1,null,{'k':[1]}]}", ["\"ab\"", "{\"k\":[1]}"], ["\"b\"", "2"])
+        ("{'type':'string','enum':['a','ab',1]}", ["\"a\"", "\"ab\""], ["1", "\"abc\""])
+        ("{'const':'x'}", ["\"x\"", "\"x\""], ["\"y\"", "x"])
+        ("{}", ["[1, {\"a\": null}, \"b\"]", "3"], ["[1,]", "{\"a\"}"])
+        ("true", ["{\n  \"a\": [\n    1\n  ]\n}", "[]"], ["{a:1}", " 1"])
+        ("{'type':'array','items':{'type':'integer'},'minItems':1,'maxItems':3}", ["[1]", "[1, 2, 3]"], ["[]", "[1,2,3,4]"])
+        ("{'type':'array','prefixItems':[{'type':'string'},{'type':'integer'}],'items':false}", ["[\"a\",1]", "[\"a\"]"], ["[1]", "[\"a\",1,2]"])
+        ("{'type':'string','minLength':2,'maxLength':3}", ["\"é😀\"", "\"\\n\\u0041b\""], ["\"a\"", "\"abcd\""])
+        ("{'type':'string','pattern':'^[a-z\\\"]+$'}", ["\"ab\\\"\"", "\"\\u0061\""], ["\"A\"", "\"\\u0041\""])
+        ("{'type':'string','format':'uuid','pattern':'^[ab]+$'}", ["\"ab\""], ["\"c\""])
+    ]
+    for (schema, inside, outside) in cases {
+        let g = grammar(schema)?
+        for text in inside { assert takes(g, text) }
+        for text in outside { assert !takes(g, text) }
+    }
+}
+
+test "objects have their fields in order" {
+    let g = grammar("{'type':'object','properties':{'a':{'type':'integer'},'b':{'type':'string'},'ab':{'type':'null'}},'required':['b']}")?
+    for text in ["{\"a\":1,\"b\":\"x\",\"ab\":null}", "{\"b\":\"x\"}", "{ \"a\": 1, \"b\": \"\" }", "{\n\t\"b\": \"x\"\n}"] { assert takes(g, text) }
+    for text in ["{\"b\":\"x\",\"a\":1}", "{\"a\":1}", "{}", "{\"b\":\"x\",\"c\":1}", "{\"b\":\"x\",}", "{\"b\" :\"x\"}"] { assert !takes(g, text) }
+    let open = grammar("{'type':'object','properties':{'a':{'type':'integer'}},'additionalProperties':{'type':'boolean'}}")?
+    assert takes(open, "{\"a\":1,\"b\":true,\"\\u00e9\":false}") && takes(open, "{\"c\":true}") && takes(open, "{}")
+    assert !takes(open, "{\"b\":1}") && !takes(open, "{\"\\u0061\":true}") && !takes(open, "{\"b\":true,\"a\":1}")
+    let asked = grammar("{'type':'object','properties':{'a':{},'b':{}},'propertyOrdering':['b','a'],'required':['a','b']}")?
+    assert takes(asked, "{\"b\":1,\"a\":2}") && !takes(asked, "{\"a\":2,\"b\":1}")
+}
+
+test "the patterns that Zod writes are kept to" {
+    for (pattern, inside, outside) in [
+        ("^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$$", "a.b@c.io", "a..b@c.io")
+        ("^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000)$$",
+            "123e4567-e89b-42d3-a456-426614174000", "123e4567-e89b-92d3-a456-426614174000")
+        ("^$$|^(?:[0-9a-zA-Z+/]{4})*(?:(?:[0-9a-zA-Z+/]{2}==)|(?:[0-9a-zA-Z+/]{3}=))?$$", "YQ==", "YQ=")
+        ("^\\+[1-9]\\d{6,14}$$", "+4930123456", "+0301234567")
+    ] {
+        let pattern = std.json.encode(pattern)
+        let g = compile(std.json.Value.parse("{\"type\":\"string\",\"pattern\":$pattern}")?)?
+        assert takes(g, "\"$inside\"") && !takes(g, "\"$outside\"")
+    }
+}
+
+test "references and combinations are followed" {
+    let tree = grammar("{'$$defs':{'node':{'type':'object','properties':{'value':{'type':'integer'},'next':{'anyOf':[{'$$ref':'#/$$defs/node'},{'type':'null'}]}},'required':['value','next']}},'$$ref':'#/$$defs/node'}")?
+    assert takes(tree, "{\"value\":1,\"next\":{\"value\":2,\"next\":null}}") && !takes(tree, "{\"value\":1,\"next\":{}}")
+    let shape = grammar("{'anyOf':[{'type':'object','properties':{'kind':{'const':'circle'},'r':{'type':'number'}},'required':['kind','r']},{'type':'object','properties':{'kind':{'const':'cube'},'side':{'type':'number'}},'required':['kind','side']}]}")?
+    assert takes(shape, "{\"kind\":\"circle\",\"r\":1}") && takes(shape, "{\"kind\":\"cube\",\"side\":2.5}")
+    assert !takes(shape, "{\"kind\":\"cube\",\"r\":1}")
+    let all = grammar("{'allOf':[{'type':'object','properties':{'a':{'type':'number'}},'required':['a']},{'properties':{'a':{'type':'integer'},'b':{}},'required':['b']}]}")?
+    assert takes(all, "{\"a\":1,\"b\":[]}") && !takes(all, "{\"a\":1.5,\"b\":[]}") && !takes(all, "{\"a\":1}")
+    let either = grammar("{'type':'object','properties':{'a':{'type':'integer'},'b':{'type':'integer'}},'additionalProperties':false,'anyOf':[{'required':['a']},{'required':['b']}]}")?
+    assert takes(either, "{\"b\":1}") && takes(either, "{\"a\":1}") && !takes(either, "{}")
+    // The branch that never ends is left out.
+    let endless = grammar("{'$$defs':{'n':{'type':'object','properties':{'n':{'$$ref':'#/$$defs/n'}},'required':['n']}},'anyOf':[{'$$ref':'#/$$defs/n'},{'type':'null'}]}")?
+    assert takes(endless, "null") && endless.read(endless.start(), "{").is_none()
+}
+
+test "texts have the format that is asked for" {
+    for (format, inside, outside) in [
+        ("date", ["2024-02-29", "2023-12-31"], ["2023-02-29", "2023-04-31"])
+        ("time", ["23:59:59Z", "00:00:00.123+02:00"], ["24:00:00Z", "10:00:00"])
+        ("date-time", ["2000-02-29T01:02:03Z", "2026-12-28T14:11:45.5-05:00"], ["1900-02-29T01:02:03Z", "2026-12-28"])
+        ("duration", ["P1DT2H", "PT5M"], ["P", "1D"])
+        ("email", ["a.b+c@mail.example.com", "x@y.io"], ["a@b", "@b.com"])
+        ("hostname", ["a-b.example.com", "localhost"], ["-a.com", "a..b"])
+        ("uri", ["https://example.com/a?b=c#d", "mailto:a@b.com"], ["example.com", "http://a b"])
+        ("ipv4", ["192.168.0.255", "1.2.3.4"], ["256.1.1.1", "1.2.3"])
+        ("ipv6", ["::1", "2001:db8::ff00:42:8329"], ["1::2::3", "12345::"])
+        ("uuid", ["123e4567-e89b-12d3-a456-426614174000", "00000000-0000-0000-0000-00000000000A"], ["123e4567", "g23e4567-e89b-12d3-a456-426614174000"])
+    ] {
+        let g = grammar("{\"type\":\"string\",\"format\":\"$format\"}")?
+        for text in inside { assert takes(g, "\"$text\"") }
+        for text in outside { assert !takes(g, "\"$text\"") }
+    }
+}
+
+test "what cannot be kept to is refused" {
+    for (schema, problem) in [
+        ("{'type':'array','uniqueItems':true}", "`uniqueItems`")
+        ("{'type':'object','properties':{'a':{'properties':{'b':{'not':{}}}}}}", "of a.b has `not`")
+        ("{'type':'text'}", "the type \"text\""), ("{\"$$ref\":\"#/$$defs/x\"}", "does not have")
+        ("{'$$ref':'http://x'}", "does not have"), ("{\"type\":\"string\",\"format\":\"iban\"}", "the format \"iban\"")
+        ("{'type':'string','pattern':'(?=a)'}", "looks around"), ("{\"type\":\"integer\",\"minimum\":2,\"maximum\":1}", "no number")
+        ("{'type':'object','required':['a'],'additionalProperties':false}", "requires `a`"), ("false", "an object")
+        ("{'type':'object','properties':{'a':{'$$ref':'#'}},'required':['a']}", "no value that ends")
+        ("{'allOf':[{'$$ref':'#'},{'type':'object'}]}", "contains itself"), ("{\"enum\":[]}", "no value")
+        ("{'type':'string','minLength':3,'maxLength':2}", "no text"), ("{\"$$ref\":\"#\"}", "no value that ends")
+        ("{'allOf':[{'properties':{'a':{}},'additionalProperties':false},{'properties':{'b':{}}}]}", "forbids `b`")
+    ] {
+        let .Err(.Invalid(text)) = try compile(json(schema)?) else { assert false; return }
+        assert text.contains(problem)
+    }
+}
+
+test "a schema that stands for too much is refused" {
+    let deep = "${std.text.repeat("(", 100_000)}a${std.text.repeat(")", 100_000)}"
+    let empty = "${std.text.repeat("(", 50)}${std.text.repeat("){1000}", 50)}"
+    // Each of these has the next one twice.
+    let twice: Vec<str> = []
+    for i in 0..30u64 { twice.push("'d$i':{'allOf':[{'$$ref':'#/$$defs/d${i + 1}'},{'$$ref':'#/$$defs/d${i + 1}'}]}") }
+    for (schema, problem) in [
+        ("{'type':'string','pattern':'$deep'}", "too many groups"), ("{'type':'string','pattern':'$empty'}", "too long")
+        ("{'type':'string','pattern':'^a+$$','maxLength':1000000000}", "too long")
+        ("{'$$defs':{${std.text.join(twice, ",")},'d30':{'type':'object'}},'$$ref':'#/$$defs/d0'}", "too large")
+    ] {
+        let .Err(.Invalid(text)) = try compile(json(schema)?) else { assert false; return }
+        assert text.contains(problem) && text.len() < 300
+    }
+}
+
+test "a strict call has its parameters" {
+    let schema = json("{'type':'object','properties':{'path':{'type':'string'},'mode':{'enum':['r','rw']},'lines':{'type':'array','items':{'type':'integer'}},'limit':{'type':['integer','null']},'code':{'type':'string','pattern':'^[a-z<]{2,4}$'}},'required':['path']}")?
+    let g = compile_call(schema)?
+    let end = "</atem:invoke>\n</atem:function_calls>"
+    let parameter: fn(str, str) -> str = { name, value => "<atem:parameter name=\"$name\">$value</atem:parameter>\n" }
+    let path = parameter("path", "/a <b> </atem:param\n\"c\"")
+    assert takes(g, "$path$end") && takes(g, "${parameter("path", "")}$end")
+    assert takes(g, "$path${parameter("mode", "rw")}${parameter("lines", "[1, 2]")}${parameter("limit", "null")}$end")
+    assert takes(g, "$path${parameter("code", "ab<")}$end") && !takes(g, "$path${parameter("code", "a")}$end")
+    assert !takes(g, end) && !takes(g, "$path${parameter("mode", "w")}$end") && !takes(g, "$path${parameter("limit", "x")}$end")
+    assert !takes(g, "${parameter("mode", "r")}$path$end") && !takes(g, "$path$path$end") && !takes(g, path)
+}
+
+/// Whether `amount` is within what `schema` has in `least` and `most`.
+fn is_within(schema: std.json.Value, least: str, most: str, amount: f64) -> bool {
+    !(schema.get_view(least) is .Some(limit) && amount < (limit.as_f64() ?? 0.0))
+        && !(schema.get_view(most) is .Some(limit) && amount > (limit.as_f64() ?? 0.0))
+}
+
+/// Whether `value` is one of `schema`, by the words of the standard.
+fn is_valid(schema: std.json.Value, value: std.json.Value) -> bool {
+    if schema.get_view("anyOf") is .Some(choices) { return items_of(choices).any({ choice => is_valid(choice, value) }) }
+    if schema.get_view("enum") is .Some(all) { return items_of(all).contains(value) }
+    if schema.get_view("type") is .Some(kinds) && kinds.is_array() {
+        for kind in items_of(kinds) { if is_valid(outshine.json.object([("type", kind.clone())]), value) { return true } }
+        return false
+    }
+    match outshine.json.text(schema, "type") {
+        .Some("null") => value.is_null()
+        .Some("boolean") => value.as_bool().is_some()
+        .Some("string") => value.as_str() is .Some(text)
+            && is_within(schema, "minLength", "maxLength", std.text.char_count(text).to_f64())
+        .Some("integer") => value.as_i64() is .Some(number) && is_within(schema, "minimum", "maximum", number.to_f64())
+        .Some("number") => value.as_f64() is .Some(number) && is_within(schema, "minimum", "maximum", number)
+        .Some("array") => value.is_array() && is_within(schema, "minItems", "maxItems", value.len().to_f64())
+            && schema.get_view("items") is .Some(kind) && items_of(value).all({ item => is_valid(kind, item) })
+        .Some("object") => value.is_object() && has_valid_fields(schema, value)
+        _ => false
+    }
+}
+
+fn has_valid_fields(schema: std.json.Value, value: std.json.Value) -> bool {
+    let .Some(.Object { keys, values }) = schema.get_view("properties") else { return false }
+    let known: u64 = 0
+    for i in 0..keys.len() {
+        if value.get_view(keys.get(i)) is .Some(field) {
+            known += 1
+            if !is_valid(values.get(i), field) { return false }
+        } else if schema.get_view("required") is .Some(names) && items_of(names).contains(.Str(keys.get(i).clone())) {
+            return false
+        }
+    }
+    value.len() == known
+}
+
+/// A schema of about `depth` levels.
+fn draw_schema(mut t: std.Tape, depth: u64) -> str {
+    match t.pick(if depth == 0 { 5 } else { 8 }) {
+        0 => "{\"type\":\"string\",\"minLength\":${t.pick(3)},\"maxLength\":${3 + t.pick(3)}}"
+        1 => "{\"type\":\"integer\",\"minimum\":${t.pick(50)},\"maximum\":${50 + t.pick(500)}}"
+        2 => "{\"type\":\"number\",\"minimum\":-1.5,\"maximum\":${t.pick(20)}.25}"
+        3 => "{\"enum\":[\"a\",\"ab\",\"b\\\"\",7,71,null]}"
+        4 => "{\"type\":\"string\"}"
+        5 => "{\"type\":\"array\",\"items\":${draw_schema(mut t, depth - 1)},\"minItems\":${t.pick(2)},\"maxItems\":${1 + t.pick(3)}}"
+        6 => "{\"anyOf\":[${draw_schema(mut t, depth - 1)},${draw_schema(mut t, depth - 1)}]}"
+        _ => {
+            let fields: Vec<str> = []
+            let required: Vec<str> = []
+            for name in ["a", "ab", "b", "é"] {
+                if t.pick(3) == 0 { continue }
+                fields.push("\"$name\":${draw_schema(mut t, depth - 1)}")
+                if t.pick(2) == 0 { required.push("\"$name\"") }
+            }
+            if fields.is_empty() { fields.push("\"c\":{\"type\":\"string\"}") }
+            "{\"type\":\"object\",\"properties\":{${std.text.join(fields, ",")}},\"required\":[${std.text.join(required, ",")}]}"
+        }
+    }
+}
+
+/// Something that `g` takes from its start to its end, by the choices of `t`. Some of it comes in
+/// `pieces` of several bytes, as tokens do. None if there is a dead end.
+fn written(g: outshine.grammar.Grammar, mut t: std.Tape, pieces: [str]) -> Option<str> {
+    let reading = g.start()
+    let text: Vec<u8> = []
+    // Bytes that end what is open come more often than others, so that it ends.
+    let closing = "\"}],0"
+    loop {
+        let next: Vec<Vec<u8>> = []
+        for b in 0u64..256 { if g.read(reading, [b.to_u8()]).is_some() { next.push([b.to_u8()]) } }
+        if g.can_end(reading) && (next.is_empty() || t.pick(3) == 0) { break }
+        if next.is_empty() || text.len() > 4000 { return .None }
+        let ends = [b.clone() for b in next if closing.contains(std.text.from_scalar(b[0].to_u32()))]
+        for piece in pieces { if g.read(reading, piece).is_some() { ends.push(std.bytes.of_str(piece)) } }
+        let piece = if !ends.is_empty() && t.pick(3) > 0 { ends[t.pick(ends.len())].clone() } else { next[t.pick(next.len())].clone() }
+        text.push_bytes(piece)
+        let .Some(after) = g.read(reading, piece) else { return .None }
+        reading = after
+    }
+    try std.text.from_utf8(text)
+}
+
+test "whatever is written ends as a value of the schema" {
+    verify.property(seed: 1, trials: 600) { mut t =>
+        let schema = draw_schema(mut t, 3)
+        let made: Option<outshine.grammar.Grammar> = try grammar(schema)
+        let .Some(g) = made else { return false }
+        let .Some(text) = written(g, mut t, []) else { return false }
+        let value: Option<std.json.Value> = try std.json.Value.parse(text)
+        let schema: Option<std.json.Value> = try json(schema)
+        value is .Some(value) && schema is .Some(schema) && is_valid(schema, value)
+    }
+}
+
+test "whatever a strict call is, the tool gets what its schema has" {
+    let pieces: Vec<str> = ["</atem:parameter>", "</atem:invoke>\n</atem:function_calls>", "</atem:par", "null", "12"]
+    verify.property(seed: 1, trials: 600) { mut t =>
+        let fields: Vec<str> = []
+        for name in ["path", "a b", "p"] {
+            let kind = if t.pick(4) == 0 { "{\"type\":[\"string\",\"null\"]}" } else { draw_schema(mut t, 2) }
+            // As one of several types, a text that spells a number is a number.
+            t.assume(!kind.starts_with("{\"anyOf\""))
+            fields.push("\"$name\":$kind")
+        }
+        let schema: Option<std.json.Value> = try json("{'type':'object','properties':{${std.text.join(fields, ",")}},'required':['p']}")
+        let .Some(schema) = schema else { return false }
+        let made: Option<outshine.grammar.Grammar> = try compile_call(schema)
+        let .Some(g) = made else { return false }
+        let .Some(rest) = written(g, mut t, pieces) else { return false }
+        let tool = outshine.messages.Tool { name: "f", input_schema: outshine.json.Plain { value: schema.clone() } }
+        let body = "<atem:function_calls>\n<atem:invoke name=\"f\">\n$rest"
+        let .Ok(.ToolUse { input, .. }) = try outshine.messages.tool_block(body, "f", [tool], "id") else { return false }
+        is_valid(schema, input.value)
+    }
+}

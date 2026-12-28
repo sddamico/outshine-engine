@@ -1,6 +1,21 @@
 # Results
 
-Validated on December 19–27, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Blood 0.0.23. Sections that name a commit up to `075adfe` measured the engine when it was written in Rust, with the same kernels. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+Validated on December 19–28, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Blood 0.0.23. Sections that name a commit up to `075adfe` measured the engine when it was written in Rust, with the same kernels. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+
+## Replies with a JSON schema
+
+Four prompts (a list of 12 people, a code review, a table of 60 rows, a date with a pattern), three times each at low effort, on December 28, 2026. "Without" has the schema in the prompt only.
+
+| Temperature | With a schema | Without |
+|---|---|---|
+| 0 | 792 tok/s | 828 tok/s |
+| 1 | 761 tok/s | 740 tok/s |
+
+The replies differ in length and wording, so a few percent either way mean nothing. All 24 replies with a schema were valid JSON.
+
+- Reading a small schema takes 6 µs, and the guard 0.07 ms for each request. A schema with 5,000 fields takes 35 ms
+- A question about one token takes 40 to 70 ns. Trying the whole vocabulary takes 0.3 ms at the start of an object, 1.2 ms after an item of a list, and 38 ms inside a text, where the likeliest tokens nearly always decide
+- At temperature 0 no token needed the whole vocabulary. At temperature 1 it was 0 to 4% of a reply's tokens
 
 ## The engine in Blood against the one in Rust at `075adfe`
 

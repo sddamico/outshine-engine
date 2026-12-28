@@ -189,6 +189,19 @@ test "files are documents, in messages and in what a function returns" {
     }
 }
 
+test "a format and strict functions hold the reply" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let schema = json("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}")?
+        let held = translated(json("""
+            {"model":"${outshine.messages.MODEL}","input":"Go","text":{"format":{"type":"json_schema","name":"x","strict":true,"schema":${schema.encode()}}},
+             "tools":[{"type":"namespace","name":"a","tools":[{"type":"function","name":"b","strict":true,"parameters":${schema.encode()}}]}]}
+            """)?)?.0
+        assert held.format == schema
+        assert held.generation.format == .Some(outshine.schema.compile(schema)?)
+        assert held.generation.calls == outshine.messages.Calls { allowed: ["a.b"], strict: [("a.b", outshine.schema.compile_call(schema)?)] }
+    }
+}
+
 test "what would change the reply is refused" {
     let stored = "responses are not stored; send the whole conversation as input"
     let cases: Vec<(str, str)> = [
@@ -198,7 +211,6 @@ test "what would change the reply is refused" {
         ("\"background\":true", "background is not supported; wait for the reply or stream it")
         ("\"top_logprobs\":2", "logprobs are not supported")
         ("\"include\":[\"message.output_text.logprobs\"]", "logprobs are not supported")
-        ("\"text\":{\"format\":{\"type\":\"json_object\"}}", "text.format supports only text; describe the format in the instructions")
         ("\"background\":false,\"conversation\":null,\"prompt\":null,\"include\":[\"reasoning.encrypted_content\"],\"top_logprobs\":0", "")
     ]
     provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {

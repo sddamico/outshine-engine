@@ -33,7 +33,23 @@ priv struct ReasoningConfig {
 
 @derive(std.Json)
 priv struct TextConfig {
-    format: std.json.Value = .Null
+    format: Option<Format>
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Format {
+    Text
+    JsonObject
+    JsonSchema { schema: outshine.json.Plain }
+}
+
+priv fn Format.translate(f: Format) -> Option<outshine.messages.Format> {
+    match f {
+        .Text => .None
+        .JsonObject => .Some(.JsonObject)
+        .JsonSchema { schema } => .Some(.JsonSchema { schema: schema.clone() })
+    }
 }
 
 /// An item of the input. One without a type is a message.
@@ -96,6 +112,7 @@ priv struct ToolEntry {
     name: Option<str>
     description: Option<str>
     parameters: Option<outshine.json.Plain>
+    strict: Option<bool>
     /// Those of a `namespace`.
     tools: Option<Vec<ToolEntry>>
 }
@@ -193,6 +210,7 @@ priv fn ToolEntry.into_tool(
         name: if within is .Named { name: space, .. } { qualified(.Some(space.clone()), name) } else { name }
         description: entry.description ?? ""
         input_schema: entry.parameters ?? outshine.json.Plain { value: outshine.json.empty_schema() }
+        strict: entry.strict
         within
     }
 }
@@ -350,11 +368,7 @@ pub fn Request.translate(
     outshine.ensure(r.background != .Some(true)) { "background is not supported; wait for the reply or stream it" }?
     let lists_logprobs = (r.include ?? []).contains("message.output_text.logprobs")
     outshine.ensure((r.top_logprobs ?? 0) == 0 && !lists_logprobs) { "logprobs are not supported" }?
-    if r.text is .Some(text) {
-        outshine.ensure(text.format.is_null() || outshine.json.text(text.format, "type") == .Some("text")) {
-            "text.format supports only text; describe the format in the instructions"
-        }?
-    }
+    let format: Option<outshine.messages.Format> = if r.text is .Some(text) && text.format is .Some(format) { format.translate() } else { .None }
     let tools: Vec<outshine.messages.Tool> = []
     add_tools(mut tools, r.tools)?
     let translator = Translator.new(r.model, tools)
@@ -377,7 +391,7 @@ pub fn Request.translate(
         top_k: .None
         tool_choice: (r.tool_choice ?? .Mode(.Auto)).translate(r.parallel_tool_calls == .Some(false))?
         thinking: .Some(outshine.messages.Thinking { type: .Adaptive, display: .Some(display) })
-        output_config: .Some(outshine.messages.OutputConfig { effort })
+        output_config: .Some(outshine.messages.OutputConfig { effort, format })
     }
     (request, translator)
 }

@@ -1,0 +1,87 @@
+namespace outshine.ranges
+
+fn bound(text: str) -> Option<Bound> {
+    if text.is_empty() { return .None }
+    let is_open = text.starts_with("<")
+    .Some(Bound.parse(if is_open { text[1..] } else { text }, is_open))
+}
+
+fn range(is_whole: bool, least: str, most: str, step: str) -> Option<Range> {
+    Range.new(is_whole, bound(least), bound(most), bound(step))
+}
+
+/// Whether `text` can be written to its end, and then ends.
+fn takes(r: Range, text: str) -> bool {
+    for n in 1..=text.len() { if !r.goes_on(text[..n]) { return false } }
+    r.can_end(text)
+}
+
+test "numbers of JSON are read" {
+    let .Some(any) = range(false, "", "", "") else { assert false; return }
+    for text in ["0", "-1", "10.05", "1e5", "-2.5E-10", "0.123456789012345", "1234567890123456789"] { assert takes(any, text) }
+    for text in ["", "-", "01", "1.", ".5", "+1", "1e", "1e+", "1e100", "-0", "-0.0", "0.1234567890123456", "--1", "1.2.3"] {
+        assert !takes(any, text)
+    }
+    let .Some(whole) = range(true, "", "", "") else { assert false; return }
+    assert takes(whole, "-17") && takes(whole, "0") && !takes(whole, "1.0") && !takes(whole, "1e3") && !takes(whole, "-0")
+}
+
+test "the bounds of a range hold" {
+    for (least, most, inside, outside) in [
+        ("1", "10", "1 10 7", "0 11 100 -1")
+        ("<1", "<10", "2 9", "1 10")
+        ("-20", "-3", "-3 -20 -10", "-2 -21 3 0")
+        ("-5", "5", "-5 0 5", "-6 6 50")
+        ("1.2", "3.9", "2 3", "1 4")
+        ("-9223372036854775808", "9223372036854775807", "9223372036854775807 -9223372036854775808", "9223372036854775808")
+        ("0", "18446744073709551615", "9999999999999999999", "-1")
+        ("1e2", "2.5E+2", "100 250", "99 251")
+    ] {
+        let .Some(r) = range(true, least, most, "") else { assert false; return }
+        for text in inside.split(" ") { assert takes(r, text) }
+        for text in outside.split(" ") { assert !takes(r, text) }
+    }
+    let .Some(share) = range(false, "<0", "1", "") else { assert false; return }
+    for text in ["0.5", "1", "1.0", "0.000000000000001"] { assert takes(share, text) }
+    for text in ["0", "0.0", "1.1", "1.000000000000001", "0.000000000000000", "-0.5", "5e-1"] { assert !takes(share, text) }
+}
+
+test "multiples of a step are found" {
+    let .Some(fives) = range(true, "3", "22", "5") else { assert false; return }
+    for text in ["5", "10", "15", "20"] { assert takes(fives, text) }
+    for text in ["0", "3", "22", "25"] { assert !takes(fives, text) }
+    // No multiple starts like this.
+    assert !fives.goes_on("3") && fives.goes_on("1")
+    let .Some(cents) = range(false, "", "", "0.01") else { assert false; return }
+    assert takes(cents, "1.25") && takes(cents, "3") && !takes(cents, "1.255")
+}
+
+test "a range without numbers is none" {
+    assert range(true, "5", "4", "").is_none() && range(true, "1.2", "1.8", "").is_none()
+    assert range(true, "<1", "<2", "").is_none() && range(true, "11", "14", "5").is_none()
+    assert range(false, "", "", "0.3").is_none() && range(false, "", "", "0").is_none()
+}
+
+test "a number can be written to its end wherever it goes on" {
+    verify.property(seed: 1, trials: 1000) { mut t =>
+        let least = t.pick(6000).to_i64() - 3000
+        let widths: Vec<u64> = [1, 10, 3000]
+        let most = least + t.pick(widths[t.pick(3)]).to_i64()
+        let step = 1 + t.pick(12).to_i64()
+        let made = range(true, "$least", "$most", "$step")
+        let has_any = false
+        for n in least..=most { if n % step == 0 { has_any = true } }
+        let .Some(r) = made else { return !has_any }
+        let text = ""
+        loop {
+            let next: Vec<str> = []
+            for digit in ["-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+                if r.goes_on("$text$digit") { next.push("$text$digit") }
+            }
+            if next.is_empty() || r.can_end(text) && t.pick(4) == 0 { break }
+            text = next[t.pick(next.len())].clone()
+        }
+        let value = (try std.num.parse_i64(text)).ok() ?? most + 1
+        has_any && r.can_end(text) && value >= least && value <= most && value % step == 0
+    }
+}

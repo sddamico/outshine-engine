@@ -19,7 +19,7 @@ pub fn Ranked.exact(move top: Vec<outshine.gpu.Candidate>) -> Ranked {
 /// the draw and the token, so a drafter can read it before the target has any logits.
 pub struct Sampler {
     pub reasoning_guard: Option<outshine.reasoning.ReasoningGuard>
-    pub call_guard: Option<outshine.calls.CallGuard>
+    pub reply_guard: Option<outshine.replies.ReplyGuard>
     priv noise: Noise
     priv top_p: f32
     priv top_k: u64
@@ -65,7 +65,7 @@ pub fn likeliest(logits: [f32]) -> u32 fails { outshine.Error } {
 
 pub fn Sampler.new(temperature: f32, top_p: f32, top_k: u64, seed: u64) -> Sampler {
     let noise = Noise { temperature, seed, drawn: 0 }
-    Sampler { reasoning_guard: .None, call_guard: .None, noise, top_p, top_k }
+    Sampler { reasoning_guard: .None, reply_guard: .None, noise, top_p, top_k }
 }
 
 /// What the draw `ahead` draws from now adds to the logit of `token` before it takes the largest
@@ -80,7 +80,7 @@ pub fn Sampler.noise(s: Sampler) -> Noise { s.noise }
 pub fn Sampler.greedy(s: Sampler) -> bool { s.noise.temperature == 0.0 }
 
 /// Whether every draw takes the likeliest token.
-pub fn Sampler.is_argmax(s: Sampler) -> bool { s.greedy() && s.reasoning_guard.is_none() && s.call_guard.is_none() }
+pub fn Sampler.is_argmax(s: Sampler) -> bool { s.greedy() && s.reasoning_guard.is_none() && s.reply_guard.is_none() }
 
 pub fn Sampler.can_verify(s: Sampler) -> bool { s.greedy() || s.top_k <= outshine.gpu.TOP }
 
@@ -88,6 +88,9 @@ pub fn Sampler.can_verify(s: Sampler) -> bool { s.greedy() || s.top_k <= outshin
 fn better(a: outshine.gpu.Candidate, b: outshine.gpu.Candidate) -> bool {
     a.logit > b.logit || (a.logit == b.logit && a.id < b.id)
 }
+
+/// The likeliest tokens to ask about before the whole vocabulary.
+const WIDE: u64 = 4096
 
 /// Logits that `best_of` looks at together, as few of them are among the best.
 const GLANCE: u64 = 64
@@ -145,18 +148,23 @@ pub fn Sampler.sample(mut s: Sampler, logits: [f32]) -> u32 needs { std.Log } fa
     outshine.ensure(s.greedy() || s.top_k > 0 && s.noise.temperature > 0.0 && s.top_p > 0.0 && s.top_p <= 1.0) {
         "invalid sampling settings"
     }?
-    s.draw(
-        { sampler =>
-            if sampler.greedy() {
-                likeliest(logits)?
-            } else {
-                let ranked = best_of(logits, std.num.min(sampler.top_k, logits.len()))
-                settled(sampler.settle(ranked, std.f32.NEG_INFINITY))?
-            }
-        },
-        { ids => among(logits, ids) },
-    )?
+    s.draw({ sampler => sampler.settle_logits(logits)? }, { ids => among(logits, ids) })?
 }
+
+fn Sampler.settle_logits(s: Sampler, logits: [f32]) -> Option<u32> fails { outshine.Error } {
+    if s.is_bound() {
+        for k in [outshine.gpu.TOP, WIDE] {
+            let likely = Ranked.exact(best_of(logits, std.num.min(k, logits.len())))
+            if s.settle_some(likely) is .Some(token) { return .Some(token) }
+        }
+        return .None
+    }
+    if s.greedy() { return .Some(likeliest(logits)?) }
+    s.settle(best_of(logits, std.num.min(s.top_k, logits.len())), std.f32.NEG_INFINITY)
+}
+
+/// Whether the next draw only takes tokens that fit a schema.
+fn Sampler.is_bound(s: Sampler) -> bool { s.reply_guard is .Some(guard) && guard.is_bound() }
 
 /// The tokens `ids` with their logits.
 pub fn among(logits: [f32], ids: [u32]) -> Vec<outshine.gpu.Candidate> {
@@ -167,7 +175,7 @@ pub fn among(logits: [f32], ids: [u32]) -> Vec<outshine.gpu.Candidate> {
 /// `score` tells. Each token takes a draw, so that draw `n` always decides token `n`.
 fn Sampler.draw(
     mut s: Sampler,
-    settle: Sampler -> u32 fails E,
+    settle: Sampler -> Option<u32> fails E,
     score: [u32] -> Vec<outshine.gpu.Candidate> fails E,
 ) -> u32 needs { std.Log } fails { E, outshine.Error } {
     let control: Option<u32> = .None
@@ -175,23 +183,48 @@ fn Sampler.draw(
     let token = match control {
         .Some(id) => id
         .None => {
-            let id = if s.call_guard is .Some(guard) {
+            let id = if s.reply_guard is .Some(guard) && guard.is_bound() {
+                settle(s)? ?? s.choose(score(guard.fitting())?)?
+            } else if s.reply_guard is .Some(guard) {
                 let choices = guard.choices()
                 match choices.len() {
-                    0 => guard.corrected(settle(s)?)
+                    0 => guard.corrected(settled(settle(s)?)?)
                     1 => choices[0]
                     _ => s.choose(score(choices)?)?
                 }
             } else {
-                settle(s)?
+                settled(settle(s)?)?
             }
             s.observe_reasoning(id)
             id
         }
     }
-    if s.call_guard is .Some(_) { s.observe_call(token) }
+    if s.reply_guard is .Some(_) { s.observe_call(token) }
     s.noise.drawn += 1
     token
+}
+
+/// The token that the next draw takes from those that fit the reply. `None` if `likely` leaves it
+/// open.
+fn Sampler.settle_some(s: Sampler, likely: Ranked) -> Option<u32> {
+    let .Some(guard) = s.reply_guard else { return .None }
+    s.settle_among(likely, { id => guard.fits(id) })
+}
+
+/// The token that the next draw takes from those that `fits` allows, which is only asked about the
+/// likeliest ones, until no other token can change the draw.
+fn Sampler.settle_among(s: Sampler, likely: Ranked, fits: u32 -> bool) -> Option<u32> {
+    let fitting: Vec<outshine.gpu.Candidate> = []
+    let asked: u64 = 0
+    while asked < likely.top.len() {
+        let next = std.num.min(std.num.max(2 * asked, 1), likely.top.len())
+        for c in likely.top[asked..next] { if fits(c.id) { fitting.push(c) } }
+        asked = next
+        let limit = std.num.max(likely.limit, likely.top[asked - 1].logit)
+        let count = if s.greedy() { fitting.len() } else { std.num.min(fitting.len(), s.top_k) }
+        if s.settle(fitting[..count], limit, s.top_k.saturating_sub(count)) is .Some(token) { return .Some(token) }
+    }
+    .None
 }
 
 /// The token that a draw from only `candidates` takes.
@@ -215,15 +248,16 @@ fn Sampler.observe_reasoning(mut s: Sampler, token: u32) needs { std.Log } {
 }
 
 fn Sampler.observe_call(mut s: Sampler, token: u32) {
-    let .Some(guard) = std.mem.replace(mut s.call_guard, .None) else { return }
+    let .Some(guard) = std.mem.replace(mut s.reply_guard, .None) else { return }
     guard.observe(token)
-    s.call_guard = .Some(move guard)
+    s.reply_guard = .Some(move guard)
 }
 
 /// The token that the next draw takes from candidates ranked by falling logit: the one of the
 /// nucleus with the largest noisy logit, or the likeliest when greedy. `None` if it depends on
-/// the logits of tokens at or below `limit`, in whose place others may belong.
-fn Sampler.settle(s: Sampler, ranked: [outshine.gpu.Candidate], limit: f32) -> Option<u32> {
+/// the logits of tokens at or below `limit`, in whose place others may belong. `missing` more of
+/// them can follow.
+fn Sampler.settle(s: Sampler, ranked: [outshine.gpu.Candidate], limit: f32, missing: u64 = 0) -> Option<u32> {
     if ranked.is_empty() { return .None }
     let top = ranked[0].logit
     let known: u64 = 0
@@ -236,7 +270,7 @@ fn Sampler.settle(s: Sampler, ranked: [outshine.gpu.Candidate], limit: f32) -> O
     }
     let least: f32 = 0.0
     for c in ranked[..known] { least += s.weight(c.logit - top) }
-    let unsure = ranked.len() - known
+    let unsure = ranked.len() - known + missing
     let most = least + unsure.to_f32() * s.weight(limit - top)
     let shortest = s.nucleus(ranked[..known], least)
     let longest = s.nucleus(ranked[..known], most)
@@ -294,12 +328,16 @@ fn Sampler.settle_row(
     row: u64,
     ranked: u64 -> Ranked fails E,
     exact: u64 -> Ranked fails E,
-) -> u32 fails { E, outshine.Error } {
+) -> Option<u32> fails E {
+    if s.is_bound() {
+        if s.settle_some(ranked(row)?) is .Some(token) { return .Some(token) }
+        return s.settle_some(exact(row)?)
+    }
     let most = if s.greedy() { outshine.gpu.TOP } else { s.top_k }
     let likely = ranked(row)?
-    if s.settle(likely.top[..most], likely.limit) is .Some(token) { return token }
+    if s.settle(likely.top[..most], likely.limit) is .Some(token) { return .Some(token) }
     let all = exact(row)?
-    settled(s.settle(all.top[..most], all.limit))?
+    s.settle(all.top[..most], all.limit)
 }
 
 pub fn all_finite(xs: [f32]) -> bool {

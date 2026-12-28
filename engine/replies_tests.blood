@@ -1,8 +1,8 @@
-namespace outshine.calls
+namespace outshine.replies
 
 fn guarded(p: outshine.prompt.Prompt, calls: outshine.messages.Calls, temperature: f32) -> outshine.sampling.Sampler {
     let sampler = outshine.sampling.Sampler.new(temperature, 1.0, 64, 7)
-    sampler.call_guard = .Some(CallGuard.new(p, calls))
+    sampler.reply_guard = .Some(ReplyGuard.new(p, calls))
     sampler
 }
 
@@ -99,6 +99,52 @@ test "a reply calls a required tool or runs out of tokens whatever the logits ar
     }
 }
 
+test "a reply keeps to its schemas whatever the logits are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let schema = """
+            {"type":"object","properties":{"kind":{"enum":["day","night"]},"count":{"type":"integer","maximum":99},"on":{"type":"boolean"}},"required":["kind","on"]}
+            """
+        let value = std.json.Value.parse(schema)?
+        let format = outshine.schema.compile(value)?
+        let calls = outshine.messages.Calls { allowed: ["get", "set"], strict: [("set", outshine.schema.compile_call(value)?)] }
+        let tool = outshine.messages.Tool { name: "set", input_schema: outshine.json.Plain { value: value.clone() } }
+        let pool = p.encode("""
+            <|start|><|message|><|eom|><|eot|>assistant to=self to=user to=commentary to=set to=get {"kind":"day","count":12,"on":true}night false
+            <atem:parameter name="kind">day</atem:parameter></atem:invoke></atem:function_calls>
+            """)
+        let (answers, sets): (u64, u64) = (0, 0)
+        verify.property(seed: 1, trials: 400) { mut tape =>
+            let sampler = guarded(p, calls, if tape.pick(2) == 0 { 0.0 } else { 1.0 })
+            sampler.reply_guard = .Some(ReplyGuard.new(p, calls, .Some(format.clone())))
+            let limit: u64 = 200
+            let picks: Vec<u32> = []
+            for _ in 0..limit { picks.push(pool[tape.pick(pool.len())]) }
+            let salt = tape.pick(1000).to_u32()
+            let made = try reply(p, mut sampler, limit, { i => sure(picks[i]) }, { id => (id % 997 * salt % 101).to_f32() / 4.0 })
+            let .Ok(text) = made else { return false }
+            let messages = "<|start|>assistant$text".split(START)
+            for i in 1..messages.len() {
+                let is_whole = i + 1 < messages.len() || text.ends_with("<|eot|>") || text.ends_with("<|end_of_text|>")
+                let .Ok(message) = try messages[i].split_once("<|message|>") else { return !is_whole }
+                if message.before == "commentary" { return false }
+                if !is_whole || message.before != "user" && message.before != "set" { continue }
+                let body = message.after.replace("<|eom|>", "").replace("<|eot|>", "").replace("<|end_of_text|>", "")
+                if message.before == "user" {
+                    if !outshine.schema.takes(format, body) || i + 1 < messages.len() { return false }
+                    answers += 1
+                } else {
+                    let .Ok(.ToolUse { input, .. }) = try outshine.messages.tool_block(body, "set", [tool.clone()], "id") else { return false }
+                    if !outshine.schema.is_valid(value, input.value) { return false }
+                    sets += 1
+                }
+            }
+            true
+        }
+        assert answers > 50 && sets > 50
+    }
+}
+
 test "the model's own probabilities choose among the required tools" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
@@ -123,7 +169,7 @@ test "the model's own probabilities choose among the required tools" {
         let calls = outshine.messages.Calls { allowed: ["get", "get_weather"], required: true }
         for seed in 0..2000u64 {
             let sampler = outshine.sampling.Sampler.new(1.0, 1.0, 64, seed)
-            sampler.call_guard = .Some(CallGuard.new(p, calls))
+            sampler.reply_guard = .Some(ReplyGuard.new(p, calls))
             for id in p.encode(" to=self<|message|>x<|eom|><|start|>assistant to=get") {
                 assert draw(mut sampler, sure(id), { choice => if choice == id { 50.0 } else { 0.0 } })? == id
             }
@@ -166,7 +212,7 @@ test "a call starts with the tokens that the prompt has for it" {
                     std.json.decode("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"type\":\"function\",\"id\":\"r\",\"function\":{\"name\":\"$name\",\"arguments\":$arguments}}]}")?
                 ]
                 let prompt = p.encode(p.render(messages, .Null, .Low)?)
-                let guard = CallGuard.new(p, .{ allowed: [name.clone()], required: true })
+                let guard = ReplyGuard.new(p, .{ allowed: [name.clone()], required: true })
                 let call = guard.starts[guard.starts.len() - 1].tokens
                 assert Vec.from_fn(prompt.len() - call.len()) { at => at }.any({ at => prompt[at..at + call.len()] == call[..] })
             }
