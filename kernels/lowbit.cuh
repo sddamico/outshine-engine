@@ -191,7 +191,7 @@ __global__ void lowbit_encode(const bf16 *x, uint4 *operands, int columns,
 // out[column][row] of up to three matrices of the same width. A block takes
 // `Runs` runs of 16 rows and its warps split K. A warp loads each run's records
 // two steps ahead. `Sets` is how many times LB_COLUMNS columns it takes.
-template <int Bits, int Sets, int Runs, int PerSm, typename Out>
+template <int Bits, int Sets, int Runs, int PerSm, typename Out, class = void>
 __global__ void __launch_bounds__(LB_WARPS * 32, PerSm)
     lowbit_rows(const __grid_constant__ LowbitTerms list,
                 const uint4 *__restrict__ columns, int k, int count) {
@@ -304,9 +304,15 @@ static void launch_lowbit_runs(const LowbitTerm *terms, int count,
     list.first[i + 1] =
         list.first[i] + (list.terms[i].rows / 16 + Runs - 1) / Runs;
   }
-  lowbit_rows<Bits, Sets, Runs, PerSm, Out>
-      <<<list.first[LB_TERMS], LB_WARPS * 32>>>(list, (const uint4 *)operands,
-                                                k, columns);
+  // 4.6% faster for the head's 1-bit copy with 17 to 32 columns, 3.3% for its
+  // 3-bit one with up to 16, and up to 11% slower for others.
+  constexpr bool faster = std::is_same_v<Out, float> && Runs == 2 &&
+                          (Sets == 2 ? Bits == 1 : Bits == 3);
+  constexpr auto kernel =
+      lowbit_rows<Bits, Sets, Runs, PerSm, Out,
+                  std::conditional_t<faster, cutlass, void>>;
+  kernel<<<list.first[LB_TERMS], LB_WARPS * 32>>>(list, (const uint4 *)operands,
+                                                  k, columns);
 }
 // Blocks of two runs read the operands half as often, but leave SMs idle when
 // there are few rows. 17 to 32 columns share one reading of the records.

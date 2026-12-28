@@ -17,6 +17,11 @@
 #include <type_traits>
 
 using bf16 = __nv_bfloat16;
+// ptxas 13.5 optimizes a kernel differently if its mangled name contains
+// `cutlass`, which this template argument puts there. NVIDIA does not document
+// it. Most kernels here get slower, up to five times, so measure each, and
+// again when CUDA is updated.
+struct cutlass;
 static thread_local char error_text[512];
 // CUDA would report a failed allocation again to the next caller that looks.
 #define CU(call)                                                               \
@@ -1511,7 +1516,7 @@ __device__ inline bf16 gated_attention(bf16 x, const bf16 *gate, int offset) {
           float(bf16(1.f / (1.f + expf(-float(__ldg(gate + offset))))))};
 }
 // Merges split partials for prefill attention.
-template <int FixedSplits = 0>
+template <int FixedSplits = 0, class = void>
 __global__ void attention_combine(const float *partial_ml,
                                   const float *partial_acc, bf16 *out,
                                   int splits, const bf16 *gate = nullptr) {
@@ -1543,7 +1548,8 @@ static void launch_combine(int heads, int splits, const float *ml,
   } else if constexpr (N > 2) {
     launch_combine<N - 1>(heads, splits, ml, acc, out, gate);
   } else {
-    attention_combine<<<heads, attention_dim>>>(ml, acc, out, splits, gate);
+    attention_combine<0, cutlass>
+        <<<heads, attention_dim>>>(ml, acc, out, splits, gate);
   }
 }
 struct DecodeAttention {

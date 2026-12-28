@@ -434,7 +434,9 @@ test "a client that stops reading loses its reply" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
         let e = engine(0)?
         defer e.close()
-        let stalled = e.submit(Question { stream: true, ..other()? }, 8)?
+        // Its reply has far more events than the client has room for.
+        let story = Question { system: "", text: "Write a long story about a lighthouse.", stream: true }
+        let stalled = e.submit(story, 8)?
         defer stalled.hang_up()
         e.finish()
         assert stalled.receive().len() == 8

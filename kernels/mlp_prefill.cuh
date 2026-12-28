@@ -77,7 +77,7 @@ mp_fill(const MlpProduct &p, typename Tile::Shared &shared, int token, int row,
 
 // A block takes every `gridDim.x`-th tile. They count tokens fastest, so that
 // blocks which share weights run together and memory delivers them once.
-template <int Matrices, int Rows>
+template <int Matrices, int Rows, class = void>
 __global__ void __launch_bounds__(MP_THREADS, 1)
     mlp_prefill(const __grid_constant__ MlpProduct p) {
   using Tile = MlpTile<Matrices, Rows>;
@@ -259,7 +259,10 @@ template <int Matrices, int Rows>
 static int launch_mlp_prefill(Context *c, MlpProduct p, const void *x,
                               const void *const *w) {
   using Tile = MlpTile<Matrices, Rows>;
-  constexpr auto kernel = mlp_prefill<Matrices, Rows>;
+  // 2% faster for one matrix and 2% slower for two.
+  constexpr auto kernel =
+      mlp_prefill<Matrices, Rows,
+                  std::conditional_t<Matrices == 1, cutlass, void>>;
   constexpr int smem = sizeof(typename Tile::Shared);
   static_assert(smem <= TG_SMEM);
   static const cudaError_t sized = cudaFuncSetAttribute(
