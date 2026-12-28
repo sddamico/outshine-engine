@@ -12,8 +12,24 @@ import pytest
 
 from outshine import COMPLETIONS, GEMINI, MESSAGES, RESPONSES, ROOT, Json, Server, question, text
 
-SEEDS = ROOT / "fuzz/seeds/request"
+SEEDS = {
+    MESSAGES: "messages",
+    RESPONSES: "responses",
+    COMPLETIONS: "completions",
+    GEMINI: "gemini",
+}
 VALUES = [None, True, -1, 2**64, 0.5, "", "<|eot|>", [], {}, [[]], {"type": "text"}]
+
+
+def undamaged(path: str) -> bytes:
+    """Return a request that uses most of what the API at `path` has."""
+    image = base64.b64encode((ROOT / "fuzz/seeds/image/alpha.png").read_bytes())
+    pdf = base64.b64encode((ROOT / "engine/testdata/pages.pdf").read_bytes())
+    # The first byte is the API's number, and the images and PDFs are stubs.
+    whole = (ROOT / "fuzz/seeds/request" / SEEDS[path]).read_bytes()[1:]
+    for kind, file in ((b"image/png", image), (b"application/pdf", pdf)):
+        whole = re.sub(kind + rb'(;base64,|","data":")YQ==', kind + rb"\g<1>" + file, whole)
+    return whole
 
 
 def places(value: Json | list[Any]) -> Iterator[tuple[Any, Any]]:
@@ -41,23 +57,10 @@ def damaged(body: Json, chance: random.Random) -> bytes:
     return bytes(data)
 
 
-@pytest.mark.parametrize(
-    ("path", "seed"),
-    [
-        (MESSAGES, "messages"),
-        (RESPONSES, "responses"),
-        (COMPLETIONS, "completions"),
-        (GEMINI, "gemini"),
-    ],
-)
-def test_damaged_requests_are_answered_or_refused(server: Server, path: str, seed: str) -> None:
-    chance = random.Random(seed)
-    image = base64.b64encode((ROOT / "fuzz/seeds/image/alpha.png").read_bytes())
-    pdf = base64.b64encode((ROOT / "engine/testdata/pages.pdf").read_bytes())
-    # The first byte is the API's number, and the images and PDFs are stubs.
-    whole = (SEEDS / seed).read_bytes()[1:]
-    for kind, file in ((b"image/png", image), (b"application/pdf", pdf)):
-        whole = re.sub(kind + rb'(;base64,|","data":")YQ==', kind + rb"\g<1>" + file, whole)
+@pytest.mark.parametrize("path", SEEDS)
+def test_damaged_requests_are_answered_or_refused(server: Server, path: str) -> None:
+    chance = random.Random(SEEDS[path])
+    whole = undamaged(path)
     refused = 0
     requests = 150
     for _ in range(requests):

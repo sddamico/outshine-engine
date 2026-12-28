@@ -45,9 +45,14 @@ class Refusal(NamedTuple):
 class Server:
     """The engine with every feature on, set up like for four coding agents."""
 
-    def __init__(self, binary: Path, checkpoint: Path, directory: Path) -> None:
-        self.binary = binary
-        self.checkpoint = checkpoint
+    def __init__(
+        self, directory: Path, context: int = CONTEXT, settings: dict[str, str] | None = None
+    ) -> None:
+        self.binary = Path(os.environ.get("OUTSHINE_BINARY", ROOT / "target/outshine-engine"))
+        checkpoint = os.environ.get("OUTSHINE_MODEL", ROOT / "models/Muse-Glimmer-1.5-30B-NVFP4")
+        self.checkpoint = Path(checkpoint).resolve()
+        self.context = context
+        self.settings = SETTINGS | (settings or {})
         self.cache = directory / "conversations.cache"
         self.log = directory / "server.log"
         with socket.socket() as probe:
@@ -59,9 +64,9 @@ class Server:
         drafter = self.checkpoint.with_name(self.checkpoint.name + "-assistant")
         # Settings of the caller's shell must not change what is tested.
         env = {k: v for k, v in os.environ.items() if not k.startswith("OUTSHINE_")}
-        env |= SETTINGS
+        env |= self.settings
         env |= {"OUTSHINE_DFLASH_DIR": str(drafter), "OUTSHINE_CACHE_FILE": str(self.cache)}
-        command = [self.binary, "serve", self.checkpoint, str(self.port), str(CONTEXT)]
+        command = [self.binary, "serve", self.checkpoint, str(self.port), str(self.context)]
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(command, env=env, stdout=log, stderr=log)
         deadline = time.monotonic() + 120

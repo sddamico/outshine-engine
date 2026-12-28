@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Runs every check that needs the GPU, which has to be free:
 #   tools/gpu-tests.sh [integration | kernels | engine] [pytest arguments for integration]
+# or lets random clients loose on a server for as long as you give them:
+#   tools/gpu-tests.sh soak [--minutes N] [--seed TEXT] [--replay FILE]
 # Set PYTHON to one that has pytest, PyTorch, safetensors and Pillow.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -10,7 +12,7 @@ export OUTSHINE_MODEL=${OUTSHINE_MODEL:-models/Muse-Glimmer-1.5-30B-NVFP4}
 export OUTSHINE_BINARY=$PWD/target/tests/outshine-engine
 suites=(integration kernels engine)
 case ${1:-} in
-  integration | kernels | engine)
+  integration | kernels | engine | soak)
     suites=("$1")
     shift
     ;;
@@ -38,6 +40,7 @@ kernels() {
 }
 # Each test loads the model, so only one runs at a time.
 engine() { BLOOD_JOBS=1 blood test --release --tag gpu; }
+soak() { PYTHONPATH=tests "$python" tests/integration/soak.py "$@"; }
 
 mkdir -p artifacts
 tools/build.sh "$OUTSHINE_BINARY"

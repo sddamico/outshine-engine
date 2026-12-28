@@ -39,6 +39,8 @@ Many unit tests are properties checked on random inputs. A failure prints the sm
 
 `tools/fuzz.sh` searches for inputs that break the checks in `engine/properties.blood`, guided by the code they reach. It covers what reads input from outside: `request` for the bodies of the four APIs, `reply` for any tokens the model could sample, `image` for image files and `safetensors` for headers of checkpoints. It builds `fuzz/main.blood` with Clang's libFuzzer. What it learns stays in `fuzz/corpus`. An input that fails goes to `fuzz/artifacts`, and `FUZZ_TARGET=TARGET target/fuzz/fuzz FILE` repeats it.
 
+`tools/gpu-tests.sh soak --minutes 120` lets seven random clients loose on one server, for faults that only show after a while. They build conversations of up to 900,000 tokens, go back in them, take over those of others, send pictures and damaged requests, and hang up, while the server restarts every 15 minutes. It fails if a reply holds a code word of another conversation, a request fails, or the server ends. What it finds goes to `artifacts/soak`, along with wrong answers, which can be the model's fault: `tools/gpu-tests.sh soak --replay FILE` asks those again, one at a time.
+
 Performance is measured with `tests/benchmark.py` against a running server and compared between commits; see [docs/benchmarking.md](docs/benchmarking.md) and the [optimization ledger](docs/optimization-ledger.md).
 
 ## Claude Code by hand
