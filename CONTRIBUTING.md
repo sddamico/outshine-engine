@@ -43,6 +43,10 @@ Many unit tests are properties checked on random inputs. A failure prints the sm
 
 Performance is measured with `tests/benchmark.py` against a running server and compared between commits; see [docs/benchmarking.md](docs/benchmarking.md) and the [optimization ledger](docs/optimization-ledger.md).
 
+## Claude Code
+
+`python3 tests/claude_code_requests.py` records what Claude Code asks of a server, for the engine's tests. Run it [after an update of Claude Code](docs/claude-code.md#after-an-update-of-claude-code).
+
 ## Claude Code by hand
 
 Start the server with `OUTSHINE_DEFAULT_TEMPERATURE=0 ./tools/outshine-code serve`, which makes results repeatable, then run

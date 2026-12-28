@@ -37,7 +37,8 @@ Without the variable the server serves everyone who reaches it, and logs a warni
 
 `tools/outshine-code serve` starts the server with DFlash2, and `tools/outshine-code claude`
 starts Claude Code against it. Further arguments go to
-[Claude Code](https://code.claude.com/docs/en/cli-reference).
+[Claude Code](https://code.claude.com/docs/en/cli-reference). [Features of Claude
+Code](claude-code.md) lists what works and what needs a setting.
 
 The launcher sets the [Messages endpoint](https://code.claude.com/docs/en/llm-gateway)
 to `http://127.0.0.1:8001` and routes the main, small and subagent model

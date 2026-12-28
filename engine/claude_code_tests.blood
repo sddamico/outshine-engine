@@ -1,0 +1,57 @@
+/// Holds the engine to what the features of Claude Code ask of it, which
+/// `tests/claude_code_requests.py` recorded.
+namespace outshine.messages
+
+const READ: [str; 41] = [
+    "adaptive.display", "adaptive.type", "auto.type", "base64.data", "base64.media_type", "base64.type",
+    "document.source", "document.type", "image.source", "image.type", "json_schema.schema",
+    "json_schema.type", "messages.content", "messages.role", "output_config.effort", "output_config.format",
+    "request.max_tokens", "request.messages", "request.model", "request.output_config", "request.stream",
+    "request.system", "request.thinking", "request.tool_choice", "request.tools", "text.text", "text.type",
+    "tool_reference.tool_name", "tool_reference.type", "tool_result.content", "tool_result.is_error",
+    "tool_result.tool_use_id", "tool_result.type", "tool_use.id", "tool_use.input", "tool_use.name",
+    "tool_use.type", "tools.defer_loading", "tools.description", "tools.input_schema", "tools.name",
+]
+
+/// The engine keeps its cache, all reasoning and the whole conversation without being asked, and
+/// judges no calls. Claude Code does that itself with `CLAUDE_CODE_AUTO_MODE_SERVER=0`.
+const WITHOUT_EFFECT: [str; 11] = [
+    "clear_thinking_20251015.keep", "clear_thinking_20251015.type", "context_management.edits",
+    "dangerous_tool_use.classifier_context", "dangerous_tool_use.type", "ephemeral.type",
+    "request.context_management", "request.metadata", "request.safeguards", "text.cache_control",
+    "tool_result.cache_control",
+]
+
+/// The search is up to a proxy.
+const REFUSED: [str; 3] = ["web_search_20250305.max_uses", "web_search_20250305.name", "web_search_20250305.type"]
+
+priv fn recorded() -> std.json.Value needs { std.sys.Fs } fails { outshine.Error, std.sys.IoError, std.Malformed } {
+    outshine.json.read<outshine.json.Plain>(std.sys.Fs.read_text("tests/fixtures/claude_code.json")?)?.value
+}
+
+priv fn has(names: [str], name: str) -> bool { names.any { known => known == name } }
+
+test "the requests of Claude Code are read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Object { keys, values } = recorded()?.get("features")? else { fail std.NotFound {} }
+        for i in 0..keys.len() {
+            let .List(requests) = values[i] else { fail std.NotFound {} }
+            let refusals = [refusal(request.encode()) for request in requests.view_of()].filter { reason => reason != "" }
+            let expected: Vec<str> = if keys[i] == "web search" {
+                ["the server has no tools of its own such as web_search_20250305; describe web_search with an input_schema, and run it in the client"]
+            } else {
+                []
+            }
+            assert refusals == expected
+        }
+    }
+}
+
+test "it is known what the engine does with each field of Claude Code" {
+    provide { std.sys.Host } {
+        let .List(fields) = recorded()?.get("fields")? else { fail std.NotFound {} }
+        let names = [name.clone() for field in fields.view_of() if field is .Str(name)]
+        let new = names.filter { name => !has(READ, name) && !has(WITHOUT_EFFECT, name) && !has(REFUSED, name) }
+        assert new == []
+    }
+}

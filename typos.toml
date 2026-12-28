@@ -2,6 +2,7 @@
 extend-exclude = [
   "tests/fixtures/replies.json", # written by the model
   "bpe/testdata/crate_ids.json", # random letters
+  "tests/fixtures/claude_code.json", # has texts cut off in a word
 ]
 
 [default]
