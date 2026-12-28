@@ -4,7 +4,7 @@ Outshine serves one model on one card, and is tuned for coding agents on it. Cha
 
 ## Checks
 
-Once, with [mise](https://mise.jdx.dev), Clang, clang-tidy and clang-format installed:
+Once, with [mise](https://mise.jdx.dev), Clang, clang-tidy, clang-format and FFmpeg installed:
 
 ```sh
 mise install                          # Blood and the other linters
