@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the CUDA kernels and the engine:
 #   tools/build.sh [output]     by default target/outshine-engine
-#   tools/build.sh --kernels    only what `blood check` and `blood test` link
+#   tools/build.sh --kernels    only what `blood check` and `blood test` need
 set -euo pipefail
 cd "$(dirname "$0")/.."
 output=${1:-target/outshine-engine}
@@ -30,6 +30,8 @@ if [[ $sources != "$built" ]]; then
   ar crs "$libraries/liboutshine_cuda.a" "$work/kernels.o"
   echo "$sources" >"$libraries/sources"
 fi
+
+blood pkg fetch
 
 if [[ $output != --kernels ]]; then
   mkdir -p "$(dirname "$output")"
