@@ -1,0 +1,18 @@
+Package {
+    name: "outshine"
+    version: "0.2.0"
+    entry: "outshine.main"
+    deps: [
+        Dep { name: "jinja" }
+        Dep { name: "bpe" }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["gl_*", "dr_*", "memcpy", "memmove"]
+        // `tools/build.sh` compiles the kernels to `lib` and points to CUDA's libraries there.
+        linux: Link { libs: ["outshine_cuda", "cublasLt", "cublas", "cudart", "stdc++", "m"], lib_dirs: ["lib"] }
+    }
+}

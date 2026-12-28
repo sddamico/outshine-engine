@@ -1,0 +1,238 @@
+/// The connection to a client: reads its requests, writes the replies and notices when it hangs up.
+namespace outshine.server
+
+const MAX_BODY: u64 = 64 << 20
+
+const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 64 << 10, max_headers: 100, max_body: MAX_BODY }
+
+/// The client is gone, or the server stops. Nothing more can be said to it.
+@derive(Copy)
+struct Lost {}
+
+struct Request {
+    method: http.Method
+    /// Without the query.
+    path: str
+    body: std.bytes.Bytes
+    /// Whether the client says that the body is JSON.
+    is_json: bool
+    /// Not with HTTP/1.0, where only the end of the connection ends a reply in parts.
+    keep_alive: bool
+    /// The 1 of HTTP/1.1.
+    minor: u8
+}
+
+linear struct Peer {
+    socket: std.os.Fd
+    slot: std.sync.IoSlot
+    /// Ready when the client sent something or hung up.
+    readable: std.sync.WaitSource
+    received: std.bytes.Bytes
+    dates: http.DateCache
+    pace: Pace
+}
+
+fn Peer.new(move socket: std.os.Fd, pace: Pace) -> Peer {
+    Peer { socket, slot: .new(), readable: .none(), received: .new(), dates: .new(), pace }
+}
+
+fn Peer.close(move p: Peer) needs { std.Log, std.sys.Net, std.sys.Poll } {
+    let Peer { socket, slot, .. } = p
+    if (try std.sync.IoSlot.close(move slot)) is .Err(error) {
+        std.Log.warn("connection not closed", [.Str("error", error.kind.message())])
+    }
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// The next request, or none if the client has no more. One that breaks the rules of HTTP is
+/// answered here.
+fn Peer.request(mut p: Peer) -> Option<Request> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let scanned: u64 = 0
+    let (head, start) = loop {
+        match http.next_head(p.received, mut scanned, LIMITS) {
+            .Whole { head, end } => break (head, end)
+            .More => if !p.fill()? { return .None }
+            .Refused { status, .. } => return p.reject(status)?
+        }
+    }
+    if head.content_length > MAX_BODY { return p.reject(413)? }
+    let path = http.path(p.received, head)
+    let is_json = names_json(p.received, head)
+    if head.expect_continue { p.send(b"HTTP/1.1 100 Continue\r\n\r\n")? }
+    p.received.consume(start)
+    let body = if head.chunked {
+        let .Some(body) = p.chunks()? else { return .None }
+        body
+    } else {
+        while p.received.len() < head.content_length { if !p.fill()? { fail Lost {} } }
+        let body = std.mem.replace(mut p.received, .new())
+        p.received.push_bytes(body.view_range(head.content_length, body.len()))
+        body.truncate(head.content_length)
+        body
+    }
+    .Some(Request { method: head.method, path, body, is_json, keep_alive: head.keep_alive && head.minor > 0, minor: head.minor })
+}
+
+/// Whether a `Content-Type` is `application/json`, or a type that is written in JSON.
+fn names_json(received: [u8], head: http.RequestHead) -> bool {
+    let value = try {
+        let at = http.header(received, head, "content-type")?
+        http.text(received, at.off.to_u64(), (at.off + at.len).to_u64())?
+    } catch { std.NotFound { .. } | std.Malformed { .. } => return false }
+    let type = std.text.ascii_lower_str(value.split(";")[0].trim())
+    type == "application/json" || (type.starts_with("application/") && type.ends_with("+json"))
+}
+
+/// A body that comes in chunks, or none if it was refused.
+fn Peer.chunks(mut p: Peer) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let decoder = http.ChunkedDecoder.new()
+    let body: std.bytes.Bytes = .new()
+    loop {
+        let taken = decoder.feed_bounded(p.received, mut body, MAX_BODY) catch {
+            http.BodyTooLarge { .. } => {
+                let _ = p.reject(413)?
+                return .None
+            }
+            http.BadReply { .. } => {
+                let _ = p.reject(400)?
+                return .None
+            }
+        }
+        p.received.consume(taken)
+        if decoder.is_done() { return .Some(body) }
+        if !p.fill()? { fail Lost {} }
+    }
+}
+
+fn Peer.reject(mut p: Peer, status: u16) -> Option<Request> needs { std.sys.Net, std.sys.Clock } fails { Lost } {
+    let message = if status == 413 { "a request can have ${MAX_BODY >> 20} MiB" } else { http.reason(status) }
+    let reply = p.whole_reply(status, failure(Refusal { status, message }), false)
+    p.send(reply)?
+    .None
+}
+
+/// Waits for more of a request. False once the client sends no more.
+fn Peer.fill(mut p: Peer) -> bool needs { std.sys.Net, std.sys.Poll } fails { Lost } {
+    p.watch()?
+    let until = std.sync.wait_clock_ns() + p.pace.silence
+    let ready = std.sync.wait_any(mut p.slot, [p.readable], .Some(until)) catch { _ => fail Lost {} }
+    if ready.is_none() { fail Lost {} }
+    p.receive()?
+}
+
+/// Has `readable` tell when the client sent something.
+fn Peer.watch(mut p: Peer) needs { std.sys.Poll } fails { Lost } {
+    if p.readable.is_valid() { return }
+    p.readable = p.slot.io(p.socket.borrow(), .of(.Readable)) catch { _ => fail Lost {} }
+}
+
+/// Takes what the client sent. False if it hung up.
+fn Peer.receive(mut p: Peer) -> bool needs { std.sys.Net } fails { Lost } {
+    let read = std.sys.Net.recv_upto(p.socket, mut p.received, 1 << 20) catch { _ => fail Lost {} }
+    read > 0
+}
+
+fn Peer.send(p: Peer, bytes: [u8]) needs { std.sys.Net } fails { Lost } {
+    std.sys.Net.send(p.socket, bytes) catch { _ => fail Lost {} }
+}
+
+/// A reply in JSON with its head.
+fn Peer.whole_reply(mut p: Peer, status: u16, body: str, keep_alive: bool) -> std.bytes.Bytes
+    needs { std.sys.Clock }
+{
+    let out: std.bytes.Bytes = .with_capacity(body.len() + 256)
+    let now = p.dates.now()
+    http.write_bytes_response(mut out, status, "application/json", std.bytes.of_str(body), now.date, !keep_alive)
+    out
+}
+
+/// Begins a reply that comes in parts. Breaking it off closes the connection, so that no client
+/// takes what it got for the whole.
+fn Peer.begin(mut p: Peer, request: Request, type: str) -> http.ChunkWriter
+    needs { std.sys.Net, std.sys.Clock } fails { Lost }
+{
+    let out: std.bytes.Bytes = .new()
+    let now = p.dates.now()
+    let head = http.begin_response_minor(mut out, 200, now.date, request.minor)
+    let _ = head.header(mut out, "Content-Type", type)
+    let _ = head.header(mut out, "Cache-Control", "no-cache")
+    if !request.keep_alive { let _ = head.header(mut out, "Connection", "close") }
+    let chunks = http.begin_chunks(mut out, move head)
+    errdefer http.ChunkWriter.abort(move chunks)
+    p.send(out)?
+    chunks
+}
+
+fn Peer.part(p: Peer, chunks: http.ChunkWriter, bytes: [u8]) needs { std.sys.Net } fails { Lost } {
+    let out: std.bytes.Bytes = .with_capacity(bytes.len() + 32)
+    chunks.write(mut out, bytes)
+    p.send(out)?
+}
+
+/// Ends a reply that comes in parts, or breaks it off if `sent` failed.
+fn Peer.end(p: Peer, move chunks: http.ChunkWriter, sent: Result<(), Lost>) needs { std.sys.Net } fails { Lost } {
+    if sent.is_err() {
+        http.ChunkWriter.abort(move chunks)
+        fail Lost {}
+    }
+    let out: std.bytes.Bytes = .new()
+    let _ = http.ChunkWriter.finish(move chunks, mut out, "")
+    p.send(out)?
+}
+
+/// The engine's answers to one request.
+linear struct Answers {
+    channel: std.sync.Channel<outshine.engine.Answer>
+    source: std.sync.ChanSource<outshine.engine.Answer>
+}
+
+fn Peer.answers(mut p: Peer) -> Answers {
+    let channel: std.sync.Channel<outshine.engine.Answer> = .new(0)
+    let source = channel.with_receiver { r => p.slot.chan(r) }
+    Answers { channel, source }
+}
+
+/// Tells the engine to stop, if it has not come to the end.
+fn Peer.drop(mut p: Peer, move answers: Answers) {
+    let Answers { channel, source } = answers
+    std.sync.Channel.close(channel)
+    let _ = p.slot.remove_chan(move source)
+    std.sync.Channel.release(move channel)
+}
+
+enum Heard {
+    Answer(outshine.engine.Answer)
+    /// Nothing came until the time was up.
+    Quiet
+    /// The engine is done with the request.
+    Over
+}
+
+/// What the engine says next, up to `until` on the clock of `std.sync.wait_clock_ns`.
+fn Peer.hear(mut p: Peer, answers: Answers, until: u64) -> Heard
+    needs { std.sys.Net, std.sys.Poll } fails { Lost }
+{
+    loop {
+        if p.received.is_empty() { p.watch()? }
+        let ready = std.sync.wait_any(mut p.slot, [answers.source.source(), p.readable], .Some(until)) catch {
+            std.sys.IoError { .. } => fail Lost {}
+            std.tasks.Cancelled { .. } => fail Lost {}
+        }
+        match ready {
+            .None => return .Quiet
+            .Some(0) => {
+                let said = p.slot.chan_recv(answers.source)
+                match move said {
+                    .Ok(answer) => return .Answer(move answer)
+                    .Err(error) => if error is .Closed { return .Over }
+                }
+            }
+            .Some(_) => {
+                if !p.receive()? { fail Lost {} }
+                // It already asks for more, which has to wait for this reply.
+                let _ = p.slot.remove(p.readable) catch { _ => fail Lost {} }
+                p.readable = .none()
+            }
+        }
+    }
+}

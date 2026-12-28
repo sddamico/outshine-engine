@@ -1,0 +1,146 @@
+namespace bpe
+
+priv fn checkpoint() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("OUTSHINE_MODEL") ?? "models/Muse-Glimmer-1.5-30B-NVFP4", "tokenizer.json")
+}
+
+/// The letter that stands for a byte in `tokenizer.json`.
+priv fn letter_of(byte: u32) -> u32 {
+    if byte >= 0x21 && byte <= 0x7e || byte >= 0xa1 && byte != 0xad { return byte }
+    if byte <= 0x20 { return 0x100 + byte }
+    if byte == 0xad { 0x143 } else { 0x121 + byte - 0x7f }
+}
+
+priv fn letters_of(bytes: [u8]) -> str {
+    let letters: Vec<u8> = []
+    for byte in bytes { let _ = letters.push_scalar(letter_of(byte.to_u32())) }
+    letters.to_str() ?? ""
+}
+
+/// A `tokenizer.json` with a token for each byte, and `merges`, whose results follow in order.
+priv fn file(merges: [(str, str)], added: [str]) -> str {
+    let vocab: Vec<str> = []
+    for byte in 0..256 {
+        let one: [u8; 1] = [byte.to_u8()]
+        vocab.push(letters_of(one))
+    }
+    let pairs: Vec<str> = []
+    for (left, right) in merges {
+        let both = letters_of("$left$right")
+        if !vocab.contains(both) { vocab.push(both.clone()) }
+        pairs.push("[${std.json.encode(letters_of(left))},${std.json.encode(letters_of(right))}]")
+    }
+    let ids: Vec<str> = []
+    for i in 0..vocab.len() { ids.push("${std.json.encode(vocab[i])}:$i") }
+    let tokens: Vec<str> = []
+    for i in 0..added.len() {
+        tokens.push("{\"id\":${vocab.len() + i},\"content\":${std.json.encode(added[i])},\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}")
+    }
+    let split = PRE_TOKENIZER.replace("%", std.json.encode(PATTERN))
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[${std.text.join(tokens, ",")}],\"normalizer\":null,\"pre_tokenizer\":$split,\"post_processor\":null,\"decoder\":$DECODER,\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":null,\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":false,\"ignore_merges\":true,\"vocab\":{${std.text.join(ids, ",")}},\"merges\":[${std.text.join(pairs, ",")}]}}"
+}
+
+@derive(std.Json)
+priv struct Sample {
+    text: str
+    ids: Vec<u32>
+}
+
+@derive(std.Json)
+priv struct Samples {
+    encoded: Vec<Sample>
+    decoded: Vec<Sample>
+}
+
+/// tools/crate_ids.py writes the samples.
+test "the ids and texts are those of the crate" {
+    provide { std.sys.Host } {
+        let t = Tokenizer.parse(std.sys.Fs.read(checkpoint())?)?
+        let samples: Samples = std.json.decode(std.sys.Fs.read_text("bpe/testdata/crate_ids.json")?)?
+        for sample in samples.encoded {
+            assert t.encode(sample.text) == sample.ids
+            assert t.decode(sample.ids) == sample.text
+        }
+        for sample in samples.decoded { assert t.decode(sample.ids) == sample.text }
+        assert t.vocab_size() == 200_000
+        assert t.added().len() == 2048
+    }
+}
+
+test "a token is found by its text and by its id" {
+    let t = Tokenizer.parse(file([(" ", "a"), ("b", "c")], ["<|a|>", "<|b|>"]))?
+    assert t.id_of("Ġa") == .Some(256)
+    assert t.token_of(256) == .Some("Ġa")
+    assert t.bytes_of(256) == b" a"
+    assert t.id_of("<|b|>") == .Some(259)
+    assert t.token_of(259) == .Some("<|b|>")
+    assert t.id_of(" a") is .None
+    assert t.id_of("<|c|>") is .None
+    assert t.token_of(260) is .None
+    assert t.vocab_size() == 258
+}
+
+test "of added tokens the longest counts" {
+    let t = Tokenizer.parse(file([], ["<a", "<ab>", "<abc", "x"]))?
+    let ids = t.encode("<ab<ab><abcx<")
+    let expected: Vec<u32> = [256, 'b', 257, 258, 259, '<']
+    assert ids == expected
+}
+
+test "a word in the vocabulary needs no merges" {
+    // Merges alone would make `ab` and `c`.
+    let t = Tokenizer.parse(file([("a", "b"), ("b", "c"), ("a", "bc")], []))?
+    let whole: Vec<u32> = [258]
+    let part: Vec<u32> = [256, 'c', 'd']
+    assert t.encode("abc") == whole
+    assert t.encode("abcd") == part
+}
+
+test "long words merge like short ones" {
+    verify.property(seed: 1, trials: 300) { mut tape =>
+        // Merges of what earlier ones made, in any order.
+        let parts: Vec<str> = ["a", "b", "c"]
+        let merges: Vec<(str, str)> = []
+        for _ in 0..tape.pick(14) {
+            let left = parts[tape.pick(parts.len())].clone()
+            let right = parts[tape.pick(parts.len())].clone()
+            parts.push("$left$right")
+            merges.push((left, right))
+        }
+        let .Ok(t) = try Tokenizer.parse(file(merges, [])) else { return false }
+        let word: str = ""
+        for _ in 0..tape.pick(FEW) + 1 { word.push(parts[tape.pick(3)]) }
+        let few = Merging.new()
+        t.merges.start(word, mut few)
+        t.merges.merge_few(mut few)
+        let many = Merging.new()
+        t.merges.start(word, mut many)
+        t.merges.merge_many(mut many)
+        few.ids == many.ids
+    }
+}
+
+test "settings that change the ids are refused" {
+    let good = file([("a", "b")], ["<|a|>"])
+    let _ = Tokenizer.parse(good)?
+    let changes: Vec<(str, str)> = [
+        ("\"normalizer\":null", "\"normalizer\":{\"type\":\"NFC\"}"),
+        ("\"truncation\":null", "\"truncation\":{\"max_length\":8}"),
+        ("\"padding\":null", "\"padding\":{}"),
+        ("\"version\"", "\"later\":1,\"version\""),
+        ("\"dropout\":null", "\"dropout\":0.1"),
+        ("\"ignore_merges\":true", "\"ignore_merges\":false"),
+        ("\"unk_token\":null", "\"unk_token\":\"a\""),
+        ("{1,3}", "{1,2}"),
+        ("Isolated", "Removed"),
+        ("\"lstrip\":false", "\"lstrip\":true"),
+        ("\"id\":257", "\"id\":258"),
+        ("\"a\":97", "\"a\":98"),
+    ]
+    for (from, to) in changes {
+        assert good.contains(from)
+        let refused = try Tokenizer.parse(good.replace(from, to))
+        assert refused is .Err(.Unsupported(_))
+    }
+    assert (try Tokenizer.parse("{\"model\":")) is .Err(.Malformed(_))
+}

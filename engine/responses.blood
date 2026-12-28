@@ -1,0 +1,588 @@
+/// The Responses API, which Codex speaks, translated to and from the Messages
+/// contract that the engine implements. The server stores no responses, so every
+/// request has to carry its whole conversation.
+namespace outshine.responses
+
+@derive(std.Json)
+pub struct Request {
+    priv model: str
+    priv instructions: Option<str>
+    priv input: outshine.messages.Content<outshine.json.Placed<Entry>>
+    priv tools: Vec<ToolEntry> = []
+    priv tool_choice: Option<std.json.Value>
+    priv max_output_tokens: Option<u64>
+    priv temperature: Option<f32>
+    priv top_p: Option<f32>
+    priv reasoning: Option<ReasoningConfig>
+    priv text: Option<TextConfig>
+    priv previous_response_id: Option<str>
+    pub stream: bool = false
+}
+
+@derive(std.Json)
+priv struct ReasoningConfig {
+    effort: Option<str>
+    summary: Option<str>
+}
+
+@derive(std.Json)
+priv struct TextConfig {
+    format: std.json.Value = .Null
+}
+
+/// An item of the input. One without a type is a message.
+priv struct Entry { item: Item }
+
+impl std.Json for Entry {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.item, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        at = start
+        match try std.Json.from_json_at<Item>(bytes, mut at, depth) {
+            .Ok(item) => Entry { item }
+            .Err(bad) => {
+                if bad.at != start || bad.found != .Missing || bad.field != .Some("type") { fail bad }
+                at = start
+                let message: MessageItem = std.Json.from_json_at(bytes, mut at, depth)?
+                Entry { item: .Message { role: message.role, content: message.content } }
+            }
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Item", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+priv struct MessageItem {
+    role: outshine.messages.Role
+    content: outshine.messages.Content<Part>
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Item {
+    Message { role: outshine.messages.Role, content: outshine.messages.Content<Part> }
+    Reasoning { summary: Vec<Part> = [], content: Option<Vec<Part>>, encrypted_content: Option<str> }
+    FunctionCall { call_id: str, name: str, r#namespace: Option<str>, arguments: str }
+    FunctionCallOutput { call_id: str, output: outshine.messages.Content<Part> }
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Part {
+    Text { text: str }
+    InputText { text: str }
+    OutputText { text: str }
+    SummaryText { text: str }
+    ReasoningText { text: str }
+    Refusal { refusal: str }
+    InputImage { image_url: str }
+}
+
+/// Servers of OpenAI run the tools of other types, such as `web_search`, or they are free-form.
+@derive(std.Json)
+priv struct ToolEntry {
+    type: str
+    name: Option<str>
+    description: Option<str>
+    parameters: Option<outshine.json.Plain>
+    /// Those of a `namespace`.
+    tools: Option<Vec<ToolEntry>>
+}
+
+priv fn missing(field: str) -> outshine.Error { .Invalid("missing field `$field`") }
+
+priv fn ToolEntry.into_tool(
+    move entry: ToolEntry,
+    move within: outshine.messages.Namespace,
+) -> outshine.messages.Tool fails { outshine.Error } {
+    let .Some(name) = entry.name else { fail missing("name") }
+    outshine.messages.Tool {
+        // Glimmer calls the functions of a namespace as `namespace.function`.
+        name: if within is .Named { name: space, .. } { "$space.$name" } else { name }
+        description: entry.description ?? ""
+        input_schema: entry.parameters ?? outshine.json.Plain { value: outshine.json.empty_schema() }
+        within
+    }
+}
+
+/// Adds the functions among `entries`, those of a namespace too.
+priv fn add_tools(
+    mut tools: Vec<outshine.messages.Tool>,
+    move entries: Vec<ToolEntry>,
+) fails { outshine.Error } {
+    let index: u64 = 0
+    for entry in move entries {
+        add_tool(mut tools, entry) catch { e => fail e.during("tools[$index]") }
+        index += 1
+    }
+}
+
+priv fn add_tool(mut tools: Vec<outshine.messages.Tool>, move entry: ToolEntry) fails { outshine.Error } {
+    if entry.type == "function" {
+        tools.push(entry.into_tool(.None)?)
+        return
+    }
+    if entry.type != "namespace" { return }
+    let .Some(name) = entry.name else { fail missing("name") }
+    let .Some(members) = entry.tools else { fail missing("tools") }
+    let description = entry.description ?? ""
+    for member in move members {
+        outshine.ensure(member.type != "namespace") { "namespaces cannot be nested" }?
+        if member.type == "function" {
+            tools.push(member.into_tool(.Named { name: name.clone(), description: description.clone() })?)
+        }
+    }
+}
+
+priv fn image(url: str) -> outshine.messages.Source fails { outshine.Error } {
+    let data: Option<std.text.Pair> = try url.split_once(";base64,")
+    if url.starts_with("data:") && move data is .Some(data) {
+        let media_type = data.before[5..].clone()
+        return outshine.messages.Source { type: "base64", media_type, data: data.after }
+    }
+    fail .Invalid("image_url must be a base64 data URL")
+}
+
+priv fn into_parts(move content: outshine.messages.Content<Part>) -> Vec<Part> {
+    match move content {
+        .Text(text) => [.Text { text }]
+        .Blocks(parts) => parts
+    }
+}
+
+/// What a part has, whose type clients name in several ways.
+priv enum Said {
+    Text(str)
+    /// The image's URL.
+    Image(str)
+}
+
+priv fn Part.into_said(move p: Part) -> Said {
+    match move p {
+        .Text { text } | .InputText { text } | .OutputText { text } | .SummaryText { text }
+            | .ReasoningText { text } | .Refusal { refusal: text } => .Text(text)
+        .InputImage { image_url } => .Image(image_url)
+    }
+}
+
+/// The blocks of an item, and who wrote them.
+priv fn Item.into_blocks(
+    move item: Item,
+) -> (outshine.messages.Role, Vec<outshine.messages.Block>) fails { outshine.Error } {
+    match move item {
+        .Message { role, content } => {
+            let blocks: Vec<outshine.messages.Block> = []
+            for part in move into_parts(content) {
+                blocks.push(match move part.into_said() {
+                    .Text(text) => .Text { text }
+                    .Image(url) => .Image { source: image(url)? }
+                })
+            }
+            (role, blocks)
+        }
+        .Reasoning { summary, content, encrypted_content } => {
+            let thinking = ""
+            let parts = content ?? summary
+            for part in move parts {
+                if move part.into_said() is .Text(text) { thinking.push(text) }
+            }
+            (.Assistant, [.Thinking { thinking, signature: encrypted_content ?? "" }])
+        }
+        .FunctionCall { call_id, name, r#namespace: space, arguments } => {
+            let input: outshine.json.Plain = std.json.decode(arguments) catch { bad =>
+                fail .Invalid("function_call arguments must be JSON: ${bad.format()}")
+            }
+            (.Assistant, [.ToolUse { id: call_id, name: if space is .Some(space) { "$space.$name" } else { name }, input }])
+        }
+        .FunctionCallOutput { call_id, output } => {
+            let parts: Vec<outshine.messages.ResultPart> = []
+            for part in move into_parts(output) {
+                parts.push(match move part.into_said() {
+                    .Text(text) => .Text { text }
+                    .Image(url) => .Image { source: image(url)? }
+                })
+            }
+            (.User, [.ToolResult { tool_use_id: call_id, content: .Some(.Blocks(parts)), is_error: false }])
+        }
+    }
+}
+
+priv fn conversation(
+    move input: outshine.messages.Content<outshine.json.Placed<Entry>>,
+) -> outshine.messages.Turns fails { outshine.Error } {
+    let turns = outshine.messages.Turns.new()
+    match move input {
+        .Text(text) => turns.add(0, .User, [.Text { text }])
+        .Blocks(entries) => {
+            let index: u64 = 0
+            for entry in move entries {
+                let (role, blocks) = entry.value.item.into_blocks() catch { e => fail e.during("input[$index]") }
+                turns.add(entry.place, role, blocks)
+                index += 1
+            }
+        }
+    }
+    turns
+}
+
+pub fn Request.parse(body: [u8]) -> Request needs { std.tasks.Tasks } fails { outshine.Error } {
+    outshine.json.read_long<Request, outshine.json.Placed<Entry>>(body, "input") { mut r, move entries =>
+        r.input = .Blocks(entries)
+    }?
+}
+
+pub fn Request.translate(
+    move r: Request,
+) -> (outshine.messages.Request, Translator) needs { outshine.Ids, std.sys.Clock } fails { outshine.Error } {
+    outshine.ensure(r.previous_response_id.is_none()) {
+        "responses are not stored; send the whole conversation as input"
+    }?
+    if r.text is .Some(text) {
+        outshine.ensure(text.format.is_null() || outshine.json.text(text.format, "type") == .Some("text")) {
+            "text.format supports only text"
+        }?
+    }
+    let tools: Vec<outshine.messages.Tool> = []
+    add_tools(mut tools, r.tools)?
+    let translator = Translator.new(r.model, tools)
+    let messages = conversation(r.input)?
+    let effort: Option<outshine.prompt.Effort> = .None
+    let display: outshine.messages.ThinkingDisplay = .Omitted
+    if r.reasoning is .Some(reasoning) {
+        if reasoning.effort is .Some(level) { effort = .Some(outshine.prompt.Effort.named(level)?) }
+        if reasoning.summary.is_some() { display = .Summarized }
+    }
+    let request = outshine.messages.Request {
+        model: r.model
+        messages
+        max_tokens: r.max_output_tokens
+        system: if move r.instructions is .Some(text) { .Some(.Text(text)) } else { .None }
+        tools
+        stream: r.stream
+        temperature: r.temperature
+        top_p: r.top_p
+        top_k: .None
+        tool_choice: match move r.tool_choice {
+            .Some(.Str(choice)) => outshine.json.object([("type", .Str(choice))])
+            .Some(choice) => choice
+            .None => .Null
+        }
+        thinking: .Some(outshine.messages.Thinking { type: .Adaptive, display: .Some(display) })
+        output_config: .Some(outshine.messages.OutputConfig { effort })
+    }
+    (request, translator)
+}
+
+/// Turns the events of a Messages stream into those of a Responses stream.
+pub struct Translator {
+    priv id: str
+    priv created_at: u64
+    priv model: str
+    priv status: Status = .InProgress
+    /// The items that are complete.
+    priv output: Vec<std.json.Value> = []
+    priv usage: std.json.Value = .Null
+    priv input_tokens: u64 = 0
+    /// Namespace and name of each function in one, by its qualified name.
+    priv namespaces: std.BTreeMap<str, (str, str)>
+    /// The item that is being generated, and its text or arguments.
+    priv open: Option<OpenItem> = .None
+    priv text: str = ""
+    priv sequence: u64 = 0
+}
+
+priv enum Status {
+    InProgress
+    Completed
+    /// The reply is cut off at its limit.
+    Incomplete
+    Failed(str)
+}
+
+priv struct OpenItem {
+    id: str
+    kind: ItemKind
+}
+
+priv enum ItemKind {
+    Message
+    Reasoning { signature: Option<str> }
+    /// The names are the function's own and its namespace's.
+    Call { call_id: str, name: str, space: Option<str> }
+}
+
+priv fn Translator.new(
+    model: str,
+    tools: [outshine.messages.Tool],
+) -> Translator needs { outshine.Ids, std.sys.Clock } {
+    let namespaces: std.BTreeMap<str, (str, str)> = .new()
+    for tool in tools {
+        if tool.within is .Named { name, .. } {
+            namespaces.insert(tool.name.clone(), (name.clone(), tool.short_name().to_owned()))
+        }
+    }
+    Translator {
+        id: "resp_${outshine.Ids.next()}"
+        created_at: (std.time.wall_ns() / 1000000000).to_u64()
+        model: model.clone()
+        namespaces
+    }
+}
+
+/// The response as far as it has come.
+pub fn Translator.response(t: Translator) -> std.json.Value {
+    let status = match t.status {
+        .InProgress => "in_progress"
+        .Completed => "completed"
+        .Incomplete => "incomplete"
+        .Failed(_) => "failed"
+    }
+    let error: std.json.Value = .Null
+    if t.status is .Failed(message) {
+        error = outshine.json.object([("code", .Str("server_error")), ("message", .Str(message.clone()))])
+    }
+    let details: std.json.Value = .Null
+    if t.status is .Incomplete { details = outshine.json.object([("reason", .Str("max_output_tokens"))]) }
+    outshine.json.object([
+        ("id", .Str(t.id.clone()))
+        ("object", .Str("response"))
+        ("created_at", outshine.json.count(t.created_at))
+        ("status", .Str(status))
+        ("model", .Str(t.model.clone()))
+        ("output", outshine.json.list(t.output.clone()))
+        ("error", error)
+        ("incomplete_details", details)
+        ("usage", t.usage.clone())
+    ])
+}
+
+/// Why there is no complete response, if the engine failed.
+pub fn Translator.failure(t: Translator) -> Option<str> {
+    if t.status is .Failed(message) { .Some(message.clone()) } else { .None }
+}
+
+/// An event of `kind` that has `fields`.
+priv fn Translator.event(
+    mut t: Translator,
+    kind: str,
+    move fields: Vec<(str, std.json.Value)>,
+) -> std.json.Value {
+    let all: Vec<(str, std.json.Value)> = [
+        ("type", .Str(kind.clone()))
+        ("sequence_number", outshine.json.count(t.sequence))
+    ]
+    t.sequence += 1
+    all.append_move(fields)
+    outshine.json.object(all)
+}
+
+/// An event about the open item.
+priv fn Translator.item_event(
+    mut t: Translator,
+    kind: str,
+    move fields: Vec<(str, std.json.Value)>,
+) -> std.json.Value {
+    let id = if t.open is .Some(item) { item.id.clone() } else { "" }
+    fields.push(("item_id", .Str(id)))
+    fields.push(("output_index", outshine.json.count(t.output.len())))
+    t.event(kind, fields)
+}
+
+priv fn Translator.whole(mut t: Translator, kind: str) -> std.json.Value {
+    let response = t.response()
+    t.event(kind, [("response", response)])
+}
+
+pub fn Translator.events(
+    mut t: Translator,
+    event: outshine.messages.Event,
+) -> Vec<std.json.Value> needs { outshine.Ids } {
+    match event {
+        .MessageStart { message } => {
+            t.input_tokens = message.usage.input_tokens
+            t.usage = outshine.json.object([
+                ("input_tokens", outshine.json.count(message.usage.input_tokens))
+                ("output_tokens", outshine.json.count(message.usage.output_tokens))
+            ])
+            [t.whole("response.created"), t.whole("response.in_progress")]
+        }
+        .ContentBlockStart { content_block, .. } => t.open_item(content_block)
+        .ContentBlockDelta { delta, .. } => t.delta(delta)
+        .ContentBlockStop { .. } => t.close_item()
+        .MessageDelta { delta, usage } => {
+            t.usage = outshine.json.object([
+                ("input_tokens", outshine.json.count(t.input_tokens))
+                ("output_tokens", outshine.json.count(usage.output_tokens))
+                ("total_tokens", outshine.json.count(t.input_tokens + usage.output_tokens))
+            ])
+            t.status = if delta.stop_reason == .MaxTokens { .Incomplete } else { .Completed }
+            []
+        }
+        // As OpenAI does it. Codex does not count a comment as a sign of life.
+        .Ping => [t.event("keepalive", [])]
+        .MessageStop => {
+            let kind = if t.status is .Incomplete { "response.incomplete" } else { "response.completed" }
+            [t.whole(kind)]
+        }
+        .Error { error } => {
+            t.status = .Failed(error.message.clone())
+            [t.whole("response.failed")]
+        }
+        .Result { .. } | .Count { .. } => []
+    }
+}
+
+priv fn Translator.open_item(
+    mut t: Translator,
+    block: outshine.messages.Block,
+) -> Vec<std.json.Value> needs { outshine.Ids } {
+    let id = outshine.Ids.next()
+    let item = match block {
+        .Thinking { .. } => OpenItem { id: "rs_$id", kind: .Reasoning { signature: .None } }
+        .ToolUse { id: call_id, name, .. } => {
+            let kind: ItemKind = if t.namespaces.get_view(name) is .Some(place) {
+                .Call { call_id: call_id.clone(), name: place.1.clone(), space: .Some(place.0.clone()) }
+            } else {
+                .Call { call_id: call_id.clone(), name: name.clone(), space: .None }
+            }
+            OpenItem { id: "fc_$id", kind }
+        }
+        _ => OpenItem { id: "msg_$id", kind: .Message }
+    }
+    let is_message = item.kind is .Message
+    let added = item.value("", false)
+    t.open = .Some(item)
+    t.text.clear()
+    let index = outshine.json.count(t.output.len())
+    let events = [t.event("response.output_item.added", [("output_index", index), ("item", added)])]
+    if is_message {
+        events.push(t.item_event("response.content_part.added", [
+            ("content_index", outshine.json.count(0))
+            ("part", output_text(""))
+        ]))
+    }
+    events
+}
+
+priv fn Translator.delta(mut t: Translator, delta: outshine.messages.Delta) -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = []
+    match delta {
+        .TextDelta { text } => {
+            t.text.push(text)
+            events.push(t.item_event("response.output_text.delta", [
+                ("content_index", outshine.json.count(0))
+                ("delta", .Str(text.clone()))
+            ]))
+        }
+        .ThinkingDelta { thinking } => {
+            if t.text.is_empty() {
+                events.push(t.item_event("response.reasoning_summary_part.added", [
+                    ("summary_index", outshine.json.count(0))
+                    ("part", summary_text(""))
+                ]))
+            }
+            t.text.push(thinking)
+            events.push(t.item_event("response.reasoning_summary_text.delta", [
+                ("summary_index", outshine.json.count(0))
+                ("delta", .Str(thinking.clone()))
+            ]))
+        }
+        .InputJsonDelta { partial_json } => {
+            t.text.push(partial_json)
+            events.push(t.item_event("response.function_call_arguments.delta", [("delta", .Str(partial_json.clone()))]))
+        }
+        .SignatureDelta { signature } => {
+            if move t.open.take() is .Some(item) {
+                t.open = .Some(OpenItem { id: item.id, kind: .Reasoning { signature: .Some(signature.clone()) } })
+            }
+        }
+    }
+    events
+}
+
+priv fn Translator.close_item(mut t: Translator) -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = []
+    let .Some(item) = t.open else { return events }
+    let text = t.text.clone()
+    let done = item.value(text, true)
+    match item.kind {
+        .Message => {
+            events.push(t.item_event("response.output_text.done", [
+                ("content_index", outshine.json.count(0))
+                ("text", .Str(text.clone()))
+            ]))
+            events.push(t.item_event("response.content_part.done", [
+                ("content_index", outshine.json.count(0))
+                ("part", output_text(text))
+            ]))
+        }
+        .Call { .. } => events.push(t.item_event("response.function_call_arguments.done", [("arguments", .Str(text))]))
+        .Reasoning { .. } => if !text.is_empty() {
+            events.push(t.item_event("response.reasoning_summary_text.done", [
+                ("summary_index", outshine.json.count(0))
+                ("text", .Str(text.clone()))
+            ]))
+            events.push(t.item_event("response.reasoning_summary_part.done", [
+                ("summary_index", outshine.json.count(0))
+                ("part", summary_text(text))
+            ]))
+        }
+    }
+    let index = outshine.json.count(t.output.len())
+    events.push(t.event("response.output_item.done", [("output_index", index), ("item", done.clone())]))
+    t.output.push(done)
+    t.open = .None
+    events
+}
+
+/// The item as the client gets it, with its text or arguments once it is done.
+priv fn OpenItem.value(item: OpenItem, text: str, is_done: bool) -> std.json.Value {
+    let status: std.json.Value = .Str(if is_done { "completed" } else { "in_progress" })
+    match item.kind {
+        .Message => outshine.json.object([
+            ("id", .Str(item.id.clone()))
+            ("type", .Str("message"))
+            ("role", .Str("assistant"))
+            ("status", status)
+            ("content", outshine.json.list(if is_done { [output_text(text)] } else { [] }))
+        ])
+        .Reasoning { signature } => {
+            let summary: Vec<std.json.Value> = []
+            if !text.is_empty() { summary.push(summary_text(text)) }
+            let fields: Vec<(str, std.json.Value)> = [
+                ("id", .Str(item.id.clone()))
+                ("type", .Str("reasoning"))
+                ("summary", outshine.json.list(summary))
+            ]
+            if signature is .Some(signature) { fields.push(("encrypted_content", .Str(signature.clone()))) }
+            outshine.json.object(fields)
+        }
+        .Call { call_id, name, space } => {
+            let fields: Vec<(str, std.json.Value)> = [
+                ("id", .Str(item.id.clone()))
+                ("type", .Str("function_call"))
+                ("status", status)
+                ("call_id", .Str(call_id.clone()))
+                ("name", .Str(name.clone()))
+                ("arguments", .Str(text.clone()))
+            ]
+            if space is .Some(space) { fields.push(("namespace", .Str(space.clone()))) }
+            outshine.json.object(fields)
+        }
+    }
+}
+
+priv fn output_text(text: str) -> std.json.Value {
+    outshine.json.object([
+        ("type", .Str("output_text"))
+        ("text", .Str(text.clone()))
+        ("annotations", outshine.json.list([]))
+    ])
+}
+
+priv fn summary_text(text: str) -> std.json.Value {
+    outshine.json.object([("type", .Str("summary_text")), ("text", .Str(text.clone()))])
+}

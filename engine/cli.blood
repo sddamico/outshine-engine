@@ -1,0 +1,218 @@
+/// The commands of the program.
+namespace outshine.cli
+
+const CHECKPOINT: str = "models/Muse-Glimmer-1.5-30B-NVFP4"
+
+const USAGE: str = "usage: outshine-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
+
+/// What the commands need.
+pub bundle Host = { outshine.server.Host, outshine.bench.Host, std.sys.Env }
+
+/// The number that the environment variable `name` sets, if any.
+fn setting(name: str) -> Option<u64> needs { std.sys.Env } fails { outshine.Error } {
+    let .Some(value) = std.sys.Env.var(name) else { return .None }
+    .Some(std.num.parse_u64(value) catch { _ => fail .Invalid("$name must be a number, not \"$value\"") })
+}
+
+/// One of the values that the environment variable `name` can have, by default the first.
+fn choice(name: str, values: [str]) -> u64 needs { std.sys.Env } fails { outshine.Error } {
+    let value = std.sys.Env.var(name) ?? values[0].clone()
+    for i in 0..values.len() { if values[i] == value { return i } }
+    fail .Invalid("$name must be ${std.text.join(values.to_vec(), " or ")}")
+}
+
+/// Prompt tokens for each prefill pass. `OUTSHINE_PREFILL_CHUNK=1` reads them one by one, to
+/// compare.
+fn prefill_chunk() -> u64 needs { std.sys.Env } fails { outshine.Error } {
+    setting("OUTSHINE_PREFILL_CHUNK")? ?? 1536
+}
+
+/// Directory of the `DFlash2` assistant checkpoint. With one, greedy requests and sampled ones with
+/// `top_k` up to 64 decode speculatively.
+fn dflash_dir() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("OUTSHINE_DFLASH_DIR") }
+
+fn memory_mode() -> outshine.model.MemoryMode needs { std.sys.Env } fails { outshine.Error } {
+    match choice("OUTSHINE_LOW_VRAM", ["0", "1", "embeddings"])? {
+        0 => .Device
+        1 => .LowVram
+        _ => .MappedEmbeddings
+    }
+}
+
+fn default_temperature() -> f32 needs { std.sys.Env } fails { outshine.Error } {
+    let .Some(value) = std.sys.Env.var("OUTSHINE_DEFAULT_TEMPERATURE") else { return 1.0 }
+    let number = std.num.parse_f64(value) catch {
+        _ => fail .Invalid("OUTSHINE_DEFAULT_TEMPERATURE must be a number, not \"$value\"")
+    }
+    outshine.messages.validate_temperature(number.to_f32())?
+}
+
+/// Pinned host memory for conversations displaced from the GPU, in bytes.
+fn host_cache() -> u64 needs { std.sys.Env } fails { outshine.Error } {
+    let mebibytes = setting("OUTSHINE_HOST_CACHE_MIB")? ?? 8192
+    mebibytes.checked_mul(1 << 20) catch { _ => fail .Invalid("OUTSHINE_HOST_CACHE_MIB is too large") }
+}
+
+/// The address to listen on. The server does not authenticate its clients.
+fn address(port: u16) -> std.sys.SocketAddr needs { std.sys.Env } fails { outshine.Error } {
+    let host = std.sys.Env.var("OUTSHINE_HOST") ?? "127.0.0.1"
+    std.sys.SocketAddr.parse_ip(host, port) catch { _ => fail .Invalid("OUTSHINE_HOST must be an IP address") }
+}
+
+/// Arguments after the name of the command.
+struct Args { all: Vec<str> }
+
+fn Args.text(a: Args, i: u64) -> Option<str> { a.all.get_cloned(i) }
+
+/// The first argument of every command.
+fn Args.checkpoint(a: Args) -> str { a.text(0) ?? CHECKPOINT }
+
+fn Args.number(a: Args, i: u64, default: u64) -> u64 fails { outshine.Error } {
+    let .Some(text) = a.text(i) else { return default }
+    number(text)?
+}
+
+fn Args.numbers(a: Args, i: u64, default: str) -> Vec<u64> fails { outshine.Error } {
+    let numbers: Vec<u64> = []
+    let text = a.text(i) ?? default.clone()
+    for part in text.split(",") { numbers.push(number(part)?) }
+    numbers
+}
+
+fn number(text: str) -> u64 fails { outshine.Error } {
+    std.num.parse_u64(text) catch { _ => fail .Invalid("invalid number $text") }
+}
+
+/// Runs the command that the arguments of the process name.
+pub fn run(args: [str]) needs { Host } fails { outshine.Error } {
+    if args.is_empty() { fail .Invalid(USAGE) }
+    let rest = Args { all: args[1..].to_vec() }
+    match args[0] {
+        "vision" => encode(.Image, rest)?
+        "video" => encode(.Video, rest)?
+        "serve" => serve(rest)?
+        "generate" => generate(rest)?
+        "bench" => measure(rest)?
+        "rounds" => rounds(rest)?
+        "self-test" => outshine.gpu.self_test()?
+        "inspect" => {
+            let checkpoint = outshine.checkpoint.Checkpoint.open(rest.checkpoint())?
+            std.Log.info("checkpoint validated", [.Uint("tensors", checkpoint.tensor_count())])
+        }
+        _ => fail .Invalid(USAGE)
+    }
+}
+
+/// Saves the embeddings of an image or a video, for `tests/vision_reference.py`.
+fn encode(media: outshine.media.Media, args: Args) needs { Host } fails { outshine.Error } {
+    let .Some(path) = args.text(1) else { fail .Invalid("a checkpoint and a file are required") }
+    let bytes = std.sys.Fs.read(path) catch { error => fail broken(error) }
+    let base64: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut base64)
+    let data = std.text.from_utf8(base64) ?? ""
+    let source = outshine.messages.Source { type: "base64", media_type: "", data }
+    let gpu = outshine.gpu.Gpu.new()?
+    defer outshine.gpu.Gpu.close(move gpu)
+    let vision = outshine.vision.Vision.load(args.checkpoint(), gpu)?
+    defer outshine.vision.Vision.close(move vision)
+    let library = outshine.media.Library.new()
+    defer outshine.media.Library.close(move library)
+    let (attachments, readers) = library.open([(media, source)], 8192)?
+    defer readers.close()
+    let encoded: Result<(), outshine.Error> = scope {
+        let reading = fork { readers.run() }
+        let encoded = try attachments.encode_all(library, mut vision, gpu)
+        reading.cancel()
+        encoded
+    }
+    let features = attachments.into_features()
+    defer outshine.media.Features.close(move features)
+    encoded?
+    let values: std.bytes.Bytes = .new()
+    for n in 0..features.count(0) {
+        features.with_embedding(0, n) { embedding =>
+            for i in 0..embedding.len() / 2 {
+                values.push_u32_le(outshine.gpu.from_bf16(std.bytes.load_u16_le(embedding, 2 * i)).to_bits())
+            }
+        }
+    }
+    save("artifacts/vision.f32", std.bytes.Bytes.into_vec(move values)) catch { error => fail broken(error) }
+    std.Log.info("vision features saved", [.Uint("tokens", features.count(0))])
+}
+
+fn broken(error: std.sys.IoError) -> outshine.Error { .Failed("${error.path}: ${error.kind.message()}") }
+
+fn serve(args: Args) needs { Host } fails { outshine.Error } {
+    let port = args.number(1, 8001)?
+    outshine.ensure(port <= std.u16.MAX.to_u64()) { "invalid port $port" }?
+    let context = args.number(2, 8192)?
+    outshine.server.serve(outshine.server.Settings {
+        engine: outshine.engine.Settings {
+            root: args.checkpoint()
+            context
+            conversations: setting("OUTSHINE_CONVERSATIONS")? ?? 1
+            shared_context: setting("OUTSHINE_SHARED_CONTEXT")? ?? context
+            prefill_chunk: prefill_chunk()?
+            draft_root: dflash_dir()
+            // For repeatable comparisons.
+            seed: setting("OUTSHINE_SEED")?
+            memory_mode: memory_mode()?
+            reasoning_guard: choice("OUTSHINE_REASONING_GUARD", ["0", "1"])? == 1
+            host_cache: host_cache()?
+            cache_file: std.sys.Env.var("OUTSHINE_CACHE_FILE")
+            escapes: if choice("OUTSHINE_ESCAPES", ["control", "template"])? == 0 { .ControlTokens } else { .Template }
+        }
+        address: address(port.to_u16())?
+        temperature: default_temperature()?
+    })?
+}
+
+/// Replies to a prompt without the server, to try a checkpoint.
+fn generate(args: Args) needs { Host } fails { outshine.Error } {
+    let prompt = outshine.prompt.Prompt.load(args.checkpoint())?
+    let text = args.text(1) ?? "Reply with just the word hello."
+    let message = outshine.json.object([("role", .Str("user")), ("content", .Str(text))])
+    let ids = prompt.encode(prompt.render([message], .Null, .Low)?)
+    std.Log.info("loading model", [.Uint("prompt_tokens", ids.len())])
+    let model = outshine.model.Model.load(args.checkpoint(), 2048, prefill_chunk()?)?
+    defer outshine.model.Model.close(move model)
+    let all = outshine.model.Sequences.new(outshine.gpu.PagePool.new(model.max_context)?)
+    defer outshine.model.Sequences.close(move all)
+    let sequence = model.add_sequence(mut all)?
+    let start = std.sys.Clock.now()
+    let logits = model.prefill(mut all, sequence, ids, { _, _, _ => {} })?
+    let output: Vec<u32> = []
+    while output.len() < 128 {
+        let id = outshine.sampling.likeliest(logits)?
+        output.push(id)
+        if prompt.ends_turn(id) { break }
+        model.step(mut all, sequence, id)?
+        logits = model.step_logits()?
+    }
+    save("artifacts/generation.txt", std.bytes.of_str(prompt.decode(output))) catch { error => fail broken(error) }
+    std.Log.info("generation saved to artifacts/generation.txt", [
+        .Uint("tokens", output.len()),
+        .Float("seconds", (std.sys.Clock.now() - start).to_f64() / 1e9),
+    ])
+}
+
+fn save(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("artifacts")?
+    std.sys.Fs.write(path, bytes)?
+}
+
+fn measure(args: Args) needs { Host } fails { outshine.Error } {
+    let .Some(text) = args.text(1) else { fail .Invalid("bench requires a checkpoint and a text") }
+    outshine.bench.run(args.checkpoint(), text, prefill_chunk()?, outshine.bench.Options {
+        depths: args.numbers(2, "4096,32768")?
+        score: args.number(3, 0)?
+        profile: args.text(4) == Option.Some("profile")
+    })?
+}
+
+fn rounds(args: Args) needs { Host } fails { outshine.Error } {
+    let .Some(text) = args.text(1) else { fail .Invalid("rounds requires a checkpoint and a text") }
+    let .Some(drafter) = dflash_dir() else { fail .Invalid("rounds requires OUTSHINE_DFLASH_DIR") }
+    let depths = args.numbers(2, "8192,65536")?
+    outshine.bench.rounds(args.checkpoint(), drafter, text, prefill_chunk()?, depths)?
+}

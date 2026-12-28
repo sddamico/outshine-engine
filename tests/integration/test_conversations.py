@@ -1,6 +1,7 @@
 """Requests that share the server must not notice each other."""
 
 import json
+import socket
 import time
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
@@ -86,6 +87,15 @@ def test_clients_that_hang_up_free_their_places(server: Server) -> None:
         time.sleep(0.05)
     with ThreadPoolExecutor(4) as pool:
         assert [text(reply) for reply in pool.map(server.ask, [COUNT] * 4)] == [COUNTED] * 4
+
+
+def test_clients_that_say_nothing_hold_up_no_one(server: Server) -> None:
+    idle = [socket.create_connection(("127.0.0.1", server.port)) for _ in range(120)]
+    try:
+        assert server.healthy()
+    finally:
+        for client in idle:
+            client.close()
 
 
 def test_a_long_prompt_holds_up_no_one_and_waits_for_its_client(server: Server) -> None:

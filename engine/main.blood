@@ -1,0 +1,19 @@
+namespace outshine
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let levels = log.Filter.Spec.from_env("OUTSHINE_LOG")
+        provide { log.Stderr(log.Stderr.Config { min_level: .Trace }), log.Filter.By(move levels), outshine.Ids.Live } {
+            try {
+                outshine.cli.run(std.os.args())?
+                0
+            } catch { error => {
+                std.sys.Stdio.eprintln("Error: ${error.text()}")
+                1
+            } }
+        } catch { errno => {
+            std.sys.Stdio.eprintln("Error: no random numbers: ${errno.message()}")
+            1
+        } }
+    }
+}

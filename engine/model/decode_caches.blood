@@ -1,0 +1,134 @@
+/// Copies of weights and scales that speed up single-token passes.
+namespace outshine.model
+
+/// Loads what speeds up decoding without a drafter. The gate and up weights are the largest and
+/// save the least, so they go last. A long context, whose codes save the most, leaves no room for
+/// them.
+pub fn Model.cache_decode_weights(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+    m.cache_down_weights()?
+    m.cache_gate_up_scales()?
+    m.cache_head_scales()?
+    m.cache_gate_up_weights()?
+}
+
+/// Makes room for the vision encoder before its first use.
+pub fn Model.release_decode_caches(mut m: Model) needs { outshine.gpu.Kernels } {
+    for l in mut m.layers {
+        l.tiled_down = .None
+        l.gate_up_nibble = .None
+        l.gate_up_radix = .None
+    }
+    m.compressed_head = .None
+    let caches = std.mem.replace(mut m.caches, outshine.gpu.Memory.new())
+    outshine.gpu.Memory.close(move caches)
+}
+
+fn Model.has_room(m: Model, bytes: u64) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    m.gpu.free_bytes()? >= bytes + DECODE_CACHE_HEADROOM
+}
+
+/// A flag that the packers set on the GPU when weights do not fit their format.
+fn unset(mut memory: outshine.gpu.Memory) -> outshine.gpu.Buffer
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    memory.upload([0, 0, 0, 0])?
+}
+
+fn is_unset(flag: outshine.gpu.Buffer) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    std.bytes.load_u32_le(flag.read(4)?, 0) == 0
+}
+
+fn Model.cache_down_weights(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+    let bytes: u64 = 0
+    for l in m.layers {
+        if l.down.rows != 6656 || l.down.cols != 19968 || l.down.packed_scales.is_none() { return }
+        bytes += l.down.weight.bytes
+    }
+    if !m.has_room(bytes)? { return }
+    if m.cache_radix_down()? {
+        std.Log.info("cached radix-15 down weights", [.Uint("bytes", bytes / 64 * 63)])
+        return
+    }
+    for i in 0..m.layers.len() {
+        m.layers[i].tiled_down = .Some(m.gpu.tile_down(mut m.caches, m.layers[i].down.weight)?)
+    }
+    std.Log.info("cached tiled decode weights", [.Uint("bytes", bytes)])
+}
+
+/// Whether the down weights have the form that this needs.
+fn Model.cache_radix_down(mut m: Model) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    let memory = outshine.gpu.Memory.new()
+    errdefer outshine.gpu.Memory.close(move memory)
+    let invalid = unset(mut memory)?
+    let packed: Vec<outshine.gpu.TiledDown> = Vec.with_capacity(m.layers.len())
+    for l in m.layers { packed.push(m.gpu.pack_down_radix15(mut memory, l.down.weight, invalid)?) }
+    if !is_unset(invalid)? {
+        outshine.gpu.Memory.close(move memory)
+        return false
+    }
+    for i in 0..packed.len() { m.layers[i].tiled_down = .Some(packed[i]) }
+    m.caches.absorb(move memory)
+    true
+}
+
+fn Model.cache_gate_up_scales(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+    let bytes: u64 = 0
+    for l in m.layers {
+        for x in [l.up, l.mlp_gate] {
+            if x.rows != 19968 || x.cols != outshine.gpu.MLP_COLS || x.swizzled.is_none() { return }
+            bytes += outshine.gpu.NibbleScales.bytes(x.rows)
+        }
+    }
+    if !m.has_room(bytes)? { return }
+    for i in 0..m.layers.len() {
+        let l = m.layers[i]
+        let up = m.gpu.pack_nibble_scales(mut m.caches, l.up.swizzled()?, l.up.rows)?
+        let gate = m.gpu.pack_nibble_scales(mut m.caches, l.mlp_gate.swizzled()?, l.mlp_gate.rows)?
+        m.layers[i].gate_up_nibble = .Some(GateUpScales { up, gate })
+    }
+    std.Log.info("cached nibble gate/up scales", [.Uint("bytes", bytes)])
+}
+
+fn Model.cache_gate_up_weights(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+    let bytes = m.layers.len() * outshine.gpu.RADIX_PAIR_BYTES
+    if m.layers.any({ l => l.gate_up_nibble.is_none() }) || !m.has_room(bytes)? { return }
+    let memory = outshine.gpu.Memory.new()
+    errdefer outshine.gpu.Memory.close(move memory)
+    // One check after packing all layers avoids synchronizing per matrix.
+    let invalid = unset(mut memory)?
+    let packed: Vec<outshine.gpu.RadixWeights> = Vec.with_capacity(m.layers.len())
+    for l in m.layers {
+        packed.push(m.gpu.pack_radix15(mut memory, l.up.weight, l.mlp_gate.weight, invalid)?)
+    }
+    if !is_unset(invalid)? || !m.has_room(0)? {
+        outshine.gpu.Memory.close(move memory)
+        std.Log.info("retained checkpoint gate/up weights for decode", [])
+        return
+    }
+    for i in 0..packed.len() { m.layers[i].gate_up_radix = .Some(packed[i]) }
+    m.caches.absorb(move memory)
+    std.Log.info("cached radix-15 gate/up weights", [.Uint("bytes", bytes)])
+}
+
+fn Model.cache_head_scales(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+    let head = m.head
+    if head.input_scale.is_some() || head.format != .Nvfp4 || head.cols != outshine.gpu.HEAD_COLS
+        || head.rows < outshine.gpu.HEAD_MIN_ROWS
+    {
+        return
+    }
+    if !m.has_room(outshine.gpu.CompressedHeadScales.packing_bytes(head.rows))? { return }
+    let memory = outshine.gpu.Memory.new()
+    errdefer outshine.gpu.Memory.close(move memory)
+    let compressed = m.gpu.pack_head_scales(mut memory, head.scales()?, head.rows)?
+    // The packer discovers the exception table size on the GPU.
+    if !m.has_room(0)? {
+        outshine.gpu.Memory.close(move memory)
+        return
+    }
+    std.Log.info("cached compressed head scales", [
+        .Uint("bytes", compressed.bytes()), .Uint("exception_lanes", compressed.exception_lanes),
+    ])
+    m.compressed_head = .Some(compressed)
+    m.caches.absorb(move memory)
+}

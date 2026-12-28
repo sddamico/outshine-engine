@@ -6,8 +6,8 @@
 
 The GPU runs one server at a time, so baseline and candidate are measured one after the other with the same options.
 
-1. Build the commit: `cargo build --release --locked`. A candidate that fails `tools/gpu-tests.sh integration` is rejected without benchmarking
-2. Start the server with its log in a file: `./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 8192 > artifacts/server-<label>.log 2>&1 &`
+1. Build the commit: `tools/build.sh`. A candidate that fails `tools/gpu-tests.sh integration` is rejected without benchmarking
+2. Start the server with its log in a file: `./target/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 8192 > artifacts/server-<label>.log 2>&1 &`
 3. Wait for `ready` in the log
 4. Benchmark: `python3 tests/benchmark.py run --label <label> --commit <sha> --server-log artifacts/server-<label>.log`
 5. Stop the server and repeat steps 1–4 for the other commit
@@ -54,7 +54,7 @@ To check the noise band on its own, benchmark the baseline twice and compare the
 ## Prefill and quality without a server
 
 ```sh
-./target/release/outshine-engine bench models/Muse-Glimmer-1.5-30B-NVFP4 code.txt 4096,32768,131072 32768 profile
+./target/outshine-engine bench models/Muse-Glimmer-1.5-30B-NVFP4 code.txt 4096,32768,131072 32768 profile
 ```
 
 The text file must hold 1,024 tokens more than the longest length. The run
@@ -78,7 +78,7 @@ length in `cold` is read once, so the first one includes loading kernels.
 ## Speculative rounds without a server
 
 ```sh
-OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/outshine-engine rounds models/Muse-Glimmer-1.5-30B-NVFP4 code.txt 8192,65536
+OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/outshine-engine rounds models/Muse-Glimmer-1.5-30B-NVFP4 code.txt 8192,65536
 ```
 
 The run prints one line of JSON. `rounds` holds, for each number of tokens
@@ -339,7 +339,7 @@ between tasks.
 
 ## DFlash2 projection microbenchmark
 
-Use the same CUDA toolkit as the Rust build. The benchmark compares the
+Use the same CUDA toolkit as the build of the engine. The benchmark compares the
 candidate with the previous kernel before timing, over BF16 projections and
 the FP32 head. Pass `--sweep` after the repetition count to compare draft
 tile sizes.

@@ -1,0 +1,98 @@
+// Close a looping private Glimmer message, keeping the next recipient
+// open so the model can still select a tool. The measure of a loop and its
+// thresholds are Strata's, as Infernix has them, on tokens instead of words.
+namespace outshine.reasoning
+
+const CHECK: u64 = 512
+const WINDOW: u64 = 2048
+const HISTORY: u64 = 8192
+const PASSAGE: u64 = 16
+
+/// Whether at least a quarter of the last `WINDOW` tokens are in passages that `tokens` has
+/// three times or more.
+priv fn repeats(tokens: [u32]) -> bool {
+    if tokens.len() < WINDOW { return false }
+    let counts: Map<[u32], u64> = Map.with_capacity(tokens.len())
+    for i in 0..tokens.len() - PASSAGE + 1 {
+        let phrase = tokens[i..i + PASSAGE]
+        let at = counts.ensure(move phrase, 0)
+        counts.with_value_mut(at, { mut count => count += 1 })
+    }
+    let recent = tokens.len() - WINDOW
+    let covered: u64 = 0
+    let end: u64 = 0
+    for i in 0..WINDOW - PASSAGE + 1 {
+        let phrase = tokens[recent + i..recent + i + PASSAGE]
+        if counts.get_view(phrase) is .Some(count) && count >= 3 {
+            covered += i + PASSAGE - std.num.max(end, i)
+            end = i + PASSAGE
+        }
+    }
+    covered >= WINDOW / 4
+}
+
+pub struct ReasoningGuard {
+    priv open: Vec<u32>
+    priv close: Vec<u32>
+    priv answer: Vec<u32>
+    priv matched: u64
+    priv tokens: Vec<u32>
+    /// Tokens to force, the next one last.
+    priv pending: Vec<u32>
+    priv concluded: bool
+}
+
+pub fn ReasoningGuard.new(prompt: outshine.prompt.Prompt) -> ReasoningGuard {
+    ReasoningGuard {
+        open: prompt.tokenizer.encode(" to=self<|message|>")
+        close: prompt.tokenizer.encode("<|eom|><|start|>assistant")
+        answer: prompt.tokenizer.encode("<|eom|><|start|>assistant to=user<|message|>")
+        matched: 0
+        tokens: []
+        pending: []
+        concluded: false
+    }
+}
+
+pub fn ReasoningGuard.next_control(mut g: ReasoningGuard) -> Option<u32> { (try g.pending.pop()).ok() }
+
+pub fn ReasoningGuard.observe(mut g: ReasoningGuard, token: u32) needs { std.Log } {
+    if g.matched < g.open.len() {
+        g.matched = if token == g.open[g.matched] {
+            g.matched + 1
+        } else if token == g.open[0] {
+            1
+        } else {
+            0
+        }
+        if g.concluded && g.matched == g.open.len() {
+            // A second private message immediately after an intervention
+            // would restart the loop. Ask for the answer directly.
+            g.pending = reversed(g.answer)
+            g.matched = 0
+        }
+        return
+    }
+    if token == g.close[0] {
+        g.tokens.clear()
+        g.matched = 0
+        return
+    }
+    g.tokens.push(token)
+    if g.tokens.len() % CHECK == 0 {
+        if g.tokens.len() > HISTORY { g.tokens.drop_front(CHECK) }
+        if repeats(g.tokens) {
+            std.Log.info("closing repeated private reasoning")
+            g.pending = reversed(g.close)
+            g.concluded = true
+            g.matched = 0
+            g.tokens.clear()
+        }
+    }
+}
+
+priv fn reversed(tokens: [u32]) -> Vec<u32> {
+    let last_first = tokens.to_vec()
+    last_first.reverse()
+    last_first
+}

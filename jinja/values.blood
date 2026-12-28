@@ -1,0 +1,219 @@
+namespace jinja
+
+/// A value during a rendering. It only says where its content is, so that copies are cheap and
+/// texts and lists of the context stay where they are.
+@derive(Copy, Eq)
+priv enum Val {
+    Undefined
+    None
+    Bool(bool)
+    Int(i64)
+    Text(Text)
+    /// These three are places in the nodes of the context.
+    Number(u32)
+    Array(u32)
+    Object(u32)
+    /// Neighbors in the nodes.
+    Nodes(Run)
+    /// The same as pairs of key and value.
+    Pairs(Run)
+    /// A list in `items`.
+    Items(Run)
+    /// A mapping in `items`: each key, with its value behind it. `len` counts the keys.
+    Map(Run)
+    Namespace(u32)
+}
+
+/// Bytes `from` up to `to` of a text.
+@derive(Copy, Eq)
+priv struct Text {
+    place: Place
+    from: u32
+    to: u32
+}
+
+@derive(Copy, Eq)
+priv enum Place {
+    /// In `texts` of the template.
+    Literal(u32)
+    /// The string in a node.
+    Node(u32)
+    /// The key of a node.
+    Key(u32)
+    Made(u32)
+    /// Two texts, one behind the other. Always whole.
+    Joined(u32)
+}
+
+const EMPTY: Text = Text { place: .Literal(0), from: 0, to: 0 }
+
+priv fn size(t: Text) -> u32 { t.to - t.from }
+
+/// Bytes `from` up to `to` of `t`.
+priv fn part(t: Text, from: u64, to: u64) -> Text {
+    Text { place: t.place, from: t.from + from.to_u32(), to: t.from + to.to_u32() }
+}
+
+/// A value of the context.
+@derive(Copy)
+priv struct Node {
+    value: view std.json.Value
+    /// The node of the object or list that it is in.
+    parent: u32
+    /// The node of its first item. The others follow it.
+    first: u32
+}
+
+/// What a rendering reads.
+@derive(Copy)
+priv struct Source {
+    template: view Template
+    nodes: [Node]
+}
+
+/// Texts that a rendering makes.
+priv struct Texts {
+    made: Vec<str>
+    joined: Vec<Joined>
+}
+
+@derive(Copy)
+priv struct Joined {
+    left: Text
+    right: Text
+}
+
+/// The values of `c` and everything in them, with the items of each list and object as
+/// neighbors, so that any of them is found without a walk.
+priv fn nodes_of(c: Context) -> Vec<Node> from { c } {
+    let nodes: Vec<Node> = []
+    for g in 0..c.given.len() {
+        if c.given[g].value is .Some(v) {
+            let value: view std.json.Value = v
+            nodes.push(Node { value, parent: 0, first: 0 })
+        }
+        for i in 0..c.given[g].items.len() {
+            let value: view std.json.Value = c.given[g].items[i]
+            nodes.push(Node { value, parent: 0, first: 0 })
+        }
+    }
+    let at: u64 = 0
+    for g in 0..c.given.len() {
+        if c.given[g].value is .Some(v) {
+            add_items(v, at, mut nodes)
+            at += 1
+        }
+        for i in 0..c.given[g].items.len() {
+            add_items(c.given[g].items[i], at, mut nodes)
+            at += 1
+        }
+    }
+    nodes
+}
+
+priv fn add_items(of: view std.json.Value, at: u64, mut nodes: Vec<Node>) {
+    let first = nodes.len()
+    nodes[at].first = first.to_u32()
+    match of {
+        .List { items } => {
+            for i in 0..items.len() {
+                let value: view std.json.Value = items[i]
+                nodes.push(Node { value, parent: at.to_u32(), first: 0 })
+            }
+            for i in 0..items.len() { add_items(items[i], first + i, mut nodes) }
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                let value: view std.json.Value = values[i]
+                nodes.push(Node { value, parent: at.to_u32(), first: 0 })
+            }
+            for i in 0..values.len() { add_items(values[i], first + i, mut nodes) }
+        }
+        _ => {}
+    }
+}
+
+priv fn value_of(s: Source, node: u32) -> Val {
+    match s.nodes[node.to_u64()].value {
+        .Null => .None
+        .Bool { value } => .Bool(value)
+        .Number { .. } => .Number(node)
+        .Str { value } => .Text(Text { place: .Node(node), from: 0, to: value.len().to_u32() })
+        .List { .. } => .Array(node)
+        .Object { .. } => .Object(node)
+    }
+}
+
+/// The items of a list or object in the nodes.
+priv fn items_of(s: Source, node: u32) -> Run {
+    let from = s.nodes[node.to_u64()].first
+    let len = match s.nodes[node.to_u64()].value {
+        .List { items } => items.len()
+        .Object { values, .. } => values.len()
+        _ => 0
+    }
+    Run { from, len: len.to_u32() }
+}
+
+priv fn key_of(s: Source, node: u32) -> Text {
+    Text { place: .Key(node), from: 0, to: key_view(s, node).len().to_u32() }
+}
+
+priv fn key_view(s: Source, node: u32) -> view str from { s } {
+    let parent = s.nodes[node.to_u64()].parent.to_u64()
+    match s.nodes[parent].value {
+        .Object { keys, .. } => keys[(node - s.nodes[parent].first).to_u64()]
+        _ => ""
+    }
+}
+
+/// `t`, which isn't joined.
+priv fn view_of(s: Source, texts: Texts, t: Text) -> view str from { s, texts } {
+    let whole: view str = match t.place {
+        .Literal(i) => s.template.texts[i.to_u64()]
+        .Node(i) => s.nodes[i.to_u64()].value.as_str_view() ?? ""
+        .Key(i) => key_view(s, i)
+        .Made(i) => texts.made[i.to_u64()]
+        .Joined(_) => ""
+    }
+    whole[t.from.to_u64()..t.to.to_u64()]
+}
+
+priv fn make(mut texts: Texts, move text: str) -> Text {
+    let to = text.len().to_u32()
+    texts.made.push(text)
+    Text { place: .Made((texts.made.len() - 1).to_u32()), from: 0, to }
+}
+
+/// `left` and `right` behind it, without a copy of either.
+priv fn join(mut texts: Texts, left: Text, right: Text) -> Text {
+    if size(left) == 0 { return right }
+    if size(right) == 0 { return left }
+    texts.joined.push(Joined { left, right })
+    Text { place: .Joined((texts.joined.len() - 1).to_u32()), from: 0, to: size(left) + size(right) }
+}
+
+/// `t` in one piece.
+priv fn whole(s: Source, mut texts: Texts, t: Text) -> Text {
+    if t.place is .Joined(_) {
+        let out = std.text.Builder.with_capacity(size(t).to_u64())
+        write_text(s, texts, t, mut out)
+        return make(mut texts, out.finish())
+    }
+    t
+}
+
+priv fn write_text(s: Source, texts: Texts, t: Text, mut out: std.text.Builder) {
+    let next = t
+    let later: Vec<Text> = []
+    loop {
+        if next.place is .Joined(i) {
+            let both = texts.joined[i.to_u64()]
+            later.push(both.right)
+            next = both.left
+        } else {
+            out.push_str(view_of(s, texts, next))
+            next = later.pop() catch { std.NotFound { .. } => return }
+        }
+    }
+}

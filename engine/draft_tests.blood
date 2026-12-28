@@ -1,0 +1,207 @@
+namespace outshine.draft
+
+const CHUNK: u64 = 400
+
+/// The target and its drafter with one conversation.
+linear struct Pair {
+    bench: outshine.model.Bench
+    draft: Draft
+    context: Context
+}
+
+fn Pair.load() -> Pair needs { outshine.model.Lab } fails { outshine.Error } {
+    let bench = outshine.model.Bench.load(4096, CHUNK)?
+    errdefer outshine.model.Bench.close(move bench)
+    let draft = Draft.load("${outshine.model.root()}-assistant", bench.m)?
+    errdefer Draft.close(move draft)
+    let context = draft.add_context()?
+    Pair { bench, draft, context }
+}
+
+fn Pair.close(move p: Pair) needs { outshine.gpu.Kernels } {
+    let Pair { bench, draft, .. } = p
+    Draft.close(move draft)
+    outshine.model.Bench.close(move bench)
+}
+
+fn Pair.position(p: Pair) -> u64 { p.bench.all.items[0].position }
+
+fn Pair.read(mut p: Pair, ids: [u32]) needs { outshine.model.Lab } fails { outshine.Error } {
+    let _ = read(mut p.bench.m, mut p.bench.all, 0, p.draft, mut p.context, ids)?
+}
+
+/// Reads `ids` with the drafter looking on at every row.
+fn read(
+    mut m: outshine.model.Model,
+    mut all: outshine.model.Sequences,
+    sequence: u64,
+    draft: Draft,
+    mut context: Context,
+    ids: [u32],
+) -> Vec<f32> needs { outshine.model.Lab } fails { outshine.Error } {
+    m.prefill(mut all, sequence, ids, { m, s, rows => draft.observe(mut context, m, s.position, 0, rows)? })?
+}
+
+/// Verifies `tokens` as a chain, of which the target keeps the first `kept`.
+fn Pair.round(mut p: Pair, tokens: [u32], kept: u64) needs { outshine.model.Lab } fails { outshine.Error } {
+    let tree = outshine.model.chain(tokens)
+    let _ = p.bench.m.verify(mut p.bench.all, [outshine.model.Drafts { sequence: 0, tree }])?
+    p.bench.keep(outshine.model.first(kept))?
+    p.draft.observe(mut p.context, p.bench.m, p.position(), 0, kept)?
+}
+
+fn greedy() -> outshine.sampling.Noise { outshine.sampling.Sampler.new(0.0, 1.0, 1, 1).noise() }
+
+fn numbers(count: u64) -> Vec<u32> { Vec.from_fn(count, { i => 1000 + i.to_u32() }) }
+
+/// Rows `first..end` of all keys and values of the context, which it then clears.
+fn Context.take_rows(c: Context, first: u64, end: u64) -> Vec<Vec<f32>>
+    needs { outshine.model.Lab } fails { outshine.Error }
+{
+    let taken: Vec<Vec<f32>> = []
+    for r in c.ring_kv() {
+        taken.push(r.buffer.to_floats(end * r.width)?.slice(first * r.width, end * r.width))
+        let zeros: Vec<u8> = Vec.filled((end - first) * r.width * 2, 0)
+        r.buffer.write_at(first * r.width * 2, zeros)?
+    }
+    taken
+}
+
+/// How far `actual` is from `expected`, as a share of its size.
+fn distance(expected: [f32], actual: [f32]) -> f32 {
+    let (error, power): (f32, f32) = (0.0, 0.0)
+    for i in 0..expected.len {
+        let miss = expected[i] - actual[i]
+        error += miss * miss
+        power += expected[i] * expected[i]
+    }
+    std.f32.sqrt(error / power)
+}
+
+fn assert_close(expected: [Vec<f32>], actual: [Vec<f32>]) {
+    assert expected.len == actual.len
+    for i in 0..expected.len { assert distance(expected[i], actual[i]) < 0.03 }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a prompt chunk fills the context as single blocks do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let p = Pair.load()?
+        defer p.close()
+        let block = outshine.speculative.BLOCK
+        let _ = p.bench.m.prefill(mut p.bench.all, 0, numbers(CHUNK), { _, _, _ => {} })?
+        let _ = p.context.take_rows(0, block)?
+        p.draft.observe(mut p.context, p.bench.m, block, 0, block)?
+        let blocks = p.context.take_rows(0, block)?
+        p.draft.observe(mut p.context, p.bench.m, CHUNK, 0, CHUNK)?
+        assert_close(blocks, p.context.take_rows(0, block)?)
+    }
+}
+
+/// Rounds that keep more rows than a block, a whole chain or the part before a rejected copy, must
+/// leave the context that reading the kept tokens as prompts of as many rows leaves.
+@tag("gpu")
+@timeout(ms: 600000)
+test "kept rows of long chains fill the context as prompts do" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let p = Pair.load()?
+        defer p.close()
+        let prompt: u64 = 100
+        // Rows that each round verifies and keeps.
+        let rounds: Vec<(u64, u64)> = [(32, 32), (32, 20), (16, 16)]
+        let ids = numbers(prompt + 68)
+        p.read(ids[..prompt])?
+        let next = prompt
+        for (rows, kept) in rounds {
+            let tokens = ids.slice(next, next + kept)
+            while tokens.len() < rows { tokens.push(7) }
+            p.round(tokens, kept)?
+            next += kept
+        }
+        assert next == ids.len()
+        let kept_rows = p.context.take_rows(prompt, next)?
+        p.bench.all.items[0].resume_from(prompt, 0, 0)?
+        p.context.rewind(prompt)
+        next = prompt
+        for (_, kept) in rounds {
+            p.read(ids[next..next + kept])?
+            next += kept
+        }
+        assert_close(p.context.take_rows(prompt, next)?, kept_rows)
+    }
+}
+
+/// A conversation's drafts must not depend on whose blocks share the pass, nor on their place in it.
+@tag("gpu")
+@timeout(ms: 600000)
+test "conversations draft together as alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let p = Pair.load()?
+        defer p.close()
+        assert p.draft.screen_head(p.bench.m)?
+        let ids = outshine.model.source()?
+        let anchors: Vec<Anchor> = []
+        // Unlike lengths, so that a block read at another's position would show.
+        for (first, tokens) in [(0u64, 700u64), (900, 350), (1500, 90)] {
+            let sequence = p.bench.m.add_sequence(mut p.bench.all)?
+            let context = p.draft.add_context()?
+            let ids = ids.slice(first, first + tokens)
+            let _ = read(mut p.bench.m, mut p.bench.all, sequence, p.draft, mut context, ids)?
+            anchors.push(Anchor { context, position: tokens, token: ids[tokens - 1], noise: greedy() })
+        }
+        let alone: Vec<outshine.speculative.Tree> = []
+        for anchor in anchors { alone.push(p.draft.propose(p.bench.m, [anchor.clone()])?[0].clone()) }
+        assert alone[0] != alone[1] && alone[1] != alone[2]
+        let orders: Vec<Vec<u64>> = [[0, 1, 2], [2, 0, 1], [1, 2, 0]]
+        for order in orders {
+            let together = p.draft.propose(p.bench.m, order.map({ i => anchors[i].clone() }))?
+            for at in 0..3 { assert together[at] == alone[order[at]] }
+        }
+    }
+}
+
+/// Trees drafted through the head's low-bit copy must follow a text as far as those drafted through
+/// the head.
+@tag("gpu")
+@timeout(ms: 600000)
+test "the screened head drafts as far as the head" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let p = Pair.load()?
+        defer p.close()
+        let prompt: u64 = 96
+        let block = outshine.speculative.BLOCK
+        assert p.draft.screen_head(p.bench.m)?
+        let screen = p.draft.head_screen
+        let tokenizer = outshine.prompt.Prompt.load(outshine.model.root())?
+        // Drafts that follow the text, by the head and by its copy.
+        let followed: Vec<u64> = [0, 0]
+        for file in ["kernels/engine.cu", "engine/messages.blood", "engine/engine.blood"] {
+            let ids = tokenizer.encode(std.sys.Fs.read_text(file)?)
+            p.bench.all.items[0].position = 0
+            p.context.rewind(0)
+            p.read(ids[..prompt])?
+            for i in 0..240 {
+                let at = prompt + i * block
+                for way in 0..2 {
+                    p.draft.head_screen = if way == 0 { .None } else { screen }
+                    let anchor = Anchor {
+                        context: p.context.clone()
+                        position: at
+                        token: ids[at]
+                        noise: greedy()
+                    }
+                    let tree = p.draft.propose(p.bench.m, [anchor])?[0].clone()
+                    let next = at
+                    let walk = tree.walk({ _ =>
+                        next += 1
+                        ids[next]
+                    })
+                    followed[way] += walk.path.len() - 1
+                }
+                p.round(ids[at..at + block], block)?
+            }
+        }
+        assert followed[1] * 100 >= followed[0] * 99
+    }
+}

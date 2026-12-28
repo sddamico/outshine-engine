@@ -1,0 +1,47 @@
+/// The way from the engine to the task that serves a client.
+namespace outshine.engine
+
+/// Events that wait for a client to read them, about a minute of a fast reply. One that falls
+/// further behind loses its reply.
+pub const EVENTS: u64 = 16 << 10
+
+/// What a request gets from the engine: whether it is accepted, then the events of the reply.
+pub enum Answer {
+    /// With the prompt of the messages that are settled.
+    Accepted(outshine.messages.Settled)
+    /// `Invalid` if the request cannot be answered, `Failed` if the client is not to blame.
+    Refused(outshine.Error)
+    Event(outshine.messages.Event)
+}
+
+pub linear struct Client {
+    priv answers: std.sync.Sink<Answer>
+    /// Tells when the other side closed its channel, and how far it is behind.
+    priv reader: std.sync.Receiver<Answer>
+    priv room: u64
+}
+
+/// The engine's end of `answers`. The other side has to close that once it needs no more of them.
+pub fn Client.of(answers: std.sync.Channel<Answer>, room: u64 = EVENTS) -> Client {
+    Client { answers: answers.sink(), reader: answers.with_receiver { r => r.share() }, room }
+}
+
+pub fn Client.is_gone(c: Client) -> bool { c.reader.is_closed() }
+
+pub fn Client.send(c: Client, move answer: Answer) fails { outshine.Error } {
+    outshine.ensure(c.reader.len() < c.room) { "client stopped reading" }?
+    match c.answers.try_send(move answer) {
+        .Ok(_) => {}
+        .Err(_) => fail .Failed("client disconnected")
+    }
+}
+
+/// Sends an answer that nobody has to wait for any more.
+pub fn Client.tell(c: Client, move answer: Answer) { if (try c.send(move answer)) is .Err(_) {} }
+
+/// Nothing comes after this.
+pub fn Client.close(move c: Client) {
+    let Client { answers, reader, .. } = c
+    std.sync.Receiver.release(move reader)
+    std.sync.Sink.release(move answers)
+}

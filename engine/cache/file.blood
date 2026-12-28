@@ -1,0 +1,212 @@
+/// The host cache in a file, from one run of the server to the next.
+///
+/// The pages come first, as they are in memory, then an index in JSON, and last the length and the
+/// checksum of the index. A file that was cut short or that something else wrote has no valid end.
+namespace outshine.cache
+
+/// Raise it when keys and values of the same layout get another meaning.
+const FORMAT: u32 = 4
+
+/// Length and checksum of the index.
+const END: u64 = 12
+
+/// Bytes of a page that a thread reads or writes at a time, few enough to stay in its cache for the
+/// checksum.
+const PART: u64 = 256 << 10
+
+/// Only the user can read the file, which holds conversations.
+const PRIVATE: u32 = 0o600
+
+pub struct CacheFile {
+    path: str
+    /// All that the keys and values depend on besides the tokens.
+    key: str
+    /// The clock of the host cache whose conversations it holds, if any.
+    clock: Option<u64>
+    /// The file when its pages were last read or written, if that succeeded.
+    known: Option<std.sys.Stat>
+    /// Of the pages in it then.
+    checksums: Vec<u32>
+}
+
+/// Conversations name their pages by the place in the file.
+@derive(std.Json)
+struct Index {
+    key: str
+    checksums: Vec<u32>
+    conversations: Vec<Conversation>
+    calls: outshine.messages.GeneratedCalls
+}
+
+/// What the pages of a file are written from, by several threads at once.
+shareable service Pages {
+    /// Fills `part` with what page `page` has from the offset `at` on.
+    fn load(page: u64, at: u64, mut part: [u8]) fails { outshine.Error };
+}
+
+/// Reads and writes of an open file do not say which it is.
+fn CacheFile.broken(f: CacheFile, e: std.sys.IoError) -> outshine.Error {
+    .Failed("${if e.path.is_empty() { f.path } else { e.path }}: ${e.kind.message()}")
+}
+
+/// `checkpoints` are the directories that the model and its drafter come from, and `layout` the
+/// slots and widths of the rings.
+fn CacheFile.new(path: str, checkpoints: [str], layout: [(u64, u64)]) -> CacheFile
+    needs { std.sys.Fs } fails { outshine.Error }
+{
+    let files: Vec<str> = []
+    try {
+        for checkpoint in checkpoints {
+            for entry in std.sys.Fs.list(checkpoint)? {
+                let place = std.path.join(checkpoint, entry.name)
+                let data = std.sys.Fs.stat(std.sys.Fs.resolve(place)?)?
+                if data.kind == .File { files.push("${entry.name} ${data.len} ${data.modified.ns}") }
+            }
+        }
+    } catch { e => fail .Failed("${e.path}: ${e.kind.message()}") }
+    files.sort()
+    let key = "$FORMAT $PAGE ${layout.to_vec()} $files"
+    CacheFile { path: path.clone(), key, clock: .None, known: .None, checksums: [] }
+}
+
+/// None if there is no such file, only a link to one, or one that others can use.
+fn CacheFile.found(f: CacheFile) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Some(found) = (try std.sys.Fs.stat(f.path)).ok() else { return .None }
+    if found.kind == .File && found.mode & 0o077 == 0 { .Some(found) } else { .None }
+}
+
+/// Whether it still has the pages that were last read or written.
+fn CacheFile.is_known(f: CacheFile) -> bool needs { std.sys.Fs } { f.known.is_some() && f.known == f.found() }
+
+/// Removes a file that will not be finished. The next write tries again.
+fn discard(partial: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove(partial)) is .Err(_) {} }
+
+/// Writes a file of `count` pages and the index. It gets the pages `new` from `Pages` and the
+/// others from the file as it is known, which file systems that can share them do not write again.
+fn CacheFile.write(
+    mut f: CacheFile,
+    count: u64,
+    new: [u64],
+    move conversations: Vec<Conversation>,
+    calls: outshine.messages.GeneratedCalls,
+) needs { Pages, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
+    let partial = "${f.path}.partial"
+    // Left by a run that was killed. Its mode would stay.
+    discard(partial)
+    f.known = .None
+    try {
+        if new.len() < count { let _ = std.sys.Fs.copy_file(f.path, partial)? }
+        let how: std.sys.OpenHow = if new.len() < count { .WriteOnly } else { .CreateNew }
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(partial), how, PRIVATE)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.truncate(file, count * PAGE)?
+        let written = std.tasks.par_map_dynamic(new, 1, { page => try write_page(file, page) })
+        f.checksums = Vec.from_fn(count, { page => f.checksums.get_cloned(page) ?? 0 })
+        for i in 0..new.len() { f.checksums[new[i]] = written[i].clone()? }
+        let index = Index { key: f.key.clone(), checksums: f.checksums.clone(), conversations, calls: calls.clone() }
+        let text: std.bytes.Bytes = .from_vec(std.bytes.of_str(std.json.encode(index)))
+        let length = text.len()
+        let checksum = std.hash.crc32(text)
+        text.push_u64_le(length)
+        text.push_u32_le(checksum)
+        let _ = std.sys.Fs.write_at(file, count * PAGE, text)?
+        std.sys.Fs.sync(file, .Stable)?
+        std.sys.Fs.rename(partial, f.path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            discard(partial)
+            fail f.broken(std.sys.IoError { path, kind })
+        }
+        e => {
+            discard(partial)
+            fail e
+        }
+    }
+    f.known = f.found()
+}
+
+/// Returns the checksum of the page.
+fn write_page(file: std.os.Fd, page: u64) -> u32 needs { Pages, std.sys.Fs } fails { outshine.Error } {
+    let bytes: Vec<u8> = Vec.filled(PART, 0)
+    let checksum: u32 = 0
+    let at: u64 = 0
+    while at < PAGE {
+        let part = bytes.slice_mut(0, std.num.min(PART, PAGE - at))
+        Pages.load(page, at, mut part)?
+        let _ = std.sys.Fs.write_at(file, page * PAGE + at, part) catch { e =>
+            fail .Failed("page $page: ${e.kind.message()}")
+        }
+        checksum = std.hash.crc32_from(checksum, part)
+        at += part.len()
+    }
+    checksum
+}
+
+/// Reads the index. The pages are still to be read.
+fn CacheFile.open(f: CacheFile) -> Index needs { std.sys.Fs } fails { outshine.Error } {
+    let bytes: std.bytes.Bytes = .new()
+    let (start, size) = f.read_index(mut bytes) catch {
+        std.sys.IoError { path, kind } => fail f.broken(std.sys.IoError { path, kind })
+        e => fail e
+    }
+    let text = bytes.view_of()[..size]
+    outshine.ensure(std.hash.crc32(text) == std.bytes.load_u32_le(bytes, size + 8)) { "the index is damaged" }?
+    // An index of another format can have other fields.
+    let key = key_in(text) catch { e => fail damaged(e) }
+    outshine.ensure(key == f.key) { "the file belongs to another model or setup" }?
+    let index: Index = std.json.decode_bytes(text) catch { e => fail damaged(e) }
+    outshine.ensure(start == index.checksums.len() * PAGE) { "pages are missing" }?
+    index
+}
+
+fn key_in(index: [u8]) -> str fails { std.json.Bad } { std.json.Cursor.new(index).field("key")?.as_str()? }
+
+fn damaged(e: std.json.Bad) -> outshine.Error { .Invalid("the index is damaged: ${e.format()}") }
+
+/// Reads the index and what follows it. Returns where it starts and its length.
+fn CacheFile.read_index(f: CacheFile, mut bytes: std.bytes.Bytes) -> (u64, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, outshine.Error }
+{
+    let file = std.sys.Fs.open(f.path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    outshine.ensure(size >= END) { "the file is cut short" }?
+    let end = std.sys.Fs.read_exact_at(file, size - END, END)?
+    let length = std.bytes.load_u64_le(end, 0)
+    outshine.ensure(length <= size - END && (size - END - length) % PAGE == 0) { "the file has no index" }?
+    let start = size - END - length
+    bytes.push_bytes(std.sys.Fs.read_exact_at(file, start, length + END)?)
+    (start, length)
+}
+
+/// Reads each page into its buffer. `checksums` are those in the index.
+fn CacheFile.read(f: CacheFile, checksums: [u32], pages: [outshine.gpu.Buffer])
+    needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    let file = std.sys.Fs.open(f.path, .Read) catch { e => fail f.broken(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let read = std.tasks.par_map_dynamic(numbers(0, checksums.len()), 1, { i =>
+        try read_page(file, i, checksums[i], { at, part => try pages[i].poke(at, part) })
+    })
+    for page in read { page.clone()? }
+}
+
+/// Has `keep` take page `page` part by part, with the offset in it. `checksum` is the one in the index.
+fn read_page(file: std.os.Fd, page: u64, checksum: u32, keep: (u64, [u8]) -> Result<(), outshine.Error>)
+    needs { std.sys.Fs } fails { outshine.Error }
+{
+    let part: std.bytes.Bytes = .with_capacity(PART)
+    let sum: u32 = 0
+    let at: u64 = 0
+    while at < PAGE {
+        part.clear()
+        let read = std.sys.Fs.read_at(file, page * PAGE + at, std.num.min(PART, PAGE - at), mut part) catch { e =>
+            fail .Failed("page $page: ${e.kind.message()}")
+        }
+        if read == 0 { fail .Failed("page $page: ${std.sys.IoKind.UnexpectedEof.message()}") }
+        sum = std.hash.crc32_from(sum, part)
+        keep(at, part)?
+        at += read
+    }
+    outshine.ensure(sum == checksum) { "page $page is damaged" }?
+}

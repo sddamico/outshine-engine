@@ -1,0 +1,130 @@
+namespace outshine.gemini
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn prepared(contents: str) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
+    let request = Request.parse("""
+        {"systemInstruction":{"parts":[{"text":"Be brief."}]},
+         "generationConfig":{"maxOutputTokens":100,"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},
+         "tools":[{"functionDeclarations":[
+            {"name":"ls","description":"List","parametersJsonSchema":{"type":"object","properties":{}}}]},
+            {"googleSearch":{}}],
+         "contents":$contents}
+        """)?
+    request.translate(outshine.messages.MODEL)?.prepare(1.0)?.0
+}
+
+/// The Messages events of a turn that thinks, answers and calls a tool.
+priv fn turn() -> Vec<outshine.messages.Event> fails { std.json.Bad } {
+    let usage = outshine.messages.Usage { input_tokens: 10, output_tokens: 0 }
+    let events: Vec<outshine.messages.Event> = [.MessageStart(outshine.messages.Opening { id: "msg_1", usage })]
+    let rest = """
+        {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+        {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"List it."}}
+        {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"glimmer-reasoning.v1:TGlzdCBpdC4="}}
+        {"type":"content_block_stop","index":0}
+        {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+        {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"One "}}
+        {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"moment."}}
+        {"type":"content_block_stop","index":1}
+        {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"ls","input":{}}}
+        {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"n\\":1}"}}
+        {"type":"content_block_stop","index":2}
+        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}
+        {"type":"message_stop"}
+        """
+    for line in rest.lines() {
+        if !line.trim().is_empty() { events.push(std.json.decode(line)?) }
+    }
+    events
+}
+
+priv fn chunks(events: [outshine.messages.Event]) -> Vec<std.json.Value> {
+    let translator = Translator.new()
+    let chunks: Vec<std.json.Value> = []
+    for event in events {
+        if move translator.chunk(event) is .Some(chunk) { chunks.push(chunk) }
+    }
+    chunks
+}
+
+priv fn part(chunk: std.json.Value) -> std.json.Value { outshine.json.at(chunk, "candidates.0.content.parts.0") }
+
+/// The prompt that a client's next request makes of the turn and the call's result.
+priv fn returned(parts: str, author: str) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
+    let result = "{\"id\":\"toolu_1\",\"name\":\"ls\",\"response\":{\"output\":\"a.txt\"}}"
+    prepared("""
+        [{"role":"user","parts":[{"text":"Go"}]},
+         {"role":"model","parts":$parts},
+         {"role":"$author","parts":[{"functionResponse":$result}]}]
+        """)?
+}
+
+test "a turn returns as it was written" {
+    provide { std.tasks.PoolTasks } {
+        let chunks = chunks(turn()?)
+        let as_it_came = [part(chunk) for chunk in chunks]
+        let prepared = returned(outshine.json.list(as_it_came).encode(), "user")?
+        assert outshine.json.list(prepared.messages.clone()) == json("""
+            [{"role":"system","content":"Be brief."},
+             {"role":"user","content":"Go"},
+             {"role":"assistant","reasoning_content":"List it."},
+             {"role":"assistant","content":"One moment.","recipient":"commentary"},
+             {"role":"assistant","tool_calls":[{"id":"toolu_1","type":"function","function":{"name":"ls","arguments":{"n":1}}}]},
+             {"role":"tool","tool_call_id":"toolu_1","name":"ls","content":"a.txt"}]
+            """)?
+
+        // agy 1.6.3 joins the text, signs a call that has no signature with a
+        // placeholder, and leaves the results to the model.
+        let signature = outshine.json.at(part(chunks[1]), "thoughtSignature")
+        let call = outshine.json.at(part(chunks[3]), "functionCall")
+        let by_agy = returned("""
+            [${part(chunks[0])}, {"text":"One moment.","thoughtSignature":$signature},
+             {"functionCall":$call,"thoughtSignature":"c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="}]
+            """, "model")?
+        assert by_agy.messages == prepared.messages
+
+        assert prepared.tools.len() == 1
+        assert prepared.effort == .High
+    }
+}
+
+test "reasoning without text or calls keeps its signature" {
+    provide { std.tasks.PoolTasks } {
+        let events = turn()?
+        let short = events[..5].to_vec()
+        short.append_cloned(events[12..].to_vec())
+        let chunks = chunks(short)
+        let last = chunks[chunks.len() - 1]
+        assert outshine.json.at(part(last), "thoughtSignature").is_str()
+        assert outshine.json.at(last, "candidates.0.finishReason") == .Str("STOP")
+        assert outshine.json.at(last, "usageMetadata.totalTokenCount") == outshine.json.count(17)
+    }
+}
+
+test "a cut off reply and an error say so" {
+    let chunks = chunks([
+        .MessageDelta {
+            delta: outshine.messages.Ending { stop_reason: .MaxTokens }
+            usage: outshine.messages.Written { output_tokens: 1 }
+        }
+        .Error { error: outshine.messages.Failure { type: .ApiError, message: "out of memory" } }
+    ])
+    assert outshine.json.at(chunks[0], "candidates.0.finishReason") == .Str("MAX_TOKENS")
+    assert chunks[1].encode() == "{\"error\":{\"code\":500,\"message\":\"out of memory\",\"status\":\"INTERNAL\"}}"
+}
+
+test "what is wrong with a request is named" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<(str, str)> = [
+            ("{\"fileData\":{\"fileUri\":\"gs://a/b\"}}", "contents[1]: unsupported kind of part")
+            ("{\"functionCall\":{\"name\":\"ls\"}}", "contents[1].parts[0].functionCall: missing field `id`")
+            ("{\"functionResponse\":{\"id\":\"a\",\"response\":[]}}", "contents[1]: functionResponse.response must be an object")
+        ]
+        for (part, expected) in cases {
+            let contents = "[{\"role\":\"user\",\"parts\":[{\"text\":\"Go\"}]},{\"role\":\"user\",\"parts\":[$part]}]"
+            let error = try { prepared(contents)?; "" } catch { e => e.text() }
+            assert error == expected
+        }
+    }
+}

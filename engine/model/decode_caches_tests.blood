@@ -1,0 +1,93 @@
+namespace outshine.model
+
+fn Model.head_logits(m: Model) -> Vec<u8> needs { Lab } fails { outshine.Error } {
+    m.project_logits()?
+    m.a.logits.read(m.config.vocab_size * 2)?
+}
+
+fn Model.hidden_state(m: Model) -> Vec<u8> needs { Lab } fails { outshine.Error } {
+    m.a.x.read(m.config.hidden_size * 2)?
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "queued greedy tokens match synchronous logits across stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(256, 1)?
+        defer b.close()
+        let expected: Vec<u32> = [12345]
+        let states: Vec<Vec<u8>> = []
+        for i in 0..12 {
+            b.m.step(mut b.all, 0, expected[i])?
+            expected.push(outshine.sampling.likeliest(b.m.step_logits()?)?)
+            states.push(b.m.hidden_state()?)
+        }
+        for (limit, take) in [(1u64, 1u64), (2, 2), (13, 4), (13, 1), (13, 13)] {
+            b.all.items[0].position = 0
+            let actual: Vec<u32> = []
+            b.m.greedy_tokens(mut b.all, 0, expected[0], limit, { token =>
+                actual.push(token)
+                actual.len() == take
+            })?
+            assert actual == expected.slice(0, take)
+            let committed = if take == 1 { 0 } else { std.num.min(take, limit - 1) }
+            assert b.all.items[0].position == committed
+            if committed != 0 { assert b.m.hidden_state()? == states[committed - 1] }
+        }
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "compressed head scales reproduce the raw logits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(256, 1)?
+        defer b.close()
+        b.m.cache_head_scales()?
+        let .Some(compressed) = b.m.compressed_head else { fail outshine.Error.Failed("the scales did not fit") }
+        // The checkpoint's head exercises them.
+        assert compressed.exception_lanes > 0
+        let text = "The quick brown fox jumps over the lazy dog. 1234567890 ü 🌍"
+        let last: Vec<u8> = []
+        for token in outshine.prompt.Prompt.load(root())?.encode(text) {
+            b.m.step(mut b.all, 0, token)?
+            b.m.compressed_head = .None
+            last = b.m.head_logits()?
+            b.m.compressed_head = .Some(compressed)
+            assert b.m.head_logits()? == last
+        }
+        b.m.release_decode_caches()
+        assert b.m.compressed_head.is_none()
+        assert b.m.head_logits()? == last
+    }
+}
+
+/// The hidden state after each token and the logits after the last one.
+fn Bench.replay(mut b: Bench, tokens: [u32]) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
+    b.all.items[0].position = 0
+    let states: Vec<Vec<u8>> = []
+    for token in tokens {
+        b.m.step(mut b.all, 0, token)?
+        states.push(b.m.hidden_state()?)
+    }
+    states.push(b.m.head_logits()?)
+    states
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "decode caches preserve hidden states and logits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(256, 1)?
+        defer b.close()
+        let tokens = outshine.prompt.Prompt.load(root())?.encode("fn main() { println!(\"two plus two = {}\", 2 + 2); }")
+        let reference = b.replay(tokens)?
+        b.m.cache_decode_weights()?
+        assert b.m.layers.all({ l => l.tiled_down.is_some() && l.gate_up_nibble.is_some() && l.gate_up_radix.is_some() })
+        assert b.m.compressed_head.is_some()
+        assert b.replay(tokens)? == reference
+        b.m.release_decode_caches()
+        assert b.m.layers.all({ l => l.tiled_down.is_none() && l.gate_up_nibble.is_none() && l.gate_up_radix.is_none() })
+        assert b.replay(tokens)? == reference
+    }
+}

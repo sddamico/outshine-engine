@@ -1,0 +1,316 @@
+/// JSON literals, and the JSON that clients and the model write.
+namespace outshine.json
+
+pub fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = Vec.with_capacity<str>(fields.len())
+    let values = Vec.with_capacity<std.json.Value>(fields.len())
+    for (key, value) in move fields {
+        keys.push(key)
+        values.push(value)
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List(items.items) }
+
+pub fn count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+/// About the bytes of memory that `value` takes, which can be many times those of its JSON.
+pub fn memory(value: std.json.Value) -> u64 {
+    let inside: u64 = 0
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => {}
+        .Str { value: text } => { inside = text.len() }
+        .List { items } => for i in 0..items.len() { inside += memory(items.get(i)) }
+        .Object { keys, values } => for i in 0..keys.len() { inside += keys.get(i).len() + memory(values.get(i)) }
+    }
+    std.mem.size_of<std.json.Value>() + inside
+}
+
+/// The schema of a tool without parameters.
+pub fn empty_schema() -> std.json.Value { object([("type", .Str("object")), ("properties", object([]))]) }
+
+/// The text in the field `key` of an object.
+pub fn text(value: std.json.Value, key: str) -> Option<view str> {
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_str_view()
+}
+
+/// Reads what a client sent. An error tells the path to what is wrong, as in
+/// ``messages[3].content[0]: missing field `text` ``.
+pub fn read<T: std.Json>(body: [u8]) -> T fails { outshine.Error } {
+    match try std.json.decode_bytes<T>(body) {
+        .Ok(value) => value
+        .Err(bad) => fail .Invalid(explained(bad, body))
+    }
+}
+
+/// Bytes of a body that one thread reads as fast as several.
+const SHORT: u64 = 64 << 10
+
+/// Reads the same as `read`. Threads share the items of the list in `field` unless the body is
+/// shorter than `short`, and `put` adds them to what the rest of the body makes.
+pub fn read_long<T: std.Json, I: std.Json + std.Portable>(
+    body: [u8],
+    field: str,
+    short: u64 = SHORT,
+    put: (mut T, move Vec<I>) -> (),
+) -> T needs { std.tasks.Tasks } fails { outshine.Error } {
+    if body.len() < short { return read(body)? }
+    let made = try read_apart<T, I>(body, field)
+    // Whatever is wrong with the body, reading it in order tells what comes first.
+    let .Ok(.Some((rest, items))) = move made else { return read(body)? }
+    put(mut rest, items)
+    rest
+}
+
+/// What `body` makes without the items of the list in `field`, and these. None if there is nothing
+/// to share.
+priv fn read_apart<T: std.Json, I: std.Json + std.Portable>(body: [u8], field: str) -> Option<(T, Vec<I>)>
+    needs { std.tasks.Tasks } fails { std.json.Bad }
+{
+    let (places, end) = places(body, field)?
+    if places.len() < 2 { return .None }
+    let read = std.tasks.par_map_dynamic(places, 1) { place =>
+        let at = place
+        try std.Json.from_json_at<I>(body, mut at, 2)
+    }
+    let rest: std.bytes.Bytes = .with_capacity(places[0] + body.len() - end)
+    rest.push_bytes(body[..places[0]])
+    rest.push_bytes(body[end..])
+    let made: T = std.json.decode_bytes(rest)?
+    let items: Vec<I> = Vec.with_capacity(read.len())
+    for item in move read { items.push((move item)?) }
+    .Some((made, items))
+}
+
+/// Items that threads share at most. A body can have millions, each of which would take memory
+/// before the first is refused.
+const MOST_PLACES: u64 = 65_536
+
+/// Where the items of the list in `field` start, and where the last one ends. None of them if
+/// there are more than `MOST_PLACES`.
+priv fn places(body: [u8], field: str) -> (Vec<u64>, u64) fails { std.json.Bad } {
+    let places: Vec<u64> = []
+    let end: u64 = 0
+    let p = std.json.Pull.new(body)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if !std.json.key_eq(key, field) || p.peek_kind()? != .Array {
+            p.skip_value()?
+            continue
+        }
+        p.enter_array()?
+        while p.next_elem_kind()?.is_some() {
+            if places.len() == MOST_PLACES { return ([], 0) }
+            places.push(p.offset())
+            p.skip_value()?
+            end = p.offset()
+        }
+        break
+    }
+    (places, end)
+}
+
+priv fn explained(bad: std.json.Bad, body: [u8]) -> str {
+    let at = std.json.skip_ws(body, bad.at)
+    let steps = path(body, at) catch { std.json.Bad { .. } => return bad.format_in(body) }
+    let field = bad.field ?? ""
+    let problem = if bad.found == .Missing {
+        "missing field `$field`"
+    } else {
+        let text: Option<str> = try std.json.Cursor.new(body[at..]).as_str()
+        if bad.expected == "a unique field" {
+            "duplicate field `${text ?? field}`"
+        } else if field == "type" && text is .Some(text) {
+            // The kind of an object is a matter of the whole object.
+            steps.truncate(steps.len() - 1)
+            "unknown variant `$text`"
+        } else {
+            let found = if text is .Some(text) && text.len() <= 40 { "`$text`" } else { kind(bad.found) }
+            "expected ${wanted(bad.expected)}, found $found"
+        }
+    }
+    if steps.is_empty() { return problem }
+    let place = std.text.join(steps, ".").replace(".[", "[")
+    "$place: $problem"
+}
+
+/// The steps to the innermost value that starts at `at` or has it inside.
+priv fn path(body: [u8], at: u64) -> Vec<str> fails { std.json.Bad } {
+    let steps: Vec<str> = []
+    let start = std.json.skip_ws(body, 0)
+    while start < at && inside(body[start..], at - start)? is .Some((step, offset)) {
+        steps.push(step.clone())
+        start += offset
+    }
+    steps
+}
+
+/// The step from the list or object that `value` starts with to the member that has the byte
+/// `at`, and where that member starts.
+priv fn inside(value: [u8], at: u64) -> Option<(str, u64)> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(value)
+    let is_list = value[0] == '['
+    if !is_list && value[0] != '{' { return .None }
+    let count: u64 = 0
+    loop {
+        let (step, length) = if is_list {
+            let .Some(member) = c.next_elem()? else { return .None }
+            ("[$count]", member.raw()?.len())
+        } else {
+            let .Some(field) = c.next_field()? else { return .None }
+            let key = std.text.from_utf8_lossy(field.key_raw)
+            let name: Option<str> = try std.json.decode("\"$key\"")
+            (name ?? key, field.value.raw()?.len())
+        }
+        let end = c.offset()
+        if at < end - length { return .None }
+        if at < end { return .Some((step, end - length)) }
+        count += 1
+    }
+}
+
+priv fn wanted(name: str) -> str {
+    match name {
+        "str" => "text"
+        "bool" => "true or false"
+        "u64" => "a whole number"
+        "f32" | "f64" => "a number"
+        "Vec" => "a list"
+        other => other.clone()
+    }
+}
+
+priv fn kind(token: std.json.Token) -> str {
+    match token {
+        .Open => "an object"
+        .OpenList => "a list"
+        .Str => "text"
+        .Number => "a number"
+        .True => "true"
+        .False => "false"
+        .Null => "null"
+        other => "$other"
+    }
+}
+
+/// A value, and where it starts in the JSON.
+@derive(Copy)
+pub struct Placed<T> {
+    pub place: u64
+    pub value: T
+}
+
+impl<T: std.Json> std.Json for Placed<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.value, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        Placed { place: std.json.skip_ws(bytes, at), value: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { Placed { place: 0, value: std.Json.absent()? } }
+}
+
+/// A value that reads the same in every prompt however it was written: no key twice, and each
+/// number spelled in one way.
+@derive(Eq, Show)
+pub struct Plain {
+    pub value: std.json.Value
+}
+
+impl std.Json for Plain {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.value, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        if is_plain(value) { return Plain { value } }
+        let .Some(value) = plain(move value) else {
+            fail std.json.Bad { at: start, field: .None, expected: "numbers in range", found: .Number }
+        }
+        Plain { value }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Value", found: .Missing }
+    }
+}
+
+priv fn is_plain(value: std.json.Value) -> bool {
+    match value {
+        .Null | .Bool { .. } | .Str { .. } => true
+        .Number { value: number } => is_integer(number.text)
+        .List { items } => all_plain(items.view_of())
+        .Object { keys, values } => distinct(keys.view_of()) && all_plain(values.view_of())
+    }
+}
+
+priv fn all_plain(values: [std.json.Value]) -> bool { values.all { value => is_plain(value) } }
+
+/// None for a number that no `f64` can hold.
+priv fn plain(move value: std.json.Value) -> Option<std.json.Value> {
+    match move value {
+        .Number { value: number } => {
+            if is_integer(number.text) { return .Some(.Number { value: number }) }
+            let parsed = std.num.parse_f64(number.text) catch { std.Malformed { .. } => return .None }
+            if !parsed.is_finite() { return .None }
+            .Some(.from_f64(parsed))
+        }
+        .List { items } => {
+            let plained = Vec.with_capacity<std.json.Value>(items.len())
+            for item in move (Vec { items }) {
+                let .Some(item) = plain(move item) else { return .None }
+                plained.push(item)
+            }
+            .Some(list(move plained))
+        }
+        .Object { keys, values } => {
+            // The last value of a key counts, at the place of the first.
+            let fields: Vec<(str, std.json.Value)> = Vec.with_capacity(keys.len())
+            let places: std.BTreeMap<str, u64> = .new()
+            let names = Vec { items: keys }
+            let at: u64 = 0
+            for item in move (Vec { items: values }) {
+                let .Some(item) = plain(move item) else { return .None }
+                let name = names[at].clone()
+                at += 1
+                if places.get_cloned(name) is .Some(place) {
+                    fields[place] = (name, item)
+                } else {
+                    places.insert(name.clone(), fields.len())
+                    fields.push((name, item))
+                }
+            }
+            .Some(object(fields))
+        }
+        rest => .Some(rest)
+    }
+}
+
+/// What `value` has at `path`, whose steps are keys and indices, or null.
+pub fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let found = value.clone()
+    for step in path.split(".") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        let next: Option<std.json.Value> = if index is .Some(i) { try found.at(i) } else { try found.get(step) }
+        found = next ?? .Null
+    }
+    found
+}
+
+/// Whether `number` is a whole one that 64 bits hold, which any reader keeps to the last digit.
+priv fn is_integer(number: str) -> bool {
+    if number == "-0" { return false }
+    if number.starts_with("-") {
+        let signed: Option<i64> = try std.num.parse_i64(number)
+        return signed.is_some()
+    }
+    let unsigned: Option<u64> = try std.num.parse_u64(number)
+    unsigned.is_some()
+}
+
+priv fn distinct(keys: [str]) -> bool {
+    let sorted: Vec<u64> = Vec.from_fn(keys.len(), { i => i })
+    sorted.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+    for i in 1..keys.len() { if keys[sorted[i - 1]] == keys[sorted[i]] { return false } }
+    true
+}

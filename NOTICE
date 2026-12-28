@@ -16,8 +16,29 @@ https://github.com/Neroued/ninfer
 
 Hugging Face Transformers, Copyright 2026 the HuggingFace Team
 https://github.com/huggingface/transformers
-  src/vision.rs            the size an image is scaled to
-  src/video.rs             the frames taken from a video
+  engine/vision.blood      the size an image is scaled to
+  engine/video.blood       the frames taken from a video
+
+image, by the image-rs Developers (offered under MIT or Apache-2.0)
+https://github.com/image-rs/image
+  engine/vision/lanczos.blood  the resampling of images
+  engine/vision/picture.blood  the rounding of 16-bit samples
+
+Arm Optimized Routines, Copyright (c) 1999-2022, Arm Limited (offered under MIT or Apache-2.0 WITH LLVM-exception)
+https://github.com/ARM-software/optimized-routines
+  engine/vision/lanczos.blood  the sine
+
+Hugging Face Tokenizers, by Anthony Moi, Nicolas Patry and contributors
+https://github.com/huggingface/tokenizers
+  bpe/merges.blood         the merging of long words
+
+MiniJinja, by Armin Ronacher
+https://github.com/mitsuhiko/minijinja
+  jinja/parser.blood       the levels of the grammar
+  jinja/                   the rules and error texts of the language
+
+bpe/classes.blood is made from the Unicode Character Database, Copyright (c) 1991-2026 Unicode, Inc., under the
+Unicode License V3, whose text is in bpe/LICENSE-UNICODE.
 
 The recorded coding sessions in docs/comparison and tests/fixtures quote files of open source projects.
 THIRD_PARTY.md has their licenses.

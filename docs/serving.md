@@ -1,7 +1,7 @@
 # Serving
 
 ```sh
-OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 262144
+OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant ./target/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 262144
 ```
 
 The positional arguments are the checkpoint's directory, the port and the context, which is the most tokens one conversation can have. They default to `models/Muse-Glimmer-1.5-30B-NVFP4`, 8001 and 8,192. The model ID is `muse-glimmer-1.5-30b`. SIGTERM and SIGINT stop the server and cut off running replies. If the GPU itself fails, the server exits with an error, so run it under a supervisor that restarts it.
@@ -22,7 +22,7 @@ The positional arguments are the checkpoint's directory, the port and the contex
 | `OUTSHINE_REASONING_GUARD` | 0 | `1` ends reasoning that [repeats itself](#claude-code) |
 | `OUTSHINE_ESCAPES` | `control` | `template` breaks up more of the text that looks like [control tokens](#claude-code) |
 | `OUTSHINE_PREFILL_CHUNK` | 1536 | Prompt tokens in a pass. At least 128 with DFlash2 |
-| `RUST_LOG` | `info` | `info,outshine_engine=debug` shows where a prompt departs from the last conversation |
+| `OUTSHINE_LOG` | `info` | `debug` shows where a prompt departs from the last conversation |
 
 ## Claude Code
 
@@ -109,7 +109,7 @@ Set `maxTokens` to the context of the server. Without it the client assumes 512,
 ## Several conversations at once
 
 ```sh
-OUTSHINE_CONVERSATIONS=4 OUTSHINE_SHARED_CONTEXT=786432 ./target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 262144
+OUTSHINE_CONVERSATIONS=4 OUTSHINE_SHARED_CONTEXT=786432 ./target/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8001 262144
 ```
 
 `OUTSHINE_CONVERSATIONS`, 1 by default, is how many requests the server answers at
@@ -174,7 +174,9 @@ replies the model generated.
   last token. So does a prompt whose client hangs up while it is read
 - `OUTSHINE_CACHE_FILE` names a file that keeps all of this over a restart. The
   server writes it when SIGTERM or SIGINT stops it, unless nothing has changed, and reads
-  it before it serves. Give it time to stop: 15 GB took 9 to 12 s.
+  it before it serves. Only what is new since then is written, and the rest shared with
+  the old file, if the file system can do that, as Btrfs and XFS can. One request after
+  a start with 18 GB took 1.3 s to write. Others copy the whole file, so give the server time to stop.
   A crash loses what was cached since the last clean stop. The file is as large
   as the host cache in use and holds the text of the conversations, so only its
   owner can read it. A damaged file, one from other checkpoints or another
@@ -188,7 +190,7 @@ replies the model generated.
   and drops the header
 
 The `prompt cache` log line reports what each request reused. Run with
-`RUST_LOG=info,outshine_engine=debug` to see where a prompt departs from the
+`OUTSHINE_LOG=debug` to see where a prompt departs from the
 last conversation.
 
 ## Native context on a 32 GiB RTX 5090
@@ -196,7 +198,7 @@ last conversation.
 Stop other GPU workloads first and run
 
 ```sh
-OUTSHINE_CONVERSATIONS=4 OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant target/release/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8012 1048576
+OUTSHINE_CONVERSATIONS=4 OUTSHINE_DFLASH_DIR=models/Muse-Glimmer-1.5-30B-NVFP4-assistant target/outshine-engine serve models/Muse-Glimmer-1.5-30B-NVFP4 8012 1048576
 ```
 
 Four conversations then share 1,048,576 tokens, and forks of a long one take only the room of what they add. The largest image still fits. The vision encoder keeps about two thirds of its layers in host memory there, which adds up to 75 ms to an image.
@@ -221,6 +223,8 @@ A cold prompt of a million tokens takes minutes to read, and longer beside other
   a line break every 15 seconds before the JSON. If it fails after that, the connection
   breaks off
 - A client that gives up and asks again goes on where the server stopped reading
+- On a machine with up to 16 cores, 190 clients can be connected. Others wait until one leaves.
+  The server hangs up on one that sends nothing for ten minutes when a request is due
 
 ## Messages API
 
@@ -243,7 +247,7 @@ Video is an explicit Glimmer extension, because the Anthropic Messages schema ha
 {"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"<base64>"}}
 ```
 
-Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. An image takes up to 4,096 tokens of 28 × 28 pixels. A pair of frames takes up to 256 of 56 × 56 pixels, as Glimmer 1.5 averages every 2 × 2 patches of a video. Inputs are bounded by the 64 MiB HTTP body limit and the context budget. `ffprobe` and `ffmpeg` get 30 seconds each for a video. An image that a conversation still holds is not encoded again when the client sends it with the next turn.
+Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. An image takes up to 4,096 tokens of 28 × 28 pixels. A pair of frames takes up to 256 of 56 × 56 pixels, as Glimmer 1.5 averages every 2 × 2 patches of a video. Inputs are bounded by the 64 MiB HTTP body limit and the context budget. An image can have 67 megapixels, and one that is cut off is refused. `ffprobe` and `ffmpeg` get 30 seconds each for a video. An image that a conversation still holds is not encoded again when the client sends it with the next turn.
 
 Tool choice supports `auto` and `none`. Forced tool choice returns an error. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools.
 

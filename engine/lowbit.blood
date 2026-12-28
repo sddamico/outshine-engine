@@ -1,0 +1,123 @@
+/// Copies of matrices with a few bits a weight, which stream faster than the weights they stand
+/// in for.
+namespace outshine.lowbit
+
+@derive(Copy)
+pub struct Lowbit {
+    priv records: outshine.gpu.Buffer
+    priv bits: i32
+    priv rows: u64
+    priv cols: u64
+}
+
+fn Lowbit.bytes(m: outshine.model.Matrix, bits: i32) -> u64
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    outshine.gpu.Kernels.dr_lowbit_bytes(bits, outshine.gpu.int(m.rows)?, outshine.gpu.int(m.cols)?)
+}
+
+pub fn Lowbit.fit(mut memory: outshine.gpu.Memory, m: outshine.model.Matrix, bits: i32) -> Lowbit
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    // Without scales the kernel takes the weights for BF16, four times the size.
+    let scales: Option<outshine.gpu.Address> = .None
+    match m.format {
+        .Nvfp4 => {
+            outshine.gpu.fits_nvfp4(m.weight, m.scales()?, m.rows * m.cols)?
+            scales = .Some(m.scales()?.p())
+        }
+        .Bf16 => outshine.ensure(m.weight.bytes >= m.rows * m.cols * 2) { "invalid BF16 matrix" }?
+        .Mxfp8 => fail .Failed("only NVFP4 weights with their scales and BF16 ones have low-bit copies")
+    }
+    let own = outshine.gpu.Memory.new()
+    errdefer outshine.gpu.Memory.close(move own)
+    let records = own.alloc(Lowbit.bytes(m, bits)?)?
+    outshine.gpu.check(outshine.gpu.Kernels.dr_lowbit_fit(
+        bits, m.weight.p(), scales, m.global, records.p(), outshine.gpu.int(m.rows)?,
+        outshine.gpu.int(m.cols)?,
+    ))?
+    memory.absorb(move own)
+    Lowbit { records, bits, rows: m.rows, cols: m.cols }
+}
+
+/// What `multiply` needs for `n` rows of `cols` values.
+pub fn Lowbit.operand_bytes(n: u64, cols: u64) -> u64
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    outshine.gpu.Kernels.dr_lowbit_operand_bytes(outshine.gpu.int(n)?, outshine.gpu.int(cols)?)
+}
+
+/// A copy, and where its product goes.
+@derive(Copy)
+pub struct Product {
+    pub copy: Lowbit
+    pub out: outshine.gpu.Buffer
+}
+
+/// Products of `n` BF16 rows at `x` with copies of one width and code size.
+pub fn multiply(products: [Product], x: outshine.gpu.Buffer, operands: outshine.gpu.Buffer, n: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    outshine.ensure(!products.is_empty()) { "no low-bit copies" }?
+    let (bits, cols) = (products[0].copy.bits, products[0].copy.cols)
+    outshine.ensure(x.bytes >= n * cols * 2 && operands.bytes >= Lowbit.operand_bytes(n, cols)?) {
+        "invalid low-bit product"
+    }?
+    let terms: Vec<outshine.gpu.LowbitTerm> = Vec.with_capacity(products.len())
+    for p in products {
+        let m = p.copy
+        outshine.ensure(m.bits == bits && m.cols == cols && p.out.bytes >= n * m.rows * 2) {
+            "invalid low-bit product"
+        }?
+        terms.push(outshine.gpu.LowbitTerm {
+            records: m.records.p(),
+            out: p.out.p(),
+            rows: outshine.gpu.int(m.rows)?,
+        })
+    }
+    outshine.gpu.check(outshine.gpu.Kernels.dr_lowbit_multiply(
+        bits, terms, outshine.gpu.int(terms.len())?, x.p(), operands.p(), outshine.gpu.int(n)?,
+        outshine.gpu.int(cols)?,
+    ))?
+}
+
+/// `None` when media would not keep their room.
+pub fn fit_head(gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory, head: outshine.model.Matrix, bits: i32)
+    -> Option<Lowbit> needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    let bytes = Lowbit.bytes(head, bits)?
+    if gpu.free_bytes()? < bytes + outshine.model.MEDIA_HEADROOM { return .None }
+    let copy = Lowbit.fit(mut memory, head, bits)?
+    std.Log.info("fitted a copy of the head", [.Int("bits", bits.to_i64()), .Uint("bytes", bytes)])
+    .Some(copy)
+}
+
+/// Columns of the heads that the kernels multiply.
+const HEAD_COLS: u64 = 6656
+
+/// The head of a W4A16 checkpoint for tokens below `vocab`, and the copy that lists the rows
+/// worth an exact logit. Without one the head lists them itself.
+pub fn screened(head: outshine.model.Matrix, copy: Option<Lowbit>, vocab: u64) -> outshine.gpu.ScreenedHead
+    fails { outshine.Error }
+{
+    let sound = match copy {
+        .Some(c) => c.rows == head.rows && c.cols == head.cols
+        .None => true
+    }
+    outshine.ensure(head.cols == HEAD_COLS && sound) { "unsupported output head or copy of it" }?
+    let scales = head.scales()?
+    outshine.gpu.fits_nvfp4(head.weight, scales, head.rows * head.cols)?
+    let (records, bits) = match copy {
+        .Some(c) => (c.records.p(), c.bits)
+        .None => (outshine.gpu.NOWHERE, 1i32)
+    }
+    outshine.gpu.ScreenedHead {
+        copy: records,
+        bits,
+        weight: head.weight.p(),
+        scales: scales.p(),
+        global: head.global,
+        rows: outshine.gpu.int(head.rows)?,
+        vocab: outshine.gpu.int(vocab)?,
+    }
+}

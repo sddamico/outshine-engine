@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2329 # `start` calls the functions
 # Runs every check that needs no GPU: linters, builds of the kernels and benchmarks, and
-# unit tests. `mise install` gets the linters. Set PYTHON to one that has PyTorch.
+# unit tests. `mise install` gets Blood and the linters. Set PYTHON to one that has PyTorch.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python=$(command -v "${PYTHON:-python3}")
@@ -15,22 +15,20 @@ kernels=(kernels/*)
 benches=(tools/*.cu)
 scripts=(tools/*.sh docs/**/*.sh tools/outshine-code .githooks/*)
 
-rust() {
-  cargo fmt --check
-  cargo clippy --locked --all-targets -- -D warnings
-  cargo test --locked
-}
-# `tools/fuzz.sh` runs them.
-fuzz_targets() {
-  RUSTFLAGS="--cfg fuzzing -D warnings" cargo check --locked \
-    --manifest-path fuzz/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-check"
-}
-dependencies() {
-  cargo deny check
-  cargo machete
+engine() {
+  tools/build.sh --kernels
+  blood check
+  local lints
+  lints=$(blood lint)
+  if [[ $lints == *lint[* ]]; then
+    echo "$lints"
+    return 1
+  fi
+  blood test --release --skip-tag gpu --skip-tag times
+  blood build outshine.main -o "$logs/outshine-engine"
 }
 spelling() { typos; }
-cuda_format() { clang-format --dry-run --Werror "${kernels[@]}" "${benches[@]}"; }
+cuda_format() { clang-format --dry-run --Werror "${kernels[@]}" "${benches[@]}" fuzz/harness.c; }
 cuda_lint() {
   local flags=(-x cuda "--cuda-path=$cuda" --cuda-host-only -std=c++17
     -Wno-unknown-cuda-version -isystem "$cuda/include/cccl" -isystem "$cuda/include")
@@ -77,9 +75,7 @@ start() {
   names+=("$name")
   pids+=($!)
 }
-start rust rust
-start fuzz-targets fuzz_targets
-start dependencies dependencies
+start engine engine
 start spelling spelling
 start python python_lint
 start shell shell_lint

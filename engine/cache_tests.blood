@@ -1,0 +1,411 @@
+namespace outshine.cache
+
+fn slots_of(parts: [Span]) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for part in parts { all.append_move(numbers(part.start, part.end)) }
+    all
+}
+
+test "a save first copies the slots that the next pass takes" {
+    let slots: u64 = 7
+    for start in 0..2 * slots {
+        for tokens in 0..=slots {
+            for next in 0..3 * slots {
+                for rows in 0..=slots + 1 {
+                    let is_taken: Vec<bool> = Vec.filled(slots, false)
+                    for t in next..next + rows { is_taken[t % slots] = true }
+                    let first: Vec<u64> = []
+                    let rest: Vec<u64> = []
+                    for t in start..start + tokens { if is_taken[t % slots] { first.push(t) } else { rest.push(t) } }
+                    let (taken, kept) = split(
+                        Span { start, end: start + tokens }, slots, Span { start: next, end: next + rows },
+                    )
+                    assert slots_of(taken) == first
+                    assert slots_of(kept) == rest
+                }
+            }
+        }
+    }
+}
+
+const HOST: u64 = 4 << 30
+const BATCH: u64 = 512
+const CODE_TILE: u64 = 128
+
+/// A model with its drafter and one slot, without the engine around them.
+linear struct Rig {
+    model: outshine.model.Model
+    draft: outshine.draft.Draft
+    slots: outshine.slot.Slots
+    prompt: outshine.prompt.Prompt
+}
+
+pub bundle Lab = { outshine.gpu.Work, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+
+fn Rig.load(batch: u64) -> Rig needs { Lab } fails { outshine.Error } {
+    let root = std.sys.Env.var("OUTSHINE_MODEL") ?? "models/Muse-Glimmer-1.5-30B-NVFP4"
+    let model = outshine.model.Model.load(root, 32768, batch)?
+    errdefer outshine.model.Model.close(move model)
+    model.enable_dflash()?
+    let draft = outshine.draft.Draft.load("$root-assistant", model)?
+    errdefer outshine.draft.Draft.close(move draft)
+    let slots = outshine.slot.Slots.new(outshine.gpu.PagePool.new(32768)?)
+    errdefer outshine.slot.Slots.close(move slots)
+    slots.add(model, .Some(draft.add_context()?))?
+    let prompt = outshine.prompt.Prompt.load(root)?
+    Rig { model, draft, slots, prompt }
+}
+
+fn Rig.close(move r: Rig) needs { outshine.gpu.Kernels } {
+    let Rig { model, draft, slots, .. } = r
+    outshine.slot.Slots.close(move slots)
+    outshine.draft.Draft.close(move draft)
+    outshine.model.Model.close(move model)
+}
+
+/// This repository's own source, starting at line `skip`.
+fn Rig.text(r: Rig, skip: u64, tokens: u64) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
+    let source = std.sys.Fs.read_text("kernels/engine.cu") catch { _ => fail .Failed("run this in the root of the repository") }
+    let lines = "$source$source".lines()
+    let t = r.prompt.transcribe(std.text.join(lines.slice(skip, lines.len()), "\n"), .new())
+    assert t.ids.len() >= tokens
+    t.truncate(tokens)
+    t
+}
+
+fn read(
+    mut model: outshine.model.Model,
+    mut all: outshine.model.Sequences,
+    draft: outshine.draft.Draft,
+    mut context: outshine.draft.Context,
+    t: outshine.prompt.Transcript,
+) -> Vec<f32> needs { Lab } fails { outshine.Error } {
+    let (start, end) = (all.items[0].position, t.ids.len())
+    model.prefill(mut all, 0, t.ids[start..end], { model, s, rows =>
+        draft.observe_prompt(mut context, model, s.position, rows, end)?
+    })?
+}
+
+/// Runs the model up to the end of `t` and returns the logits and drafts there.
+fn Rig.run(mut r: Rig, t: outshine.prompt.Transcript) -> (Vec<f32>, outshine.speculative.Tree)
+    needs { Lab } fails { outshine.Error }
+{
+    r.slots.items[0].live = t.clone()
+    let .Some(context) = std.mem.replace(mut r.slots.items[0].context, .None) else { fail .Failed("no context") }
+    let logits = read(mut r.model, mut r.slots.sequences, r.draft, mut context, t)?
+    let anchor = outshine.draft.Anchor {
+        context: context.clone()
+        position: r.slots.position(0)
+        token: 42
+        noise: outshine.sampling.Sampler.new(0.0, 1.0, 1, 0).noise()
+    }
+    r.slots.items[0].context = .Some(move context)
+    let drafts = r.draft.propose(r.model, [anchor])?
+    (logits, drafts[0].clone())
+}
+
+/// Goes back without telling the drafter.
+fn Rig.go_to(mut r: Rig, position: u64) { r.slots.sequences.items[0].position = position }
+
+fn Rig.keep(mut r: Rig, mut cache: HostCache, t: outshine.prompt.Transcript, shared: bool = false) needs { Lab } {
+    cache.save(mut r.model, r.slots, 0, t.clone(), shared, 0)
+}
+
+fn Rig.find(r: Rig, cache: HostCache, t: outshine.prompt.Transcript) -> Option<(u64, u64)> {
+    cache.find(r.model.config.sliding_window, t)
+}
+
+fn Rig.restore(mut r: Rig, mut cache: HostCache, index: u64, tokens: u64) needs { Lab } fails { outshine.Error } {
+    cache.restore(mut r.model, mut r.slots, 0, index, tokens)?
+}
+
+/// Taps of a pass that reads codes in every layer. It leaves rows behind that the next pass has to
+/// overwrite.
+fn Rig.probe(mut r: Rig) -> Vec<u8> needs { Lab } fails { outshine.Error } {
+    let drafts: Vec<u32> = Vec.from_fn(31, { i => 1000 + i.to_u32() })
+    let tree = outshine.speculative.Tree.chain(999, drafts)
+    let _ = r.model.verify(mut r.slots.sequences, [outshine.model.Drafts { sequence: 0, tree }])?
+    let (taps, rows) = r.model.draft_features()?
+    let bytes = taps.read(rows * outshine.model.TAPS * r.model.config.hidden_size * 2)?
+    let _ = r.model.keep(mut r.slots.sequences.items[0], 0, [])?
+    bytes
+}
+
+/// Whether the kept codes are those that the KV cache would give now.
+fn Rig.codes_are_fresh(mut r: Rig) -> bool needs { Lab } fails { outshine.Error } {
+    let kept = r.probe()?
+    let (position, oldest) = (r.slots.position(0), r.slots.sequences.items[0].oldest_ring_token())
+    r.slots.sequences.items[0].resume_from(position, oldest, 0)?
+    kept == r.probe()?
+}
+
+/// Kept codes must be those that the KV cache would give now, whatever wrote to it since. A pass
+/// encodes the tile of 128 positions that it starts in afresh, so what is written before it has to
+/// reach into an earlier one. The rings hold less than a restored conversation, whose codes must
+/// therefore be those it was saved with.
+@tag("gpu")
+@timeout(ms: 600000)
+test "history codes follow every write to the KV cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let r = Rig.load(BATCH)?
+        defer r.close()
+        let cache = HostCache.new(HOST)
+        defer cache.close()
+        let long = r.text(0, 71 * CODE_TILE - 3)?
+        let end = long.ids.len()
+        let _ = r.run(long)?
+        assert r.codes_are_fresh()?
+        r.keep(mut cache, long)
+        r.go_to(end - 1)
+        let expected = r.probe()?
+        r.go_to(end)
+
+        // The accepted path of a tree.
+        let tree = outshine.speculative.Tree.new(6000)
+        for row in 1u64..16 { let _ = tree.push(row / 2, 6000 + row.to_u32()) }
+        let _ = r.model.verify(mut r.slots.sequences, [outshine.model.Drafts { sequence: 0, tree }])?
+        let _ = r.model.keep(mut r.slots.sequences.items[0], 0, [0, 1, 3, 7, 15])?
+        assert r.codes_are_fresh()?
+        // Single tokens.
+        r.go_to(end)
+        while r.slots.position(0) % CODE_TILE != 0 { r.model.step(mut r.slots.sequences, 0, 5000)? }
+        assert r.codes_are_fresh()?
+
+        // A rewind. The text is longer than the first one, so that its codes cover every position
+        // that the restored one reads.
+        let other = r.text(700, 9500)?
+        r.go_to(6001)
+        let _ = r.model.prefill(mut r.slots.sequences, 0, other.ids[..700], { _, _, _ => {} })?
+        assert r.codes_are_fresh()?
+        // Another prompt.
+        r.go_to(0)
+        let _ = r.run(other)?
+        assert r.codes_are_fresh()?
+
+        let .Some((index, tokens)) = r.find(cache, long) else { fail outshine.Error.Failed("not found") }
+        assert tokens == end - 1
+        r.restore(mut cache, index, tokens)?
+        assert r.probe()? == expected
+        // Only the rings come back whole when the texts share their beginning.
+        for i in 0..9000 { other.ids[i] = long.ids[i] }
+        r.go_to(0)
+        let _ = r.run(other)?
+        assert r.codes_are_fresh()?
+        r.restore(mut cache, index, tokens)?
+        assert r.probe()? == expected
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a copy that outlasts a pass holds the next one back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let stall: u64 = 1 << 30
+        let r = Rig.load(BATCH)?
+        defer r.close()
+        let cache = HostCache.new(HOST)
+        defer cache.close()
+        let memory = outshine.gpu.Memory.new()
+        defer outshine.gpu.Memory.close(move memory)
+        let kept = r.text(0, 2 * BATCH + 1)?
+        let (logits, _) = r.run(kept)?
+        let .Some(started) = cache.start_save(mut r.model, r.slots, 0, kept.clone(), false, 0)? else {
+            fail outshine.Error.Failed("nothing to save")
+        }
+        // 8 GiB take the time of several passes, and the save queues up behind. Few copies, as a
+        // full queue would make the CPU wait for them.
+        let source = memory.alloc(stall)?
+        let host = memory.alloc(stall, .Pinned)?
+        for _ in 0..8 { r.model.gpu.copy_aside(source, 0, host, 0, stall / 2)? }
+        cache.finish_save(mut r.model.gpu, r.slots, 0, move started)?
+
+        let other = r.text(700, 4 * BATCH)?
+        r.slots.rewind(0, 0)
+        let _ = r.run(other)?
+        let .Some((index, tokens)) = r.find(cache, kept) else { fail outshine.Error.Failed("not found") }
+        r.restore(mut cache, index, tokens)?
+        let (again, _) = r.run(kept)?
+        assert again == logits
+    }
+}
+
+/// Resuming where a cold run starts a batch repeats its arithmetic, so the results must be equal to
+/// the bit.
+@tag("gpu")
+@timeout(ms: 600000)
+test "conversations continue after rewinds and displacement" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let r = Rig.load(BATCH)?
+        defer r.close()
+        let cache = HostCache.new(HOST)
+        defer cache.close()
+        let long = r.text(0, 38 * BATCH + 1)?
+        let (logits, drafts) = r.run(long)?
+
+        // The rings wrapped, but still hold the window of much earlier tokens.
+        assert !r.slots.sequences.items[0].can_resume(8 * BATCH)
+        for position in [12 * BATCH, 36 * BATCH] {
+            assert r.slots.sequences.items[0].can_resume(position)
+            let early = long.clone()
+            early.truncate(position + 300)
+            r.go_to(position)
+            // The drafter skipped the start of its window here, so its drafts are not those of a
+            // cold run.
+            let (continued, _) = r.run(early)?
+            r.go_to(0)
+            let (cold, _) = r.run(early)?
+            assert continued == cold
+            r.go_to(0)
+            let _ = r.run(long)?
+        }
+
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.set_step(std.time.millis(10))
+            assert cache.prepare(r.model, r.slots, 0, long, 15_000_000)?
+        }
+        assert cache.shelf.pages.len() == 2
+        let _ = cache.prepare(r.model, r.slots, 0, long, std.u64.MAX)?
+        let prepared = cache.shelf.pages.len()
+        r.keep(mut cache, long)
+        assert cache.shelf.pages.len() == prepared
+        let other = r.text(700, 9000)?
+        r.go_to(0)
+        let _ = r.run(other)?
+
+        let .Some((index, n)) = r.find(cache, long) else { fail outshine.Error.Failed("not found") }
+        assert n == long.ids.len() - 1
+        for tokens in [n, n - BATCH] {
+            r.restore(mut cache, index, tokens)?
+            let (restored, proposed) = r.run(long)?
+            assert restored == logits
+            assert proposed == drafts
+            // Ruin the GPU's copy again.
+            r.go_to(0)
+            let _ = r.run(other)?
+        }
+        let distant = long.clone()
+        distant.truncate(9000)
+        assert r.find(cache, distant).is_none()
+    }
+}
+
+/// Copies whole pages ahead, two at a time. Returns how often that was.
+fn Rig.copy_ahead(mut r: Rig, mut cache: HostCache) -> u64 needs { Lab } {
+    let times: u64 = 0
+    while cache.save_ahead(mut r.model, r.slots, 0, 2) { times += 1 }
+    times
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "pages copied ahead serve only the text they came from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let common = 3 * outshine.gpu.PAGE_TOKENS
+        let r = Rig.load(BATCH)?
+        defer r.close()
+        let cache = HostCache.new(HOST)
+        defer cache.close()
+        let long = r.text(0, 38 * BATCH + 1)?
+        let (logits, _) = r.run(long)?
+        let other = r.text(700, 30 * BATCH)?
+        for i in 0..common { other.ids[i] = long.ids[i] }
+
+        r.go_to(0)
+        let _ = r.run(other)?
+        let _ = cache.prepare(r.model, r.slots, 0, other, std.u64.MAX)?
+        // Seven whole pages, which have no rings yet.
+        assert r.copy_ahead(mut cache) == 4
+        assert r.find(cache, other).is_none()
+
+        r.go_to(common)
+        let _ = r.run(long)?
+        let _ = cache.prepare(r.model, r.slots, 0, long, std.u64.MAX)?
+        // Six pages after the common ones.
+        assert r.copy_ahead(mut cache) == 3
+        r.keep(mut cache, long)
+        // One for each text.
+        assert cache.len() == 2
+
+        r.slots.rewind(0, 0)
+        let _ = r.run(other)?
+        let .Some((index, tokens)) = r.find(cache, long) else { fail outshine.Error.Failed("not found") }
+        r.restore(mut cache, index, tokens)?
+        let (again, _) = r.run(long)?
+        assert again == logits
+    }
+}
+
+/// `opening` and a thousand tokens from `first` on.
+fn branch(opening: outshine.prompt.Transcript, first: u32) -> outshine.prompt.Transcript {
+    let t = opening.clone()
+    for id in first..first + 1000 { t.ids.push(id) }
+    t
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "the host cache shares beginnings and drops the oldest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let r = Rig.load(1024)?
+        defer r.close()
+        let cache = HostCache.new(1 << 30)
+        defer cache.close()
+        let opening = r.text(0, 6000)?
+        let _ = r.run(opening)?
+        r.keep(mut cache, opening, true)
+        let alone = cache.shelf.pages.len()
+        let first = branch(opening, 1000)
+        let _ = r.run(first)?
+        r.keep(mut cache, first)
+        assert cache.shelf.pages.len() < 2 * alone
+        let grown = first.clone()
+        for id in 5000u32..5100 { grown.ids.push(id) }
+        let _ = r.run(grown)?
+        r.keep(mut cache, grown)
+        // The opening and one branch.
+        assert cache.len() == 2
+        for start in [3000u32, 7000, 11000, 15000] {
+            r.go_to(opening.ids.len())
+            let next = branch(opening, start)
+            let _ = r.run(next)?
+            r.keep(mut cache, next)
+            assert cache.shelf.pages.len() <= cache.shelf.limit
+            let .Some((_, tokens)) = r.find(cache, next) else { fail outshine.Error.Failed("not found") }
+            assert tokens == next.ids.len() - 1
+        }
+        if r.find(cache, grown) is .Some((_, tokens)) { assert tokens <= opening.ids.len() }
+    }
+}
+
+/// Runs and saves `t`. Returns whether all of it can come back.
+fn Rig.save(mut r: Rig, mut cache: HostCache, t: outshine.prompt.Transcript) -> bool
+    needs { Lab } fails { outshine.Error }
+{
+    r.go_to(0)
+    let _ = r.run(t)?
+    r.keep(mut cache, t)
+    if r.find(cache, t) is .Some((_, tokens)) { tokens == t.ids.len() - 1 } else { false }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "exhausted host memory displaces conversations" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let r = Rig.load(1024)?
+        defer r.close()
+        let cache = HostCache.new(HOST)
+        defer cache.close()
+        let (first, second, long) = (r.text(0, 6000)?, r.text(700, 6000)?, r.text(300, 14000)?)
+        assert r.save(mut cache, first)?
+        let pinned = cache.shelf.pages.len()
+        // More than any host has.
+        cache.shelf.size = 1 << 50
+        assert r.save(mut cache, second)?
+        assert (cache.shelf.pages.len(), cache.shelf.limit) == (pinned, pinned)
+        // A conversation that can never fit displaces nothing.
+        assert !r.save(mut cache, long)?
+        assert cache.len() == 1
+        let held = cache.conversations[0].global.len() + cache.conversations[0].rings.len()
+        assert held + cache.shelf.spare.len() == pinned
+    }
+}

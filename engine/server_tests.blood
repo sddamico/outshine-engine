@@ -1,0 +1,185 @@
+namespace outshine.server
+
+const MS: u64 = 1_000_000
+
+/// Seconds have to pass for milliseconds here.
+const HASTY: Pace = Pace { ping: 20 * MS, patience: 150 * MS, silence: 200 * MS }
+
+/// Events of an engine, each after a pause in milliseconds, and the pause until it is done.
+struct Script {
+    events: Vec<(u64, outshine.messages.Event)>
+    rest: u64 = 0
+}
+
+fn pause(ms: u64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+
+/// A client and the server's end of its connection.
+fn pair() -> (std.os.Fd, Peer) needs { Connected } fails { std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.parse_ip("127.0.0.1", port)?, .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    (client, Peer.new(std.sys.Net.accept(listener)?, HASTY))
+}
+
+/// All that a client receives until the connection ends.
+fn received(script: Script, serve: (mut Peer, Request, Answers) -> Result<(), Lost>) -> str
+    needs { Connected } fails { std.sys.IoError, std.Malformed }
+{
+    let (client, peer) = pair()?
+    defer std.sys.Net.close_quiet(move client)
+    let answers = peer.answers()
+    let sink = answers.channel.sink()
+    let body: std.bytes.Bytes = .new()
+    scope {
+        let engine = fork {
+            for (after, event) in script.events {
+                pause(after)
+                let _ = sink.try_send(.Event(event.clone()))
+            }
+            pause(script.rest)
+            sink.close()
+        }
+        let request = Request { method: .Post, path: "/", body: .new(), is_json: true, keep_alive: false, minor: 1 }
+        let _ = serve(mut peer, request, answers)
+        engine.join()
+    }
+    std.sync.Sink.release(move sink)
+    peer.drop(move answers)
+    peer.close()
+    while std.sys.Net.recv_upto(client, mut body, 1 << 16)? > 0 {}
+    body.to_str()?
+}
+
+/// Whether the body of a request with these headers counts as JSON.
+fn says_json(headers: str) -> bool needs { Connected } fails { std.sys.IoError, std.Malformed, Lost } {
+    let (client, peer) = pair()?
+    defer std.sys.Net.close_quiet(move client)
+    defer peer.close()
+    std.sys.Net.send(client, std.bytes.of_str("POST / HTTP/1.1\r\nHost: a\r\n${headers}Content-Length: 2\r\n\r\n{}"))?
+    let .Some(request) = peer.request()? else { return false }
+    assert request.body.view_of() == b"{}"
+    request.is_json
+}
+
+fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// What ends a reply in chunks. Without it a client knows that the reply broke off.
+const END: str = "\r\n0\r\n\r\n"
+
+test "a stream shows signs of life until its end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        // A cold prompt, then private reasoning.
+        let script = Script { events: [(300, .MessageStop)], rest: 200 }
+        let text = received(script, { mut peer, request, answers =>
+            try peer.stream(request, answers, { event => [(name(event), "{}")] })
+        })?
+        let start = text.find("event: message_stop")?
+        assert count(text, "event: message_stop") == 1
+        // Fifteen and ten are due. A busy machine may be late with some.
+        assert count(text[..start], "event: ping") >= 7
+        assert count(text[start..], "event: ping") >= 5
+        assert text.ends_with(END)
+    }
+}
+
+/// What a client without a stream gets if the reply is there after `after` milliseconds.
+fn whole(after: u64, reply: Result<str, str>) -> str
+    needs { Connected } fails { std.sys.IoError, std.Malformed }
+{
+    received(Script { events: [], rest: after }, { mut peer, request, answers =>
+        try peer.in_one_piece(request, answers, { _ => reply.clone() })
+    })?
+}
+
+test "a whole reply has its status in time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        assert whole(20, .Ok("{\"a\":1}"))?.ends_with("\r\n\r\n{\"a\":1}")
+        assert whole(20, .Err("no"))?.starts_with("HTTP/1.1 500 ")
+
+        let long = whole(500, .Ok("{\"a\":1}"))?
+        assert long.starts_with("HTTP/1.1 200 ")
+        // White space goes before the reply every 20 ms.
+        assert count(long, "\r\n1\r\n\n") >= 8
+        assert long.ends_with("\r\n7\r\n{\"a\":1}$END")
+
+        // No client may take what it got for a reply.
+        assert !whole(500, .Err("no"))?.ends_with(END)
+    }
+}
+
+test "only a body that says so is JSON" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        assert says_json("Content-Type: application/json\r\n")?
+        assert says_json("content-type: Application/JSON; charset=utf-8\r\n")?
+        assert says_json("Content-Type: application/problem+json\r\n")?
+        assert !says_json("")?
+        // What the browser sends for a page that may not read the reply.
+        assert !says_json("Content-Type: text/plain;charset=UTF-8\r\n")?
+    }
+}
+
+test "a client that falls silent loses its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        for said in ["", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n{}"] {
+            let (client, peer) = pair()?
+            defer std.sys.Net.close_quiet(move client)
+            defer peer.close()
+            std.sys.Net.send(client, std.bytes.of_str(said))?
+            assert (try peer.request()).is_err()
+        }
+    }
+}
+
+test "a reply to HEAD has no body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        let (client, peer) = pair()?
+        defer std.sys.Net.close_quiet(move client)
+        let sent: Result<(), Lost> = try {
+            std.sys.Net.send(client, b"HEAD /health HTTP/1.1\r\nHost: a\r\n\r\n") catch { _ => fail Lost {} }
+            let .Some(request) = peer.request()? else { fail Lost {} }
+            peer.reply_json(request, 200, "{}")?
+        }
+        peer.close()
+        let reply: std.bytes.Bytes = .new()
+        while std.sys.Net.recv_upto(client, mut reply, 1 << 16)? > 0 {}
+        assert sent.is_ok()
+        assert reply.to_str()?.contains("Content-Length: 2\r\n")
+        assert reply.to_str()?.ends_with("\r\n\r\n")
+    }
+}
+
+test "the server reads only what a request adds to its conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        let (client, peer) = pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer peer.close()
+        let jobs: std.sync.Channel<outshine.engine.Job> = .new(1)
+        defer jobs.close_drain { move job => job.close() }
+        let app = App {
+            jobs: jobs.sink()
+            library: outshine.media.Library.new()
+            decoders: .new(1)
+            earlier: .new(outshine.followup.Earlier.new())
+            context: 1000
+            temperature: 1.0
+        }
+        defer app.close()
+        let turn = "{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"}"
+        let question = "{\"role\":\"user\",\"content\":\"c\"}"
+        let asked: Vec<(str, u64)> = []
+        for turns in 1..=3 {
+            let body: std.bytes.Bytes = .new()
+            body.push_str("{\"model\":\"${outshine.messages.MODEL}\",\"max_tokens\":1,\"messages\":[${"$turn,".repeat(turns)}$question]}")
+            let request = Request { method: .Post, path: "/", body, is_json: true, keep_alive: false, minor: 1 }
+            scope {
+                let engine = fork { jobs.recv()?.answer("prompt $turns") }
+                let _ = try app.messages(mut peer, mut request, false)
+                asked.push(engine.join()?)
+            }
+        }
+        // Each goes on from the one before, up to the last reply in that.
+        assert asked == [("", 3), ("prompt 1", 4), ("prompt 2", 4)]
+    }
+}

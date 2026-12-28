@@ -1,0 +1,122 @@
+namespace outshine.json
+
+fn plained(text: str) -> str {
+    match try std.json.decode<Plain>(text) {
+        .Ok(plain) => std.json.encode(plain)
+        .Err(bad) => bad.format()
+    }
+}
+
+test "numbers have one spelling and keys one value" {
+    // As serde_json prints them, whose prompts the disk cache can still hold.
+    let cases: Vec<(str, str)> = [
+        ("[1, -5, 18446744073709551615, -9223372036854775808]", "[1,-5,18446744073709551615,-9223372036854775808]")
+        ("[-0, 0.10, 1e5, 1e16, 1.5e300, 1e-5, 1e-7]", "[-0.0,0.1,100000.0,1e+16,1.5e+300,0.00001,1e-7]")
+        ("[18446744073709551616, -9223372036854775809]", "[1.8446744073709552e+19,-9.223372036854776e+18]")
+        ("{\"a\":1,\"b\":{\"c\":1,\"c\":2},\"a\":3}", "{\"a\":3,\"b\":{\"c\":2}}")
+    ]
+    for (text, expected) in cases {
+        assert plained(text) == expected
+    }
+    assert plained("[1e999]").contains("numbers in range")
+}
+
+@derive(std.Json)
+struct Tale {
+    title: str
+    lines: Vec<Line> = []
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum Line {
+    Prose { words: u64 }
+    Verse { meter: Meter }
+}
+
+@derive(std.Json)
+struct Meter {
+    feet: Plain
+}
+
+test "an error leads to what is wrong" {
+    let cases: Vec<(str, str)> = [
+        ("{}", "missing field `title`")
+        ("[]", "expected Tale, found a list")
+        ("{\"title\":\"a\",\"lines\":{}}", "lines: expected a list, found an object")
+        (" {\"title\" : null}", "title: expected text, found null")
+        ("{\"title\":\"\",\"lines\":[{\"type\":\"prose\",\"words\":1}, {\"words\":\"two\",\"type\":\"prose\"}]}", "lines[1].words: expected a whole number, found `two`")
+        ("{\"title\":\"\",\"lines\":[{\"type\":\"verse\",\"meter\":{}}]}", "lines[0].meter: missing field `feet`")
+        ("{\"title\":\"\",\"lines\":[{\"type\":\"verse\"}]}", "lines[0]: missing field `meter`")
+        ("{\"title\":\"\",\"lines\":[{\"type\":\"prose\",\"words\":1},{\"type\":\"drama\"}]}", "lines[1]: unknown variant `drama`")
+        ("{\"title\":\"\",\"lines\":[{\"words\":1}]}", "lines[0]: missing field `type`")
+        ("{\"title\":\"\",\"lines\":[\n {\"words\":1}]}", "lines[0]: missing field `type`")
+        ("{\"title\":\"\",\"\\u006cines\":[1]}", "lines[0]: expected Line, found a number")
+        ("{\"title\":\"\",\"title\":\"\"}", "duplicate field `title`")
+        ("{\"title\":\"\",\"lines\":[{\"type\":\"prose\",\"type\":\"prose\",\"words\":1}]}", "lines[0]: duplicate field `type`")
+    ]
+    for (body, expected) in cases {
+        match try read<Tale>(std.bytes.of_str(body)) {
+            .Ok(_) => assert false
+            .Err(error) => assert error.text() == expected
+        }
+    }
+    let cut = try read<Tale>(std.bytes.of_str("{\"title\": \"a"))
+    assert cut is .Err(error) && error.text().contains("1:")
+}
+
+/// `body` with some bytes missing, doubled or replaced by others of it.
+pub fn damaged(mut tape: std.Tape, body: [u8]) -> Vec<u8> {
+    if body.is_empty() { return [] }
+    let from = tape.pick(body.len())
+    let to = std.num.min(from + tape.pick(12), body.len())
+    let damaged: std.bytes.Bytes = .new()
+    damaged.push_bytes(body[..from])
+    match tape.pick(3) {
+        0 => {}
+        1 => {
+            damaged.push_bytes(body[from..to])
+            damaged.push_bytes(body[from..to])
+        }
+        _ => {
+            let other = tape.pick(body.len())
+            damaged.push_bytes(body[other..std.num.min(other + tape.pick(12), body.len())])
+        }
+    }
+    damaged.push_bytes(body[to..])
+    std.bytes.Bytes.into_vec(move damaged)
+}
+
+test "one thread reads a body with very many items" {
+    provide { std.tasks.PoolTasks } {
+        let body = std.bytes.of_str("{\"lines\":[${std.text.repeat("1,", MOST_PLACES)}1]}")
+        assert (try read_apart<Tale, Line>(body, "lines")) is .Ok(.None)
+    }
+}
+
+test "several threads read a body like one" {
+    provide { std.tasks.PoolTasks } {
+        verify.property(seed: 1, trials: 3000) { mut tape =>
+            let lines = [
+                if tape.bool() { "{\"type\":\"prose\",\"words\":$i}" } else { " {\"type\":\"verse\",\"meter\":{\"feet\":[$i]}}\n" }
+                for i in 0..tape.uint_span(0, 40)
+            ]
+            let list = "\"lines\":[${std.text.join(lines, ",")}]"
+            let title = "\"title\":\"a \\\"tale\\\"\""
+            let body = std.bytes.of_str(if tape.bool() { "{$list,$title}" } else { "{$title, $list }" })
+            for _ in 0..tape.pick(3) { body = damaged(mut tape, body) }
+            tape.show("body", std.text.from_utf8_lossy(body))
+            let apart = try read_apart<Tale, Line>(body, "lines")
+            let alone = try read<Tale>(body)
+            let together = try read_long<Tale, Line>(body, "lines", 0) { mut tale, move lines => tale.lines = lines }
+            match (move alone, move together) {
+                (.Ok(alone), .Ok(together)) => {
+                    let is_shared = apart is .Ok(.Some(_))
+                    (is_shared || alone.lines.len() < 2) && std.json.encode(alone) == std.json.encode(together)
+                }
+                (.Err(alone), .Err(together)) => alone.text() == together.text()
+                _ => false
+            }
+        }
+    }
+}

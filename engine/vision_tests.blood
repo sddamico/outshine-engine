@@ -1,0 +1,164 @@
+namespace outshine.vision
+
+test "a resized image fits the grid and the budget, unless it is too narrow" {
+    verify.property(seed: 1, trials: 2000) { mut t =>
+        let (h, w) = (t.uint_span(1, 100_000).to_u32(), t.uint_span(1, 100_000).to_u32())
+        let media = if t.bool() { outshine.media.Media.Video } else { outshine.media.Media.Image }
+        let (side, budget): (u32, u32) = if media == .Video { (56, 256) } else { (28, 4096) }
+        match try smart_resize(h, w, media) {
+            .Ok((y, x)) => {
+                let tokens = y / side * (x / side)
+                y % side == 0 && x % side == 0 && tokens >= 1 && tokens <= budget
+            }
+            .Err(_) => std.num.max(h, w) / std.num.min(h, w) >= budget / 2
+        }
+    }
+}
+
+/// Sizes from the reference, where the order of the divisions decides the first two.
+test "large images get the size of the reference" {
+    assert smart_resize(3042, 4608, .Image)? == (1428, 2184)
+    assert smart_resize(4410, 1440, .Image)? == (3108, 1008)
+    assert smart_resize(1080, 1920, .Image)? == (1092, 1932)
+}
+
+fn sample(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("engine/testdata/$name")?
+}
+
+/// Of the pixels of the Rust crate `image`, with which the encoder was held against the reference.
+test "pixels are those of the reference" {
+    provide { std.sys.Host } {
+        let hashes: Vec<(str, u64, u64, u64)> = [
+            // Of 16 bits, in seven passes.
+            ("interlaced.png", 0x6500_0132_b0eb_38f5, 0x41a5_ceca_bab5_f173, 0x1f07_ec0c_d6e8_5655)
+            ("photo.jpg", 0x6eaf_4654_b7fc_1872, 0xfbd0_7d28_8dad_8c70, 0xb148_7e09_727e_7353)
+            // Its frame covers a part of it.
+            ("inner.gif", 0xdf5b_52e8_616a_563b, 0xe4f4_a83a_23bd_a7ce, 0x827d_8c35_4330_d2fb)
+            ("lossy.webp", 0xc3f5_b512_8a2f_4a99, 0x36c3_0f2d_6ed5_605c, 0xfa17_4ecd_e87d_ba42)
+        ]
+        for (name, decoded, enlarged, reduced) in hashes {
+            let picture = decode(sample(name)?)?
+            assert (picture.height, picture.width) == (11, 23)
+            assert std.hash.fnv1a(picture.pixels) == decoded
+            assert std.hash.fnv1a(picture.resized(5, 9).pixels) == reduced
+            assert std.hash.fnv1a(fit(picture, .Image)?.pixels) == enlarged
+        }
+    }
+}
+
+test "the bytes of an image are refused or become the pixels that the encoder reads" {
+    provide { std.sys.Host } {
+        let files = [
+            sample("interlaced.png")?, sample("photo.jpg")?, sample("inner.gif")?, sample("lossy.webp")?,
+        ]
+        verify.property(seed: 1, trials: 3000) { mut t =>
+            let bytes = files[t.pick(files.len())].clone()
+            for _ in 0..t.pick(4) {
+                let at = t.pick(bytes.len())
+                bytes[at] = t.pick(256).to_u8()
+            }
+            if t.pick(4) == 0 { bytes.truncate(t.pick(bytes.len())) }
+            (try outshine.properties.image(bytes)).is_ok()
+        }
+    }
+}
+
+/// A PNG that claims more pixels than memory should hold, with next to no data.
+test "an image that would fill the memory is refused" {
+    let png: std.bytes.Bytes = .new()
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let header: std.bytes.Bytes = .new()
+    header.push_str("IHDR")
+    header.push_u32_be(100_000)
+    header.push_u32_be(100_000)
+    header.push_bytes([16, 6, 0, 0, 0])
+    png.push_u32_be(13)
+    png.push_bytes(header)
+    png.push_u32_be(std.hash.crc32(header))
+    assert (try decode(png)).is_err()
+}
+
+/// A table whose entries hold their row and column.
+fn table() -> Vec<f32> {
+    Vec.from_fn(2 * SIDE * SIDE, { i => (if i % 2 == 0 { i / 2 / SIDE } else { i / 2 % SIDE }).to_f32() })
+}
+
+test "positions follow the rows and columns of a wide image" {
+    let (rows, columns) = (SIDE, 2 * SIDE)
+    let across: Vec<Vec<Neighbour>> = Vec.from_fn(columns, { x => neighbours(x, columns) })
+    let values: std.bytes.Bytes = .new()
+    for y in 0..rows { push_positions(mut values, table(), neighbours(y, rows), across, 2) }
+    let resized = floats(values)
+    // Away from the edges, where the table fades to zero.
+    for (y, x) in [(1u64, 2u64), (5, 40), (30, 61)] {
+        let at = (y * columns + x) * 2
+        assert (resized[at], resized[at + 1]) == (y.to_f32(), (x.to_f32() - 0.5) / 2.0)
+    }
+}
+
+/// Merges `rows` rows of eight patches that have a value each, which counts up.
+fn merged(rows: u64, pool: u64) -> Vec<f32> {
+    let patches = outshine.gpu.bf16_bytes(Vec.from_fn(rows * 8, { i => i.to_f32() }))
+    let out: std.bytes.Bytes = .new()
+    push_merged(mut out, patches, 8, 1, pool)
+    floats(out)
+}
+
+test "video patches are averaged before they merge" {
+    let corners: Vec<(u64, u64)> = [(0, 0), (0, 2), (2, 0), (2, 2), (0, 4), (0, 6), (2, 4), (2, 6)]
+    let means: Vec<f32> = [(y * 8 + x).to_f32() + 4.5 for (y, x) in corners]
+    assert merged(4, 2) == means
+    let first: Vec<f32> = [0.0, 1.0, 8.0, 9.0]
+    assert merged(2, 1).slice(0, 4) == first
+}
+
+/// A picture without a file. Each `shade` gives another one.
+fn drawn(height: u32, width: u32, shade: u64) -> Picture {
+    let pixels: Vec<u8> = Vec.with_capacity(3 * height.to_u64() * width.to_u64())
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            for value in [x / 7, y / 7, x * y / 991 + shade] { pixels.push((value & 0xff).to_u8()) }
+        }
+    }
+    Picture { height, width, pixels }
+}
+
+struct Encoded {
+    embeddings: Vec<u8>
+    /// Of each layer.
+    on_gpu: Vec<bool>
+}
+
+fn encoded(gpu: outshine.gpu.Gpu, picture: Picture) -> Encoded
+    needs { outshine.gpu.Work, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    let vision = Vision.load(outshine.prompt.root(), gpu)?
+    defer vision.close()
+    let pass = vision.start(gpu, .Twice(picture.clone()), .Image)?
+    defer pass.close()
+    while vision.run_layer(gpu, mut pass)? {}
+    let on_gpu = vision.layers.map({ layer => layer.q.matrix.weight.is_on_gpu() })
+    Encoded { embeddings: vision.finish(gpu, pass)?, on_gpu }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "the largest image fits and encodes the same with layers on the host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let gpu = outshine.gpu.Gpu.new()?
+        defer outshine.gpu.Gpu.close(move gpu)
+        let picture = drawn(1792, 1792, 0)
+        let (rows, columns) = picture.size()?
+        assert rows * columns == 4 * outshine.media.Media.Image.max_tokens()
+        let resident = encoded(gpu, picture)?
+        assert !resident.on_gpu.contains(false)
+
+        let full = outshine.gpu.Memory.new()
+        defer outshine.gpu.Memory.close(move full)
+        let _ = full.alloc(gpu.free_bytes()? - outshine.model.MEDIA_HEADROOM)?
+        let streamed = encoded(gpu, picture)?
+        assert !streamed.on_gpu.contains(true)
+        assert streamed.embeddings == resident.embeddings
+    }
+}

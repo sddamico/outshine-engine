@@ -28,7 +28,7 @@ def counting_answer() -> list[str]:
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--engine", action="store_true", help="benchmark the Rust release binary")
+parser.add_argument("--engine", action="store_true", help="benchmark target/outshine-engine")
 parser.add_argument("--draft", action="store_true", help="enable DFlash2")
 parser.add_argument(
     "--complete", action="store_true", help="time full HTTP responses including prefill"
@@ -60,7 +60,7 @@ gguf = ROOT.with_name(ROOT.name + "-GGUF")
 env = os.environ.copy()
 env.pop("OUTSHINE_DFLASH_DIR", None)
 if options.engine:
-    args = ["target/release/outshine-engine", "serve", ROOT, "8012", "8192"]
+    args = ["target/outshine-engine", "serve", ROOT, "8012", "8192"]
     if options.draft:
         env["OUTSHINE_DFLASH_DIR"] = str(ROOT) + "-assistant"
 else:

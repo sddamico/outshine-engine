@@ -1,0 +1,385 @@
+/// The Gemini API, which Antigravity's CLI speaks, translated to and from the Messages
+/// contract that the engine implements. Only its streaming method, as that client uses no
+/// other.
+namespace outshine.gemini
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Request {
+    priv contents: Vec<outshine.json.Placed<Turn>>
+    priv system_instruction: Option<Turn>
+    priv tools: Vec<ToolEntry> = []
+    priv tool_config: ToolConfig = ToolConfig {}
+    priv generation_config: GenerationConfig = GenerationConfig {}
+}
+
+@derive(std.Json)
+priv struct Turn {
+    role: Option<Author>
+    parts: Vec<Part> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum Author { User, Model }
+
+/// The field that is set tells the kind.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Part {
+    text: Option<str>
+    thought: bool = false
+    thought_signature: Option<str>
+    inline_data: Option<Blob>
+    function_call: Option<Call>
+    function_response: Option<CallResult>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Blob {
+    mime_type: str
+    data: str
+}
+
+@derive(std.Json)
+priv struct Call {
+    id: str
+    name: str
+    args: outshine.json.Plain = no_fields()
+}
+
+@derive(std.Json)
+priv struct CallResult {
+    id: str
+    response: outshine.json.Plain = no_fields()
+    parts: Vec<Part> = []
+}
+
+priv fn no_fields() -> outshine.json.Plain { outshine.json.Plain { value: outshine.json.object([]) } }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolEntry {
+    /// The other kinds of tools run on Google's servers.
+    function_declarations: Vec<Function> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Function {
+    name: str
+    description: str = ""
+    parameters: Option<std.json.Value>
+    parameters_json_schema: Option<outshine.json.Plain>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolConfig {
+    function_calling_config: FunctionCalling = FunctionCalling {}
+}
+
+@derive(std.Json)
+priv struct FunctionCalling {
+    mode: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GenerationConfig {
+    max_output_tokens: Option<u64> = .None
+    temperature: Option<f32> = .None
+    top_p: Option<f32> = .None
+    top_k: Option<u64> = .None
+    stop_sequences: Vec<str> = []
+    response_mime_type: Option<str> = .None
+    thinking_config: ThinkingConfig = ThinkingConfig {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ThinkingConfig {
+    include_thoughts: bool = false
+    thinking_level: Option<str> = .None
+}
+
+priv fn Blob.into_source(move b: Blob) -> outshine.messages.Source {
+    outshine.messages.Source { type: "base64", media_type: b.mime_type, data: b.data }
+}
+
+/// The only field of `response`, if it is the text `key`.
+priv fn only_text(response: std.json.Value, key: str) -> Option<str> {
+    if response.len() != 1 { return .None }
+    let .Some(text) = outshine.json.text(response, key) else { return .None }
+    .Some(text.to_owned())
+}
+
+priv fn CallResult.into_block(move r: CallResult) -> outshine.messages.Block fails { outshine.Error } {
+    let response = r.response.value
+    outshine.ensure(response.is_object()) { "functionResponse.response must be an object" }?
+    // Clients put what a function returned in `output`, or in `error`.
+    let error = only_text(response, "error")
+    let is_error = error.is_some()
+    let text = error ?? only_text(response, "output") ?? response.encode()
+    let content: Vec<outshine.messages.ResultPart> = [.Text { text }]
+    for part in move r.parts {
+        let .Some(blob) = part.inline_data else { fail .Invalid("unsupported part in a result") }
+        content.push(.Image { source: blob.into_source() })
+    }
+    .ToolResult { tool_use_id: r.id, content: .Some(.Blocks(content)), is_error }
+}
+
+/// The block and who wrote it, which clients get wrong for results.
+priv fn Part.into_block(
+    move p: Part,
+    author: outshine.messages.Role,
+) -> (outshine.messages.Role, outshine.messages.Block) fails { outshine.Error } {
+    if move p.function_response is .Some(result) { return (.User, result.into_block()?) }
+    if move p.function_call is .Some(call) {
+        return (.Assistant, .ToolUse { id: call.id, name: call.name, input: call.args })
+    }
+    if move p.inline_data is .Some(blob) {
+        let is_video = blob.mime_type.starts_with("video/")
+        let source = blob.into_source()
+        return (author, if is_video { .Video { source } } else { .Image { source } })
+    }
+    let .Some(text) = p.text else { fail .Invalid("unsupported kind of part") }
+    (author, .Text { text })
+}
+
+/// A stream has the text in pieces, which some clients return as they came.
+priv fn joined(move parts: Vec<Part>) -> Vec<Part> {
+    let joined: Vec<Part> = []
+    for part in move parts {
+        let last = joined.len()
+        if last > 0 && part.continues(joined[last - 1]) {
+            let text = joined[last - 1].text.take() ?? ""
+            text.push(part.text ?? "")
+            joined[last - 1].text = .Some(text)
+        } else {
+            joined.push(part)
+        }
+    }
+    joined
+}
+
+priv fn Part.continues(p: Part, before: Part) -> bool {
+    before.text.is_some() && p.text.is_some() && before.thought == p.thought && p.thought_signature.is_none()
+}
+
+/// The signature that `Translator` encoded, or nothing for one of another model.
+priv fn signature(encoded: Option<str>) -> str {
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(encoded ?? "", .Standard)
+    let text: Option<str> = try (bytes ?? []).into_str()
+    text ?? ""
+}
+
+/// Adds the turn at `place` to the conversation, in which results are the user's.
+priv fn Turn.append(
+    move t: Turn,
+    mut turns: outshine.messages.Turns,
+    place: u64,
+) fails { outshine.Error } {
+    let author: outshine.messages.Role = if t.role == .Some(.Model) { .Assistant } else { .User }
+    let thinking = ""
+    for part in move joined(t.parts) {
+        if part.thought {
+            thinking = part.text ?? ""
+            continue
+        }
+        // The part after the reasoning carries its signature.
+        let signature = signature(part.thought_signature)
+        if !thinking.is_empty() || !signature.is_empty() {
+            let reasoning: outshine.messages.Block = .Thinking { thinking: std.mem.take(mut thinking), signature }
+            turns.add(place, .Assistant, [reasoning])
+        }
+        let (role, block) = part.into_block(author)?
+        turns.add(place, role, [block])
+    }
+}
+
+priv fn Function.into_tool(move f: Function) -> outshine.messages.Tool fails { outshine.Error } {
+    outshine.ensure(f.parameters.is_none()) {
+        "function ${f.name} needs its parameters in parametersJsonSchema"
+    }?
+    outshine.messages.Tool {
+        name: f.name
+        description: f.description
+        input_schema: f.parameters_json_schema ?? outshine.json.Plain { value: outshine.json.empty_schema() }
+    }
+}
+
+pub fn Request.parse(body: [u8]) -> Request needs { std.tasks.Tasks } fails { outshine.Error } {
+    outshine.json.read_long<Request, outshine.json.Placed<Turn>>(body, "contents") { mut r, move turns => r.contents = turns }?
+}
+
+/// The request to `model`, which the URL names.
+pub fn Request.translate(move r: Request, model: str) -> outshine.messages.Request fails { outshine.Error } {
+    let config = r.generation_config
+    outshine.ensure((config.response_mime_type ?? "text/plain") == "text/plain") {
+        "responseMimeType supports only text/plain"
+    }?
+    let messages = outshine.messages.Turns.new()
+    let index: u64 = 0
+    for turn in move r.contents {
+        turn.value.append(mut messages, turn.place) catch { e => fail e.during("contents[$index]") }
+        index += 1
+    }
+    let system: Option<outshine.messages.Content<outshine.messages.Block>> = .None
+    if move r.system_instruction is .Some(turn) {
+        let text = ""
+        for part in turn.parts { text.push(part.text ?? "") }
+        system = .Some(.Text(text))
+    }
+    let tools: Vec<outshine.messages.Tool> = []
+    for entry in move r.tools {
+        for function in move entry.function_declarations { tools.push(function.into_tool()?) }
+    }
+    let tool_choice: std.json.Value = .Null
+    if r.tool_config.function_calling_config.mode is .Some(mode) {
+        tool_choice = outshine.json.object([("type", .Str(mode.lower()))])
+    }
+    let effort: Option<outshine.prompt.Effort> = .None
+    if config.thinking_config.thinking_level is .Some(level) {
+        effort = .Some(outshine.prompt.Effort.named(level.lower())?)
+    }
+    let display: outshine.messages.ThinkingDisplay =
+        if config.thinking_config.include_thoughts { .Summarized } else { .Omitted }
+    outshine.messages.Request {
+        model: model.clone()
+        messages
+        max_tokens: config.max_output_tokens
+        system
+        tools
+        stream: true
+        temperature: config.temperature
+        top_p: config.top_p
+        top_k: config.top_k
+        stop_sequences: config.stop_sequences
+        tool_choice
+        thinking: .Some(outshine.messages.Thinking { type: .Adaptive, display: .Some(display) })
+        output_config: .Some(outshine.messages.OutputConfig { effort })
+    }
+}
+
+/// Turns the events of a Messages stream into the chunks of a Gemini stream.
+pub struct Translator {
+    priv id: std.json.Value = .Null
+    priv input_tokens: u64 = 0
+    /// Of the reasoning before the next part, encoded as the client's bytes have to be.
+    priv signature: Option<str> = .None
+    /// The call that is being generated.
+    priv call: Option<OpenCall> = .None
+}
+
+priv struct OpenCall {
+    id: str
+    name: str
+    arguments: str = ""
+}
+
+pub fn Translator.new() -> Translator { Translator {} }
+
+pub fn Translator.chunk(mut t: Translator, event: outshine.messages.Event) -> Option<std.json.Value> {
+    match event {
+        .MessageStart { message } => {
+            t.id = .Str(message.id.clone())
+            t.input_tokens = message.usage.input_tokens
+            .None
+        }
+        .ContentBlockStart { content_block: .ToolUse { id, name, .. }, .. } => {
+            t.call = .Some(OpenCall { id: id.clone(), name: name.clone() })
+            .None
+        }
+        // Reasoning right after other reasoning, whose signature needs a part of its own.
+        .ContentBlockStart { content_block: .Thinking { .. }, .. } => {
+            if t.signature.is_none() { return .None }
+            let part = t.signed("text", .Str(""))
+            .Some(t.reply(part, .None))
+        }
+        .ContentBlockDelta { delta, .. } => t.delta(delta)
+        .ContentBlockStop { .. } => {
+            let .Some(call) = t.call.take() else { return .None }
+            let arguments: Option<std.json.Value> = try std.json.Value.parse(call.arguments)
+            let part = t.signed("functionCall", outshine.json.object([
+                ("id", .Str(call.id))
+                ("name", .Str(call.name))
+                ("args", arguments ?? .Null)
+            ]))
+            .Some(t.reply(part, .None))
+        }
+        .MessageDelta { delta, usage } => {
+            let part = t.signed("text", .Str(""))
+            let reason = if delta.stop_reason == .MaxTokens { "MAX_TOKENS" } else { "STOP" }
+            .Some(t.reply(part, .Some((reason, usage.output_tokens))))
+        }
+        // Google's client takes a comment for a broken chunk.
+        .Ping => .Some(outshine.json.object([]))
+        .Error { error: failure } => .Some(error(500, failure.message))
+        .ContentBlockStart { .. } | .MessageStop | .Result { .. } | .Count { .. } => .None
+    }
+}
+
+priv fn Translator.delta(mut t: Translator, delta: outshine.messages.Delta) -> Option<std.json.Value> {
+    let part = match delta {
+        .ThinkingDelta { thinking } => outshine.json.object([("text", .Str(thinking.clone())), ("thought", .Bool(true))])
+        .TextDelta { text } => t.signed("text", .Str(text.clone()))
+        .SignatureDelta { signature } => {
+            t.signature = .Some(std.enc.base64_str(signature, .Standard))
+            return .None
+        }
+        .InputJsonDelta { partial_json } => {
+            if move t.call.take() is .Some(call) {
+                call.arguments.push(partial_json)
+                t.call = .Some(call)
+            }
+            return .None
+        }
+    }
+    .Some(t.reply(part, .None))
+}
+
+/// A part with the signature of the reasoning before it, if there is one.
+priv fn Translator.signed(mut t: Translator, field: str, move value: std.json.Value) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [(field.clone(), value)]
+    if move t.signature.take() is .Some(signature) { fields.push(("thoughtSignature", .Str(signature))) }
+    outshine.json.object(fields)
+}
+
+/// A chunk of one part, whose reply ends if `end` has the reason and its length.
+priv fn Translator.reply(t: Translator, move part: std.json.Value, end: Option<(str, u64)>) -> std.json.Value {
+    let content = outshine.json.object([("role", .Str("model")), ("parts", outshine.json.list([part]))])
+    let candidate: Vec<(str, std.json.Value)> = [("index", outshine.json.count(0)), ("content", content)]
+    let usage: std.json.Value = .Null
+    if end is .Some((reason, output_tokens)) {
+        candidate.push(("finishReason", .Str(reason.clone())))
+        usage = outshine.json.object([
+            ("promptTokenCount", outshine.json.count(t.input_tokens))
+            ("candidatesTokenCount", outshine.json.count(output_tokens))
+            ("totalTokenCount", outshine.json.count(t.input_tokens + output_tokens))
+        ])
+    }
+    let chunk: Vec<(str, std.json.Value)> = [
+        ("candidates", outshine.json.list([outshine.json.object(candidate)]))
+        ("modelVersion", .Str(outshine.messages.MODEL))
+        ("responseId", t.id.clone())
+    ]
+    if end.is_some() { chunk.push(("usageMetadata", usage)) }
+    outshine.json.object(chunk)
+}
+
+/// An error as Google's APIs report it.
+pub fn error(code: u64, message: str) -> std.json.Value {
+    let status = match code {
+        400 => "INVALID_ARGUMENT"
+        404 => "NOT_FOUND"
+        503 => "UNAVAILABLE"
+        _ => "INTERNAL"
+    }
+    outshine.json.object([("error", outshine.json.object([
+        ("code", outshine.json.count(code))
+        ("message", .Str(message.clone()))
+        ("status", .Str(status))
+    ]))])
+}

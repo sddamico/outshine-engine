@@ -16,8 +16,6 @@ jobs:
     env:
       CUDA_HOME: /usr/local/cuda-13.5
       PYTHON: /opt/python/bin/python
-      # Only `tools/fuzz.sh` runs it, and building it takes a while.
-      MISE_DISABLE_TOOLS: cargo:cargo-fuzz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,8 +32,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -qy --no-install-recommends \
             cuda-nvcc-13-5 cuda-nvml-dev-13-5 libcublas-dev-13-5 libcurand-dev-13-5 \
-            clang-format-23 clang-tidy-23
-          for tool in clang-format clang-tidy; do
+            clang-23 clang-format-23 clang-tidy-23
+          for tool in clang clang-format clang-tidy; do
             sudo ln -sf "/usr/bin/$tool-23" "/usr/local/bin/$tool"
           done
       - name: Install Python packages
@@ -43,14 +41,12 @@ jobs:
           sudo python3 -m venv /opt/python
           sudo /opt/python/bin/pip install -q -r tests/requirements.txt \
             --extra-index-url https://download.pytorch.org/whl/cpu
-      - name: Install Rust
-        run: rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            target
-          key: cargo-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock', 'rust-toolchain.toml') }}
+            ~/.cache/blood
+            engine/lib
+          key: blood-${{ hashFiles('package.lock', 'kernels/*', 'tools/build.sh') }}
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
       - name: Download the tokenizer
         run: python3 tools/download.py --metadata-only models/Muse-Glimmer-1.5-30B-NVFP4

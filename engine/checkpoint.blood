@@ -1,0 +1,252 @@
+namespace outshine.checkpoint
+
+@derive(Copy, Eq, Show)
+pub enum Dtype {
+    F32
+    Bf16
+    F16
+    U8
+    F8E4M3
+    F8E8M0
+}
+
+fn Dtype.named(name: str) -> Option<Dtype> {
+    match name {
+        "F32" => .Some(.F32)
+        "BF16" => .Some(.Bf16)
+        "F16" => .Some(.F16)
+        "U8" => .Some(.U8)
+        "F8_E4M3" => .Some(.F8E4M3)
+        "F8_E8M0" => .Some(.F8E8M0)
+        _ => .None
+    }
+}
+
+fn Dtype.bytes(d: Dtype) -> u64 {
+    match d {
+        .F32 => 4
+        .Bf16 | .F16 => 2
+        .U8 | .F8E4M3 | .F8E8M0 => 1
+    }
+}
+
+@derive(Eq, Show)
+pub struct TensorInfo {
+    pub dtype: Dtype
+    pub shape: Vec<u64>
+    /// Where its values start and end in the shard, after the header.
+    pub start: u64
+    pub end: u64
+}
+
+struct Shard {
+    path: str
+    base: u64
+    size: u64
+    tensors: Map<str, TensorInfo>
+}
+
+/// Bytes of a tensor that a thread copies at a time, and those that it reads before it hands them to
+/// the GPU, few enough to stay in its cache.
+const SHARE: u64 = 4 << 20
+const PART: u64 = 256 << 10
+
+pub struct Checkpoint {
+    priv shards: Map<str, Shard>
+    /// The shard of each tensor.
+    priv index: Map<str, str>
+}
+
+fn numbers(v: std.json.Value) -> Option<Vec<u64>> {
+    let .List { items } = v else { return .None }
+    let ns: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { ns.push(items[i].as_u64()?) }
+    .Some(ns)
+}
+
+fn tensor(key: str, t: std.json.Value) -> TensorInfo fails { outshine.Error } {
+    let none: std.json.Value = .Null
+    let .Some(name) = (t.get_view("dtype") ?? none).as_str_view() else { fail .Failed("no dtype in $key") }
+    let .Some(dtype) = Dtype.named(name) else { fail .Failed("unsupported dtype $name in $key") }
+    let .Some(shape) = numbers(t.get_view("shape") ?? none) else {
+        fail .Failed("no shape in $key")
+    }
+    let .Some(offsets) = numbers(t.get_view("data_offsets") ?? none) else {
+        fail .Failed("no offsets in $key")
+    }
+    outshine.ensure(offsets.len() == 2) { "invalid tensor bounds $key" }?
+    TensorInfo { dtype, shape, start: offsets[0], end: offsets[1] }
+}
+
+/// The tensors that the header of a shard lists, all within the `size` bytes that follow it.
+pub fn tensors(header: [u8], size: u64) -> Map<str, TensorInfo> fails { outshine.Error } {
+    let parsed = try { std.json.Value.parse_bytes(header)? } catch { bad => fail .Failed(bad.format()) }
+    let .Object { keys, values } = parsed else { fail .Failed("invalid header") }
+    let tensors: Map<str, TensorInfo> = Map.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "__metadata__" { continue }
+        let t = tensor(key, values[i])?
+        let bytes = t.dtype.bytes()
+        for d in t.shape {
+            bytes = bytes.checked_mul(d) catch { _ => fail .Failed("tensor size overflow") }
+        }
+        outshine.ensure(t.end >= t.start && t.end <= size && t.end - t.start == bytes) {
+            "invalid tensor bounds $key"
+        }?
+        tensors.insert(key.clone(), t)
+    }
+    tensors
+}
+
+fn Shard.open(path: str) -> Shard needs { std.sys.Fs } fails { outshine.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let prefix: std.bytes.Bytes = .with_capacity(8)
+    let read = std.sys.Fs.read_at(fd, 0, 8, mut prefix)?
+    outshine.ensure(read == 8) { "no safetensors header" }?
+    let length = std.bytes.load_u64_le(prefix, 0)
+    outshine.ensure(length <= 100_000_000 && length + 8 <= size) { "invalid safetensors header length" }?
+    let header: std.bytes.Bytes = .with_capacity(length)
+    let read = std.sys.Fs.read_at(fd, 8, length, mut header)?
+    outshine.ensure(read == length) { "truncated header" }?
+    let base = 8 + length
+    Shard { path: path.clone(), base, size, tensors: tensors(header, size - base)? }
+}
+
+/// What the JSON file at `path` holds.
+pub fn json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { outshine.Error } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        std.json.decode<T>(text)?
+    } catch {
+        std.sys.IoError { path: _, kind } => fail .Failed("cannot read $path: ${kind.message()}")
+        std.Malformed { .. } => fail .Failed("cannot read $path: it is not UTF-8")
+        bad => fail .Failed("cannot read $path: ${bad.format()}")
+    }
+}
+
+pub fn Checkpoint.open(root: str) -> Checkpoint needs { std.sys.Fs } fails { outshine.Error } {
+    let index = json<Index>(std.path.join(root, "model.safetensors.index.json"))?.weight_map
+    let shards: Map<str, Shard> = Map.new()
+    for tensor in index.keys_view() {
+        let name = index.lookup(tensor) ?? ""
+        if shards.contains(name) { continue }
+        outshine.ensure(!name.contains("/") && name != ".." && name != "") { "invalid shard path" }?
+        let path = std.path.join(root, name)
+        let shard = try { Shard.open(path)? } catch {
+            std.sys.IoError { path: _, kind } => fail unusable(path, kind.message())
+            e => fail unusable(path, e.text())
+        }
+        shards.insert(name, shard)
+    }
+    Checkpoint { shards, index }
+}
+
+@derive(std.Json)
+struct Index { weight_map: Map<str, str> }
+
+fn unusable(path: str, why: str) -> outshine.Error {
+    .Failed("cannot use $path, which may not be downloaded completely: $why")
+}
+
+pub fn Checkpoint.has(c: Checkpoint, name: str) -> bool { c.index.contains(name) }
+
+fn Checkpoint.shard_of(c: Checkpoint, name: str) -> view Shard fails { outshine.Error } {
+    let .Some(file) = c.index.get_view(name) else { fail .Failed("missing tensor $name") }
+    let .Some(shard) = c.shards.get_view(file) else { fail .Failed("missing shard $file") }
+    shard
+}
+
+pub fn Checkpoint.info(c: Checkpoint, name: str) -> view TensorInfo fails { outshine.Error } {
+    let .Some(info) = c.shard_of(name)?.tensors.get_view(name) else {
+        fail .Failed("missing tensor $name in its shard")
+    }
+    info
+}
+
+/// Where a tensor is in the file of its shard.
+struct Place {
+    path: str
+    start: u64
+    length: u64
+}
+
+fn Checkpoint.place(c: Checkpoint, name: str) -> Place fails { outshine.Error } {
+    let t = c.info(name)?
+    let shard = c.shard_of(name)?
+    Place { path: shard.path.clone(), start: shard.base + t.start, length: t.end - t.start }
+}
+
+/// The bytes of a tensor.
+pub fn Checkpoint.read(c: Checkpoint, name: str) -> Vec<u8> needs { std.sys.Fs } fails { outshine.Error } {
+    let place = c.place(name)?
+    try {
+        let file = std.sys.Fs.open(place.path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.read_exact_at(file, place.start, place.length)?
+    } catch { std.sys.IoError { path: _, kind } => fail unreadable(name, kind) }
+}
+
+fn unreadable(name: str, kind: std.sys.IoKind) -> outshine.Error { .Failed("cannot read $name: ${kind.message()}") }
+
+/// Copies a tensor to a buffer of its own. Several threads read it, as one alone reads slower than the
+/// GPU takes it.
+pub fn Checkpoint.upload(
+    c: Checkpoint,
+    mut memory: outshine.gpu.Memory,
+    name: str,
+    storage: outshine.gpu.Storage = .Device,
+) -> outshine.gpu.Buffer needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
+    let Place { path, start, length } = c.place(name)?
+    let buffer = memory.alloc(length, storage)?
+    let file = std.sys.Fs.open(path, .Read) catch { e => fail unreadable(name, e.kind) }
+    defer std.sys.Fs.close_quiet(move file)
+    let shares: Vec<u64> = Vec.from_fn(outshine.gpu.parts(length, SHARE), { i => i * SHARE })
+    let copied = std.tasks.par_map_dynamic(shares, 1, { from =>
+        try copy(file, start, buffer, from, std.num.min(from + SHARE, length))
+    })
+    for share in copied { share.clone() catch { e => fail e.during("cannot read $name") } }
+    buffer
+}
+
+/// Copies the bytes from `from` up to `to` of the tensor that starts at `start`.
+fn copy(file: std.os.Fd, start: u64, buffer: outshine.gpu.Buffer, from: u64, to: u64)
+    needs { outshine.gpu.Kernels, std.sys.Fs } fails { outshine.Error }
+{
+    let part: std.bytes.Bytes = .with_capacity(PART)
+    let at = from
+    while at < to {
+        part.clear()
+        let read = std.sys.Fs.read_at(file, start + at, std.num.min(PART, to - at), mut part) catch { e =>
+            fail .Failed(e.kind.message())
+        }
+        outshine.ensure(read > 0) { "truncated tensor" }?
+        buffer.write_at(at, part)?
+        at += read
+    }
+}
+
+pub fn Checkpoint.scalar(c: Checkpoint, name: str) -> f32 needs { std.sys.Fs } fails { outshine.Error } {
+    outshine.ensure(c.info(name)?.dtype == .F32) { "expected float scalar" }?
+    let data = c.read(name)?
+    outshine.ensure(data.len() == 4) { "expected scalar $name" }?
+    let x = std.f32.from_bits(std.bytes.load_u32_le(data, 0))
+    outshine.ensure(x.is_finite() && x > 0.0) { "invalid quantization scale $name" }?
+    x
+}
+
+/// Bytes of the tensors whose names start with `prefix`.
+pub fn Checkpoint.bytes(c: Checkpoint, prefix: str) -> u64 fails { outshine.Error } {
+    let bytes: u64 = 0
+    for name in c.index.keys_view() {
+        if name.starts_with(prefix) {
+            let t = c.info(name)?
+            bytes += t.end - t.start
+        }
+    }
+    bytes
+}
+
+pub fn Checkpoint.tensor_count(c: Checkpoint) -> u64 { c.index.len() }

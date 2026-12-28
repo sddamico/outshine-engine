@@ -1,0 +1,349 @@
+namespace jinja
+
+/// What a rendering writes.
+priv struct State {
+    /// Values of the names, first the global ones, then those of each macro that runs.
+    slots: Vec<Val>
+    /// The first slot of the innermost macro.
+    base: u32
+    /// Items of lists and mappings. They don't change, so that several lists can share them.
+    items: Vec<Val>
+    namespaces: Vec<Vec<Assigned>>
+    texts: Texts
+    turn: Turn
+    /// The text of a macro whose result isn't written yet.
+    captured: Option<Text>
+    out: std.text.Builder
+}
+
+@derive(Copy)
+priv struct Assigned {
+    name: u32
+    value: Val
+}
+
+/// Where the innermost loop is.
+@derive(Copy)
+priv struct Turn {
+    index: u32
+    count: u32
+}
+
+/// The text of the template for `context`.
+pub fn Template.render(t: Template, context: Context) -> str needs { Host } fails { Error } {
+    let nodes = nodes_of(context)
+    let s = Source { template: t, nodes }
+    let st = State {
+        slots: Vec.filled(t.slots.to_u64(), .Undefined)
+        base: 0
+        items: t.items.clone()
+        namespaces: []
+        texts: Texts { made: [], joined: [] }
+        turn: Turn { index: 0, count: 0 }
+        captured: .None
+        out: std.text.Builder.new()
+    }
+    // The texts of the context are most of a prompt.
+    let size: u64 = 0
+    for i in 0..s.nodes.len() { size += (s.nodes[i].value.as_str_view() ?? "").len() }
+    st.out.reserve(size + size / 8)
+    let node: u32 = 0
+    for g in 0..context.given.len() {
+        let count = if context.given[g].value.is_some() { 1 } else { context.given[g].items.len() }
+        let value = if context.given[g].value.is_some() {
+            value_of(s, node)
+        } else {
+            Val.Nodes(Run { from: node, len: count.to_u32() })
+        }
+        for input in t.inputs {
+            if t.texts[input.name.to_u64()] == context.given[g].name { st.slots[input.slot.to_u64()] = value }
+        }
+        node += count.to_u32()
+    }
+    run(s, mut st, t.body)?
+    st.out.finish()
+}
+
+priv fn load(st: State, slot: Slot) -> Val {
+    match slot {
+        .Global(i) => st.slots[i.to_u64()]
+        .Local(i) => st.slots[(st.base + i).to_u64()]
+    }
+}
+
+priv fn store(mut st: State, slot: Slot, value: Val) {
+    let at = match slot {
+        .Global(i) => i
+        .Local(i) => st.base + i
+    }
+    st.slots[at.to_u64()] = value
+}
+
+/// Gives the names of a turn or call the values they have around it.
+priv fn refresh(s: Source, mut st: State, fresh: Run) {
+    for i in fresh.from..fresh.from + fresh.len {
+        let name = s.template.fresh[i.to_u64()]
+        let value = load(st, name.from)
+        store(mut st, name.slot, value)
+    }
+}
+
+priv fn run(s: Source, mut st: State, stmts: Run) needs { Host } fails { Error } {
+    for i in stmts.from..stmts.from + stmts.len {
+        match s.template.stmts[s.template.bodies[i.to_u64()].to_u64()] {
+            .Emit(e) => emit(s, mut st, e)?
+            .Set { slot, value } => {
+                let value = eval(s, mut st, value)?
+                store(mut st, slot, value)
+            }
+            .SetField { of, name, value } => {
+                let value = eval(s, mut st, value)?
+                let target = eval(s, mut st, of)?
+                let .Namespace(space) = target else {
+                    fail invalid(line_of(s, of), "can only assign to namespaces, not ${kind(target)}")
+                }
+                assign(mut st, space, name, value)
+            }
+            .If { cond, yes, no } => {
+                let cond = eval(s, mut st, cond)?
+                run(s, mut st, if truthy(s, st, cond) { yes } else { no })?
+            }
+            .For { target, over, fresh, body } => {
+                let list = eval(s, mut st, over)?
+                let list = iterable(s, mut st, list) ?? fail invalid(line_of(s, over), "${kind(list)} is not iterable")
+                let around = st.turn
+                let count = len_of(s, st, list)
+                for index in 0..count {
+                    refresh(s, mut st, fresh)
+                    take_item(s, mut st, target, list, index)?
+                    st.turn = Turn { index, count }
+                    run(s, mut st, body)?
+                }
+                st.turn = around
+            }
+        }
+    }
+}
+
+/// Gives the names of a loop the item `index` of `list`.
+priv fn take_item(s: Source, mut st: State, target: Target, list: Val, index: u32) fails { Error } {
+    let item = element(s, mut st, list, index)
+    match target {
+        .One(slot) => store(mut st, slot, item)
+        .Many { slots, line } => {
+            if !is_list(item) && !is_mapping(item) { fail cannot_unpack(line, "value is not iterable") }
+            let count = len_of(s, st, item)
+            if count != slots.len {
+                fail cannot_unpack(line, "sequence of wrong length (expected ${slots.len}, got $count)")
+            }
+            for i in 0..count {
+                let value = element(s, mut st, item, i)
+                store(mut st, s.template.targets[(slots.from + i).to_u64()], value)
+            }
+        }
+    }
+}
+
+priv fn assign(mut st: State, space: u32, name: u32, value: Val) {
+    let at = space.to_u64()
+    for i in 0..st.namespaces[at].len() {
+        if st.namespaces[at][i].name == name {
+            st.namespaces[at][i].value = value
+            return
+        }
+    }
+    st.namespaces[at].push(Assigned { name, value })
+}
+
+/// Writes the value of an expression, piece by piece where it has several.
+priv fn emit(s: Source, mut st: State, e: u32) needs { Host } fails { Error } {
+    match s.template.exprs[e.to_u64()] {
+        .Join { left, right } => {
+            emit(s, mut st, left)?
+            emit(s, mut st, right)?
+        }
+        .If { cond, yes, no } => {
+            let cond = eval(s, mut st, cond)?
+            emit(s, mut st, if truthy(s, st, cond) { yes } else { no })?
+        }
+        .Call { called, args } => run_macro(s, mut st, called, args)?
+        _ => {
+            let value = eval(s, mut st, e)?
+            let text = display(s, mut st, value)
+            if st.captured is .Some(before) {
+                st.captured = .Some(join(mut st.texts, before, text))
+            } else {
+                write_text(s, st.texts, text, mut st.out)
+            }
+        }
+    }
+}
+
+/// Runs a macro. It writes its text where the caller writes.
+priv fn run_macro(s: Source, mut st: State, called: u32, args: Run) needs { Host } fails { Error } {
+    let its = s.template.macros[called.to_u64()]
+    let base = st.slots.len()
+    for i in 0..args.len {
+        let value = eval(s, mut st, s.template.args[(args.from + i).to_u64()])?
+        let default = s.template.items[(its.defaults.from + i).to_u64()]
+        st.slots.push(if value == .Undefined { default } else { value })
+    }
+    for _ in args.len..its.slots { st.slots.push(.Undefined) }
+    let around = st.base
+    st.base = base.to_u32()
+    refresh(s, mut st, its.fresh)
+    run(s, mut st, its.body)?
+    st.base = around
+    st.slots.truncate(base)
+}
+
+/// Constants and names, the most common expressions, need no call.
+@inline(always)
+priv fn eval(s: Source, mut st: State, e: u32) -> Val needs { Host } fails { Error } {
+    match s.template.exprs[e.to_u64()] {
+        .Const(v) => v
+        .Read(slot) => load(st, slot)
+        _ => compute(s, mut st, e)?
+    }
+}
+
+priv fn compute(s: Source, mut st: State, e: u32) -> Val needs { Host } fails { Error } {
+    match s.template.exprs[e.to_u64()] {
+        .Const(_) | .Read(_) => eval(s, mut st, e)?
+        .Loop(field) => match field {
+            .First => .Bool(st.turn.index == 0)
+            .Index => .Int(st.turn.index.to_i64() + 1)
+            .Index0 => .Int(st.turn.index.to_i64())
+            .Last => .Bool(st.turn.index + 1 == st.turn.count)
+            .Length => .Int(st.turn.count.to_i64())
+        }
+        .List(items) => {
+            let values: Vec<Val> = []
+            for i in 0..items.len { values.push(eval(s, mut st, s.template.args[(items.from + i).to_u64()])?) }
+            .Items(add_list(mut st, values))
+        }
+        .Namespace(fields) => {
+            let values: Vec<Assigned> = []
+            for i in 0..fields.len {
+                let field = s.template.fields[(fields.from + i).to_u64()]
+                values.push(Assigned { name: field.name, value: eval(s, mut st, field.value)? })
+            }
+            st.namespaces.push(values)
+            .Namespace((st.namespaces.len() - 1).to_u32())
+        }
+        .Attribute { of, name } => {
+            let of = eval(s, mut st, of)?
+            if of == .Undefined { fail undefined(line_of(s, e)) }
+            lookup(s, st, of, s.template.texts[name.to_u64()])
+        }
+        .Item { of, key } => {
+            let of = eval(s, mut st, of)?
+            let key = eval(s, mut st, key)?
+            if of == .Undefined { fail undefined(line_of(s, e)) }
+            item_of(s, mut st, of, key)
+        }
+        .Slice { of, from, to } => {
+            let of = eval(s, mut st, of)?
+            let from = eval(s, mut st, from)?
+            let to = eval(s, mut st, to)?
+            slice_of(s, mut st, of, from, to, line_of(s, e))?
+        }
+        .Not(of) => {
+            let v = eval(s, mut st, of)?
+            .Bool(!truthy(s, st, v))
+        }
+        .And { left, right } => {
+            let v = eval(s, mut st, left)?
+            if truthy(s, st, v) { eval(s, mut st, right)? } else { v }
+        }
+        .Or { left, right } => {
+            let v = eval(s, mut st, left)?
+            if truthy(s, st, v) { v } else { eval(s, mut st, right)? }
+        }
+        .If { cond, yes, no } => {
+            let cond = eval(s, mut st, cond)?
+            eval(s, mut st, if truthy(s, st, cond) { yes } else { no })?
+        }
+        .Equal { left, right } => {
+            let left = eval(s, mut st, left)?
+            let right = eval(s, mut st, right)?
+            .Bool(equal(s, mut st, left, right))
+        }
+        .In { left, right } => {
+            let item = eval(s, mut st, left)?
+            let list = eval(s, mut st, right)?
+            .Bool(contains(s, mut st, list, item, line_of(s, e))?)
+        }
+        .Add { left, right } => {
+            let left = eval(s, mut st, left)?
+            let right = eval(s, mut st, right)?
+            add(s, mut st, left, right, line_of(s, e))?
+        }
+        .Join { left, right } => {
+            let left = eval(s, mut st, left)?
+            let right = eval(s, mut st, right)?
+            let left = display(s, mut st, left)
+            let right = display(s, mut st, right)
+            .Text(join(mut st.texts, left, right))
+        }
+        .Filter { of, filter } => {
+            let of = eval(s, mut st, of)?
+            apply_filter(s, mut st, of, filter, line_of(s, e))?
+        }
+        .Is { of, what } => {
+            let of = eval(s, mut st, of)?
+            .Bool(passes(s, mut st, of, what)?)
+        }
+        .Host { name, of } => {
+            let of = eval(s, mut st, of)?
+            ask_host(s, mut st, s.template.texts[name.to_u64()], of, line_of(s, e))?
+        }
+        .Get { of, key, other } => {
+            let of = eval(s, mut st, of)?
+            let key = eval(s, mut st, key)?
+            let other = eval(s, mut st, other)?
+            if !is_mapping(of) { fail unknown_method(line_of(s, e), of, "get") }
+            let found = if key is .Text(_) { item_of(s, mut st, of, key) } else { Val.Undefined }
+            if found == .Undefined { other } else { found }
+        }
+        .Items(of) => {
+            let of = eval(s, mut st, of)?
+            pairs_of(s, mut st, of) ?? fail unknown_method(line_of(s, e), of, "items")
+        }
+        .Call { called, args } => {
+            let around = st.captured
+            st.captured = .Some(EMPTY)
+            run_macro(s, mut st, called, args)?
+            let text = st.captured ?? EMPTY
+            st.captured = around
+            .Text(text)
+        }
+        .UnknownFunction { slot, name } => {
+            let v = load(st, slot)
+            if v != .Undefined { fail not_callable(line_of(s, e), v) }
+            let detail = "${s.template.texts[name.to_u64()]} is unknown"
+            fail Error { kind: .UnknownFunction, detail, line: line_of(s, e) }
+        }
+        .UnknownMethod { of, name } => {
+            let of = eval(s, mut st, of)?
+            let name: view str = s.template.texts[name.to_u64()]
+            let field = lookup(s, st, of, name)
+            if field != .Undefined { fail not_callable(line_of(s, e), field) }
+            fail unknown_method(line_of(s, e), of, name)
+        }
+    }
+}
+
+priv fn line_of(s: Source, e: u32) -> u32 { s.template.lines[e.to_u64()] }
+
+priv fn invalid(line: u32, move detail: str) -> Error { Error { kind: .InvalidOperation, detail, line } }
+
+priv fn cannot_unpack(line: u32, move detail: str) -> Error { Error { kind: .CannotUnpack, detail, line } }
+
+priv fn undefined(line: u32) -> Error { Error { kind: .UndefinedValue, detail: "", line } }
+
+priv fn not_callable(line: u32, v: Val) -> Error { invalid(line, "value of type ${kind(v)} is not callable") }
+
+priv fn unknown_method(line: u32, of: Val, name: str) -> Error {
+    Error { kind: .UnknownMethod, detail: "${kind(of)} has no method named $name", line }
+}

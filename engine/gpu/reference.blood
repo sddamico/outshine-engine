@@ -1,0 +1,75 @@
+namespace outshine.gpu
+
+/// The values that a nibble and a scale of NVFP4 stand for.
+fn fp4(v: u8) -> f32 {
+    let magnitudes: Vec<f32> = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    let a = magnitudes[(v & 7).to_u64()]
+    if v & 8 != 0 { -a } else { a }
+}
+
+fn fp8(v: u8) -> f32 {
+    let exp = ((v >> 3) & 15).to_i32()
+    let mant = (v & 7).to_f32()
+    if exp == 0 { mant * std.f32.exp2(-9.0) } else { (1.0 + mant / 8.0) * std.f32.exp2((exp - 7).to_f32()) }
+}
+
+fn nibble(bytes: [u8], i: u64) -> f32 { fp4((bytes[i / 2] >> (4 * (i % 2)).to_u8()) & 15) }
+
+/// Compares two of the products that everything rests on with the same on the CPU.
+pub fn self_test() needs { Kernels, std.Log } fails { outshine.Error } {
+    let g = Gpu.new()?
+    defer Gpu.close(move g)
+    let memory = Memory.new()
+    defer Memory.close(move memory)
+    let (m, n, k): (u64, u64, u64) = (256, 16, 128)
+    let weights: Vec<u8> = Vec.from_fn(m * k / 2) { i => ((i % 16) | (i / 13 % 16 << 4)).to_u8() }
+    let scales: Vec<u8> = Vec.from_fn(m * k / 16) { i => (0x28 + i % 24).to_u8() }
+    let xs: Vec<f32> = Vec.from_fn(n * k) { i => ((i * 17 % 43).to_f32() - 21.0) / 8.0 }
+    let w = memory.upload(weights)?
+    let s = memory.upload(scales)?
+    let swizzled = g.swizzle(mut memory, s, m, k)?
+    let x = memory.floats(xs)?
+    let encoded = Encoded { packed: memory.alloc(n * k / 2)?, scales: memory.alloc(128 * k / 16)? }
+    g.quant4(x, .None, .None, encoded, n, k, 1.0)?
+    let out = memory.zeros(m * n)?
+    g.matmul4(TiledMatrix { weight: w, swizzled, alpha: 1.0 }, encoded, out, m, n, k)?
+    let result = out.to_floats(m * n)?
+    let codes = encoded.packed.read(n * k / 2)?
+    let code_scales = encoded.scales.read(128 * k / 16)?
+    let worst: f32 = 0.0
+    for row in 0..n {
+        for col in 0..m {
+            let expected: f32 = 0.0
+            for j in 0..k {
+                let block = j / 16
+                let scale = block / 4 * 512 + row % 32 * 16 + row / 32 * 4 + block % 4
+                expected += nibble(weights, col * k + j) * fp8(scales[(col * k + j) / 16])
+                    * nibble(codes, row * k + j) * fp8(code_scales[scale])
+            }
+            let rounded = from_bf16(bf16(expected))
+            let actual = result[row * m + col]
+            let error = (actual - rounded).abs()
+            worst = worst.max(error)
+            // Not NaN either.
+            if !(error <= 0.02 + rounded.abs() * 0.008) {
+                fail .Failed("NVFP4 tensor-core mismatch row $row col $col: $actual vs $rounded")
+            }
+        }
+    }
+    let products = memory.zeros(m)?
+    g.gemv4(Product { weight: w, scales: s, global: 1.0, out: products }, x, m, k)?
+    let actual = products.to_floats(m)?
+    for row in 0..m {
+        let expected: f32 = 0.0
+        for j in 0..k {
+            expected += nibble(weights, row * k + j) * fp8(scales[(row * k + j) / 16]) * xs[j]
+        }
+        if !((actual[row] - expected).abs() <= 0.03 + expected.abs() * 0.008) {
+            fail .Failed("GEMV mismatch at $row")
+        }
+    }
+    g.sync()?
+    std.Log.info("NVFP4 Tensor Core and W4A16 GEMV match independent CPU reference", [
+        .Float("worst_absolute_error", worst.to_f64()),
+    ])
+}

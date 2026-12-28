@@ -1,0 +1,132 @@
+namespace outshine.responses
+
+priv fn translated(
+    body: std.json.Value,
+) -> (outshine.messages.Prepared, Translator) needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let (request, translator) = Request.parse(body.encode())?.translate()?
+    (request.prepare(1.0)?.0, translator)
+}
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+const AGENTS: str = """
+    [{"type":"function","name":"exec","description":"Run","strict":false,"parameters":{"type":"object","properties":{}}},
+     {"type":"namespace","name":"agents","description":"Other agents","tools":[
+        {"type":"function","name":"spawn","description":"Start","parameters":{"type":"object","properties":{}}},
+        {"type":"function","name":"wait","description":"Wait","parameters":{"type":"object","properties":{}}}]},
+     {"type":"web_search","external_web_access":false}]
+    """
+
+priv fn request(input: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    outshine.json.object([("model", .Str(outshine.messages.MODEL)), ("tools", json(AGENTS)?), ("input", input.clone())])
+}
+
+/// The Messages events of a turn that thinks, answers and calls a tool.
+priv fn turn() -> Vec<outshine.messages.Event> fails { std.json.Bad } {
+    let usage = outshine.messages.Usage { input_tokens: 10, output_tokens: 0 }
+    let events: Vec<outshine.messages.Event> = [.MessageStart(outshine.messages.Opening { id: "msg_1", usage })]
+    let rest = """
+        {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+        {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Spawn "}}
+        {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"one."}}
+        {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"glimmer-reasoning.v1:U3Bhd24gb25lLg=="}}
+        {"type":"content_block_stop","index":0}
+        {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+        {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Starting."}}
+        {"type":"content_block_stop","index":1}
+        {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"agents.spawn","input":{}}}
+        {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"n\\":1}"}}
+        {"type":"content_block_stop","index":2}
+        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}
+        {"type":"message_stop"}
+        """
+    for line in rest.lines() {
+        if !line.trim().is_empty() { events.push(std.json.decode(line)?) }
+    }
+    events
+}
+
+test "output items return as the turn they came from" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let question = json("{\"role\":\"user\",\"content\":\"Go\"}")?
+        let (_, translator) = translated(request(outshine.json.list([question.clone()]))?)?
+        for event in turn()? { let _ = translator.events(event) }
+        let input: Vec<std.json.Value> = [question]
+        input.append_cloned(translator.output)
+        input.push(json("{\"type\":\"function_call_output\",\"call_id\":\"toolu_1\",\"output\":\"started\"}")?)
+
+        let (prepared, _) = translated(request(outshine.json.list(input))?)?
+        assert outshine.json.list(prepared.messages) == json("""
+            [{"role":"user","content":"Go"},
+             {"role":"assistant","reasoning_content":"Spawn one."},
+             {"role":"assistant","content":"Starting.","recipient":"commentary"},
+             {"role":"assistant","tool_calls":[{"id":"toolu_1","type":"function","function":{"name":"agents.spawn","arguments":{"n":1}}}]},
+             {"role":"tool","tool_call_id":"toolu_1","name":"agents.spawn","content":"started"}]
+            """)?
+    }
+}
+
+test "the stream is complete and names the namespace" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let (_, translator) = translated(request(.Str("Go"))?)?
+        let events: Vec<std.json.Value> = []
+        for event in turn()? { events.append_move(translator.events(event)) }
+        for i in 0..events.len() { assert outshine.json.at(events[i], "sequence_number") == outshine.json.count(i) }
+        let done = events.filter { e => outshine.json.text(e, "type") == .Some("response.output_item.done") }
+        assert outshine.json.at(done[0], "item.summary.0.text") == .Str("Spawn one.")
+        assert outshine.json.at(done[1], "item.content.0.text") == .Str("Starting.")
+        assert outshine.json.at(done[2], "item.namespace") == .Str("agents")
+        assert outshine.json.at(done[2], "item.name") == .Str("spawn")
+        assert outshine.json.at(done[2], "item.arguments") == .Str("{\"n\":1}")
+        let last = events[events.len() - 1]
+        assert outshine.json.text(last, "type") == .Some("response.completed")
+        assert outshine.json.at(last, "response.usage.total_tokens") == outshine.json.count(17)
+        assert outshine.json.at(last, "response.output").len() == 3
+    }
+}
+
+test "a cut off reply is incomplete and an error fails" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let (_, translator) = translated(request(.Str("Go"))?)?
+        let ending = outshine.messages.Ending { stop_reason: .MaxTokens }
+        let _ = translator.events(.MessageDelta { delta: ending, usage: outshine.messages.Written { output_tokens: 1 } })
+        let events = translator.events(.MessageStop)
+        assert outshine.json.text(events[0], "type") == .Some("response.incomplete")
+        assert outshine.json.at(events[0], "response.incomplete_details.reason") == .Str("max_output_tokens")
+
+        let (_, translator) = translated(request(.Str("Go"))?)?
+        let error = outshine.messages.Failure { type: .ApiError, message: "out of memory" }
+        let events = translator.events(.Error { error })
+        assert outshine.json.text(events[0], "type") == .Some("response.failed")
+        assert outshine.json.at(events[0], "response.error.message") == .Str("out of memory")
+        assert translator.failure() == .Some("out of memory")
+    }
+}
+
+test "functions keep their namespace in the prompt" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let (prepared, _) = translated(request(.Str("Go"))?)?
+        assert prepared.tools.len() == 2
+        assert outshine.json.at(prepared.tools, "1.name") == .Str("agents")
+        assert outshine.json.at(prepared.tools, "1.tools.1.function.name") == .Str("wait")
+    }
+}
+
+test "what is wrong with a request is named" {
+    let cases: Vec<(str, str)> = [
+        ("[{\"role\":\"user\",\"content\":\"Go\"},{\"type\":\"computer_call\"}]", "input[1]: unknown variant `computer_call`")
+        ("[{\"role\":\"user\"}]", "input[0]: missing field `content`")
+        ("[{\"role\":\"nobody\",\"content\":\"\"}]", "input[0].role: expected Role, found `nobody`")
+        ("[{\"type\":\"function_call\",\"call_id\":\"a\",\"name\":\"b\",\"arguments\":\"{\"}]", "input[0]: function_call arguments must be JSON: ")
+        ("[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"http://a\"}]}]", "input[0]: image_url must be a base64 data URL")
+        ("7", "input: expected a list, found a number")
+    ]
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        for (input, expected) in cases {
+            match try translated(request(json(input)?)?) {
+                .Ok(_) => assert false
+                .Err(error) => assert error.text().starts_with(expected)
+            }
+        }
+    }
+}

@@ -1,0 +1,263 @@
+/// Host time of a turn after a million tokens, stage by stage:
+/// `blood test --release --tag times --show-output engine/long_turns_tests.blood`. Needs no GPU.
+///
+/// `OUTSHINE_LONG_TEXT` names a file whose lines become the results of the tools, and
+/// `OUTSHINE_LONG_BYTES` says how much of it.
+namespace outshine.turns
+
+/// Bytes of a tool result. Short ones make many messages, as in real sessions.
+const RESULT: u64 = 2 << 10
+
+bundle Lab = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+
+/// One step of an agent: it thinks, says something, calls a tool and gets a result.
+struct Step {
+    id: str
+    reasoning: str
+    text: str
+    input: std.json.Value
+    result: str
+}
+
+fn string(text: str) -> std.json.Value { .Str(text.clone()) }
+
+fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value { outshine.json.object(move fields) }
+
+/// Steps whose results are pieces of `text`, about `bytes` bytes in all.
+fn steps(text: str, bytes: u64) -> Vec<Step> {
+    let lines = text.lines()
+    let steps: Vec<Step> = []
+    let (at, total): (u64, u64) = (0, 0)
+    while total < bytes {
+        let result: str = ""
+        while result.len() < RESULT {
+            let line = lines[at % lines.len()]
+            at += 1
+            result.push("$at\t$line\n")
+        }
+        total += result.len()
+        let i = steps.len()
+        steps.push(Step {
+            id: "toolu_$i"
+            reasoning: "Part $i has to come next, as ${lines[at % 997]} builds on it."
+            text: "Reading part $i."
+            input: object([
+                ("file_path", .Str("/work/src/part_$i.rs"))
+                ("offset", outshine.json.count(at))
+                ("limit", outshine.json.count(120))
+            ])
+            result
+        })
+    }
+    steps
+}
+
+fn property(type: str) -> std.json.Value { object([("type", .Str(type.clone()))]) }
+
+/// Twenty tools, whose schemas go in the field `schema`.
+fn tools(schema: str) -> Vec<std.json.Value> {
+    let described: Vec<str> = Vec.filled(40, "Reads a part of a file. ")
+    Vec.from_fn(20, { i => object([
+        ("name", .Str(if i == 0 { "Read" } else { "Tool$i" }))
+        ("description", .Str(std.text.join(described, "")))
+        (schema.clone(), object([
+            ("type", .Str("object"))
+            ("properties", object([
+                ("file_path", property("string"))
+                ("offset", property("integer"))
+                ("limit", property("integer"))
+            ]))
+            ("required", outshine.json.list([.Str("file_path")]))
+        ]))
+    ]) })
+}
+
+fn system() -> std.json.Value {
+    .Str(std.text.join(Vec.filled(400, "You are a coding agent. Be brief and exact.\n"), ""))
+}
+
+fn base64(text: str) -> str {
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(text.len(), .Standard), 0)
+    let _ = std.enc.base64_encode_into(std.bytes.of_str(text), .Standard, mut out)
+    std.text.from_utf8(out) ?? ""
+}
+
+fn signature(step: Step) -> str { "glimmer-reasoning.v1:${base64(step.reasoning)}" }
+
+fn said(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
+    object([("role", .Str(role.clone())), ("content", outshine.json.list(move content))])
+}
+
+const TASK: str = "Review this project."
+
+fn messages_body(steps: [Step]) -> Vec<u8> {
+    let messages: Vec<std.json.Value> = [said("user", [object([("type", .Str("text")), ("text", .Str(TASK))])])]
+    for step in steps {
+        messages.push(said("assistant", [
+            object([("type", .Str("thinking")), ("thinking", string(step.reasoning)), ("signature", .Str(signature(step)))])
+            object([("type", .Str("text")), ("text", string(step.text))])
+            object([("type", .Str("tool_use")), ("id", string(step.id)), ("name", .Str("Read")), ("input", step.input.clone())])
+        ]))
+        messages.push(said("user", [
+            object([("type", .Str("tool_result")), ("tool_use_id", string(step.id)), ("content", string(step.result))])
+        ]))
+    }
+    std.bytes.of_str(object([
+        ("model", .Str(outshine.messages.MODEL))
+        ("max_tokens", outshine.json.count(32000))
+        ("stream", .Bool(true))
+        ("system", system())
+        ("tools", outshine.json.list(tools("input_schema")))
+        ("thinking", object([("type", .Str("adaptive"))]))
+        ("messages", outshine.json.list(move messages))
+    ]).encode())
+}
+
+fn responses_body(steps: [Step]) -> Vec<u8> {
+    let input: Vec<std.json.Value> = [object([("role", .Str("user")), ("content", .Str(TASK))])]
+    for step in steps {
+        input.push(object([
+            ("type", .Str("reasoning")), ("summary", outshine.json.list([])), ("encrypted_content", .Str(signature(step)))
+        ]))
+        input.push(object([
+            ("type", .Str("message")), ("role", .Str("assistant"))
+            ("content", outshine.json.list([object([("type", .Str("output_text")), ("text", string(step.text))])]))
+        ]))
+        input.push(object([
+            ("type", .Str("function_call")), ("call_id", string(step.id)), ("name", .Str("Read"))
+            ("arguments", .Str(step.input.encode()))
+        ]))
+        input.push(object([
+            ("type", .Str("function_call_output")), ("call_id", string(step.id)), ("output", string(step.result))
+        ]))
+    }
+    let tools = tools("parameters").map({ tool =>
+        let fields: Vec<(str, std.json.Value)> = [("type", .Str("function"))]
+        for key in ["name", "description", "parameters"] {
+            if tool.get_view(key) is .Some(value) { fields.push((key.clone(), value.to_owned())) }
+        }
+        object(move fields)
+    })
+    std.bytes.of_str(object([
+        ("model", .Str(outshine.messages.MODEL)), ("stream", .Bool(true)), ("instructions", system())
+        ("tools", outshine.json.list(move tools)), ("input", outshine.json.list(move input))
+    ]).encode())
+}
+
+fn parts(role: str, move parts: Vec<std.json.Value>) -> std.json.Value {
+    object([("role", .Str(role.clone())), ("parts", outshine.json.list(move parts))])
+}
+
+fn gemini_body(steps: [Step]) -> Vec<u8> {
+    let contents: Vec<std.json.Value> = [parts("user", [object([("text", .Str(TASK))])])]
+    for step in steps {
+        contents.push(parts("model", [
+            object([("text", string(step.text)), ("thoughtSignature", .Str(base64(signature(step))))])
+            object([("functionCall", object([
+                ("id", string(step.id)), ("name", .Str("Read")), ("args", step.input.clone())
+            ]))])
+        ]))
+        contents.push(parts("user", [object([("functionResponse", object([
+            ("id", string(step.id)), ("name", .Str("Read"))
+            ("response", object([("output", string(step.result))]))
+        ]))])]))
+    }
+    let declared = object([("functionDeclarations", outshine.json.list(tools("parametersJsonSchema")))])
+    std.bytes.of_str(object([
+        ("systemInstruction", object([("parts", outshine.json.list([object([("text", system())])]))]))
+        ("contents", outshine.json.list(move contents))
+        ("tools", outshine.json.list([declared]))
+    ]).encode())
+}
+
+fn report(name: str, ns: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name: ${ns / 1000} us")
+}
+
+/// Runs `run` seven times and reports the median.
+fn time<T>(name: str, run: || -> T fails E) -> T needs { std.sys.Clock, std.sys.Stdio } fails E {
+    let times: Vec<u64> = []
+    let started = std.sys.Clock.now()
+    let last = run()?
+    times.push(std.sys.Clock.now() - started)
+    for _ in 1..7 {
+        let started = std.sys.Clock.now()
+        last = run()?
+        times.push(std.sys.Clock.now() - started)
+    }
+    times.sort()
+    report(name, times[3])
+    last
+}
+
+fn prepare(body: [u8]) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
+    outshine.messages.Request.parse(body)?.prepare(0.0)?.0
+}
+
+@tag("times")
+@timeout(ms: 600000)
+test "host time of a long turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, outshine.Ids.Live } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let file = std.sys.Env.var("OUTSHINE_LONG_TEXT") ?? "kernels/engine.cu"
+        let bytes = std.num.parse_u64(std.sys.Env.var("OUTSHINE_LONG_BYTES") ?? "3000000")?
+        let all = steps(std.sys.Fs.read_text(file)?, bytes)
+        let body = messages_body(all)
+        report("${2 * all.len() + 1} messages, ${body.len()} bytes", 0)
+
+        let _ = time("messages: parse") { outshine.messages.Request.parse(body)? }?
+        let prepared = time("messages: parse and prepare") { prepare(body)? }?
+        let translated = responses_body(all)
+        let _ = time("responses: parse, translate and prepare") {
+            outshine.responses.Request.parse(translated)?.translate()?.0.prepare(0.0)?.0
+        }?
+        let translated = gemini_body(all)
+        let _ = time("gemini: parse, translate and prepare") {
+            outshine.gemini.Request.parse(translated)?.translate(outshine.messages.MODEL)?.prepare(0.0)?.0
+        }?
+        let _ = time("count_tokens: parse and prepare") {
+            outshine.messages.Request.parse_to_count(body)?.prepare(0.0)?.0
+        }?
+
+        let rendered = time("render") { p.render(prepared.messages, prepared.tools, prepared.effort)? }?
+        let started = std.sys.Clock.now()
+        let cold = p.transcribe(rendered.clone(), .new())
+        report("transcribe ${cold.ids.len()} tokens cold", std.sys.Clock.now() - started)
+        let before = prepare(messages_body(all[..all.len() - 1]))?
+        let known = p.transcribe(p.render(before.messages, before.tools, before.effort)?, cold)
+        let next = time("transcribe, known") { p.transcribe(rendered.clone(), known) }
+        // Not `==`, which would print a million tokens twice.
+        let same = next.ids == cold.ids
+        assert same
+        let _ = time("common, once") { known.common(next) }
+        let _ = time("clone a transcript") { next.clone() }
+        let _ = time("first message") { p.first_message(next.ids) }
+        let text = time("copy text, cold") {
+            let text = outshine.copy.Text.new()
+            text.resume(next.ids)
+            text
+        }
+        text.resume(known.ids)
+        time("copy text, back and forth") {
+            text.resume(next.ids)
+            text.resume(known.ids)
+        }
+
+        let earlier = outshine.followup.Earlier.new()
+        let times: Vec<u64> = []
+        for turn in 0..8 {
+            let body = std.bytes.Bytes.from_vec(messages_body(all[..all.len() - 7 + turn]))
+            let started = std.sys.Clock.now()
+            let kept = earlier.take(.Messages, body)
+            let (prepared, reading) = outshine.followup.read(kept, .Messages, body) { body, move begun =>
+                try { outshine.messages.Request.parse(body)?.prepare(0.0, begun)? }
+            }?
+            let (text, settled) = prepared.render(p)?
+            if turn > 0 { times.push(std.sys.Clock.now() - started) }
+            assert text.len() > settled.text.len()
+            earlier.keep(reading, settled)
+        }
+        times.sort()
+        report("follow-up: read, prepare and render", times[3])
+    }
+}

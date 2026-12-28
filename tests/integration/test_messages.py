@@ -1,5 +1,8 @@
 """The Messages API, which Claude Code speaks."""
 
+import json
+import re
+import urllib.error
 from typing import Any
 
 import pytest
@@ -103,6 +106,12 @@ def test_top_k_of_one_leaves_no_choice(server: Server) -> None:
     assert replies[0]["content"] == replies[1]["content"]
 
 
+def test_a_reply_without_drafts(server: Server) -> None:
+    """The drafter does not sample from more than 64 tokens."""
+    body = question("Count from 1 to 5. Reply with only the numbers.", top_k=65, temperature=1)
+    assert re.findall(r"\d+", text(server.ask(body))) == ["1", "2", "3", "4", "5"]
+
+
 @pytest.mark.parametrize("fillers", [0, 1900, 2600, 30_000])
 def test_a_prompt_is_read_to_its_beginning(server: Server, fillers: int) -> None:
     """Below, around and far above the 2,048 tokens that the windowed layers see."""
@@ -178,6 +187,15 @@ def test_a_bad_request_is_refused(server: Server, change: Json, message: str) ->
     assert refusal.body["error"]["type"] == "invalid_request_error"
     assert message in refusal.body["error"]["message"]
     assert refusal.body["error"]["message"]
+
+
+def test_a_website_cannot_ask(server: Server) -> None:
+    """Browsers send text to any address for a page, but ask the server before they send JSON."""
+    body = json.dumps({"model": MODEL, **question(SUM)}).encode()
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        server.send(MESSAGES, body, kind="text/plain;charset=UTF-8")
+    with refused.value as error:
+        assert error.code == 400
 
 
 def test_the_model_is_listed(server: Server) -> None:

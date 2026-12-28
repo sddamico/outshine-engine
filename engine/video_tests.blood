@@ -1,0 +1,49 @@
+namespace outshine.video
+
+test "frames are spread evenly in pairs" {
+    let single: Vec<u64> = [0]
+    assert sample(1, 30.0) == single
+    let four: Vec<u64> = [0, 2, 4, 7]
+    assert sample(8, 4.0) == four
+    // A clip shorter than a second still gives a pair.
+    let two: Vec<u64> = [0, 9]
+    assert sample(10, 30.0) == two
+    let long = sample(100_000, 25.0)
+    assert (long.len(), long[MAX_FRAMES - 1]) == (MAX_FRAMES, 99_999)
+}
+
+test "frames come in order from the whole video" {
+    verify.property(seed: 1, trials: 500) { mut t =>
+        let frames = t.uint_span(1, 1_000_000)
+        let fps = t.uint_span(1, 100_000).to_f64() / 100.0
+        let chosen = sample(frames, fps)
+        for i in 1..chosen.len() { if chosen[i - 1] >= chosen[i] { return false } }
+        let is_paired = chosen.len() == 1 || chosen.len() % 2 == 0 || frames < 4
+        is_paired && chosen[0] == 0 && chosen[chosen.len() - 1] == frames - 1
+    }
+}
+
+test "a file without usable frames is refused" {
+    let sound = r#"{"programs":[],"streams":[]}"#
+    let still = r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"0/0","nb_read_frames":"1"}]}"#
+    let empty = r#"{"streams":[{"width":64,"height":64,"avg_frame_rate":"25/1"}]}"#
+    for json in [sound, still, empty] { assert (try stream(json)) is .Err(.Invalid(_)) }
+}
+
+test "a program that reads a video ends with the scope" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        let clip = Clip.new("/tmp", [])?
+        defer clip.close()
+        let (dir, started) = (clip.dir.clone(), std.path.join(clip.dir, "started"))
+        let _ = run(dir, "mkfifo", [started.clone()])?
+        let start = std.sys.Clock.now()
+        scope {
+            let reading = fork { let _ = try run(dir, "sh", ["-c", "echo > $0; exec sleep 10", started.clone()]) }
+            // Returns once the program wrote to it.
+            let said = try std.sys.Fs.read(started)
+            reading.cancel()
+            assert said.is_ok()
+        }
+        assert std.sys.Clock.now() - start < 5_000_000_000
+    }
+}

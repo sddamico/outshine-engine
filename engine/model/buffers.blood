@@ -1,0 +1,132 @@
+namespace outshine.model
+
+/// The buffers of single-token passes.
+@derive(Copy)
+struct Activations {
+    x: outshine.gpu.Buffer
+    normalized: outshine.gpu.Buffer
+    attention: outshine.gpu.AttentionRows
+    workspace: outshine.gpu.Buffer
+    projected: outshine.gpu.Buffer
+    up: outshine.gpu.Buffer
+    mlp_gate: outshine.gpu.Buffer
+    logits: outshine.gpu.Buffer
+    greedy_id: outshine.gpu.Buffer
+    scratch: Scratch
+}
+
+fn attention_rows(c: TextConfig, mut memory: outshine.gpu.Memory, rows: u64) -> outshine.gpu.AttentionRows
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let queries = rows * c.num_attention_heads * c.head_dim
+    let keys = rows * c.num_key_value_heads * c.head_dim
+    outshine.gpu.AttentionRows {
+        q: memory.zeros(queries)?,
+        k: memory.zeros(keys)?,
+        v: memory.zeros(keys)?,
+        gate: memory.zeros(queries)?,
+        out: memory.zeros(queries)?,
+    }
+}
+
+fn Activations.new(c: TextConfig, mut memory: outshine.gpu.Memory) -> Activations
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let (hidden, inter) = (c.hidden_size, c.intermediate_size)
+    Activations {
+        x: memory.zeros(hidden)?,
+        normalized: memory.zeros(hidden)?,
+        attention: attention_rows(c, mut memory, 1)?,
+        workspace: memory.alloc(outshine.gpu.attention_workspace(c.num_attention_heads)?)?,
+        projected: memory.zeros(hidden)?,
+        up: memory.zeros(inter)?,
+        mlp_gate: memory.zeros(inter)?,
+        logits: memory.zeros(c.vocab_size)?,
+        greedy_id: memory.alloc(4)?,
+        scratch: Scratch { packed: memory.alloc(inter / 2)?, scales: memory.alloc(128 * (inter / 16))? },
+    }
+}
+
+/// What a pass over prompt tokens is followed by.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// The next tokens of the prompt, which need only the keys and values of this pass and its
+    /// taps.
+    Tokens
+    /// Logits after any of its rows.
+    Logits
+}
+
+/// Activations for a chunk of prompt rows processed together.
+@derive(Copy)
+struct Chunk {
+    rows: u64
+    tokens: outshine.gpu.Buffer
+    x: outshine.gpu.Buffer
+    /// What the last pass prepared for. `x` holds the output of the last layer only before
+    /// logits.
+    next: Next
+    normalized: outshine.gpu.Buffer
+    attention: outshine.gpu.AttentionRows
+    projected: outshine.gpu.Buffer
+    up: outshine.gpu.Buffer
+    mlp_gate: outshine.gpu.Buffer
+    dense: outshine.gpu.Buffer
+    scratch: Scratch
+    /// Scales of the rows in a two-term product.
+    inverse: outshine.gpu.Buffer
+}
+
+fn Chunk.new(c: TextConfig, mut memory: outshine.gpu.Memory, rows: u64, dense: u64) -> Chunk
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let padded = outshine.gpu.padded(rows, 16)
+    let blocks = outshine.gpu.padded(rows, 128)
+    let widest = std.num.max(c.hidden_size, c.intermediate_size)
+    Chunk {
+        rows,
+        tokens: memory.alloc(rows * 4)?,
+        x: memory.zeros(padded * c.hidden_size)?,
+        next: .Tokens,
+        normalized: memory.zeros(padded * c.hidden_size)?,
+        attention: attention_rows(c, mut memory, padded)?,
+        projected: memory.zeros(padded * c.hidden_size)?,
+        // The drafter encodes its features here, in blocks of 128 rows.
+        up: memory.zeros(blocks * c.intermediate_size)?,
+        mlp_gate: memory.zeros(padded * c.intermediate_size)?,
+        dense: memory.zeros(dense)?,
+        scratch: Scratch {
+            packed: memory.alloc(blocks * widest / 2)?,
+            scales: memory.alloc(outshine.gpu.swizzled_bytes(padded, widest))?,
+        },
+        inverse: memory.alloc(padded * 4)?,
+    }
+}
+
+/// Outputs of the last layer for the rows of the last pass.
+fn Chunk.hidden(a: Chunk) -> outshine.gpu.Buffer fails { outshine.Error } {
+    outshine.ensure(a.next == .Logits) { "the pass skipped its outputs" }?
+    a.x
+}
+
+/// Multiplies `n` normalized rows with W4A16 matrices of their width.
+fn Chunk.project(a: Chunk, gpu: outshine.gpu.Gpu, products: [Product], n: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let in_terms = true
+    for p in products { in_terms = in_terms && p.matrix.multiplies_terms(n) }
+    if in_terms {
+        a.multiply_terms(gpu, products, a.normalized, n)?
+        return
+    }
+    for p in products { p.matrix.forward_rows(gpu, a.normalized, p.out, n, a.scratch, a.dense)? }
+}
+
+/// Multiplies `n` BF16 rows with W4A16 matrices of the same width, as two NVFP4 terms.
+fn Chunk.multiply_terms(a: Chunk, gpu: outshine.gpu.Gpu, products: [Product], x: outshine.gpu.Buffer, n: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let terms = outshine.gpu.Terms { packed: a.scratch.packed, scales: a.scratch.scales, inverse: a.inverse }
+    gpu.quant4_terms(x, 0, terms, n, products[0].matrix.cols)?
+    multiply_terms(gpu, products, terms, n)?
+}

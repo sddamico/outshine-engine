@@ -1,6 +1,6 @@
 # Outshine Engine
 
-Outshine is a Rust and CUDA inference engine for one model on one card: Muse Glimmer 1.5 30B on the RTX 5090. It serves coding agents over the Messages API (Claude Code), the Responses API (Codex) and the Gemini API (Antigravity's CLI), with text, images, video and tool calls.
+Outshine is an inference engine in Blood and CUDA for one model on one card: Muse Glimmer 1.5 30B on the RTX 5090. It serves coding agents over the Messages API (Claude Code), the Responses API (Codex) and the Gemini API (Antigravity's CLI), with text, images, video and tool calls.
 
 On 160 turns recorded from Claude Code sessions it generates 580 tokens a second. On the same card:
 
@@ -18,7 +18,7 @@ These are from December 22 and 23, 2026. [Results](docs/results.md) has the rest
 - An RTX 5090 with 32 GB. The kernels are written for its architecture (SM120), and no other card has been tried
 - Linux, and an NVIDIA driver for CUDA 13.5. Measurements ran on driver 620.85.02
 - CUDA 13.5 at `/opt/cuda` or `/usr/local/cuda`, or elsewhere with `CUDA_HOME` set
-- Rust 1.100 or later
+- [Blood](https://github.com/anomalyco/blood) 0.0.23, which `mise install` gets, and Clang 16 or later. The language still changes from version to version, so use this one
 - FFmpeg and ffprobe, only for videos
 - 19 GB of disk for the two checkpoints, and 24 GiB of free GPU memory, or 25 GiB for large images. Stop other model servers first
 
@@ -27,8 +27,8 @@ These are from December 22 and 23, 2026. [Results](docs/results.md) has the rest
 ```sh
 python3 tools/download.py models/Muse-Glimmer-1.5-30B-NVFP4
 python3 tools/download.py --assistant models/Muse-Glimmer-1.5-30B-NVFP4-assistant
-cargo build --release --locked
-./target/release/outshine-engine self-test
+tools/build.sh
+./target/outshine-engine self-test
 ./tools/outshine-code serve
 ```
 

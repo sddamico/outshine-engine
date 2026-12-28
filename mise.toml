@@ -1,9 +1,7 @@
-# What `tools/check.sh` and `tools/fuzz.sh` run besides the Rust, CUDA and LLVM tools of the system.
+# What the scripts in `tools` run besides the CUDA and LLVM tools of the system.
 [tools]
-"aqua:EmbarkStudios/cargo-deny" = "0.22.2"
 "aqua:crate-ci/typos" = "1.53.0"
-"cargo:cargo-fuzz" = "0.13.2"
-"cargo:cargo-machete" = "0.10.1"
+"github:anomalyco/blood" = "0.0.23" # as in `workspace.blood`
 "npm:basedpyright" = "1.40.2"
 ruff = "0.17.8"
 shellcheck = "0.12.0"

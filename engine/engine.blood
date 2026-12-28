@@ -1,0 +1,1358 @@
+/// Runs requests on the GPU, several at a time.
+///
+/// Every step encodes a part of an image or a video, reads one chunk of one prompt and then takes
+/// one round of all replies together, so media and long prompts slow running replies down without
+/// stopping them.
+namespace outshine.engine
+
+pub struct Settings {
+    pub root: str
+    /// Most tokens of one conversation.
+    pub context: u64
+    /// Conversations that run at the same time.
+    pub conversations: u64
+    /// Tokens that the conversations on the GPU can have together.
+    pub shared_context: u64
+    pub prefill_chunk: u64
+    /// `DFlash2` checkpoint; without one every token takes a full pass.
+    pub draft_root: Option<str>
+    pub seed: Option<u64>
+    pub memory_mode: outshine.model.MemoryMode
+    pub reasoning_guard: bool
+    /// Bytes of host memory for conversations displaced from the GPU.
+    pub host_cache: u64
+    /// Keeps the host cache from one run to the next.
+    pub cache_file: Option<str>
+    pub escapes: outshine.prompt.Escapes
+}
+
+pub linear struct Job {
+    priv prepared: outshine.messages.Prepared
+    priv attachments: outshine.media.Attachments
+    priv received: u64
+    priv count_only: bool
+    priv client: Client
+}
+
+/// A request that came in `received` nanoseconds on the clock. `attachments` are the media of
+/// `prepared`.
+pub fn Job.new(
+    move prepared: outshine.messages.Prepared,
+    move attachments: outshine.media.Attachments,
+    received: u64,
+    count_only: bool,
+    move client: Client,
+) -> Job {
+    Job { prepared, attachments, received, count_only, client }
+}
+
+pub fn Job.close(move job: Job) {
+    let Job { attachments, client, .. } = job
+    outshine.media.Attachments.close(move attachments)
+    client.close()
+}
+
+/// A request whose media the encoder has not seen to the end.
+linear struct Arrival {
+    job: Job
+    /// The pair of frames that the encoder is at.
+    pass: Option<outshine.vision.Pass>
+}
+
+fn Arrival.close(move a: Arrival) needs { outshine.gpu.Kernels } {
+    let Arrival { job, pass } = a
+    close_pass(move pass)
+    job.close()
+}
+
+fn close_pass(move pass: Option<outshine.vision.Pass>) needs { outshine.gpu.Kernels } {
+    match move pass {
+        .Some(running) => running.close()
+        .None => {}
+    }
+}
+
+fn close_arrival(move arrival: Option<Arrival>) needs { outshine.gpu.Kernels } {
+    match move arrival {
+        .Some(waiting) => waiting.close()
+        .None => {}
+    }
+}
+
+/// What the engine does with the slot of the same number.
+linear struct Seat {
+    /// The request that runs on it.
+    turn: Option<Turn>
+    /// Tokens it holds pages for while the request runs.
+    reserved: u64
+    /// Where the reply to the last request starts.
+    reply: u64
+    /// Media of the last request, which the next one usually repeats.
+    features: outshine.media.Features
+    /// The tokens of the last speculative request, which the next one usually extends.
+    text: outshine.copy.Text
+    /// When its last request started or ended, in requests.
+    used: u64
+}
+
+fn Seat.new() -> Seat {
+    Seat { turn: .None, reserved: 0, reply: 0, features: .none(), text: .new(), used: 0 }
+}
+
+fn Seat.close(move s: Seat) {
+    let Seat { turn, features, .. } = s
+    match move turn {
+        .Some(turn) => turn.close()
+        .None => {}
+    }
+    outshine.media.Features.close(move features)
+}
+
+fn Seat.take(mut s: Seat) -> Option<Turn> { std.mem.replace(mut s.turn, .None) }
+
+/// Puts a request on a seat without one.
+fn Seat.put(mut s: Seat, move turn: Turn) {
+    match std.mem.replace(mut s.turn, .Some(move turn)) {
+        .Some(old) => old.close()
+        .None => {}
+    }
+}
+
+fn Seat.replies(s: Seat) -> bool { if s.turn is .Some(turn) { turn.reply.is_some() } else { false } }
+
+pub linear struct Engine {
+    priv reasoning_guard: bool
+    /// The configured seed, advanced by every request: a retried turn draws new noise, and a
+    /// restarted server repeats its requests.
+    priv seed: Option<u64>
+    priv model: outshine.model.Model
+    priv prompt: outshine.prompt.Prompt
+    priv vision: Option<outshine.vision.Vision>
+    priv library: outshine.media.Library
+    priv root: str
+    priv slots: outshine.slot.Slots
+    /// One for each slot.
+    priv seats: Vec<Seat>
+    /// The request that the encoder is in the middle of a pass for.
+    priv encoding: Option<Arrival>
+    /// Other requests with media to encode, the next one first.
+    priv arriving: Vec<Arrival>
+    /// Accepted requests without a slot, in the order they came.
+    priv waiting: Vec<Turn>
+    priv clock: u64
+    priv host_cache: outshine.cache.HostCache
+    priv cache_file: Option<outshine.cache.CacheFile>
+    priv tool_calls: outshine.messages.GeneratedCalls
+    priv draft: Option<outshine.draft.Draft>
+    /// Whether a copy of the head still waits for free GPU memory.
+    priv heads_missing: bool
+    /// Whether a request failed since the GPU was last known to work.
+    priv failed: bool
+    priv readers: Readers
+    priv pace: Pace
+    priv totals: outshine.speculative.Stats
+}
+
+/// What the engine needs to run.
+pub bundle Services = { outshine.gpu.Work, outshine.Ids, std.sys.Fs, std.tasks.Tasks }
+
+/// Fewer tokens than this are cheaper to compute again than to keep.
+const WORTH_SAVING: u64 = 1024
+
+/// How long host pages are pinned during each pass of a prompt that another one follows, for its
+/// conversation, in nanoseconds. One takes 2 ms, or up to 40 while the kernel frees memory for it,
+/// and a full pass 60 ms or more.
+const PINNING: u64 = 15_000_000
+
+/// Pages of codes copied to host memory before the idle engine looks for a request again. They
+/// take 5 ms.
+const PAGES_AT_ONCE: u64 = 8
+
+/// How long the engine waits for the next turn before it copies the rest of the conversations to
+/// host memory, in nanoseconds. The copy would hold that turn up by 20 ms.
+const QUIET: u64 = 200_000_000
+
+/// How long the encoder can hold up replies and prompts at a time, in nanoseconds. A layer that
+/// starts before runs to its end.
+const ENCODER_SHARE: u64 = 50_000_000
+
+/// Requests that wait for a slot, such as those of parallel subagents.
+pub const QUEUE: u64 = 32
+
+/// Reply tokens for which a request has pages before it starts. A longer reply takes what others
+/// leave.
+const REPLY_ROOM: u64 = 32 << 10
+
+/// Replies that one verify pass can carry with a full draft tree each.
+const LANES: u64 = outshine.model.VERIFY_ROWS / (2 * outshine.speculative.BLOCK)
+
+/// Tokens a reply without drafts gets while others wait for the GPU.
+const BURST: u64 = 16
+
+/// Where the beginning of a prompt can come from.
+@derive(Copy)
+enum Origin {
+    /// So many tokens of what its slot holds, which can be none.
+    Slot { tokens: u64 }
+    /// So many tokens of what the slot of another seat holds.
+    Other { seat: u64, tokens: u64 }
+    /// A conversation in the host cache. The slot of this seat has the codes of so many of its
+    /// tokens.
+    Host { seat: u64, tokens: u64 }
+}
+
+/// Where a transcript is.
+@derive(Copy)
+enum Known {
+    Slot(u64)
+    /// In the host cache.
+    Stored(u64)
+    None
+}
+
+/// Whether a waiting request can start.
+@derive(Copy)
+enum Place {
+    /// On this seat, from there.
+    Seat { seat: u64, origin: Origin }
+    /// Another request is reading a beginning that both share.
+    AfterSharedPrompt
+    /// Not before another request ends.
+    Full
+}
+
+/// Adds what it encodes to `library`.
+pub fn Engine.load(settings: Settings, library: outshine.media.Library) -> Engine
+    needs { Services } fails { outshine.Error }
+{
+    outshine.ensure(settings.conversations > 0) { "no conversation can run" }?
+    outshine.ensure(settings.shared_context >= settings.context) {
+        "the shared context is smaller than the context of one conversation"
+    }?
+    // The weights take a while, so what else can be missing has to show before.
+    let prompt = outshine.prompt.Prompt.with_escapes(settings.root, settings.escapes)?
+    if settings.draft_root is .Some(root) {
+        let _ = outshine.checkpoint.Checkpoint.open(root)?
+        let rows = outshine.model.VERIFY_ROWS
+        outshine.ensure(std.num.min(settings.prefill_chunk, settings.context) >= rows) {
+            "DFlash2 needs a prefill chunk and a context of at least $rows tokens"
+        }?
+    }
+    let model = outshine.model.Model.load(
+        settings.root, settings.context, settings.prefill_chunk, settings.memory_mode,
+    )?
+    errdefer outshine.model.Model.close(move model)
+    model.share_rings(settings.conversations)
+    let draft = load_draft(mut model, settings.draft_root)?
+    errdefer close_draft(move draft)
+    let slots = outshine.slot.Slots.new(outshine.gpu.PagePool.new(settings.shared_context)?)
+    errdefer outshine.slot.Slots.close(move slots)
+    for _ in 0..settings.conversations {
+        add_slot(mut slots, model, mut draft) catch { e => fail e.during("no GPU memory for the conversations") }
+    }
+    let heads_missing = false
+    if settings.memory_mode == .Device {
+        if draft.is_none() {
+            model.cache_decode_weights()?
+        } else {
+            heads_missing = !screen_heads(mut draft, mut model)?
+            if heads_missing {
+                std.Log.warn("replies are slower: too little GPU memory is free for copies of the head", [])
+            }
+        }
+    }
+    let checkpoints: Vec<str> = [settings.root.clone()]
+    if settings.draft_root is .Some(root) { checkpoints.push(root.clone()) }
+    let cache_file: Option<outshine.cache.CacheFile> = match settings.cache_file {
+        .Some(path) => .Some(outshine.cache.file(path, checkpoints, slots)?)
+        .None => .None
+    }
+    let seats: Vec<Seat> = Vec.new_linear()
+    for _ in 0..settings.conversations { seats.push_linear(Seat.new()) }
+    let engine = Engine {
+        reasoning_guard: settings.reasoning_guard,
+        seed: settings.seed,
+        model,
+        prompt,
+        vision: .None,
+        library: library.share(),
+        root: settings.root.clone(),
+        slots,
+        seats,
+        encoding: .None,
+        arriving: Vec.new_linear(),
+        waiting: Vec.new_linear(),
+        clock: 0,
+        host_cache: outshine.cache.HostCache.new(settings.host_cache),
+        cache_file,
+        tool_calls: std.Default.default(),
+        draft,
+        heads_missing,
+        failed: false,
+        readers: std.Default.default(),
+        pace: .new(),
+        totals: std.Default.default(),
+    }
+    engine.open_cache()
+    engine
+}
+
+fn load_draft(mut model: outshine.model.Model, checkpoint: Option<str>) -> Option<outshine.draft.Draft>
+    needs { outshine.gpu.Work, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    let .Some(root) = checkpoint else { return .None }
+    model.enable_dflash()?
+    let draft = outshine.draft.Draft.load(root, model)?
+    std.Log.info("DFlash2 draft loaded", [.Str("path", root)])
+    .Some(move draft)
+}
+
+fn close_draft(move draft: Option<outshine.draft.Draft>) needs { outshine.gpu.Kernels } {
+    match move draft {
+        .Some(loaded) => loaded.close()
+        .None => {}
+    }
+}
+
+fn close_vision(move vision: Option<outshine.vision.Vision>) needs { outshine.gpu.Kernels } {
+    match move vision {
+        .Some(loaded) => loaded.close()
+        .None => {}
+    }
+}
+
+fn add_slot(mut slots: outshine.slot.Slots, model: outshine.model.Model, mut draft: Option<outshine.draft.Draft>)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let .Some(drafter) = std.mem.replace(mut draft, .None) else { return slots.add(model, .None)? }
+    let context = try drafter.add_context()
+    close_draft(std.mem.replace(mut draft, .Some(move drafter)))
+    slots.add(model, .Some(context?))?
+}
+
+/// Fits the copies of the head that speed drafting and verification up. False if one has no room.
+fn screen_heads(mut draft: Option<outshine.draft.Draft>, mut model: outshine.model.Model) -> bool
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    let .Some(drafter) = std.mem.replace(mut draft, .None) else { return true }
+    let screened = try drafter.screen_head(model)
+    close_draft(std.mem.replace(mut draft, .Some(move drafter)))
+    screened? && model.screen_head()?
+}
+
+/// Frees all that it has. Ending the process instead is faster.
+pub fn Engine.close(move e: Engine) needs { outshine.gpu.Kernels } {
+    let Engine { model, vision, library, slots, seats, encoding, arriving, waiting, host_cache, draft, .. } = e
+    seats.drain_with { move s => s.close() }
+    waiting.drain_with { move t => t.close() }
+    arriving.drain_with { move a => a.close() }
+    close_arrival(move encoding)
+    outshine.media.Library.close(move library)
+    host_cache.close()
+    close_vision(move vision)
+    close_draft(move draft)
+    outshine.slot.Slots.close(move slots)
+    outshine.model.Model.close(move model)
+}
+
+fn Engine.open_cache(mut e: Engine) needs { Services } {
+    let .Some(file) = std.mem.replace(mut e.cache_file, .None) else { return }
+    match try e.host_cache.open(mut file) {
+        .Ok(calls) => { e.tool_calls = calls.clone() }
+        .Err(error) => std.Log.warn("starting without the cache file", [.Str("error", error.text())])
+    }
+    e.cache_file = .Some(move file)
+}
+
+/// Writes the cache file for the next run, with the conversations on the GPU.
+fn Engine.store_cache(mut e: Engine) needs { Services } {
+    let .Some(file) = std.mem.replace(mut e.cache_file, .None) else { return }
+    for i in 0..e.seats.len_linear() { if e.is_worth_saving(i) { e.save(i) } }
+    match try e.host_cache.store(e.model.gpu, mut file, e.tool_calls) {
+        .Ok(_) => {}
+        .Err(error) => std.Log.warn("cache file not written", [.Str("error", error.text())])
+    }
+    e.cache_file = .Some(move file)
+}
+
+/// Copies the conversation on `seat` to the host cache.
+fn Engine.save(mut e: Engine, seat: u64) needs { outshine.gpu.Work } {
+    let live = e.slots.items[seat].live.clone()
+    let end = live.ids.len()
+    e.host_cache.save(mut e.model, e.slots, seat, move live, false, end)
+}
+
+/// Runs requests until no more can come. Fails once the GPU accepts no more work.
+pub fn Engine.run(mut e: Engine, jobs: std.sync.Channel<Job>) needs { Services } fails { outshine.Error } {
+    while e.accept_jobs(jobs)? { e.step() }
+    e.store_cache()
+}
+
+/// After some errors CUDA fails every call until the process ends.
+fn Engine.check_gpu(mut e: Engine) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    if std.mem.replace(mut e.failed, false) {
+        e.model.gpu.sync() catch { error => fail error.during("the GPU stopped working") }
+    }
+}
+
+fn Engine.is_idle(e: Engine) -> bool {
+    if !e.waiting.is_empty_linear() || e.has_media() { return false }
+    for seat in e.seats { if seat.turn.is_some() { return false } }
+    true
+}
+
+/// Whether requests wait for the encoder.
+fn Engine.has_media(e: Engine) -> bool { e.encoding.is_some() || !e.arriving.is_empty_linear() }
+
+/// Requests that have no seat yet.
+fn Engine.queued(e: Engine) -> u64 {
+    let encoding: u64 = if e.encoding.is_some() { 1 } else { 0 }
+    encoding + e.arriving.len_linear() + e.waiting.len_linear()
+}
+
+/// Accepts the requests that came, or waits for one when there is nothing to do. False once nothing
+/// is left to do.
+fn Engine.accept_jobs(mut e: Engine, jobs: std.sync.Channel<Job>) -> bool
+    needs { Services } fails { outshine.Error }
+{
+    e.check_gpu()?
+    while e.is_idle() {
+        match e.next_job(jobs)? {
+            .Some(job) => e.accept(move job)
+            .None => return false
+        }
+        e.check_gpu()?
+    }
+    while e.queued() < QUEUE {
+        match jobs.try_recv() {
+            .Ok(job) => e.accept(move job)
+            .Err(_) => break
+        }
+    }
+    true
+}
+
+/// Waits for a request. Meanwhile it copies the conversations to host memory, so that others can
+/// displace them at once.
+fn Engine.next_job(mut e: Engine, jobs: std.sync.Channel<Job>) -> Option<Job>
+    needs { Services } fails { outshine.Error }
+{
+    // Each seat gets one turn, as those that do not fit the host cache together displace each
+    // other.
+    let seat: u64 = 0
+    while seat < e.seats.len_linear() {
+        match jobs.try_recv() {
+            .Ok(job) => return .Some(move job)
+            .Err(.Closed) => return .None
+            .Err(.Empty) => if !e.back_up_part(seat) { seat += 1 }
+        }
+    }
+    match jobs.recv_timeout(QUIET) {
+        .Ok(job) => return .Some(move job)
+        .Err(.Closed) => return .None
+        .Err(.Timeout) => {}
+    }
+    let start = std.sys.Clock.now()
+    e.back_up()
+    e.retry_heads()
+    e.failed = true
+    e.check_gpu()?
+    std.Log.debug("conversations backed up", [.Float("seconds", seconds(start, std.sys.Clock.now()))])
+    try jobs.recv()
+}
+
+/// Fits the copies of the head that had no room so far.
+fn Engine.retry_heads(mut e: Engine) needs { outshine.gpu.Work } {
+    if !e.heads_missing { return }
+    match try screen_heads(mut e.draft, mut e.model) {
+        .Ok(complete) => { e.heads_missing = !complete }
+        .Err(error) => std.Log.warn("no copy of the head", [.Str("error", error.text())])
+    }
+}
+
+/// Copies a few pages of the conversation on `seat` to host memory. False when only `back_up` can
+/// go on.
+fn Engine.back_up_part(mut e: Engine, seat: u64) -> bool needs { outshine.gpu.Work } {
+    e.is_worth_saving(seat) && e.host_cache.save_ahead(mut e.model, e.slots, seat, PAGES_AT_ONCE)
+}
+
+fn Engine.back_up(mut e: Engine) needs { outshine.gpu.Work } {
+    for i in 0..e.seats.len_linear() {
+        // A long reply pushes the window of its question out of the rings. If the client then
+        // drops the reply, only an earlier copy leads back.
+        let question = e.seats[i].reply.saturating_sub(WORTH_SAVING)
+        if e.is_worth_saving(i) && e.slots.sequences.items[i].can_resume(question) { e.save(i) }
+    }
+}
+
+fn Engine.is_worth_saving(e: Engine, seat: u64) -> bool { e.slots.items[seat].live.ids.len() >= WORTH_SAVING }
+
+/// Tokens of the prompt on `seat` still to be read.
+fn Engine.unread(e: Engine, seat: u64) -> Option<u64> {
+    if e.seats[seat].turn is .Some(turn) && turn.reply.is_none() {
+        return .Some(turn.prompt.ids.len() - e.slots.position(seat))
+    }
+    .None
+}
+
+/// Whether `prompt` goes on with the conversation on `seat`. A client that rewords the last question
+/// or drops its reply does not need either again.
+fn Engine.goes_on(e: Engine, seat: u64, prompt: outshine.prompt.Transcript) -> bool {
+    let reply = e.seats[seat].reply
+    let rewording = std.num.min(WORTH_SAVING, reply / 2)
+    !e.is_worth_saving(seat) || e.slots.items[seat].live.common(prompt) + rewording >= reply
+}
+
+/// Pages whose contents `seat` needs, or that its request has a claim to.
+fn Engine.needed_pages(e: Engine, seat: u64) -> u64 {
+    let tokens = if e.seats[seat].turn.is_some() {
+        std.num.max(e.seats[seat].reserved, e.slots.position(seat))
+    } else {
+        e.slots.items[seat].live.ids.len()
+    }
+    outshine.gpu.parts(tokens, outshine.gpu.PAGE_TOKENS)
+}
+
+fn Engine.accept(mut e: Engine, move job: Job) needs { Services } {
+    if job.attachments.is_encoded() {
+        e.admit(move job)
+    } else {
+        e.arriving.push_linear(Arrival { job, pass: .None })
+    }
+}
+
+fn Engine.refuse(mut e: Engine, move client: Client, error: outshine.Error) {
+    e.failed = true
+    // A client that hung up does not need the answer.
+    client.tell(.Refused(error.clone()))
+    client.close()
+}
+
+/// Answers a request for a count, and has any other wait for a slot.
+fn Engine.admit(mut e: Engine, move job: Job) needs { Services } {
+    let Job { prepared, attachments, received, count_only, client } = job
+    let features = outshine.media.Attachments.into_features(move attachments)
+    if client.is_gone() {
+        outshine.media.Features.close(move features)
+        client.close()
+        return
+    }
+    e.tool_calls.restore(mut prepared)
+    let limit = e.model.max_context
+    let request = prepared.generation.clone()
+    let reply = if count_only { 0 } else { request.max_tokens ?? 1 }
+    let transcribed = try e.prompt_of(mut prepared, features, reply)
+    match move transcribed {
+        .Err(error) => {
+            outshine.media.Features.close(move features)
+            e.refuse(move client, error)
+        }
+        .Ok((prompt, settled)) => {
+            let input_tokens = prompt.ids.len()
+            let accepted: Result<(), outshine.Error> = try client.send(.Accepted(settled))
+            if count_only || accepted.is_err() {
+                client.tell(.Event(.Count { message: outshine.messages.Counted { input_tokens } }))
+                outshine.media.Features.close(move features)
+                client.close()
+                return
+            }
+            let sampler = e.sampler(request)
+            let speculative = e.draft.is_some() && sampler.can_verify()
+            let budget = request.max_tokens ?? limit - input_tokens
+            let turn = Turn.new(
+                move client, move request, prompt, move features, move sampler, speculative, budget, received,
+            )
+            match try turn.open() {
+                .Ok(_) => e.waiting.push_linear(move turn)
+                .Err(error) => {
+                    std.Log.warn("request cancelled", [.Str("error", error.text())])
+                    turn.close()
+                }
+            }
+        }
+    }
+}
+
+/// The prompt of a request, if it and `reply` tokens fit the context, and what its settled messages
+/// became.
+fn Engine.prompt_of(e: Engine, mut prepared: outshine.messages.Prepared, features: outshine.media.Features, reply: u64)
+    -> (outshine.prompt.Transcript, outshine.messages.Settled) needs { Services } fails { outshine.Error }
+{
+    let (prompt, settled) = e.transcribe(mut prepared, features)?
+    let limit = e.model.max_context
+    let tokens = prompt.ids.len()
+    outshine.ensure(tokens <= limit && reply <= limit - tokens) {
+        "prompt plus max_tokens exceeds context limit $limit"
+    }?
+    (prompt, settled)
+}
+
+fn Engine.sampler(mut e: Engine, request: outshine.messages.Generation) -> outshine.sampling.Sampler
+    needs { outshine.Ids }
+{
+    let seed = match e.seed {
+        .Some(seed) => {
+            e.seed = .Some(seed.wrapping_add(1))
+            seed
+        }
+        .None => outshine.Ids.random()
+    }
+    let sampler = outshine.sampling.Sampler.new(request.temperature, request.top_p, request.top_k, seed)
+    if e.reasoning_guard && !sampler.greedy() {
+        sampler.guard = .Some(outshine.reasoning.ReasoningGuard.new(e.prompt))
+    }
+    sampler
+}
+
+/// Encodes media of the first request that has any, and has it wait for a slot once all are
+/// encoded. Requests take turns with each pair of frames.
+fn Engine.encode_next(mut e: Engine) needs { Services } {
+    let next: Option<Arrival> = match std.mem.replace(mut e.encoding, .None) {
+        .Some(arrival) => .Some(move arrival)
+        .None => e.arriving.try_remove(0)
+    }
+    let .Some(arrival) = move next else { return }
+    if arrival.job.client.is_gone() {
+        arrival.close()
+        return
+    }
+    match try e.encode(mut arrival) {
+        .Ok(true) => {
+            let Arrival { job, pass } = arrival
+            close_pass(move pass)
+            e.admit(move job)
+        }
+        .Ok(false) => if arrival.pass.is_some() {
+            close_arrival(std.mem.replace(mut e.encoding, .Some(move arrival)))
+        } else {
+            e.arriving.push_linear(move arrival)
+        }
+        .Err(error) => {
+            e.failed = true
+            arrival.job.client.tell(.Refused(error.clone()))
+            arrival.close()
+        }
+    }
+}
+
+/// Encodes for `ENCODER_SHARE`, or to the end of a pair of frames. Returns whether all media are
+/// encoded.
+fn Engine.encode(mut e: Engine, mut arrival: Arrival) -> bool needs { Services } fails { outshine.Error } {
+    let start = std.sys.Clock.now()
+    let vision = match std.mem.replace(mut e.vision, .None) {
+        .Some(vision) => move vision
+        .None => {
+            e.model.release_decode_caches()
+            std.Log.info("loading vision encoder", [])
+            outshine.vision.Vision.load(e.root, e.model.gpu)?
+        }
+    }
+    let encoded: Result<bool, outshine.Error> = try e.encode_with(mut vision, mut arrival, start)
+    close_vision(std.mem.replace(mut e.vision, .Some(move vision)))
+    encoded?
+}
+
+fn Engine.encode_with(e: Engine, mut vision: outshine.vision.Vision, mut arrival: Arrival, start: u64) -> bool
+    needs { Services } fails { outshine.Error }
+{
+    while arrival.job.attachments.encode(mut arrival.pass, e.library, mut vision, e.model.gpu)? {
+        e.model.gpu.sync()?
+        if arrival.pass.is_none() || std.sys.Clock.now() - start >= ENCODER_SHARE { return false }
+    }
+    true
+}
+
+fn Engine.transcribe(e: Engine, mut prepared: outshine.messages.Prepared, features: outshine.media.Features)
+    -> (outshine.prompt.Transcript, outshine.messages.Settled) needs { Services } fails { outshine.Error }
+{
+    let start = std.sys.Clock.now()
+    let (text, settled) = prepared.render(e.prompt)?
+    let rendered = with_media(text, features)?
+    let bytes = rendered.len()
+    let render = std.sys.Clock.now()
+    let transcript = match e.known(rendered) {
+        .Slot(i) => e.prompt.transcribe(rendered, e.slots.items[i].live)
+        .Stored(i) => e.prompt.transcribe(rendered, e.host_cache.transcript(i))
+        .None => e.prompt.transcribe(rendered, .new())
+    }
+    let expected: Vec<u64> = []
+    if e.prompt.placeholders_in(transcript.ids) > 0 {
+        for i in 0..transcript.ids.len() { if e.prompt.is_placeholder(transcript.ids[i]) { expected.push(i) } }
+    }
+    let next: u64 = 0
+    for i in 0..features.len() {
+        outshine.ensure(next < expected.len()) { "missing media token" }?
+        transcript.add_media(expected[next], features.hash(i))
+        next += features.count(i)
+        outshine.ensure(next <= expected.len()) { "missing media embedding" }?
+    }
+    outshine.ensure(next == expected.len()) { "unused media embeddings" }?
+    std.Log.debug("prompt transcribed", [
+        .Uint("bytes", bytes),
+        .Float("render_seconds", seconds(start, render)),
+        .Float("seconds", seconds(start, std.sys.Clock.now())),
+    ])
+    (transcript, settled)
+}
+
+/// `text` with what stands for each of the media in place of its marker.
+fn with_media(move text: str, features: outshine.media.Features) -> str fails { outshine.Error } {
+    if features.len() == 0 { return text }
+    let out: std.bytes.Bytes = .with_capacity(text.len())
+    let at: u64 = 0
+    for i in 0..features.len() {
+        let marker = features.media(i).token()
+        let next = text.find_from(marker, at) catch { _ => fail .Invalid("media placeholder missing") }
+        out.push_str(text[at..next])
+        out.push_str(features.replacement(i))
+        at = next + marker.len()
+    }
+    out.push_str(text[at..])
+    std.bytes.Bytes.into_str(move out) catch { _ => fail .Failed("a prompt is not UTF-8") }
+}
+
+/// The transcript that has the tokens of the longest beginning of `text`.
+fn Engine.known(e: Engine, text: str) -> Known {
+    let most: u64 = 0
+    let known: Known = .None
+    for i in 0..e.slots.items.len() {
+        let covered = e.slots.items[i].live.covers(text)
+        if covered > most {
+            most = covered
+            known = .Slot(i)
+        }
+    }
+    for i in 0..e.host_cache.len() {
+        let covered = e.host_cache.transcript(i).covers(text)
+        if covered > most {
+            most = covered
+            known = .Stored(i)
+        }
+    }
+    known
+}
+
+/// A share of the encoder, one chunk of a prompt, then one round of all replies.
+fn Engine.step(mut e: Engine) needs { Services } {
+    e.encode_next()
+    let i: u64 = 0
+    while i < e.waiting.len_linear() {
+        if e.waiting[i].is_abandoned() { e.drop_waiting(i) } else { i += 1 }
+    }
+    for seat in 0..e.seats.len_linear() {
+        let is_abandoned = if e.seats[seat].turn is .Some(turn) { turn.is_abandoned() } else { false }
+        if is_abandoned { e.end(seat, .Err(.Failed("client disconnected"))) }
+    }
+    e.start_waiting()
+    if e.next_to_read() is .Some(seat) {
+        match try e.read_chunk(seat) {
+            .Ok(.None) => {}
+            .Ok(.Some(token)) => e.begin_reply(seat, token)
+            .Err(error) => e.fail_seat(seat, error)
+        }
+    }
+    e.reply()
+}
+
+fn Engine.drop_waiting(mut e: Engine, i: u64) {
+    match e.waiting.try_remove(i) {
+        .Some(turn) => turn.close()
+        .None => {}
+    }
+}
+
+/// Starts the waiting requests that find room, in the order they came.
+fn Engine.start_waiting(mut e: Engine) needs { Services } {
+    let i: u64 = 0
+    while i < e.waiting.len_linear() {
+        match e.place(e.waiting[i].prompt, e.waiting[i].budget) {
+            .Seat { seat, origin } => {
+                let .Some(turn) = e.waiting.try_remove(i) else { return }
+                match try e.start(seat, origin, move turn) {
+                    .Ok(_) => {}
+                    .Err(error) => e.fail_seat(seat, error)
+                }
+            }
+            .AfterSharedPrompt => { i += 1 }
+            .Full => return
+        }
+    }
+}
+
+fn Engine.place(e: Engine, prompt: outshine.prompt.Transcript, budget: u64) -> Place
+    needs { outshine.gpu.Kernels }
+{
+    // Its own conversation, or what was not used for longest.
+    let own: Option<u64> = .None
+    let own_tokens: u64 = 1
+    let oldest: Option<u64> = .None
+    for i in 0..e.seats.len_linear() {
+        if e.seats[i].turn.is_some() { continue }
+        let resident = e.slots.resident(i, prompt)
+        if resident >= own_tokens && e.goes_on(i, prompt) {
+            own = .Some(i)
+            own_tokens = resident
+        }
+        let is_older = if oldest is .Some(o) {
+            let (saved, before) = (e.is_worth_saving(i), e.is_worth_saving(o))
+            if saved == before { e.seats[i].used < e.seats[o].used } else { before }
+        } else {
+            true
+        }
+        if is_older { oldest = .Some(i) }
+    }
+    let .Some(free) = oldest else { return .Full }
+    if e.is_reading_shared(prompt) { return .AfterSharedPrompt }
+    let seat = own ?? free
+    let origin = e.origin(seat, prompt)
+    let (holder, kept) = match origin {
+        .Slot { tokens } => (seat, tokens)
+        .Other { seat, tokens } | .Host { seat, tokens } => (seat, tokens)
+    }
+    let reserved = e.reservation(prompt.ids.len(), budget)
+    if e.fits(seat, holder, kept, reserved) { .Seat { seat, origin } } else { .Full }
+}
+
+/// What saves the most of `prompt` for a request on `seat`.
+fn Engine.origin(e: Engine, seat: u64, prompt: outshine.prompt.Transcript) -> Origin
+    needs { outshine.gpu.Kernels }
+{
+    let in_place = e.slots.resident(seat, prompt)
+    let other = seat
+    let on_gpu: u64 = 0
+    for i in 0..e.seats.len_linear() {
+        if i == seat { continue }
+        let resident = e.slots.resident(i, prompt)
+        if resident >= on_gpu {
+            other = i
+            on_gpu = resident
+        }
+    }
+    let on_host = e.stored(prompt)
+    if std.num.max(on_gpu, on_host) < in_place + WORTH_SAVING { return .Slot { tokens: in_place } }
+    if on_gpu >= on_host { return .Other { seat: other, tokens: on_gpu } }
+    // The rings of a slot do not reach back as far as its pages. Its own codes need no sharing.
+    let holder = seat
+    let coded = std.num.min(e.shared_codes(seat, prompt), on_host)
+    for i in 0..e.seats.len_linear() {
+        let tokens = std.num.min(e.shared_codes(i, prompt), on_host)
+        if tokens > coded || (tokens == coded && holder != seat) {
+            holder = i
+            coded = tokens
+        }
+    }
+    .Host { seat: holder, tokens: coded }
+}
+
+/// Tokens of `prompt` that the host cache can bring back.
+fn Engine.stored(e: Engine, prompt: outshine.prompt.Transcript) -> u64 {
+    if e.host_cache.find(e.model.config.sliding_window, prompt) is .Some((_, tokens)) { tokens } else { 0 }
+}
+
+/// Tokens of `prompt` whose codes slot `i` has.
+fn Engine.shared_codes(e: Engine, i: u64, prompt: outshine.prompt.Transcript) -> u64
+    needs { outshine.gpu.Kernels }
+{
+    std.num.min(e.slots.items[i].live.common(prompt), e.coded(i))
+}
+
+fn Engine.coded(e: Engine, i: u64) -> u64 needs { outshine.gpu.Kernels } { e.slots.sequences.items[i].coded() ?? 0 }
+
+/// Whether a request is still reading a beginning of `prompt` that nothing else holds.
+fn Engine.is_reading_shared(e: Engine, prompt: outshine.prompt.Transcript) -> bool {
+    let stored: Option<u64> = .None
+    for i in 0..e.seats.len_linear() {
+        if e.unread(i).is_none() { continue }
+        let common = std.num.min(e.slots.items[i].live.common(prompt), prompt.ids.len() - 1)
+        if common <= e.slots.position(i) { continue }
+        let held = stored ?? e.stored(prompt)
+        stored = .Some(held)
+        for other in 0..e.seats.len_linear() {
+            if other != i { held = std.num.max(held, e.slots.resident(other, prompt)) }
+        }
+        if common >= held + WORTH_SAVING { return true }
+    }
+    false
+}
+
+/// Tokens for which a request has pages from the start: its prompt, its reply and the drafts after
+/// that.
+fn Engine.reservation(e: Engine, prompt: u64, budget: u64) -> u64 {
+    std.num.min(prompt + std.num.min(budget, REPLY_ROOM) + outshine.model.VERIFY_ROWS, e.model.max_context)
+}
+
+/// Whether `seat` can have the pages of `tokens` tokens once idle conversations leave, if it holds
+/// those that the first `kept` tokens on the seat `holder` fill together with whoever has them.
+fn Engine.fits(e: Engine, seat: u64, holder: u64, kept: u64, tokens: u64) -> bool
+    needs { outshine.gpu.Kernels }
+{
+    let size = e.slots.sequences.pool.size()
+    // The pages that others need and `seat` doesn't hold with them.
+    let is_claimed: Vec<bool> = Vec.filled(size, false)
+    for i in 0..e.seats.len_linear() {
+        if i == seat || e.seats[i].turn.is_none() { continue }
+        let pages = e.slots.sequences.items[i].pages()
+        for page in 0..std.num.min(e.needed_pages(i), pages.len()) { is_claimed[pages[page].to_u64()] = true }
+    }
+    let pages = e.slots.sequences.items[holder].pages()
+    let whole = std.num.min(kept, e.coded(holder)) / outshine.gpu.PAGE_TOKENS
+    for page in 0..std.num.min(whole, pages.len()) { is_claimed[pages[page].to_u64()] = false }
+    let claimed: u64 = 0
+    for c in is_claimed { if c { claimed += 1 } }
+    claimed + outshine.gpu.parts(tokens, outshine.gpu.PAGE_TOKENS) <= size
+}
+
+/// Whether more pages are free than `seat` lacks for `tokens` tokens.
+fn Engine.has_pages(e: Engine, seat: u64, tokens: u64) -> bool
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let pool = e.slots.sequences.pool.free()
+    pool >= e.slots.sequences.items[seat].lacking(e.slots.sequences.pool, tokens)?
+}
+
+/// Frees the pages that `seat` lacks for `tokens` tokens: those that no conversation needs, then
+/// those of idle conversations, the least recently used first. False if there are not enough.
+fn Engine.make_room(mut e: Engine, seat: u64, tokens: u64) -> bool
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    if e.has_pages(seat, tokens)? { return true }
+    if !e.fits(seat, seat, e.slots.position(seat), tokens) { return false }
+    // Copies to the host may still read the pages.
+    e.model.gpu.wait_aside()?
+    for i in 0..e.seats.len_linear() {
+        let needed = if i == seat { tokens } else { e.needed_pages(i) * outshine.gpu.PAGE_TOKENS }
+        e.slots.release(i, needed)
+    }
+    while !e.has_pages(seat, tokens)? {
+        let oldest: Option<u64> = .None
+        for i in 0..e.seats.len_linear() {
+            let has_pages = e.slots.sequences.items[i].pages().len() > 0
+            if i == seat || e.seats[i].turn.is_some() || !has_pages { continue }
+            let is_older = if oldest is .Some(o) { e.seats[i].used < e.seats[o].used } else { true }
+            if is_older { oldest = .Some(i) }
+        }
+        let .Some(gone) = oldest else { fail .Failed("the pool lost pages") }
+        if e.is_worth_saving(gone) { e.save(gone) }
+        e.slots.clear(mut e.model.gpu, gone)?
+    }
+    true
+}
+
+/// Brings `seat` to the beginning of the prompt that `origin` has. A conversation that it displaces
+/// moves to host memory.
+fn Engine.start(mut e: Engine, seat: u64, origin: Origin, move turn: Turn)
+    needs { Services } fails { outshine.Error }
+{
+    turn.started = std.sys.Clock.now()
+    e.clock += 1
+    let prompt = turn.prompt.clone()
+    let tokens = prompt.ids.len()
+    let reserved = e.reservation(tokens, turn.budget)
+    let old = std.mem.replace(mut e.seats[seat].features, turn.features.share())
+    outshine.media.Features.close(move old)
+    e.seats[seat].put(move turn)
+
+    let live_tokens = e.slots.items[seat].live.ids.len()
+    let common = e.slots.items[seat].live.common(prompt)
+    if common < live_tokens {
+        std.Log.debug("conversations part", [
+            .Uint("common", common),
+            .Str("live", e.text_from(e.slots.items[seat].live, common)),
+            .Str("prompt", e.text_from(prompt, common)),
+        ])
+    }
+    let in_place = e.slots.resident(seat, prompt)
+    // A copy to the host may still read what the next pass overwrites.
+    if in_place < e.slots.position(seat) { e.model.gpu.wait_aside()? }
+    if !e.goes_on(seat, prompt) {
+        let live = e.slots.items[seat].live.clone()
+        e.host_cache.save(mut e.model, e.slots, seat, move live, false, in_place)
+    }
+    let (reused, source) = match origin {
+        .Slot { tokens } => {
+            e.slots.rewind(seat, tokens)
+            (tokens, "slot")
+        }
+        .Other { seat: other, tokens } => {
+            e.slots.copy_tokens(mut e.model.gpu, other, seat, tokens)?
+            (tokens, "other slot")
+        }
+        .Host { seat: holder, tokens } => {
+            if holder == seat {
+                e.slots.keep_codes(mut e.model.gpu, seat, tokens)?
+            } else {
+                e.slots.share_codes(mut e.model.gpu, holder, seat, tokens)?
+            }
+            (e.restore(seat, prompt, reserved)?, "host")
+        }
+    }
+    outshine.ensure(e.make_room(seat, reserved)?) { "no room for the conversation" }?
+    std.Log.info("prompt cache", [
+        .Uint("seat", seat),
+        .Uint("prompt_tokens", tokens),
+        .Uint("live_tokens", live_tokens),
+        .Uint("common_tokens", common),
+        .Uint("reused_tokens", reused),
+        .Str("source", source),
+    ])
+    let .Some(running) = e.seats[seat].take() else { fail .Failed("the request is gone") }
+    running.reused = reused
+    running.embedded = e.prompt.placeholders_in(prompt.ids[..reused])
+    // The system prompt and tools open every new conversation of a client, so they are also kept
+    // on their own.
+    let opening = e.prompt.first_message(prompt.ids)
+    if opening >= WORTH_SAVING && reused < opening && opening < tokens { running.opening = opening }
+    e.seats[seat].put(move running)
+    e.slots.items[seat].live = move prompt
+    e.slots.reserve(e.model.gpu, seat, reserved)?
+    e.seats[seat].reserved = reserved
+    e.seats[seat].reply = tokens
+    e.seats[seat].used = e.clock
+}
+
+/// The text of a few tokens of `t` from token `at` on.
+fn Engine.text_from(e: Engine, t: outshine.prompt.Transcript, at: u64) -> str {
+    e.prompt.decode(t.ids[at..std.num.min(t.ids.len(), at + 32)])
+}
+
+/// Makes room for `reserved` tokens on `seat`, then brings it to what the host cache has of
+/// `prompt`. Returns how many tokens that is.
+fn Engine.restore(mut e: Engine, seat: u64, prompt: outshine.prompt.Transcript, reserved: u64) -> u64
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    loop {
+        // What moved there to make room may have displaced what was found before.
+        let stored = e.host_cache.find(e.model.config.sliding_window, prompt)
+        e.slots.keep_codes(mut e.model.gpu, seat, if stored is .Some((_, tokens)) { tokens } else { 0 })?
+        if !e.has_pages(seat, reserved)? {
+            outshine.ensure(e.make_room(seat, reserved)?) { "no room for the conversation" }?
+            continue
+        }
+        let .Some((index, tokens)) = stored else {
+            e.slots.rewind(seat, 0)
+            return 0
+        }
+        e.host_cache.restore(mut e.model, mut e.slots, seat, index, tokens)?
+        return tokens
+    }
+}
+
+/// The seat whose prompt has its next chunk read.
+fn Engine.next_to_read(mut e: Engine) -> Option<u64> {
+    let unread: Vec<Unread> = []
+    for i in 0..e.seats.len_linear() {
+        if e.unread(i) is .Some(tokens) { unread.push(Unread { seat: i, tokens, started: e.seats[i].used }) }
+    }
+    e.readers.next(unread)
+}
+
+/// Whether replies, media or shorter prompts wait while the prompt on `seat` is read.
+fn Engine.holds_up_others(e: Engine, seat: u64) -> bool {
+    if e.has_media() { return true }
+    let unread = e.unread(seat) ?? 0
+    for i in 0..e.seats.len_linear() {
+        if e.seats[i].replies() { return true }
+        if e.unread(i) is .Some(tokens) && tokens < unread { return true }
+    }
+    false
+}
+
+/// Reads one chunk of a prompt, a shorter one if it holds up others. Returns the token after the
+/// prompt at its end.
+fn Engine.read_chunk(mut e: Engine, seat: u64) -> Option<u32> needs { Services } fails { outshine.Error } {
+    let start = e.slots.position(seat)
+    let most = e.model.pass_rows()
+    if !e.holds_up_others(seat) { return e.read_tokens(seat, most)? }
+    // The last chunk may still run if no one waited for it.
+    e.model.gpu.sync()?
+    let began = std.sys.Clock.now()
+    let next = e.read_tokens(seat, e.pace.tokens(start, most))?
+    e.model.gpu.sync()?
+    let (read, took) = (e.slots.position(seat) - start, seconds(began, std.sys.Clock.now()))
+    e.pace.learn(read, start, took)
+    std.Log.debug("chunk read beside others", [
+        .Uint("seat", seat), .Uint("tokens", read), .Uint("history", start), .Float("seconds", took),
+    ])
+    next
+}
+
+/// Reads up to `most` tokens of a prompt in one pass.
+fn Engine.read_tokens(mut e: Engine, seat: u64, most: u64) -> Option<u32>
+    needs { Services } fails { outshine.Error }
+{
+    let .Some(turn) = e.seats[seat].take() else { fail .Failed("no request to read") }
+    let next = try e.read_part(seat, mut turn, most)
+    e.seats[seat].put(move turn)
+    next?
+}
+
+fn Engine.read_part(mut e: Engine, seat: u64, mut turn: Turn, most: u64) -> Option<u32>
+    needs { Services } fails { outshine.Error }
+{
+    let start = e.slots.position(seat)
+    let tokens = turn.prompt.ids.len()
+    // The opening ends a chunk, as only the end of a sequence can be saved.
+    let part = if start < turn.opening { turn.opening } else { tokens }
+    let end = std.num.min(part, start + most)
+    let media = outshine.model.Embeddings.none()
+    for i in start..end {
+        if e.prompt.is_placeholder(turn.prompt.ids[i]) && turn.place_of(turn.embedded) is .Some((of, n)) {
+            turn.features.with_embedding(of, n) { values => media.push(i - start, values) }
+            turn.embedded += 1
+        }
+    }
+    let next: outshine.model.Next = if end < tokens { .Tokens } else { .Logits }
+    e.model.read(mut e.slots.sequences, seat, turn.prompt.ids[start..end], media, next)?
+    if turn.speculative {
+        e.observe_prompt(seat, end, end - start, part)?
+        // While the GPU reads the end of the prompt.
+        if end == tokens { e.seats[seat].text.resume(turn.prompt.ids) }
+    }
+    if end == turn.opening {
+        let opening = turn.prompt.clone()
+        opening.truncate(end)
+        e.host_cache.save(mut e.model, e.slots, seat, move opening, true, end)
+    }
+    if end < tokens {
+        // Pinning would delay the answer after the last pass.
+        let _ = e.host_cache.prepare(e.model, e.slots, seat, turn.prompt, PINNING)?
+        return .None
+    }
+    .Some(e.model.draw_after(end - start, mut turn.sampler)?)
+}
+
+/// Has the drafter see the last `rows` tokens of `position` that the model read on `seat`.
+fn Engine.observe_prompt(mut e: Engine, seat: u64, position: u64, rows: u64, end: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let .Some(context) = std.mem.replace(mut e.slots.items[seat].context, .None) else { return }
+    let observed: Result<(), outshine.Error> = match e.draft {
+        .Some(draft) => try draft.observe_prompt(mut context, e.model, position, rows, end)
+        .None => .Ok(())
+    }
+    e.slots.items[seat].context = .Some(move context)
+    observed?
+}
+
+fn Engine.begin_reply(mut e: Engine, seat: u64, token: u32) needs { Services } {
+    let .Some(turn) = e.seats[seat].take() else { return }
+    let text = std.mem.replace(mut e.seats[seat].text, .new())
+    let went = try turn.begin_reply(e.prompt, move text, token)
+    e.seats[seat].put(move turn)
+    e.go_on(seat, went)
+}
+
+/// One verify pass for every four speculative replies, and a few tokens for each of the others.
+fn Engine.reply(mut e: Engine) needs { Services } {
+    let drafted: Vec<u64> = []
+    let plain: Vec<u64> = []
+    for i in 0..e.seats.len_linear() {
+        if !e.seats[i].replies() || !e.has_room(i) { continue }
+        let speculative = if e.seats[i].turn is .Some(turn) { turn.speculative } else { false }
+        if speculative { drafted.push(i) } else { plain.push(i) }
+    }
+    let first: u64 = 0
+    while first < drafted.len() {
+        let next = std.num.min(first + LANES, drafted.len())
+        e.round(drafted[first..next])
+        first = next
+    }
+    for i in plain {
+        match try e.burst(i) {
+            .Ok(went) => e.go_on(i, went.clone())
+            .Err(error) => e.fail_seat(i, error)
+        }
+    }
+}
+
+/// Claims pages for the next tokens of the reply. It ends without them.
+fn Engine.has_room(mut e: Engine, seat: u64) -> bool needs { Services } {
+    let tokens = std.num.min(e.slots.position(seat) + outshine.model.VERIFY_ROWS, e.model.max_context)
+    match try e.claim(seat, tokens) {
+        .Ok(true) => return true
+        .Ok(false) => {
+            std.Log.warn("other conversations leave no room for the reply", [.Uint("seat", seat)])
+            e.end(seat, .Ok(.Budget))
+        }
+        .Err(error) => e.fail_seat(seat, error)
+    }
+    false
+}
+
+/// False if there are not enough pages. The other replies of the same step cannot take claimed ones.
+fn Engine.claim(mut e: Engine, seat: u64, tokens: u64) -> bool needs { Services } fails { outshine.Error } {
+    if !e.make_room(seat, tokens)? { return false }
+    e.slots.reserve(e.model.gpu, seat, tokens)?
+    e.seats[seat].reserved = std.num.max(e.seats[seat].reserved, tokens)
+    true
+}
+
+/// One round of drafts for the replies on `seats`.
+fn Engine.round(mut e: Engine, seats: [u64]) needs { Services } {
+    let lanes: Vec<outshine.speculative.Lane> = Vec.with_capacity(seats.len())
+    for seat in seats {
+        match e.take_lane(seat) {
+            .Some(lane) => lanes.push(move lane)
+            .None => {}
+        }
+    }
+    let verified: Result<Vec<outshine.speculative.Verified>, outshine.Error> = match e.draft {
+        .Some(draft) => try outshine.speculative.round(mut e.model, mut e.slots.sequences, draft, mut lanes)
+        .None => .Err(.Failed("no drafter"))
+    }
+    let taken: Vec<u64> = []
+    for lane in move lanes {
+        taken.push(lane.sequence)
+        e.put_lane(move lane)
+    }
+    match verified {
+        .Ok(rounds) => for i in 0..taken.len() {
+            let .Some(turn) = e.seats[taken[i]].take() else { continue }
+            let went = try turn.advance(e.prompt, rounds[i])
+            e.seats[taken[i]].put(move turn)
+            e.go_on(taken[i], went)
+        }
+        .Err(error) => for seat in taken { e.fail_seat(seat, error) }
+    }
+}
+
+/// Takes what a round of drafts changes out of `seat`.
+fn Engine.take_lane(mut e: Engine, seat: u64) -> Option<outshine.speculative.Lane> {
+    let .Some(turn) = e.seats[seat].take() else { return .None }
+    let reply = std.mem.replace(mut turn.reply, .None)
+    let sampler = std.mem.replace(mut turn.sampler, .new(0.0, 1.0, 1, 0))
+    e.seats[seat].put(move turn)
+    let context = std.mem.replace(mut e.slots.items[seat].context, .None)
+    let .Some(reply) = move reply else { return .None }
+    let .Some(context) = move context else { return .None }
+    .Some(outshine.speculative.Lane { sequence: seat, context, reply, sampler })
+}
+
+fn Engine.put_lane(mut e: Engine, move lane: outshine.speculative.Lane) {
+    let outshine.speculative.Lane { sequence, context, reply, sampler } = lane
+    e.slots.items[sequence].context = .Some(move context)
+    let .Some(turn) = e.seats[sequence].take() else { return }
+    turn.reply = .Some(move reply)
+    turn.sampler = move sampler
+    e.seats[sequence].put(move turn)
+}
+
+/// A few tokens of a reply without drafts. Fails if the engine does, and returns how the reply went
+/// on.
+fn Engine.burst(mut e: Engine, seat: u64) -> Result<Option<outshine.speculative.End>, outshine.Error>
+    needs { Services } fails { outshine.Error }
+{
+    let .Some(turn) = e.seats[seat].take() else { fail .Failed("no request to answer") }
+    let went: Result<Result<Option<outshine.speculative.End>, outshine.Error>, outshine.Error> =
+        try burst(mut e.model, mut e.slots.sequences, e.prompt, seat, mut turn)
+    e.seats[seat].put(move turn)
+    went?
+}
+
+fn burst(
+    mut model: outshine.model.Model,
+    mut all: outshine.model.Sequences,
+    prompt: outshine.prompt.Prompt,
+    sequence: u64,
+    mut turn: Turn,
+) -> Result<Option<outshine.speculative.End>, outshine.Error> needs { Services } fails { outshine.Error }
+{
+    let (anchor, remaining) = match turn.reply {
+        .Some(reply) => (reply.anchor(), reply.remaining())
+        .None => fail .Failed("the prompt is not read")
+    }
+    let tokens = std.num.min(BURST, remaining)
+    let went: Result<Option<outshine.speculative.End>, outshine.Error> = .Ok(.None)
+    if turn.sampler.greedy() {
+        // The first token is the anchor again.
+        let is_anchor = true
+        model.greedy_tokens(mut all, sequence, anchor, tokens + 1, { token =>
+            if is_anchor {
+                is_anchor = false
+                false
+            } else {
+                went = try turn.emit_token(prompt, token)
+                !(went is .Ok(.None))
+            }
+        })?
+        return went
+    }
+    let token = anchor
+    for _ in 0..tokens {
+        model.step(mut all, sequence, token)?
+        token = model.draw(mut turn.sampler)?
+        went = try turn.emit_token(prompt, token)
+        if !(went is .Ok(.None)) { break }
+    }
+    went
+}
+
+/// Ends the request if its reply came to an end.
+fn Engine.go_on(mut e: Engine, seat: u64, went: Result<Option<outshine.speculative.End>, outshine.Error>)
+    needs { Services }
+{
+    match went {
+        .Ok(.None) => {}
+        .Ok(.Some(end)) => e.end(seat, .Ok(end))
+        .Err(error) => e.end(seat, .Err(error.clone()))
+    }
+}
+
+/// Ends the request on `seat` and keeps everything computed, also after a malformed or an
+/// interrupted reply.
+fn Engine.end(mut e: Engine, seat: u64, ended: Result<outshine.speculative.End, outshine.Error>)
+    needs { Services }
+{
+    let .Some(turn) = e.seats[seat].take() else { return }
+    e.clock += 1
+    e.seats[seat].used = e.clock
+    let closed: Result<(), outshine.Error> = match ended {
+        .Ok(end) => try turn.finish(end, mut e.tool_calls)
+        .Err(error) => .Err(error.clone())
+    }
+    let kept: Result<(), outshine.Error> = try turn.append_reply(e.prompt, mut e.slots.items[seat].live)
+    e.slots.settle(seat)
+    // A client that hangs up before its prompt is read comes back for the rest.
+    e.seats[seat].reply = std.num.min(e.slots.items[seat].live.ids.len(), e.seats[seat].reply)
+    if closed is .Err(error) {
+        turn.fail_with(error)
+    } else if kept is .Err(error) {
+        turn.fail_with(error)
+    }
+    if turn.speculative { log_drafts(turn.stats(), mut e.totals) }
+    match std.mem.replace(mut turn.reply, .None) {
+        .Some(reply) => { e.seats[seat].text = outshine.speculative.Reply.into_text(move reply) }
+        .None => {}
+    }
+    turn.close()
+}
+
+/// Ends the request on `seat` after an error that leaves nothing to rely on there.
+fn Engine.fail_seat(mut e: Engine, seat: u64, error: outshine.Error) needs { Services } {
+    e.failed = true
+    match try e.slots.clear(mut e.model.gpu, seat) {
+        .Ok(_) => {}
+        .Err(broken) => std.Log.error("slot not cleared", [.Str("error", broken.text()), .Uint("seat", seat)])
+    }
+    let .Some(turn) = e.seats[seat].take() else { return }
+    turn.fail_with(error)
+    turn.close()
+}
+
+fn log_drafts(stats: outshine.speculative.Stats, mut totals: outshine.speculative.Stats) needs { std.Log } {
+    totals.add(stats)
+    std.Log.info("speculative decode", [
+        .Uint("verifies", stats.verifies),
+        .Uint("drafted", stats.drafted),
+        .Uint("accepted", stats.accepted),
+        .Float("acceptance_rate", stats.acceptance_rate()),
+        .Float("tokens_per_verify", stats.tokens_per_verify()),
+        .Float("draft_seconds", seconds(0, stats.draft_ns)),
+        .Float("verify_seconds", seconds(0, stats.verify_ns)),
+        .Uint("copied", stats.copied),
+        .Uint("copies_accepted", stats.copies_accepted),
+        .Uint("total_verifies", totals.verifies),
+        .Float("total_acceptance_rate", totals.acceptance_rate()),
+        .Float("total_tokens_per_verify", totals.tokens_per_verify()),
+    ])
+}

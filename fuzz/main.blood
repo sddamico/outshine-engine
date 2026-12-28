@@ -1,0 +1,58 @@
+/// Checks what has to hold for any input with the inputs of libFuzzer, which is guided by the
+/// code that they reach.
+namespace fuzz
+
+extern service Fuzzer {
+    /// Reports the last input as fine and waits for the next, of which this returns the size.
+    fn next(mut out: [u8]) -> u64 = "fuzz_next"
+    /// Ends the program and saves the last input.
+    fn fail(why: [u8]) = "fuzz_fail"
+}
+
+const APIS: [outshine.followup.Api; 3] = [.Messages, .Responses, .Gemini]
+
+/// `FUZZ_TARGET` names the target, and the arguments are those of libFuzzer.
+pub fn main() needs { std.sys.Host } fails { outshine.Error, std.os.Errno } {
+    let target = std.sys.Env.var("FUZZ_TARGET") ?? ""
+    provide { Fuzzer, std.tasks.PoolTasks, outshine.Ids.Live } {
+        let prompt = outshine.prompt.Prompt.load("models/Muse-Glimmer-1.5-30B-NVFP4")?
+        let room: Vec<u8> = Vec.filled(1 << 20, 0)
+        // libFuzzer ends the program.
+        while true {
+            let size = Fuzzer.next(mut room)
+            check(prompt, target, room[..size]) catch { error => Fuzzer.fail(std.bytes.of_str(error.text())) }
+        }
+    }
+}
+
+fn check(prompt: outshine.prompt.Prompt, target: str, input: [u8])
+    needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error }
+{
+    match target {
+        // A byte picks the API, and the rest is the body.
+        "request" => {
+            if input.is_empty() { return }
+            let _ = outshine.properties.request(prompt, APIS[input[0].to_u64() % 3], input[1..])?
+        }
+        // Three bytes pick the API, what the client sees of the reasoning and the stop
+        // sequences. The rest is what the model samples, as `properties.sampled` reads it.
+        "reply" => {
+            if input.len() < 3 { return }
+            let reasoning = if input[1] % 2 == 0 { "updates" } else { "summarized" }
+            let stops: Vec<str> = match input[2] % 4 {
+                0 => []
+                1 => ["word"]
+                2 => ["🦀", "</atem"]
+                _ => ["a <", "<|"]
+            }
+            outshine.properties.reply(prompt, APIS[input[0].to_u64() % 3], reasoning, stops, input[3..])?
+        }
+        "image" => outshine.properties.image(input)?
+        // Eight bytes are the size of the data, and the rest is the header.
+        "safetensors" => {
+            if input.len() < 8 { return }
+            outshine.properties.header(input[8..], std.bytes.load_u64_le(input, 0))?
+        }
+        _ => fail .Invalid("unknown target $target")
+    }
+}

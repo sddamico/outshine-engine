@@ -1,0 +1,565 @@
+/// What has to hold for any input: checks that fail where something does not hold. The property
+/// tests and the fuzzer run them.
+namespace outshine.properties
+
+/// The field of a request with its messages.
+fn list(api: outshine.followup.Api) -> str {
+    match api { .Messages => "messages", .Responses => "input", .Gemini => "contents" }
+}
+
+fn prepared(
+    api: outshine.followup.Api,
+    body: [u8],
+    move begun: Option<outshine.messages.Begun> = .None,
+) -> (outshine.messages.Prepared, Option<outshine.messages.Begun>) needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let request = match api {
+        .Messages => outshine.messages.Request.parse(body)?
+        .Responses => outshine.responses.Request.parse(body)?.translate()?.0
+        .Gemini => outshine.gemini.Request.parse(body)?.translate(outshine.messages.MODEL)?
+    }
+    request.prepare(1.0, begun)?
+}
+
+/// A request with its prompt.
+struct Asking {
+    prepared: outshine.messages.Prepared
+    text: str
+    /// Whether only the rest of an earlier one was read.
+    is_followup: bool = false
+}
+
+fn asking(
+    p: outshine.prompt.Prompt,
+    api: outshine.followup.Api,
+    body: [u8],
+    mut calls: outshine.messages.GeneratedCalls,
+) -> Asking needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let (prepared, _) = prepared(api, body)?
+    calls.restore(mut prepared)
+    let (text, _) = prepared.render(p)?
+    Asking { prepared, text }
+}
+
+/// The same, read from where one of the `earlier` requests ends that `body` repeats.
+fn asking_after(
+    p: outshine.prompt.Prompt,
+    mut earlier: outshine.followup.Earlier,
+    api: outshine.followup.Api,
+    body: [u8],
+    mut calls: outshine.messages.GeneratedCalls,
+) -> Asking needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let bytes: std.bytes.Bytes = .new()
+    bytes.push_bytes(body)
+    let (prepared, reading) = outshine.followup.read(earlier.take(api, body), api, bytes) { body, move begun =>
+        try { prepared(api, body, begun)? }
+    }?
+    calls.restore(mut prepared)
+    let (text, settled) = prepared.render(p)?
+    let is_followup = reading.rest.is_some()
+    earlier.keep(reading, settled)
+    Asking { prepared, text, is_followup }
+}
+
+/// Whatever came before, a request is refused with the same words or means the same. It also has
+/// the same calls forgotten first.
+fn same_after(
+    p: outshine.prompt.Prompt,
+    mut earlier: outshine.followup.Earlier,
+    api: outshine.followup.Api,
+    body: [u8],
+    mut calls: outshine.messages.GeneratedCalls,
+) -> Option<Asking> needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let calls_of_whole = calls.clone()
+    let whole = try asking(p, api, body, mut calls_of_whole)
+    let after = try asking_after(p, mut earlier, api, body, mut calls)
+    match (move whole, move after) {
+        (.Ok(whole), .Ok(after)) => {
+            outshine.ensure(after.text == whole.text) { "after others the prompt is ${after.text}, else ${whole.text}" }?
+            let is_same = after.prepared.generation.tools == whole.prepared.generation.tools
+                && after.prepared.media == whole.prepared.media
+            outshine.ensure(is_same) { "after others the tools or the media differ" }?
+            outshine.ensure(std.json.encode(calls) == std.json.encode(calls_of_whole)) { "after others other calls are kept" }?
+            .Some(after)
+        }
+        (.Err(whole), .Err(after)) => {
+            outshine.ensure(after.text() == whole.text()) { "after others it fails with ${after.text()}, else ${whole.text()}" }?
+            .None
+        }
+        (_, .Err(after)) => fail .Invalid("only after others it fails with ${after.text()}")
+        (.Err(whole), _) => fail .Invalid("only after others it does not fail with ${whole.text()}")
+    }
+}
+
+/// The control tokens among `ids`.
+fn control(p: outshine.prompt.Prompt, ids: [u32]) -> Vec<str> fails { outshine.Error } {
+    let first = p.token("<|begin_of_text|>")?
+    [p.decode([id]) for id in ids if id >= first]
+}
+
+/// A request is refused or becomes a prompt in which only the template has written control
+/// tokens: whole messages, and one placeholder for each image and video. Returns whether
+/// there is a prompt.
+pub fn request(
+    p: outshine.prompt.Prompt,
+    api: outshine.followup.Api,
+    body: [u8],
+) -> bool needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let calls: outshine.messages.GeneratedCalls = std.Default.default()
+    let .Ok(asking) = try asking(p, api, body, mut calls) else { return false }
+    let Asking { prepared, text, .. } = asking
+    let tokens = control(p, p.transcribe(text, .new()).ids)?
+    outshine.ensure(tokens[0] == "<|begin_of_text|>") { "the prompt starts with ${tokens[0]}" }?
+    let media: u64 = 0
+    let is_open = false
+    let last = ""
+    for token in tokens[1..] {
+        match token {
+            "<|start|>" => outshine.ensure(!is_open) { "a message starts in another one" }?
+            "<|message|>" => {
+                outshine.ensure(!is_open && last == "<|start|>") { "$token after $last" }?
+                is_open = true
+            }
+            "<|eom|>" | "<|eot|>" => {
+                outshine.ensure(is_open) { "$token outside of a message" }?
+                is_open = false
+            }
+            _ => {
+                let is_expected = is_open && media < prepared.media.len() && prepared.media[media].0.token() == token
+                outshine.ensure(is_expected) { "$token in the text" }?
+                media += 1
+            }
+        }
+        last = token.clone()
+    }
+    outshine.ensure(!is_open && last == "<|start|>") { "no reply can start" }?
+    outshine.ensure(media == prepared.media.len()) { "an image has no placeholder" }?
+    true
+}
+
+/// Tokens as a model could sample them. The tokenizer encodes `text` in pieces that end at
+/// each `\u{1}`, and control tokens can be spelled out. Bytes that are no UTF-8 become the
+/// tokens of single bytes.
+fn sampled(
+    p: outshine.prompt.Prompt,
+    text: [u8],
+) -> Vec<u32> needs { std.tasks.Tasks } fails { outshine.Error } {
+    let ids: Vec<u32> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let width: Option<u64> = try std.bytes.utf8_step(text, at)
+        if width is .Some(width) && text[at] != 1 {
+            at += width
+            continue
+        }
+        ids.append_move(p.encode(std.text.from_utf8_lossy(text[start..at])))
+        if width.is_none() { ids.push(byte_token(p, text[at])?) }
+        at += 1
+        start = at
+    }
+    ids.append_move(p.encode(std.text.from_utf8_lossy(text[start..])))
+    ids
+}
+
+/// GPT-2's alphabet has a letter for each byte. Those that no UTF-8 starts with, or only
+/// goes on with, are Latin letters or follow them.
+fn byte_token(p: outshine.prompt.Prompt, byte: u8) -> u32 fails { outshine.Error } {
+    let code = byte.to_u32()
+    let letter = ""
+    letter.push_scalar(if code == 0xad { 0x143 } else if code <= 0xa0 { code - 0x7f + 0x121 } else { code })
+    p.token(letter)?
+}
+
+/// Assembles the blocks of a Messages stream, as Claude Code does.
+@derive(Default)
+struct Blocks {
+    blocks: Vec<outshine.messages.Block>
+    is_open: bool
+    arguments: str
+}
+
+fn Blocks.receive(mut c: Blocks, event: outshine.messages.Event) fails { outshine.Error } {
+    match event {
+        .ContentBlockStart { index, content_block } => {
+            outshine.ensure(!c.is_open && index == c.blocks.len()) { "$event in another block" }?
+            c.blocks.push(content_block.clone())
+            c.is_open = true
+            c.arguments.clear()
+        }
+        .ContentBlockDelta { index, delta } => {
+            outshine.ensure(c.is_open && index + 1 == c.blocks.len()) { "$event in no block" }?
+            let block: outshine.messages.Block = match (c.blocks[index], delta) {
+                (.Text { text }, .TextDelta { text: more }) => .Text { text: "$text$more" }
+                (.Thinking { thinking, signature }, .ThinkingDelta { thinking: more }) => {
+                    .Thinking { thinking: "$thinking$more", signature: signature.clone() }
+                }
+                (.Thinking { thinking, signature }, .SignatureDelta { signature: more }) => {
+                    .Thinking { thinking: thinking.clone(), signature: "$signature$more" }
+                }
+                (.ToolUse { .. }, .InputJsonDelta { partial_json }) => {
+                    c.arguments.push(partial_json)
+                    return
+                }
+                _ => fail .Invalid("$delta in ${c.blocks[index]}")
+            }
+            c.blocks[index] = block
+        }
+        .ContentBlockStop { index } => {
+            outshine.ensure(c.is_open && index + 1 == c.blocks.len()) { "$event of no block" }?
+            c.is_open = false
+            if c.blocks[index] is .ToolUse { id, name, .. } {
+                c.blocks[index] = .ToolUse {
+                    id: id.clone()
+                    name: name.clone()
+                    input: outshine.json.read(c.arguments)?
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How the client got a reply.
+struct Received {
+    output: outshine.messages.Output
+    events: Vec<outshine.messages.Event>
+    /// The error that ended the reply, if any.
+    failure: Option<str>
+}
+
+/// The reply `ids` as the engine hands it on.
+fn receive(
+    p: outshine.prompt.Prompt,
+    ids: [u32],
+    generation: outshine.messages.Generation,
+) -> Received needs { outshine.Ids } {
+    let output = outshine.messages.Output.new(generation.stream, generation.reasoning)
+    let events: Vec<outshine.messages.Event> = []
+    let failure: Option<str> = .None
+    for id in ids {
+        let fed = try output.feed(id, p, generation.tools, generation.stop_sequences) { event =>
+            events.push(event.clone())
+        }
+        match fed {
+            .Ok(is_over) => if is_over { break }
+            .Err(error) => {
+                failure = .Some(error.text())
+                break
+            }
+        }
+    }
+    if failure.is_none() { output.finish() { event => events.push(event.clone()) } }
+    Received { output, events, failure }
+}
+
+/// Whatever the model samples, the client gets a well-formed stream.
+///
+/// It has the blocks of the reply that is not streamed and no stop sequence, and what the
+/// client sends back brings no control token into the next prompt.
+pub fn reply(
+    p: outshine.prompt.Prompt,
+    api: outshine.followup.Api,
+    reasoning: str,
+    stops: Vec<str>,
+    text: [u8],
+) needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let session = Session.new(api, reasoning)
+    let ids = sampled(p, text)?
+    let (_, generation) = session.next_prompt(p)?
+    generation.stop_sequences = stops.clone()
+    let received = receive(p, ids, generation)
+    generation.stream = false
+    let at_once = receive(p, ids, generation)
+    generation.stream = true
+
+    let client: Blocks = std.Default.default()
+    for event in received.events { client.receive(event)? }
+    let whole = [without_id(block) for block in at_once.output.blocks]
+    outshine.ensure(received.failure == at_once.failure) {
+        "a stream ends with ${received.failure}, else ${at_once.failure}"
+    }?
+    outshine.ensure(client.blocks == received.output.blocks) { "the client has ${client.blocks}" }?
+    outshine.ensure([without_id(block) for block in client.blocks] == whole) {
+        "a stream has ${client.blocks}, else $whole"
+    }?
+    outshine.ensure(received.output.stop == at_once.output.stop) { "only one of both stops" }?
+    outshine.ensure(received.failure.is_some() || !client.is_open) { "a block stays open" }?
+    for block in client.blocks {
+        if block is .Text { text: said } {
+            outshine.ensure(!stops.any({ stop => said.contains(stop) })) { "a stop sequence in $said" }?
+        }
+    }
+
+    session.receive(p, received, true)?
+    let (next, _) = session.next_prompt(p)?
+    session.live = .new()
+    let (cold, _) = session.next_prompt(p)?
+    outshine.ensure(control(p, next.ids)? == control(p, cold.ids)?) { "the reply brings control tokens" }?
+}
+
+fn without_id(block: outshine.messages.Block) -> outshine.messages.Block {
+    if block is .ToolUse { name, input, .. } {
+        return .ToolUse { id: "", name: name.clone(), input: input.clone() }
+    }
+    block.clone()
+}
+
+/// A client and a server without the model: `live` holds what its KV cache would.
+struct Session {
+    api: outshine.followup.Api
+    /// The fields of a request but for its conversation, which are JSON without braces.
+    settings: str
+    conversation: Vec<std.json.Value>
+    calls: outshine.messages.GeneratedCalls
+    earlier: outshine.followup.Earlier
+    live: outshine.prompt.Transcript
+}
+
+/// `reasoning` is what a Messages client asks to see of it. The others ask for a
+/// summary or for nothing.
+fn Session.new(api: outshine.followup.Api, reasoning: str) -> Session {
+    let shown = reasoning == "summarized"
+    let summary = if shown { "\"auto\"" } else { "null" }
+    let edit = """
+        {"type":"object","properties":{
+            "path":{"type":"string"},"all":{"type":"boolean"},"code":{"type":"string"}}}
+        """
+    let run = """
+        {"type":"object","properties":{
+            "command":{"type":"string"},"limit":{"type":"number"},"options":{"type":"object"}}}
+        """
+    let settings = match api {
+        .Messages => """
+            "model":"${outshine.messages.MODEL}","max_tokens":32000,"stream":true,
+            "thinking":{"type":"adaptive","display":"$reasoning"},
+            "tools":[{"name":"Edit","input_schema":$edit},{"name":"Run","input_schema":$run}]
+            """
+        .Responses => """
+            "model":"${outshine.messages.MODEL}","stream":true,"reasoning":{"summary":$summary},
+            "tools":[{"type":"function","name":"Edit","parameters":$edit},
+                {"type":"function","name":"Run","parameters":$run}]
+            """
+        .Gemini => """
+            "generationConfig":{"thinkingConfig":{"includeThoughts":$shown}},
+            "tools":[{"functionDeclarations":[
+                {"name":"Edit","parametersJsonSchema":$edit},
+                {"name":"Run","parametersJsonSchema":$run}]}]
+            """
+    }
+    let ask: std.json.Value = .Str("Fix the bug.")
+    let question = match api {
+        .Messages | .Responses => outshine.json.object([("role", .Str("user")), ("content", ask)])
+        .Gemini => message("user", "parts", [outshine.json.object([("text", ask)])])
+    }
+    Session {
+        api
+        settings
+        conversation: [question]
+        calls: std.Default.default()
+        earlier: .new()
+        live: .new()
+    }
+}
+
+/// The client's next request.
+fn Session.request(s: Session) -> str {
+    "{\"${list(s.api)}\":${std.json.encode(s.conversation)},${s.settings}}"
+}
+
+fn Session.next_prompt(
+    mut s: Session,
+    p: outshine.prompt.Prompt,
+) -> (outshine.prompt.Transcript, outshine.messages.Generation) needs {
+    outshine.Ids, std.sys.Clock, std.tasks.Tasks
+} fails { outshine.Error } {
+    let body = s.request()
+    let .Some(asking) = same_after(p, mut s.earlier, s.api, body, mut s.calls)? else { fail .Failed("refused: $body") }
+    let transcript = p.transcribe(asking.text, s.live)
+    (transcript, asking.prepared.generation)
+}
+
+/// Adds a streamed reply to the conversation, and what the client says next.
+fn Session.receive(
+    mut s: Session,
+    p: outshine.prompt.Prompt,
+    received: Received,
+    drafted: bool,
+) needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    s.calls.remember(received.output.blocks)
+    p.append_generated(mut s.live, received.output.ids, received.output.finished(p)?)?
+    if !drafted { s.live.truncate(s.live.ids.len() - 1) }
+    let events = stream(received.events)
+    let items = match s.api {
+        .Messages => claude_code(events)?
+        .Responses => s.codex(events)?
+        .Gemini => antigravity(events)
+    }
+    s.conversation.append_move(items)
+}
+
+/// What Codex sends after a reply: its items and the results of its calls.
+fn Session.codex(
+    s: Session,
+    events: [outshine.messages.Event],
+) -> Vec<std.json.Value> needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
+    let (_, translator) = outshine.responses.Request.parse(s.request())?.translate()?
+    let items: Vec<std.json.Value> = []
+    let results: Vec<std.json.Value> = []
+    let sequence: u64 = 0
+    for event in events {
+        for sent in translator.events(event) {
+            outshine.ensure(outshine.json.at(sent, "sequence_number").as_u64() == .Some(sequence)) {
+                "${sent.encode()} is event $sequence"
+            }?
+            sequence += 1
+            if outshine.json.text(sent, "type") != .Some("response.output_item.done") { continue }
+            let item = outshine.json.at(sent, "item")
+            if outshine.json.text(item, "type") == .Some("function_call") {
+                results.push(outshine.json.object([
+                    ("type", .Str("function_call_output"))
+                    ("call_id", outshine.json.at(item, "call_id"))
+                    ("output", .Str("<|eot|>"))
+                ]))
+            }
+            items.push(item)
+        }
+    }
+    let whole = outshine.json.at(translator.response(), "output")
+    outshine.ensure(whole == outshine.json.list(items.clone())) { "the response has ${whole.encode()}" }?
+    if results.is_empty() {
+        results.push(outshine.json.object([("role", .Str("user")), ("content", .Str("Go on."))]))
+    }
+    items.append_move(results)
+    items
+}
+
+/// The events of a whole reply with those of its content.
+fn stream(content: [outshine.messages.Event]) -> Vec<outshine.messages.Event> {
+    let usage = outshine.messages.Usage { input_tokens: 1, output_tokens: 0 }
+    let events: Vec<outshine.messages.Event> = [
+        .MessageStart { message: outshine.messages.Opening { id: "msg_1", usage } }
+    ]
+    for event in content { events.push(event.clone()) }
+    events.push(.MessageDelta {
+        delta: outshine.messages.Ending { stop_reason: .EndTurn }
+        usage: outshine.messages.Written { output_tokens: 1 }
+    })
+    events.push(.MessageStop)
+    events
+}
+
+/// What Claude Code 2.1.355 sends after a reply: the assistant message and the results of
+/// its calls.
+fn claude_code(events: [outshine.messages.Event]) -> Vec<std.json.Value> fails { outshine.Error } {
+    let client: Blocks = std.Default.default()
+    for event in events { client.receive(event)? }
+    let blocks: Vec<std.json.Value> = []
+    let results: Vec<std.json.Value> = []
+    for block in client.blocks {
+        match block {
+            .Text { text } => if text.trim().is_empty() { continue }
+            .ToolUse { id, .. } => results.push(outshine.json.object([
+                ("type", .Str("tool_result"))
+                ("tool_use_id", .Str(id.clone()))
+                ("content", .Str("<|eot|>"))
+            ]))
+            _ => {}
+        }
+        blocks.push(match block {
+            .ToolUse { id, name, input } => outshine.json.object([
+                ("type", .Str("tool_use"))
+                ("id", .Str(id.clone()))
+                ("name", .Str(name.clone()))
+                ("input", sent_back(name, input.value))
+            ])
+            _ => std.json.decode(std.json.encode(block)) ?? .Null
+        })
+    }
+    if results.is_empty() { results.push(outshine.json.object([("type", .Str("text")), ("text", .Str("Go on."))])) }
+    let messages: Vec<std.json.Value> = []
+    if !blocks.is_empty() { messages.push(message("assistant", "content", blocks)) }
+    messages.push(message("user", "content", results))
+    messages
+}
+
+/// What Antigravity's CLI sends after a reply.
+fn antigravity(events: [outshine.messages.Event]) -> Vec<std.json.Value> {
+    let translator = outshine.gemini.Translator.new()
+    let parts: Vec<std.json.Value> = []
+    let results: Vec<std.json.Value> = []
+    for event in events {
+        let .Some(chunk) = translator.chunk(event) else { continue }
+        let part = outshine.json.at(chunk, "candidates.0.content.parts.0")
+        if part.get_view("functionCall") is .Some(call) {
+            let (id, name) = (outshine.json.at(call, "id"), outshine.json.at(call, "name"))
+            results.push(outshine.json.object([("functionResponse", outshine.json.object([
+                ("id", id.clone())
+                ("name", name.clone())
+                ("response", outshine.json.object([("output", .Str("<|eot|>"))]))
+            ]))]))
+            let arguments = sent_back(name.as_str() ?? "", outshine.json.at(call, "args"))
+            let fields: Vec<(str, std.json.Value)> = [
+                ("functionCall", outshine.json.object([("id", id), ("name", name), ("args", arguments)]))
+            ]
+            if outshine.json.text(part, "thoughtSignature") is .Some(signature) {
+                fields.push(("thoughtSignature", .Str(signature.to_owned())))
+            }
+            part = outshine.json.object(fields)
+        }
+        parts.push(part)
+    }
+    if results.is_empty() { results.push(outshine.json.object([("text", .Str("Go on."))])) }
+    [message("model", "parts", parts), message("user", "parts", results)]
+}
+
+fn message(role: str, field: str, move items: Vec<std.json.Value>) -> std.json.Value {
+    outshine.json.object([("role", .Str(role.clone())), (field.clone(), outshine.json.list(items))])
+}
+
+/// The arguments of a call as clients change them, which also fill in what the model left out.
+fn sent_back(name: str, arguments: std.json.Value) -> std.json.Value {
+    let written = reprinted(arguments)
+    if name != "Edit" { return written }
+    let .Object { keys, values } = written else { return written }
+    let fields: Vec<(str, std.json.Value)> = [("replace_all", .Bool(false))]
+    for i in 0..keys.len() { fields.push((keys[i].clone(), values[i].clone())) }
+    outshine.json.object(fields)
+}
+
+/// JavaScript and JSON in Go have one number type.
+fn reprinted(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Number { .. } => {
+            let n = value.as_f64() ?? 0.0
+            let is_whole = n > -9.0e18 && n < 9.0e18 && n.trunc() == n
+            if is_whole { .from_i64(n.to_i64()) } else { .from_f64(n) }
+        }
+        .List { items } => outshine.json.list([reprinted(item) for item in items.view_of()])
+        .Object { keys, values } => {
+            outshine.json.object([(keys[i].clone(), reprinted(values[i])) for i in 0..keys.len()])
+        }
+        .Null | .Bool { .. } | .Str { .. } => value.clone()
+    }
+}
+
+/// The header of a tensor file of `size` bytes is refused or keeps every tensor inside the file.
+pub fn header(bytes: [u8], size: u64) fails { outshine.Error } {
+    let .Ok(tensors) = try outshine.checkpoint.tensors(bytes, size) else { return }
+    for name in tensors.keys_view() {
+        let .Some(tensor) = tensors.get_view(name) else { continue }
+        outshine.ensure(tensor.start <= tensor.end && tensor.end <= size) { "$name is not inside of $size bytes" }?
+    }
+}
+
+/// The bytes of an image are refused or become the pixels that the encoder reads.
+pub fn image(bytes: [u8]) fails { outshine.Error } {
+    let read = try {
+        let picture = outshine.vision.fit(outshine.vision.decode(bytes)?, .Image)?
+        outshine.vision.Patches.of(picture, picture)?
+    }
+    let .Ok(patches) = read else { return }
+    let side = outshine.vision.PATCH
+    let values = outshine.vision.floats(patches.pixels)
+    outshine.ensure(values.len() == patches.rows * patches.columns * 2 * 3 * side * side) { "a pixel is missing" }?
+    outshine.ensure(values.all({ value => value.abs() <= 1.0 })) { "a pixel is out of range" }?
+}

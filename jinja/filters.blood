@@ -1,0 +1,193 @@
+namespace jinja
+
+priv fn apply_filter(s: Source, mut st: State, v: Val, filter: Filter, line: u32) -> Val needs { Host } fails { Error } {
+    match filter {
+        .Default { other, falsy } => {
+            let other = eval(s, mut st, other)?
+            if v == .Undefined || (falsy && !truthy(s, st, v)) { other } else { v }
+        }
+        .Join(between) => {
+            let between = eval(s, mut st, between)?
+            let list = iterable(s, mut st, v) ?? fail invalid(line, "cannot join value of type ${kind(v)}")
+            let between = display(s, mut st, between)
+            let all = EMPTY
+            for i in 0..len_of(s, st, list) {
+                if i > 0 { all = join(mut st.texts, all, between) }
+                let item = element(s, mut st, list, i)
+                let item = display(s, mut st, item)
+                all = join(mut st.texts, all, item)
+            }
+            .Text(all)
+        }
+        .Length => {
+            if v is .Text(t) {
+                let t = whole(s, mut st.texts, t)
+                return .Int(std.text.char_count(view_of(s, st.texts, t)).to_i64())
+            }
+            if !is_list(v) && !is_mapping(v) {
+                fail invalid(line, "cannot calculate length of value of type ${kind(v)}")
+            }
+            .Int(len_of(s, st, v).to_i64())
+        }
+        .List => {
+            let list = iterable(s, mut st, v) ?? fail invalid(line, "cannot convert value to list")
+            if is_mapping(list) { .Items(as_items(s, mut st, list)) } else { list }
+        }
+        .Lower => {
+            let t = text_for_filter(s, mut st, v, line)?
+            let lower = std.text.lower(view_of(s, st.texts, t))
+            .Text(make(mut st.texts, lower))
+        }
+        .Replace { from, to } => {
+            let from = eval(s, mut st, from)?
+            let to = eval(s, mut st, to)?
+            let t = text_for_filter(s, mut st, v, line)?
+            let from = text_for_filter(s, mut st, from, line)?
+            let to = text_for_filter(s, mut st, to, line)?
+            if size(from) == 0 { fail invalid(line, "cannot replace an empty text") }
+            let new = replaced(view_of(s, st.texts, t), view_of(s, st.texts, from), view_of(s, st.texts, to))
+            .Text(if new is .Some(new) { make(mut st.texts, new) } else { t })
+        }
+        .Trim => {
+            let t = text_for_filter(s, mut st, v, line)?
+            let from = trimmed_start(view_of(s, st.texts, t))
+            .Text(part(t, from, std.num.max(from, trimmed_end(view_of(s, st.texts, t)))))
+        }
+        .Sort => {
+            let items = all_texts(s, mut st, v, line)?
+            items.sort_by() { a, b => std.text.cmp(view_of(s, st.texts, a), view_of(s, st.texts, b)) }
+            list_of(mut st, items)
+        }
+        .Unique => {
+            let items = all_texts(s, mut st, v, line)?
+            let seen: std.BTreeSet<str> = .new()
+            let kept: Vec<Text> = []
+            for t in items { if seen.insert(view_of(s, st.texts, t).to_owned()) { kept.push(t) } }
+            list_of(mut st, kept)
+        }
+    }
+}
+
+/// The text of `v`, in one piece. `minijinja` applies these filters to each item of a list.
+priv fn text_for_filter(s: Source, mut st: State, v: Val, line: u32) -> Text fails { Error } {
+    if is_list(v) || is_mapping(v) { fail invalid(line, "a ${kind(v)} is no text") }
+    let t = display(s, mut st, v)
+    whole(s, mut st.texts, t)
+}
+
+/// The items of a list, which must be texts.
+priv fn all_texts(s: Source, mut st: State, v: Val, line: u32) -> Vec<Text> fails { Error } {
+    let list = iterable(s, mut st, v) ?? fail invalid(line, "${kind(v)} is not iterable")
+    let texts: Vec<Text> = []
+    for i in 0..len_of(s, st, list) {
+        let item = element(s, mut st, list, i)
+        let .Text(t) = item else { fail invalid(line, "can compare only texts, not a ${kind(item)}") }
+        texts.push(whole(s, mut st.texts, t))
+    }
+    texts
+}
+
+priv fn list_of(mut st: State, texts: Vec<Text>) -> Val {
+    let items: Vec<Val> = []
+    for t in texts { items.push(.Text(t)) }
+    .Items(add_list(mut st, items))
+}
+
+/// `text` with `to` for each `from`, or `.None` if it has no `from`.
+priv fn replaced(text: str, from: str, to: str) -> Option<str> {
+    let at = text.find(from) catch { std.NotFound { .. } => return .None }
+    let out = std.text.Builder.with_capacity(text.len())
+    let start: u64 = 0
+    loop {
+        out.push_str(text[start..at])
+        out.push_str(to)
+        start = at + from.len()
+        at = text.find_from(from, start) catch { std.NotFound { .. } => break }
+    }
+    out.push_str(text[start..text.len()])
+    .Some(out.finish())
+}
+
+/// Where `text` starts after white space.
+priv fn trimmed_start(text: str) -> u64 {
+    let at: u64 = 0
+    while at < text.len() {
+        let first = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(first.c) { break }
+        at += first.len
+    }
+    at
+}
+
+/// Where `text` ends before white space.
+priv fn trimmed_end(text: str) -> u64 {
+    let end = text.len()
+    while end > 0 {
+        let at = std.text.char_start_before(text, end)
+        if !std.text.is_whitespace(std.text.decode_char(text, at).c) { break }
+        end = at
+    }
+    end
+}
+
+priv fn passes(s: Source, mut st: State, v: Val, what: Test) -> bool needs { Host } fails { Error } {
+    match what {
+        .Boolean => v is .Bool(_)
+        .Defined => v != .Undefined
+        .Iterable => !(v is .Bool(_) | .Int(_) | .Number(_))
+        .Mapping => is_mapping(v)
+        .None => v == .None
+        .String => v is .Text(_)
+        .SameAs(other) => {
+            let other = eval(s, mut st, other)?
+            if is_list(v) || is_mapping(v) || kind(v) != kind(other) { return v == other }
+            is_whole(s, v) == is_whole(s, other) && equal(s, mut st, v, other)
+        }
+    }
+}
+
+priv fn is_whole(s: Source, v: Val) -> bool { number_of(s, v) is .Some(.Whole(_)) }
+
+/// What the filter or function `name` of the caller makes of `v`.
+priv fn ask_host(s: Source, mut st: State, name: str, v: Val, line: u32) -> Val needs { Host } fails { Error } {
+    let given = if v is .Text(t) { Val.Text(whole(s, mut st.texts, t)) } else { v }
+    let made = try {
+        match given {
+            .Undefined => Host.apply(name, .Undefined)?
+            .Text(t) => Host.apply(name, .Text(view_of(s, st.texts, t)))?
+            .Number(node) | .Array(node) | .Object(node) => Host.apply(name, .Json(s.nodes[node.to_u64()].value))?
+            _ => {
+                let value = json_of(s, mut st, given)
+                Host.apply(name, .Json(value))?
+            }
+        }
+    } catch { Refused { reason } => fail invalid(line, reason) }
+    .Text(if made is .Some(text) { make(mut st.texts, text) } else { display(s, mut st, given) })
+}
+
+/// `v` as a value of its own.
+priv fn json_of(s: Source, mut st: State, v: Val) -> std.json.Value {
+    match v {
+        .Undefined | .None => .Null
+        .Bool(value) => .Bool { value }
+        .Int(i) => .Number { value: std.json.Number { text: "$i" } }
+        .Text(t) => {
+            let t = whole(s, mut st.texts, t)
+            .Str { value: view_of(s, st.texts, t).to_owned() }
+        }
+        .Number(node) | .Array(node) | .Object(node) => s.nodes[node.to_u64()].value.to_owned()
+        _ => {
+            let keys: buf<str> = std.buf.new()
+            let items: buf<std.json.Value> = std.buf.new()
+            for i in 0..len_of(s, st, v) {
+                let item = element(s, mut st, v, i)
+                if is_mapping(v) {
+                    if item is .Text(key) { keys.push(view_of(s, st.texts, key).to_owned()) }
+                    item = item_of(s, mut st, v, item)
+                }
+                items.push(json_of(s, mut st, item))
+            }
+            if is_mapping(v) { .Object { keys, values: items } } else { .List { items } }
+        }
+    }
+}

@@ -1,0 +1,207 @@
+namespace outshine.model
+
+/// The most of `tokens` that fill pages.
+fn whole_pages(tokens: u64) -> u64 { tokens / outshine.gpu.PAGE_TOKENS * outshine.gpu.PAGE_TOKENS }
+
+/// A KV buffer whose slots are reused in turn, `width` elements each.
+@derive(Copy)
+pub struct Rows {
+    pub buffer: outshine.gpu.Buffer
+    pub slots: u64
+    pub width: u64
+}
+
+/// The keys and values of one conversation on the GPU.
+pub linear struct Sequence {
+    priv memory: outshine.gpu.Memory
+    /// Tokens it holds.
+    pub position: u64
+    /// Older positions have left the rings.
+    priv evicted: u64
+    /// One for each layer.
+    priv caches: Vec<outshine.gpu.KvCache>
+    /// The history of the global layers.
+    priv pages: outshine.gpu.Pages
+    /// Host memory for the draft tree of a pass.
+    priv tree: outshine.gpu.Buffer
+    priv window: u64
+    priv width: u64
+}
+
+/// For passes of up to `rows` rows, with `slots` positions in every ring.
+fn Sequence.new(c: TextConfig, pool: outshine.gpu.PagePool, max_context: u64, slots: u64, rows: u64) -> Sequence
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let memory = outshine.gpu.Memory.new()
+    errdefer outshine.gpu.Memory.close(move memory)
+    let layers = c.layer_types.len()
+    let table_bytes = outshine.gpu.Pages.table_bytes(max_context)
+    // One allocation, as each takes 2 MiB at least. The page table comes last, as it is not
+    // a multiple of eight bytes.
+    let codes = layers * outshine.gpu.CODES_BYTES
+    let tree_bytes = outshine.gpu.TREE_BYTES
+    let host = memory.alloc(codes + tree_bytes + table_bytes, .Pinned)?
+    let table = host.part(codes + tree_bytes, table_bytes)?
+    let pages = outshine.gpu.Pages.new(pool, table, max_context)?
+    let width = c.num_key_value_heads * c.head_dim
+    let caches: Vec<outshine.gpu.KvCache> = Vec.with_capacity(layers)
+    let paged: u64 = 0
+    for i in 0..layers {
+        let own = host.part(i * outshine.gpu.CODES_BYTES, outshine.gpu.CODES_BYTES)?
+        if c.is_sliding(i) {
+            let ring = outshine.gpu.Ring { slots, window: std.num.min(max_context, c.sliding_window) }
+            caches.push(outshine.gpu.KvCache.sliding(mut memory, own, ring, width, rows)?)
+        } else {
+            let ring = outshine.gpu.Ring { slots, window: max_context }
+            caches.push(outshine.gpu.KvCache.paged(mut memory, own, ring, width, pages, paged)?)
+            paged += 1
+        }
+    }
+    outshine.ensure(paged == outshine.gpu.PAGE_LAYERS) { "unsupported number of global layers" }?
+    Sequence {
+        memory,
+        position: 0,
+        evicted: 0,
+        caches,
+        pages,
+        tree: host.part(codes, tree_bytes)?,
+        window: c.sliding_window,
+        width,
+    }
+}
+
+/// Gives back its pages and memory.
+pub fn Sequence.close(move s: Sequence, mut pool: outshine.gpu.PagePool) needs { outshine.gpu.Kernels } {
+    s.release(mut pool, 0)
+    let Sequence { memory, .. } = s
+    outshine.gpu.Memory.close(move memory)
+}
+
+fn Sequence.advance(mut s: Sequence, rows: u64) {
+    if s.position == 0 { s.evicted = 0 }
+    s.position += rows
+    s.evicted = std.num.max(s.evicted, s.position.saturating_sub(s.caches[0].ring.slots))
+}
+
+/// The latest keys and values of every layer.
+pub fn Sequence.ring_kv(s: Sequence, access: outshine.gpu.Access) -> Vec<Rows>
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let rows: Vec<Rows> = Vec.with_capacity(2 * s.caches.len())
+    for kv in s.caches {
+        let (keys, values) = kv.buffers(access)?
+        rows.push(Rows { buffer: keys, slots: kv.ring.slots, width: s.width })
+        rows.push(Rows { buffer: values, slots: kv.ring.slots, width: s.width })
+    }
+    rows
+}
+
+/// Positions whose codes the pages hold. The rings hold the ones after them.
+pub fn Sequence.coded(s: Sequence) -> u64 needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    let coded = s.position
+    for kv in s.caches {
+        if kv.is_paged() { coded = std.num.min(coded, kv.coded()?) }
+    }
+    coded
+}
+
+/// Holds pages for `tokens` positions, and alone those that the next passes write.
+pub fn Sequence.reserve(mut s: Sequence, gpu: outshine.gpu.Gpu, mut pool: outshine.gpu.PagePool, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let coded = s.coded()?
+    s.pages.reserve(gpu, mut pool, coded, tokens)?
+}
+
+/// Free pages that `reserve` would take.
+pub fn Sequence.lacking(s: Sequence, pool: outshine.gpu.PagePool, tokens: u64) -> u64
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    s.pages.lacking(pool, s.coded()?, tokens)
+}
+
+/// Gives back the pages after those of the first `tokens` positions.
+pub fn Sequence.release(mut s: Sequence, mut pool: outshine.gpu.PagePool, tokens: u64) {
+    s.pages.release(mut pool, tokens)
+}
+
+/// The numbers of the pages that it holds, in the order of its positions.
+pub fn Sequence.pages(s: Sequence) -> [u16] { s.pages.numbers() }
+
+/// The buffer that holds page `i`, and where in it that starts, in elements.
+pub fn Sequence.page(s: Sequence, i: u64) -> (outshine.gpu.Buffer, u64) { s.pages.page(i) }
+
+pub fn Sequence.oldest_ring_token(s: Sequence) -> u64 { s.evicted }
+
+/// The caches hold a sequence of `position` tokens whose rings start at `oldest`, and the pages
+/// the codes of the first `coded` tokens.
+pub fn Sequence.resume_from(mut s: Sequence, position: u64, oldest: u64, coded: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    s.position = position
+    s.evicted = oldest
+    for kv in s.caches {
+        if kv.is_paged() { kv.set_coded(std.num.min(coded, position))? }
+    }
+}
+
+/// Keeps only whole pages of codes, of the first `tokens` tokens at most. Nothing can go on from
+/// them before the rings are filled.
+pub fn Sequence.keep_codes(mut s: Sequence, mut pool: outshine.gpu.PagePool, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let kept = whole_pages(std.num.min(tokens, s.coded()?))
+    s.release(mut pool, kept)
+    s.resume_from(kept, kept, kept)?
+}
+
+/// The next token at `position` can still read its whole sliding window.
+pub fn Sequence.can_resume(s: Sequence, position: u64) -> bool {
+    position <= s.position && (position + 1).saturating_sub(s.window) >= s.evicted
+}
+
+/// The conversations on the GPU, which share the pages of one pool.
+pub linear struct Sequences {
+    pub pool: outshine.gpu.PagePool
+    pub items: Vec<Sequence>
+}
+
+pub fn Sequences.new(move pool: outshine.gpu.PagePool) -> Sequences {
+    Sequences { pool, items: Vec.new_linear() }
+}
+
+pub fn Sequences.close(move all: Sequences) needs { outshine.gpu.Kernels } {
+    let Sequences { pool, items } = all
+    items.drain_with { move s => s.close(mut pool) }
+    outshine.gpu.PagePool.close(move pool)
+}
+
+/// Has sequence `to` take over the first `tokens` tokens of sequence `from`, which can resume
+/// there. Both hold the pages of these from then on.
+pub fn Sequences.copy_tokens(mut all: Sequences, gpu: outshine.gpu.Gpu, from: u64, to: u64, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    outshine.ensure(all.items[from].can_resume(tokens)) { "the rings start after the window" }?
+    // A failed copy must not leave a sequence that mixes both.
+    all.items[to].position = 0
+    let oldest = all.items[from].evicted
+    let source = all.items[from].ring_kv(.Read)?
+    let target = all.items[to].ring_kv(.WriteFrom(oldest))?
+    for i in 0..source.len() {
+        gpu.transfer(source[i].buffer, 0, target[i].buffer, 0, source[i].slots * source[i].width)?
+    }
+    let coded = std.num.min(all.items[from].coded()?, tokens)
+    let pages = all.items[from].pages.first(coded)
+    all.items[to].pages.share(mut all.pool, pages)?
+    all.items[to].resume_from(tokens, oldest, coded)?
+}
+
+/// `keep_codes` of sequence `to` with those of sequence `from`.
+pub fn Sequences.share_codes(mut all: Sequences, from: u64, to: u64, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let kept = whole_pages(std.num.min(tokens, all.items[from].coded()?))
+    let pages = all.items[from].pages.first(kept)
+    all.items[to].pages.share(mut all.pool, pages)?
+    all.items[to].resume_from(kept, kept, kept)?
+}

@@ -1,0 +1,345 @@
+namespace outshine.gpu
+
+/// Rows of the largest draft tree.
+pub const TREE_ROWS: u64 = 32
+
+/// Host memory that `store_tree` needs.
+pub const TREE_BYTES: u64 = TREE_ROWS * 5
+
+/// Writes the rows of a verify pass that form a draft tree to `tree`, where the kernels read
+/// them: the chunk rows each row reads (its ancestors and itself, as bits) and how many positions
+/// it sits after the first. `parents[row]` precedes `row`; row 0 is the root.
+pub fn store_tree(tree: Buffer, parents: [u64]) needs { Kernels } fails { outshine.Error } {
+    let rows = parents.len()
+    outshine.ensure(rows >= 1 && rows <= TREE_ROWS) { "invalid draft tree" }?
+    let reads: Vec<u32> = Vec.filled(TREE_ROWS, 1)
+    let depth: Vec<u8> = Vec.filled(TREE_ROWS, 0)
+    for row in 1..rows {
+        let parent = parents[row]
+        outshine.ensure(parent < row) { "invalid draft tree" }?
+        reads[row] = reads[parent] | (1 << row.to_u32())
+        depth[row] = depth[parent] + 1
+    }
+    let bytes: std.bytes.Bytes = .with_capacity(TREE_BYTES)
+    for bits in reads { bytes.push_u32_le(bits) }
+    bytes.push_bytes(depth)
+    tree.poke(0, bytes)?
+}
+
+/// The heads of an attention layer.
+@derive(Copy)
+pub struct Heads {
+    pub queries: u64
+    pub keys: u64
+    pub dim: u64
+}
+
+/// How attention normalizes and rotates queries and keys.
+@derive(Copy)
+pub struct Rotary {
+    pub eps: f32
+    pub theta: f32
+    pub multiplier: f32
+}
+
+/// The projections of the rows of a pass, and where attention puts its output.
+@derive(Copy)
+pub struct AttentionRows {
+    pub q: Buffer
+    pub k: Buffer
+    pub v: Buffer
+    pub gate: Buffer
+    pub out: Buffer
+}
+
+fn AttentionRows.fit(a: AttentionRows, rows: u64, heads: Heads) fails { outshine.Error } {
+    a.q.fits(rows * heads.queries * heads.dim)?
+    a.gate.fits(rows * heads.queries * heads.dim)?
+    a.out.fits(rows * heads.queries * heads.dim)?
+    a.k.fits(rows * heads.keys * heads.dim)?
+    a.v.fits(rows * heads.keys * heads.dim)?
+}
+
+/// Keys and values of `cache` as the kernels take them.
+fn KvCache.ring_buffers(c: KvCache, access: Access, heads: Heads) -> (Buffer, Buffer)
+    needs { Kernels } fails { outshine.Error }
+{
+    let (kc, vc) = c.buffers(access)?
+    kc.fits(c.ring.slots * heads.keys * heads.dim)?
+    vc.fits(c.ring.slots * heads.keys * heads.dim)?
+    (kc, vc)
+}
+
+/// Normalizes and rotates `rows` rows of a pass in place and appends their keys and values to the
+/// cache. `tree` is from `store_tree`, for rows that are not consecutive tokens.
+pub fn Gpu.prepare_qk(
+    g: Gpu,
+    a: AttentionRows,
+    cache: KvCache,
+    pos: u64,
+    rows: u64,
+    heads: Heads,
+    rotary: Rotary,
+    tree: Option<Buffer> = .None,
+) needs { Kernels } fails { outshine.Error } {
+    outshine.ensure(heads.dim == 128) { "unsupported rotary head size" }?
+    a.q.fits(rows * heads.queries * heads.dim)?
+    a.k.fits(rows * heads.keys * heads.dim)?
+    a.v.fits(rows * heads.keys * heads.dim)?
+    // Longer chunks would evict keys that their first rows still read.
+    outshine.ensure(cache.holds(pos, rows)) { "chunk exceeds KV ring" }?
+    let (kc, vc) = cache.ring_buffers(.WriteFrom(pos), heads)?
+    let (first, count) = positions(pos, rows)?
+    check(Kernels.prepare_tree_qk(
+        a.q.p(), a.k.p(), a.v.p(), kc.p(), vc.p(), count, int(heads.queries)?, int(heads.keys)?,
+        first, int(cache.ring.slots)?, rotary.eps, rotary.theta, rotary.multiplier,
+        place(tree),
+    ))?
+}
+
+/// Attention of `rows` rows of a pass over their cache.
+pub fn Gpu.prefill_attention(
+    g: Gpu,
+    a: AttentionRows,
+    cache: KvCache,
+    pos: u64,
+    rows: u64,
+    heads: Heads,
+    tree: Option<Buffer> = .None,
+) needs { Kernels } fails { outshine.Error } {
+    outshine.ensure(
+        heads.dim == 128 && heads.keys > 0 && heads.queries >= heads.keys
+            && heads.queries % heads.keys == 0,
+    ) { "unsupported attention dimensions" }?
+    let ring = cache.ring
+    outshine.ensure((cache.is_paged() || ring.valid()) && cache.holds(pos, rows)) { "invalid KV ring" }?
+    a.fit(rows, heads)?
+    let (kc, vc) = cache.ring_buffers(.Read, heads)?
+    let (first, count) = positions(pos, rows)?
+    check(Kernels.tree_attention(
+        a.q.p(), a.k.p(), a.v.p(), kc.p(), vc.p(), a.out.p(), first, count, int(ring.slots)?,
+        int(ring.window)?, int(heads.queries)?, int(heads.keys)?, int(heads.dim)?, g.ctx,
+        a.gate.p(), place(tree), cache.codes.p(),
+    ))?
+}
+
+/// Encodes `rows` keys and values from `pos` on for later passes, as `prefill_attention` over
+/// them would. `prepare_qk` has written them to `cache`.
+pub fn Gpu.encode_history(g: Gpu, k: Buffer, v: Buffer, cache: KvCache, pos: u64, rows: u64, heads: Heads)
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(cache.is_paged() && cache.holds(pos, rows)) { "invalid KV ring" }?
+    k.fits(rows * heads.keys * heads.dim)?
+    v.fits(rows * heads.keys * heads.dim)?
+    let (kc, vc) = cache.ring_buffers(.Read, heads)?
+    let (first, count) = positions(pos, rows)?
+    let ring = cache.ring
+    check(Kernels.encode_history(
+        k.p(), v.p(), kc.p(), vc.p(), first, count, int(ring.slots)?, int(ring.window)?, g.ctx,
+        cache.codes.p(),
+    ))?
+}
+
+/// The `rows` rows of a conversation from `pos` on in a pass that several share.
+pub fn KvCache.lane(c: KvCache, pos: u64, rows: u64, heads: Heads, tree: Option<Buffer>) -> Lane
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(c.holds(pos, rows)) { "chunk exceeds KV ring" }?
+    let (kc, vc) = c.ring_buffers(.WriteFrom(pos), heads)?
+    let (first, count) = positions(pos, rows)?
+    Lane {
+        kc: kc.p(),
+        vc: vc.p(),
+        codes: c.codes.p(),
+        tree: place(tree) ?? NOWHERE,
+        pos: first,
+        rows: count,
+        capacity: int(c.ring.slots)?,
+        window: int(c.ring.window)?,
+    }
+}
+
+/// Rows of a pass whose partial sums fit the `CA_PARTIAL` bytes of the kernels, `CA_RECORD` for
+/// each head of a row.
+const MOST_LANE_ROWS: u64 = (128 << 20) / (32 * 520)
+
+/// `prepare_qk` and `prefill_attention` for the rows of several conversations, which follow each
+/// other in the pass, in the launches of one.
+pub fn Gpu.attend_lanes(g: Gpu, a: AttentionRows, lanes: [Lane], heads: Heads, rotary: Rotary)
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(heads.queries == 32 && heads.keys == 2 && heads.dim == 128) {
+        "unsupported attention dimensions"
+    }?
+    let rows: u64 = 0
+    for l in lanes { rows += l.rows.to_u64() }
+    outshine.ensure(rows <= MOST_LANE_ROWS) { "too many rows in a pass" }?
+    a.fit(rows, heads)?
+    check(Kernels.lane_attention(
+        g.ctx, a.q.p(), a.k.p(), a.v.p(), a.gate.p(), a.out.p(), lanes, int(lanes.len())?,
+        rotary.eps, rotary.theta, rotary.multiplier,
+    ))?
+}
+
+/// Bytes that `decode_attention` needs for so many query heads.
+pub fn attention_workspace(queries: u64) -> u64 needs { Kernels } fails { outshine.Error } {
+    Kernels.attention_workspace(int(queries)?)
+}
+
+/// Single-token decode from the raw projections: prepares q and k, appends k and v to the cache
+/// ring and attends.
+pub fn Gpu.decode_attention(
+    g: Gpu,
+    a: AttentionRows,
+    cache: KvCache,
+    workspace: Buffer,
+    pos: u64,
+    heads: Heads,
+    rotary: Rotary,
+) needs { Kernels } fails { outshine.Error } {
+    let ring = cache.ring
+    outshine.ensure(
+        heads.dim == 128 && ring.valid() && heads.keys > 0 && heads.queries % heads.keys == 0,
+    ) { "unsupported attention dimensions" }?
+    outshine.ensure(workspace.bytes >= attention_workspace(heads.queries)?) {
+        "attention workspace too small"
+    }?
+    a.fit(1, heads)?
+    let (kc, vc) = cache.ring_buffers(.WriteFrom(pos), heads)?
+    let (first, _) = positions(pos, 1)?
+    check(Kernels.decode_attention(
+        a.q.p(), a.k.p(), a.v.p(), kc.p(), vc.p(), a.out.p(), workspace.p(), a.gate.p(), first,
+        int(ring.slots)?, int(ring.window)?, int(heads.queries)?, int(heads.keys)?,
+        int(heads.dim)?, rotary.eps, rotary.theta, rotary.multiplier,
+    ))?
+}
+
+/// Rotates `rows` rows from row `first` on, the first of them at `pos`.
+pub fn Gpu.rope_rows(g: Gpu, x: Buffer, first: u64, rows: u64, heads: u64, dim: u64, pos: u64, theta: f32)
+    needs { Kernels } fails { outshine.Error }
+{
+    let from = x.at(first * heads * dim, rows * heads * dim)?
+    let (start, count) = positions(pos, rows)?
+    check(Kernels.rope_rows(from, count, int(heads)?, int(dim)?, start, theta, 1.0))?
+}
+
+/// Appends `rows` rows of `width` elements to rings of `cap` rows.
+pub fn Gpu.cache_rows(g: Gpu, k: Buffer, v: Buffer, kc: Buffer, vc: Buffer, pos: u64, rows: u64, cap: u64, width: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    k.fits(rows * width)?
+    v.fits(rows * width)?
+    kc.fits(cap * width)?
+    vc.fits(cap * width)?
+    outshine.ensure(cap > 0) { "empty cache" }?
+    let (first, count) = positions(pos, rows)?
+    check(Kernels.cache_rows(k.p(), v.p(), kc.p(), vc.p(), first, count, int(cap)?, int(width)?))?
+}
+
+/// A buffer whose rows are reused in turn.
+@derive(Copy)
+pub struct RowRing {
+    pub buffer: Buffer
+    pub slots: u64
+}
+
+/// Moves rows `pos + kept[i]` of every buffer to `pos + i`. Each buffer holds `width` elements
+/// per row.
+pub fn Gpu.keep_rows(g: Gpu, rings: [RowRing], pos: u64, width: u64, kept: [u64])
+    needs { Kernels } fails { outshine.Error }
+{
+    let rows: Vec<u8> = Vec.with_capacity(kept.len())
+    let next: u64 = 0
+    for row in kept {
+        outshine.ensure(row >= next) { "kept rows must ascend" }?
+        outshine.ensure(row <= std.u8.MAX.to_u64()) { "kept row outside a pass" }?
+        next = row + 1
+        rows.push(row.to_u8())
+    }
+    let (first, _) = positions(pos, next)?
+    let buffers: Vec<Address> = Vec.with_capacity(rings.len())
+    let slots: Vec<i32> = Vec.with_capacity(rings.len())
+    for r in rings {
+        outshine.ensure(next <= r.slots) { "kept row outside buffer" }?
+        r.buffer.fits(r.slots * width)?
+        buffers.push(r.buffer.p())
+        slots.push(int(r.slots)?)
+    }
+    let count = int(rings.len())?
+    check(Kernels.keep_rows(buffers, slots, count, first, int(width)?, rows, int(kept.len())?))?
+}
+
+/// Has the GPU find the likeliest token and write it to `id`.
+pub fn Gpu.queue_argmax(g: Gpu, logits: Buffer, id: Buffer, width: u64, step: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    logits.fits(width)?
+    outshine.ensure(id.bytes >= 4) { "token buffer too small" }?
+    check(Kernels.argmax(g.ctx, logits.p(), id.p(), int(width)?, int(step % 2)?))?
+}
+
+pub fn Gpu.wait_argmax(g: Gpu, step: u64, width: u64) -> u32
+    needs { Kernels } fails { outshine.Error }
+{
+    let token: u32 = 0
+    check(Kernels.wait_argmax(g.ctx, int(step % 2)?, mut token))?
+    if token.to_u64() >= width { fail .Failed("invalid greedy token") }
+    token
+}
+
+/// Tokens that `top64` ranks for each row.
+pub const TOP: u64 = 64
+
+/// The `TOP` likeliest tokens of each of `rows` rows, best first.
+pub fn Gpu.top64(g: Gpu, logits: Buffer, vocab: u64, rows: u64) -> Vec<Candidate>
+    needs { Kernels } fails { outshine.Error }
+{
+    logits.fits(rows * vocab)?
+    let ranked: Vec<Candidate> = Vec.filled(rows * TOP, Candidate { logit: 0.0, id: 0 })
+    check(Kernels.top64(g.ctx, logits.p(), int(vocab)?, int(rows)?, mut ranked))?
+    for c in ranked {
+        if !c.logit.is_finite() || c.id.to_u64() >= vocab { fail .Failed("invalid verification logits") }
+    }
+    ranked
+}
+
+/// Rotates the queries or keys of a grid of patches that is `grid_w` wide.
+pub fn Gpu.vision_rope(g: Gpu, x: Buffer, tokens: u64, heads: u64, dim: u64, grid_w: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.fits(tokens * heads * dim)?
+    outshine.ensure(dim > 0 && dim % 4 == 0 && grid_w > 0) { "invalid vision rotary shape" }?
+    check(Kernels.vision_rope(x.p(), int(tokens)?, int(heads)?, int(dim)?, int(grid_w)?, 10000.0))?
+}
+
+/// `scores` and `prob` hold the scores of `rows` queries, as many as one step takes.
+pub fn Gpu.vision_attention(
+    g: Gpu,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    out: Buffer,
+    scores: Buffer,
+    prob: Buffer,
+    rows: u64,
+    tokens: u64,
+    heads: u64,
+    dim: u64,
+    grid_w: u64,
+    window: bool,
+) needs { Kernels } fails { outshine.Error } {
+    let values = tokens * heads * dim
+    q.fits(values)?
+    k.fits(values)?
+    v.fits(values)?
+    out.fits(values)?
+    // The C side takes `rows` queries at a time until none are left.
+    outshine.ensure(rows > 0 && grid_w > 0) { "invalid vision attention shape" }?
+    outshine.ensure(scores.bytes >= rows * tokens * 4) { "score buffer too small" }?
+    prob.fits(rows * tokens)?
+    let windowed: i32 = if window { 1 } else { 0 }
+    check(Kernels.vision_attention(
+        g.ctx, q.p(), k.p(), v.p(), out.p(), scores.p(), prob.p(), int(rows)?, int(tokens)?,
+        int(heads)?, int(dim)?, int(grid_w)?, windowed,
+    ))?
+}

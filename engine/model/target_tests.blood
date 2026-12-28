@@ -1,0 +1,603 @@
+/// Tests that need the target checkpoint and the whole GPU: `blood test --release --tag gpu`.
+namespace outshine.model
+
+/// Rows of a chain tree with the longest copy.
+const COPIED: u64 = outshine.speculative.BLOCK + outshine.copy.LONG_EXTENSION
+
+/// Width of the taps of a row.
+fn Model.taps(m: Model) -> u64 { TAPS * m.config.hidden_size }
+
+pub fn root() -> str needs { std.sys.Env } {
+    std.sys.Env.var("OUTSHINE_MODEL") ?? "models/Muse-Glimmer-1.5-30B-NVFP4"
+}
+
+/// A model with one sequence, without the engine around it.
+pub linear struct Bench {
+    pub m: Model
+    pub all: Sequences
+}
+
+pub bundle Lab = { outshine.gpu.Work, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+
+pub fn Bench.load(context: u64, chunk: u64 = 512) -> Bench needs { Lab } fails { outshine.Error } {
+    let m = Model.load(root(), context, chunk)?
+    errdefer Model.close(move m)
+    let all = Sequences.new(outshine.gpu.PagePool.new(4 * context)?)
+    errdefer Sequences.close(move all)
+    if chunk > 1 { m.enable_dflash()? }
+    let _ = m.add_sequence(mut all)?
+    Bench { m, all }
+}
+
+pub fn Bench.close(move b: Bench) needs { outshine.gpu.Kernels } {
+    let Bench { m, all } = b
+    Sequences.close(move all)
+    Model.close(move m)
+}
+
+fn Bench.prefill(mut b: Bench, ids: [u32]) -> Vec<f32> needs { Lab } fails { outshine.Error } {
+    b.m.prefill(mut b.all, 0, ids, { _, _, _ => {} })?
+}
+
+fn Bench.verify(mut b: Bench, tree: outshine.speculative.Tree) -> Scores needs { Lab } fails { outshine.Error } {
+    b.m.verify(mut b.all, [Drafts { sequence: 0, tree: tree.clone() }])?
+}
+
+pub fn Bench.keep(mut b: Bench, path: [u64]) needs { Lab } fails { outshine.Error } {
+    let _ = b.m.keep(mut b.all.items[0], 0, path)?
+}
+
+/// The 64 likeliest next tokens after each row of the tree.
+fn Bench.candidates(mut b: Bench, tree: outshine.speculative.Tree) -> Vec<outshine.sampling.Ranked>
+    needs { Lab } fails { outshine.Error }
+{
+    let rows = b.m.verify_hidden(mut b.all, [Drafts { sequence: 0, tree: tree.clone() }])?
+    b.m.ranked(0, rows)?
+}
+
+fn Bench.features(b: Bench) -> Vec<f32> needs { Lab } fails { outshine.Error } { features(b.m)? }
+
+fn features(m: Model) -> Vec<f32> needs { Lab } fails { outshine.Error } {
+    let (buffer, rows) = m.draft_features()?
+    buffer.to_floats(rows * m.taps())?
+}
+
+fn walk_exact(
+    mut sampler: outshine.sampling.Sampler,
+    tree: outshine.speculative.Tree,
+    rows: [outshine.sampling.Ranked],
+) -> outshine.speculative.Walk needs { std.Log } fails { outshine.Error } {
+    sampler.walk(tree, { row => rows[row].clone() }, { _ => fail .Failed("the rows are exact") })?
+}
+
+pub fn chain(tokens: [u32]) -> outshine.speculative.Tree { .chain(tokens[0], tokens[1..]) }
+
+pub fn first(rows: u64) -> Vec<u64> { Vec.from_fn(rows, { i => i }) }
+
+/// Longer than the sliding window.
+fn numbers() -> Vec<u32> { Vec.from_fn(2100, { i => (1000 + i * 7919 % 50000).to_u32() }) }
+
+/// This repository's own source as tokens.
+pub fn source() -> Vec<u32> needs { Lab } fails { outshine.Error } {
+    let text = std.sys.Fs.read_text("kernels/engine.cu") catch { _ => fail .Failed("run this in the root of the repository") }
+    outshine.prompt.Prompt.load(root())?.encode(text)
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a sampled verify pass matches draws from the full vocabulary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(4096)?
+        defer b.close()
+        let ids = numbers()
+        let width = b.m.config.vocab_size
+        for n in [1u64, 7, 12, 16, 17, 32, COPIED] {
+            let tree = chain(ids[..n])
+            let scores = b.verify(tree)?
+            let sampler = outshine.sampling.Sampler.new(1.0, 0.95, 64, 0x8ebb_c34a_8823_1d65)
+            let walk = b.m.walk(scores, 0, tree, mut sampler)?
+            let winners = b.m.ranked(0, n)?
+            let rows = b.m.target()?.logits.to_floats(n * width)?
+            let reference = outshine.sampling.Sampler.new(1.0, 0.95, 64, 0x8ebb_c34a_8823_1d65)
+            let draws: Vec<u32> = []
+            for row in 0..n {
+                let logits = rows.slice(row * width, (row + 1) * width)
+                let best = logits[winners[row].top[0].id.to_u64()]
+                assert logits.all({ x => x <= best })
+                for x in mut logits { x = b.m.config.softcap(x) }
+                draws.push(reference.sample(logits)?)
+            }
+            let accepted: u64 = 0
+            while accepted + 1 < n && ids[accepted + 1] == draws[accepted] { accepted += 1 }
+            assert walk == outshine.speculative.Walk { path: first(accepted + 1), next: draws[accepted] }
+            let drawn = outshine.speculative.Tree.chain(ids[0], draws[..n - 1])
+            let again = outshine.sampling.Sampler.new(1.0, 0.95, 64, 0x8ebb_c34a_8823_1d65)
+            let walk = walk_exact(mut again, drawn, winners)?
+            assert walk == outshine.speculative.Walk { path: first(n), next: draws[n - 1] }
+            b.keep(first(accepted + 1))?
+        }
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a draw after a token matches one from the full vocabulary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(4096)?
+        defer b.close()
+        let prompt = numbers().slice(0, 40)
+        // The last takes more tokens than the GPU ranks.
+        for (temperature, top_p, top_k) in [(0.0f32, 1.0f32, 1u64), (1.0, 0.95, 64), (1.0, 1.0, 1000)] {
+            let sampler = outshine.sampling.Sampler.new(temperature, top_p, top_k, 7)
+            let reference = outshine.sampling.Sampler.new(temperature, top_p, top_k, 7)
+            b.all.items[0].position = 0
+            b.m.read(mut b.all, 0, prompt, Embeddings.none(), .Logits)?
+            let token = b.m.draw_after(prompt.len(), mut sampler)?
+            assert token == reference.sample(b.m.pass_logits(prompt.len())?)?
+            for _ in 0..16 {
+                b.m.step(mut b.all, 0, token)?
+                token = b.m.draw(mut sampler)?
+                assert token == reference.sample(b.m.step_logits()?)?
+            }
+        }
+    }
+}
+
+/// Reads `ids` and returns the position and rows of each pass that `observe` saw.
+fn observed(mut m: Model, mut all: Sequences, ids: [u32]) -> Vec<(u64, u64)> needs { Lab } fails { outshine.Error } {
+    let seen: Vec<(u64, u64)> = []
+    let _ = m.prefill(mut all, 0, ids, { m, s, rows =>
+        let f = features(m)?
+        let hidden = m.config.hidden_size
+        outshine.ensure(m.draft_features()?.1 == rows && f.all({ v => v.is_finite() })) { "no taps" }?
+        // Each tap is a distinct layer's output, not one copy repeated.
+        outshine.ensure(f.slice(0, hidden) != f.slice((TAPS - 1) * hidden, TAPS * hidden)) { "one tap repeated" }?
+        seen.push((s.position, rows))
+    })?
+    seen
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "an observed prefill reports each chunk with its taps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(4096)?
+        defer b.close()
+        let seen = observed(mut b.m, mut b.all, numbers())?
+        assert seen == [(512, 512), (1024, 512), (1536, 512), (2048, 512), (2100, 52)]
+    }
+}
+
+/// Reads a prompt in five passes, of which all but the last compute `next`. Returns the logits
+/// after it and what a verify pass then ranks.
+fn Bench.in_passes(mut b: Bench, next: Next) -> (Vec<f32>, Vec<outshine.sampling.Ranked>)
+    needs { Lab } fails { outshine.Error }
+{
+    // A few rows take other kernels, and the third pass starts inside a tile.
+    let passes: Vec<u64> = [512, 9, 512, 300, 200]
+    let ids = numbers()
+    b.all.items[0].position = 0
+    let start: u64 = 0
+    for i in 0..passes.len() {
+        let computed = if i + 1 == passes.len() { Next.Logits } else { next }
+        b.m.read(mut b.all, 0, ids[start..start + passes[i]], Embeddings.none(), computed)?
+        assert (try b.m.pass_logits(passes[i])).is_ok() == (computed == .Logits)
+        start += passes[i]
+    }
+    let logits = b.m.pass_logits(passes[passes.len() - 1])?
+    let drafts: Vec<u32> = Vec.from_fn(31, { i => 2000 + i.to_u32() })
+    let ranked = b.candidates(.chain(1999, drafts))?
+    b.keep([])?
+    (logits, ranked)
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a pass without outputs leaves what later passes read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(4096)?
+        defer b.close()
+        let expected = b.in_passes(.Logits)?
+        assert b.in_passes(.Tokens)? == expected
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "the verify head matches the decode head" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(4096)?
+        defer b.close()
+        let ids = numbers()
+        let tokens: Vec<u32> = [outshine.sampling.likeliest(b.prefill(ids)?)?]
+        for id in 2000u32..2015 { tokens.push(id) }
+        let ranked = b.candidates(chain(tokens))?
+        assert b.all.items[0].position == ids.len() + tokens.len()
+        let hidden = b.m.config.hidden_size
+        let greedy = outshine.sampling.Sampler.new(0.0, 1.0, 1, 1)
+        for row in 0..tokens.len() {
+            b.m.gpu.transfer(b.m.chunk()?.x, row * hidden, b.m.a.x, 0, hidden)?
+            let drawn = redraw(greedy, ranked[row..row + 1])?[0]
+            assert drawn == outshine.sampling.likeliest(b.m.step_logits()?)?
+        }
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "rejected rows leave the window intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(4096)?
+        defer b.close()
+        let ids = numbers()
+        let _ = b.prefill(ids)?
+        let tree = chain(Vec.from_fn(16, { i => 3000 + i.to_u32() }))
+        let ranked = b.candidates(tree)?
+        let taps = b.features()?
+        b.keep([])?
+        assert b.all.items[0].position == ids.len()
+        assert b.candidates(tree)? == ranked
+        assert b.features()? == taps
+        b.keep(first(5))?
+        assert b.all.items[0].position == ids.len() + 5
+        assert (try b.keep([])).is_err()
+    }
+}
+
+/// Total variation distance between the draws at temperature 1 after two rows.
+fn apart(a: outshine.sampling.Ranked, b: outshine.sampling.Ranked) -> f32 {
+    let (total_a, total_b) = (weight(a), weight(b))
+    let shared: f32 = 0.0
+    for x in a.top {
+        for y in b.top {
+            if x.id == y.id {
+                let p = std.f32.exp(x.logit - a.top[0].logit) / total_a
+                shared += std.num.min(p, std.f32.exp(y.logit - b.top[0].logit) / total_b)
+            }
+        }
+    }
+    1.0 - shared
+}
+
+fn weight(row: outshine.sampling.Ranked) -> f32 {
+    let total: f32 = 0.0
+    for c in row.top { total += std.f32.exp(c.logit - row.top[0].logit) }
+    total
+}
+
+fn mean(xs: [f32]) -> f32 {
+    let total: f32 = 0.0
+    for x in xs { total += x }
+    total / xs.len.to_f32()
+}
+
+/// How far the rows `a` are on average from the rows `b`.
+fn mean_apart(a: [outshine.sampling.Ranked], b: [outshine.sampling.Ranked]) -> f32 {
+    mean(Vec.from_fn(std.num.min(a.len, b.len), { i => apart(a[i], b[i]) }))
+}
+
+/// Three branches of different depth under the anchor, 16 rows in all, over consecutive tokens of
+/// `text`.
+fn bushy(text: [u32]) -> outshine.speculative.Tree {
+    let tree = outshine.speculative.Tree.new(text[0])
+    let parents: Vec<u64> = [0, 1, 0, 2, 3, 0, 4, 6, 5, 7, 9, 8, 11, 10, 13]
+    for i in 0..parents.len() { let _ = tree.push(parents[i], text[i + 1]) }
+    tree
+}
+
+fn path(tree: outshine.speculative.Tree, row: u64) -> Vec<u64> {
+    let path: Vec<u64> = [row]
+    while path[path.len() - 1] != 0 { path.push(tree.parents()[path[path.len() - 1]]) }
+    path.reverse()
+    path
+}
+
+/// The tokens on `path`, then the tree's other tokens: a chain pass of the tree's size whose first
+/// rows are the path.
+fn laid_out(tree: outshine.speculative.Tree, path: Vec<u64>) -> Vec<u32> {
+    let tokens: Vec<u32> = []
+    for row in path { tokens.push(tree.tokens()[row]) }
+    for row in 0..tree.rows() { if !path.contains(row) { tokens.push(tree.tokens()[row]) } }
+    tokens
+}
+
+/// A tree row must score as the last row of the chain of its path: it reads its ancestors and
+/// nothing else of the pass. With the same tokens in the same slots it scores to the bit alike, in a
+/// short pass too. Other slots change the order in which attention adds up the keys, which must
+/// matter less than leaving out a token.
+@tag("gpu")
+@timeout(ms: 600000)
+test "tree rows score as the chains of their paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(8192)?
+        defer b.close()
+        let ids = source()?
+        // Before 4,096 tokens every layer multiplies in BF16; after, global attention reads its
+        // history as bytes.
+        for end in [2100u64, 4600] {
+            let start = b.all.items[0].position
+            let _ = b.prefill(ids[start..end])?
+            let tree = bushy(ids[end..end + 16])
+            let scored = b.candidates(tree)?
+            b.keep([])?
+            // Another token in one row reaches that row and its descendants only.
+            for changed in 0..tree.rows() {
+                let text = ids.slice(end, end + 16)
+                text[changed] += 1
+                let other = b.candidates(bushy(text))?
+                b.keep([])?
+                for row in 0..tree.rows() {
+                    assert path(tree, row).contains(changed) == (other[row] != scored[row])
+                }
+            }
+            let (branch, fewer): (Vec<f32>, Vec<f32>) = ([], [])
+            let in_place: u64 = 0
+            for row in 1..tree.rows() {
+                let path = path(tree, row)
+                let last = path.len() - 1
+                let tokens = laid_out(tree, path)
+                let full = b.candidates(chain(tokens))?
+                b.keep([])?
+                branch.push(apart(scored[row], full[last]))
+                let alone = b.candidates(chain(tokens[..last + 1]))?
+                b.keep([])?
+                assert alone[last] == full[last]
+                if path == first(last + 1) {
+                    in_place += 1
+                    assert scored[row] == full[last]
+                }
+                if last > 1 {
+                    let _ = tokens.remove(1)?
+                    let other = b.candidates(chain(tokens))?
+                    b.keep([])?
+                    fewer.push(apart(other[last - 1], full[last]))
+                }
+            }
+            assert in_place > 0
+            assert mean(branch) * 2.0 < mean(fewer)
+        }
+    }
+}
+
+/// What a round leaves of a conversation.
+@derive(Eq)
+struct Round {
+    position: u64
+    ranked: Vec<outshine.sampling.Ranked>
+    taps: Vec<f32>
+    /// The taps of the kept rows, at the place that `keep` returned.
+    moved: Vec<f32>
+}
+
+/// Runs two rounds of the conversations of each group in passes of their own, the second of which
+/// reads what the first one kept.
+fn Bench.rounds(
+    mut b: Bench,
+    groups: [Vec<u64>],
+    ids: [u32],
+    starts: [u64],
+    trees: [outshine.speculative.Tree],
+    kept: [Vec<u64>],
+) -> Vec<Vec<Round>> needs { Lab } fails { outshine.Error } {
+    let results: Vec<Vec<Round>> = Vec.from_fn(trees.len, { _ => [] })
+    let width = b.m.taps()
+    for group in groups {
+        for at in 0..group.len() {
+            b.all.items[at].position = 0
+            let _ = b.m.prefill(mut b.all, at, ids[..starts[group[at]]], { _, _, _ => {} })?
+        }
+        for _ in 0..2 {
+            let parts: Vec<Drafts> = Vec.from_fn(group.len(), { at => Drafts { sequence: at, tree: trees[group[at]].clone() } })
+            let rows = b.m.verify_hidden(mut b.all, parts)?
+            let ranked = b.m.ranked(0, rows)?
+            let taps = b.features()?
+            for at in 0..group.len() {
+                let i = group[at]
+                let first = b.m.keep(mut b.all.items[at], at, kept[i])?
+                let end = first + trees[i].rows()
+                results[i].push(Round {
+                    position: b.all.items[at].position
+                    ranked: ranked.slice(first, end)
+                    taps: taps.slice(first * width, end * width)
+                    moved: b.features()?.slice(first * width, (first + kept[i].len()) * width)
+                })
+            }
+        }
+    }
+    results
+}
+
+/// What the rows of a conversation score, and what it keeps of them, must not depend on the
+/// conversations beside it or its place among them, and must be what a pass of its own gives but for
+/// rounding, as that one takes other kernels.
+@tag("gpu")
+@timeout(ms: 600000)
+test "conversations in one pass score as alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(8192)?
+        defer b.close()
+        for _ in 0..3 { let _ = b.m.add_sequence(mut b.all)? }
+        let ids = source()?
+        let starts: Vec<u64> = [2100, 700, 4600, 90]
+        let trees: Vec<outshine.speculative.Tree> = []
+        for start in starts {
+            let tree = bushy(ids[start..start + 16])
+            tree.extend(ids[start + 16..start + 32])
+            trees.push(tree)
+        }
+        let kept: Vec<Vec<u64>> = [[0, 3, 7], [0, 2], [], [0, 1, 3]]
+        let together = b.rounds([[0, 1, 2, 3]], ids, starts, trees, kept)?
+        assert b.rounds([[2, 0, 3, 1]], ids, starts, trees, kept)? == together
+        let alone = b.rounds([[0], [1], [2], [3]], ids, starts, trees, kept)?
+        for i in 0..4 {
+            for round in 0..2 {
+                assert alone[i][round].position == together[i][round].position
+                assert mean_apart(alone[i][round].ranked, together[i][round].ranked) < 0.2
+            }
+        }
+    }
+}
+
+/// Above a row's limit the head's copy must rank the tokens the head ranks, and few draws may need
+/// the head.
+@tag("gpu")
+@timeout(ms: 600000)
+test "the copy of the head ranks as the head above its limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(8192)?
+        defer b.close()
+        assert b.m.screen_head()?
+        let ids = source()?
+        let start: u64 = 2100
+        let _ = b.prefill(ids[..start])?
+        let open: Vec<u64> = [0, 0]
+        for pass in 0..20 {
+            let at = start + pass * COPIED
+            let _ = b.m.verify_hidden(mut b.all, [Drafts { sequence: 0, tree: chain(ids[at..at + COPIED]) }])?
+            let .Some(screen) = b.m.target()?.screen else { fail outshine.Error.Failed("no copy") }
+            let scores = b.m.screened(screen, COPIED)?
+            let exact = b.m.ranked(0, COPIED)?
+            for row in 0..COPIED {
+                let listed = scores.row(row, b.m.config)?
+                for c in exact[row].top {
+                    // The two sum in different orders, which may round to neighbours.
+                    let step = std.f32.abs(c.logit) / 128.0
+                    if c.logit <= listed.limit + step { continue }
+                    let nearest = std.f32.INFINITY
+                    for l in listed.top { if l.id == c.id { nearest = std.f32.abs(l.logit - c.logit) } }
+                    assert nearest <= step
+                }
+                for i in 0..2 {
+                    let sampler = outshine.sampling.Sampler.new(if i == 0 { 0.0 } else { 1.0 }, 0.95, 64, 1 + row)
+                    let _ = sampler.walk(outshine.speculative.Tree.new(0), { _ => listed.clone() }, { _ =>
+                        open[i] += 1
+                        exact[row].clone()
+                    })?
+                }
+            }
+            b.keep(first(COPIED))?
+        }
+        assert open[0] == 0
+        assert open[1] * 20 < 20 * COPIED
+    }
+}
+
+/// What the rows of `tokens` score in chain passes of `rows` rows from the current position on.
+fn Bench.chained(mut b: Bench, tokens: [u32], rows: u64) -> Vec<outshine.sampling.Ranked>
+    needs { Lab } fails { outshine.Error }
+{
+    let start = b.all.items[0].position
+    let scored: Vec<outshine.sampling.Ranked> = []
+    let at: u64 = 0
+    while at < tokens.len {
+        let end = std.num.min(at + rows, tokens.len)
+        scored.append_move(b.candidates(chain(tokens[at..end]))?)
+        b.keep(first(end - at))?
+        at = end
+    }
+    b.all.items[0].position = start
+    scored
+}
+
+/// The rows a copy adds to a chain must score as they do in passes of a tree's rows, within what two
+/// ways of cutting a sequence into such passes differ by.
+@tag("gpu")
+@timeout(ms: 600000)
+test "rows past a tree score as in shorter passes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let b = Bench.load(8192)?
+        defer b.close()
+        let ids = source()?
+        let start: u64 = 2100
+        let _ = b.prefill(ids[..start])?
+        let tokens = ids.slice(start, start + COPIED)
+        let long = b.chained(tokens, COPIED)?
+        let whole = b.chained(tokens, outshine.gpu.TREE_ROWS)?
+        let short = b.chained(tokens, 5)?
+        let past = outshine.gpu.TREE_ROWS
+        assert mean_apart(long[past..], whole[past..]) < 3.0 * mean_apart(short[past..], whole[past..])
+    }
+}
+
+/// The next draws of a request, each from the row given for it.
+fn redraw(sampler: outshine.sampling.Sampler, rows: [outshine.sampling.Ranked]) -> Vec<u32>
+    needs { std.Log } fails { outshine.Error }
+{
+    let copy = sampler.clone()
+    let draws: Vec<u32> = []
+    for row in rows { draws.push(walk_exact(mut copy, .new(0), [row.clone()])?.next) }
+    draws
+}
+
+fn differing(a: [u32], b: [u32]) -> u64 {
+    let differing: u64 = 0
+    for i in 0..std.num.min(a.len, b.len) { if a[i] != b[i] { differing += 1 } }
+    differing
+}
+
+/// Reads `ids` with the drafter looking on.
+pub fn read_with(
+    mut m: Model,
+    mut all: Sequences,
+    draft: outshine.draft.Draft,
+    mut context: outshine.draft.Context,
+    ids: [u32],
+) -> Vec<f32> needs { Lab } fails { outshine.Error } {
+    m.prefill(mut all, 0, ids, { m, s, rows => draft.observe_prompt(mut context, m, s.position, rows, ids.len)? })?
+}
+
+/// A sequence decoded through draft trees must score as the same tokens fed in chain passes: every
+/// token was drawn after exactly the tokens before it, by the draw of its number. Passes round
+/// differently, so the bound is what two ways of cutting the sequence into chain passes differ by,
+/// in distance and in what the request's draws take.
+@tag("gpu")
+@timeout(ms: 600000)
+test "a sequence decoded through trees scores as its chain" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let source = std.sys.Fs.read_text("kernels/engine.cu")?
+        let question = "${source[..40000]}\n\nExplain step by step what this code does and how you would test it."
+        let message = outshine.json.object([("role", .Str("user")), ("content", .Str(question))])
+        let prompt = outshine.prompt.Prompt.load(root())?
+        let ids = prompt.encode(prompt.render([message], .Null, .High)?)
+        let b = Bench.load(49152)?
+        defer b.close()
+        let draft = outshine.draft.Draft.load("${root()}-assistant", b.m)?
+        defer outshine.draft.Draft.close(move draft)
+        let context = draft.add_context()?
+        let logits = read_with(mut b.m, mut b.all, draft, mut context, ids)?
+        let sampler = outshine.sampling.Sampler.new(1.0, 0.95, 64, 0x9e37_79b9_7f4a_7c15)
+        let tokens: Vec<u32> = [sampler.sample(logits)?]
+        let fresh = sampler.clone()
+        // What the token after each one was drawn from.
+        let drawn: Vec<outshine.sampling.Ranked> = []
+        for _ in 0..200 {
+            let anchor = outshine.draft.Anchor {
+                context: context.clone()
+                position: b.all.items[0].position
+                token: tokens[tokens.len() - 1]
+                noise: sampler.noise()
+            }
+            let tree = draft.propose(b.m, [anchor])?[0].clone()
+            let rows = b.candidates(tree)?
+            let walk = walk_exact(mut sampler, tree, rows)?
+            b.keep(walk.path)?
+            draft.observe(mut context, b.m, b.all.items[0].position, 0, walk.path.len())?
+            for i in 0..walk.path.len() {
+                drawn.push(rows[walk.path[i]].clone())
+                if i > 0 { tokens.push(tree.tokens()[walk.path[i]]) }
+            }
+            tokens.push(walk.next)
+        }
+        b.all.items[0].position = 0
+        let _ = b.prefill(ids)?
+        let whole = b.chained(tokens[..drawn.len()], 16)?
+        let short = b.chained(tokens[..drawn.len()], 5)?
+        let draws = redraw(fresh, drawn)?
+        assert draws == tokens.slice(1, tokens.len())
+        let reference = redraw(fresh, whole)?
+        let tree_draws = differing(draws, reference)
+        let pass_draws = differing(redraw(fresh, short)?, reference)
+        assert mean_apart(drawn, whole) < 3.0 * mean_apart(short, whole)
+        assert tree_draws <= 3 * pass_draws + 3
+    }
+}

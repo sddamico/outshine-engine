@@ -1,0 +1,149 @@
+/// Kernels of the `DFlash2` drafter.
+namespace outshine.gpu
+
+/// Rows and tokens of the keys or values that `draft_kv` writes for each row.
+const DRAFT_KV: u64 = 1024
+
+/// Multiplies `n` BF16 rows by a W4A16 matrix of `m` x `k`.
+pub fn Gpu.gemm4(g: Gpu, p: Product, x: Buffer, m: u64, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.fits(n * k)?
+    p.out.fits(n * m)?
+    fits_nvfp4(p.weight, p.scales, m * k)?
+    let (scales, global) = (p.scales.p(), p.global)
+    check(Kernels.dr_gemm4(p.weight.p(), scales, global, x.p(), p.out.p(), int(m)?, int(n)?, int(k)?, 0))?
+}
+
+/// Multiplies `n` rows of `k` values by matrices that give keys or values.
+pub fn Gpu.draft_kv(g: Gpu, products: [Product], x: Buffer, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.fits(n * k)?
+    let projections: Vec<Projection> = Vec.with_capacity(products.len())
+    for p in products {
+        fits_nvfp4(p.weight, p.scales, DRAFT_KV * k)?
+        p.out.fits(n * DRAFT_KV)?
+        projections.push(p.projection())
+    }
+    check(Kernels.dr_kv(projections, int(products.len())?, x.p(), int(n)?))?
+}
+
+/// Before or after the operation that a convolution wraps.
+@derive(Copy)
+pub enum Side {
+    In
+    Out
+}
+
+/// Shape of a grouped dynamic convolution over rows of `width` values.
+@derive(Copy)
+pub struct Convolution {
+    pub width: u64
+    pub taps: u64
+    pub group: u64
+}
+
+/// Convolves `rows` rows along their block. `base` is `[2 sides, taps, width]`, and `deltas` adds
+/// `[2 sides, taps, groups]` to it for each row.
+pub fn Gpu.convolve(g: Gpu, x: Buffer, deltas: Buffer, base: Buffer, out: Buffer, rows: u64, shape: Convolution, side: Side)
+    needs { Kernels } fails { outshine.Error }
+{
+    let (n, kernels) = (rows * shape.width, 2 * shape.taps)
+    x.fits(n)?
+    out.fits(n)?
+    deltas.fits(kernels * n / shape.group)?
+    base.fits(kernels * shape.width)?
+    let which: i32 = match side {
+        .In => 0
+        .Out => 1
+    }
+    check(Kernels.dr_conv(x.p(), deltas.p(), base.p(), out.p(), int(rows)?, which))?
+}
+
+/// Bytes that `draft_attention` needs over `rows` rows.
+pub fn draft_attention_workspace(heads: Heads, window: u64, rows: u64) -> u64
+    needs { Kernels } fails { outshine.Error }
+{
+    Kernels.dr_attention_workspace(int(heads.keys)?, int(window)?, int(rows)?)
+}
+
+/// Attention of the `rows` rows of a block at `pos` to each other and to the `window` rows before
+/// them in the rings `keys` and `values` of `slots` rows, of which those from `first` on are
+/// known.
+pub fn Gpu.draft_attention(
+    g: Gpu,
+    a: AttentionRows,
+    keys: Buffer,
+    values: Buffer,
+    workspace: Buffer,
+    pos: u64,
+    rows: u64,
+    slots: u64,
+    window: u64,
+    first: u64,
+    heads: Heads,
+) needs { Kernels } fails { outshine.Error } {
+    a.q.fits(rows * heads.queries * heads.dim)?
+    a.out.fits(rows * heads.queries * heads.dim)?
+    a.k.fits(rows * heads.keys * heads.dim)?
+    a.v.fits(rows * heads.keys * heads.dim)?
+    keys.fits(slots * heads.keys * heads.dim)?
+    values.fits(slots * heads.keys * heads.dim)?
+    outshine.ensure(workspace.bytes >= draft_attention_workspace(heads, window, rows)?) {
+        "attention workspace too small"
+    }?
+    let (at, count) = positions(pos, rows)?
+    check(Kernels.dr_attention(
+        a.q.p(), a.k.p(), a.v.p(), keys.p(), values.p(), a.out.p(), workspace.p(), at, count,
+        int(slots)?, int(window)?, int(first)?, int(heads.queries)?, int(heads.keys)?,
+        int(heads.dim)?,
+    ))?
+}
+
+/// What each candidate adds after every token of the step before: `rank` values of each token in
+/// both codebooks, scaled by the hidden state of the step.
+@derive(Copy)
+pub struct Selector {
+    pub predecessor: Buffer
+    pub successor: Buffer
+    pub vocab: u64
+    pub rank: u64
+}
+
+/// Writes `[steps, top_k, top_k]` scores for the `top_k` candidates of each step after `anchor`.
+/// The kernel keeps candidates and the anchor within the codebooks.
+pub fn Gpu.transitions(g: Gpu, s: Selector, hidden: Buffer, candidates: Buffer, top_k: u64, steps: u64, anchor: u32, out: Buffer)
+    needs { Kernels } fails { outshine.Error }
+{
+    s.predecessor.fits(s.vocab * s.rank)?
+    s.successor.fits(s.vocab * s.rank)?
+    hidden.fits(steps * s.rank)?
+    // An id and a float take the room of two BF16 values.
+    candidates.fits(2 * steps * top_k)?
+    out.fits(2 * steps * top_k * top_k)?
+    check(Kernels.dr_transitions(
+        s.predecessor.p(), s.successor.p(), int(s.vocab)?, int(s.rank)?, hidden.p(),
+        candidates.p(), int(top_k)?, int(steps)?, int(anchor.to_u64())?, out.p(),
+    ))?
+}
+
+/// Bytes that `screen_topk` needs for so many rows.
+pub fn screen_topk_workspace(rows: u64) -> u64 needs { Kernels } fails { outshine.Error } {
+    Kernels.dr_screen_workspace(int(rows)?)
+}
+
+/// Writes the `top_k` likeliest tokens after each of `n` rows and their logits. `scores` has room
+/// for a float of every token of the head for each row.
+pub fn Gpu.screen_topk(g: Gpu, head: ScreenedHead, x: Buffer, n: u64, top_k: u64, scores: Buffer, workspace: Buffer, logits: Buffer, ids: Buffer)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.fits(n * HEAD_COLS)?
+    scores.fits(2 * n * head.rows.to_u64())?
+    logits.fits(2 * n * top_k)?
+    ids.fits(2 * n * top_k)?
+    outshine.ensure(workspace.bytes >= screen_topk_workspace(n)?) { "workspace of the head too small" }?
+    check(Kernels.dr_screen_topk(
+        [head], x.p(), int(n)?, int(top_k)?, scores.p(), workspace.p(), logits.p(), ids.p(),
+    ))?
+}

@@ -1,0 +1,180 @@
+namespace jinja
+
+@derive(Copy, Eq)
+priv enum Kind {
+    /// What is outside of tags.
+    Raw
+    /// `{{`
+    Open
+    /// `}}`
+    Close
+    /// `{%`
+    Begin
+    /// `%}`
+    End
+    Name
+    Text
+    Whole
+    /// An operator or a bracket.
+    Sign
+    /// Behind the last token.
+    Nothing
+}
+
+priv struct Token {
+    kind: Kind
+    text: str
+    line: u32
+}
+
+/// Longer ones first. The parser refuses those that it has no use for.
+const SIGNS: [str; 26] = [
+    "==", "!=", "<=", ">=", "//", "**", ".", ",", ":", "=", "<", ">", "+", "-", "*", "/", "%", "~",
+    "|", "(", ")", "[", "]", "{", "}", "!",
+]
+
+priv struct Lexer {
+    at: u64
+    line: u32
+    tokens: Vec<Token>
+}
+
+priv fn lex(file: str) -> Vec<Token> fails { Error } {
+    // As in Jinja, a line break at the end of the file isn't part of the template.
+    let end = file.len()
+    if end > 0 && file.byte(end - 1) == '\n' { end -= 1 }
+    if end > 0 && file.byte(end - 1) == '\r' { end -= 1 }
+    let source: view str = file[0..end]
+    let l = Lexer { at: 0, line: 1, tokens: [] }
+    let trims = false
+    loop {
+        let tag = next_tag(source, l.at)
+        raw(source, mut l, tag, trims)
+        if tag == end { break }
+        let kind = source.byte(tag + 1)
+        advance(source, mut l, tag + 2)
+        if starts(source, l.at, "-") || starts(source, l.at, "+") { l.at += 1 }
+        trims = if kind == '{' {
+            tag_tokens(source, mut l, .Open, .Close, "}}")?
+        } else if kind == '%' {
+            tag_tokens(source, mut l, .Begin, .End, "%}")?
+        } else {
+            comment(source, mut l)?
+        }
+    }
+    l.tokens.push(Token { kind: .Nothing, text: "end of the template", line: l.line })
+    l.tokens
+}
+
+/// Where the next `{{`, `{%` or `{#` starts, or the end.
+priv fn next_tag(source: str, from: u64) -> u64 {
+    let at = from
+    while (try std.text.find_from(source, "{", at)).ok() is .Some(open) {
+        if starts(source, open + 1, "{") || starts(source, open + 1, "%") || starts(source, open + 1, "#") {
+            return open
+        }
+        at = open + 1
+    }
+    source.len()
+}
+
+/// The text up to the tag at `tag`, without the white space that the tags around it strip.
+priv fn raw(source: str, mut l: Lexer, tag: u64, trims: bool) {
+    let from = if trims { l.at + trimmed_start(source[l.at..tag]) } else { l.at }
+    let to = if starts(source, tag + 2, "-") { l.at + trimmed_end(source[l.at..tag]) } else { tag }
+    if from < to { l.tokens.push(Token { kind: .Raw, text: source[from..to].clone(), line: l.line }) }
+    advance(source, mut l, tag)
+}
+
+/// Reads up to `close`. Whether that strips the white space behind it.
+priv fn tag_tokens(source: str, mut l: Lexer, open: Kind, end: Kind, close: str) -> bool fails { Error } {
+    l.tokens.push(Token { kind: open, text: "start of a tag", line: l.line })
+    let brackets: u64 = 0
+    loop {
+        advance(source, mut l, source.skip_bytes(l.at) { b => std.text.is_ascii_space(b) })
+        if l.at == source.len() { fail syntax(l.line, "unexpected end of the template, expected `$close`") }
+        let line = l.line
+        if brackets == 0 {
+            let control = starts(source, l.at, "-") || starts(source, l.at, "+")
+            let at = if control { l.at + 1 } else { l.at }
+            if starts(source, at, close) {
+                let strips = starts(source, l.at, "-")
+                l.tokens.push(Token { kind: end, text: close.clone(), line })
+                l.at = at + close.len()
+                return strips
+            }
+        }
+        let first = source.byte(l.at)
+        let token = if first == '\'' || first == '"' {
+            Token { kind: .Text, text: quoted(source, mut l, first)?, line }
+        } else if is_name(first) {
+            let to = source.skip_bytes(l.at) { b => is_name(b) }
+            let text = source[l.at..to].clone()
+            l.at = to
+            Token { kind: if std.text.is_ascii_digit(first) { .Whole } else { .Name }, text, line }
+        } else {
+            let text = sign(source, l.at) ?? fail syntax(line, "unexpected character")
+            l.at += text.len()
+            Token { kind: .Sign, text, line }
+        }
+        if token.kind == .Sign {
+            if "([{".contains(token.text) { brackets += 1 }
+            if ")]}".contains(token.text) && brackets > 0 { brackets -= 1 }
+        }
+        l.tokens.push(token)
+    }
+}
+
+priv fn sign(source: str, at: u64) -> Option<str> {
+    for s in SIGNS {
+        if starts(source, at, s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn quoted(source: str, mut l: Lexer, quote: u8) -> str fails { Error } {
+    let text = ""
+    let at = l.at + 1
+    loop {
+        let to = source.skip_bytes(at) { b => b != quote && b != '\\' }
+        text.push(source[at..to])
+        if to + 1 >= source.len() && !(to < source.len() && source.byte(to) == quote) {
+            fail syntax(l.line, "unexpected end of a string")
+        }
+        if source.byte(to) == quote {
+            advance(source, mut l, to + 1)
+            return text
+        }
+        text.push(match source.byte(to + 1) {
+            'n' => "\n"
+            'r' => "\r"
+            't' => "\t"
+            '\\' => "\\"
+            '\'' => "'"
+            '"' => "\""
+            _ => fail syntax(l.line, "unknown escape in a string")
+        })
+        at = to + 2
+    }
+}
+
+priv fn comment(source: str, mut l: Lexer) -> bool fails { Error } {
+    let close = std.text.find_from(source, "#}", l.at) catch { _ => fail syntax(l.line, "unexpected end of a comment") }
+    let strips = close > l.at && source.byte(close - 1) == '-'
+    advance(source, mut l, close + 2)
+    strips
+}
+
+priv fn advance(source: str, mut l: Lexer, to: u64) {
+    let passed: view str = source[l.at..to]
+    l.line += passed.count("\n").to_u32()
+    l.at = to
+}
+
+priv fn starts(source: str, at: u64, with: str) -> bool {
+    at + with.len() <= source.len() && std.text.matches_at(source, at, with)
+}
+
+priv fn is_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn syntax(line: u32, move detail: str) -> Error { Error { kind: .Syntax, detail, line } }

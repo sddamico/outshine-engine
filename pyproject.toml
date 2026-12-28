@@ -18,10 +18,10 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"{docs/comparison,tests,tools}/**/*.py" = [
+"{docs/comparison,tests,tools,bpe/tools}/**/*.py" = [
   "INP001", # scripts, not packages
 ]
-"{docs/comparison,tests}/**/*.py" = [
+"{docs/comparison,tests,bpe/tools}/**/*.py" = [
   "T201",    # print is their output
   "S101",    # assert is how they report a failed check
   "S310",    # URLs are http, from constants or the caller
@@ -35,6 +35,10 @@ ignore = [
 "tests/{benchmark,llama_compare}.py" = [
   "SIM905", # a long word list is easier to read as text
 ]
+"bpe/tools/crate_ids.py" = [
+  "RUF001", # letters that look alike are the point
+  "E501",
+]
 "tests/{kernels,head_scales,vision_reference}.py" = [
   "N812", # C for ctypes and F for torch.nn.functional are the usual names
 ]
@@ -46,7 +50,7 @@ pythonpath = ["tests", "tests/integration"]
 addopts = "--import-mode=importlib --basetemp=artifacts/pytest"
 
 [tool.basedpyright]
-include = ["docs/comparison", "tests", "tools"]
+include = ["bpe/tools", "docs/comparison", "tests", "tools"]
 extraPaths = ["docs/comparison", "tests", "tests/integration"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"

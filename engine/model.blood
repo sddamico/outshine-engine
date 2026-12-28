@@ -1,0 +1,539 @@
+namespace outshine.model
+
+@derive(Copy, Eq, Show)
+pub enum MemoryMode {
+    Device
+    MappedEmbeddings
+    LowVram
+}
+
+@derive(std.Json)
+pub struct TextConfig {
+    pub hidden_size: u64
+    pub intermediate_size: u64
+    pub num_hidden_layers: u64
+    pub num_attention_heads: u64
+    pub num_key_value_heads: u64
+    pub head_dim: u64
+    pub vocab_size: u64
+    pub sliding_window: u64
+    pub rms_norm_eps: f32
+    pub post_norm_eps: f32
+    pub qk_scale_factor: f32
+    pub output_multiplier: f32
+    pub final_logit_softcapping: f32
+    pub layer_types: Vec<str>
+    pub layer_rope_theta: Vec<f32>
+    pub max_position_embeddings: u64
+}
+
+@derive(std.Json)
+struct Config { text_config: TextConfig }
+
+fn TextConfig.softcap(c: TextConfig, logit: f32) -> f32 {
+    c.final_logit_softcapping * std.f32.tanh(logit * c.output_multiplier / c.final_logit_softcapping)
+}
+
+/// The capped logit for the bits of every BF16 value.
+fn TextConfig.capped(c: TextConfig) -> Vec<f32> {
+    Vec.from_fn(1 << 16, { bits => c.softcap(outshine.gpu.from_bf16(bits.to_u16())) })
+}
+
+fn TextConfig.is_sliding(c: TextConfig, layer: u64) -> bool { c.layer_types[layer] == "sliding_attention" }
+
+fn TextConfig.heads(c: TextConfig) -> outshine.gpu.Heads {
+    outshine.gpu.Heads { queries: c.num_attention_heads, keys: c.num_key_value_heads, dim: c.head_dim }
+}
+
+fn TextConfig.rotary(c: TextConfig, layer: u64) -> outshine.gpu.Rotary {
+    outshine.gpu.Rotary { eps: c.rms_norm_eps, theta: c.layer_rope_theta[layer], multiplier: c.qk_scale_factor }
+}
+
+fn TextConfig.check(c: TextConfig, max_context: u64) fails { outshine.Error } {
+    outshine.ensure(max_context > 0 && max_context <= c.max_position_embeddings) {
+        "a context of $max_context tokens is outside the model's limit of ${c.max_position_embeddings}"
+    }?
+    outshine.ensure(
+        c.hidden_size == 6656 && c.intermediate_size == 19968 && c.head_dim == 128
+            && c.num_hidden_layers == c.layer_types.len()
+            && c.layer_types.len() == c.layer_rope_theta.len()
+            && c.num_attention_heads == 32 && c.num_key_value_heads == 2,
+    ) { "unsupported architecture" }?
+}
+
+/// The longest pass that multiplies with up and gate one by one. In longer ones
+/// `Layer.prefill_mlp` takes less energy, by 3 to 7%.
+const STAGED_MLP_ROWS: u64 = 1024
+
+/// Free VRAM that optional decode caches leave for lazy CUDA allocations after warmup.
+const DECODE_CACHE_HEADROOM: u64 = 1 << 30
+
+/// Free VRAM that the low-bit copies of the head and the layers of the vision encoder leave. The
+/// largest image takes 1.4 GiB of it, with the parts of the encoder that are always on the GPU.
+pub const MEDIA_HEADROOM: u64 = 1792 << 20
+
+pub linear struct Model {
+    pub gpu: outshine.gpu.Gpu
+    pub config: TextConfig
+    /// What stays on the GPU as long as the model does.
+    priv weights: outshine.gpu.Memory
+    /// Optional copies of weights and scales that decode faster.
+    priv caches: outshine.gpu.Memory
+    pub embed: Matrix
+    pub head: Matrix
+    priv compressed_head: Option<outshine.gpu.CompressedHeadScales>
+    priv final_norm: outshine.gpu.Buffer
+    priv layers: Vec<Layer>
+    /// From `TextConfig.capped`.
+    priv capped: Vec<f32>
+    priv a: Activations
+    priv chunk: Option<Chunk>
+    priv target: Option<Target>
+    /// The parts of the last verify pass until `keep` settles them.
+    priv pending: Vec<Option<Pending>>
+    /// Positions that each ring of a conversation holds.
+    pub ring_slots: u64
+    pub max_context: u64
+}
+
+/// Vision embeddings that stand in for placeholder tokens of a pass.
+pub struct Embeddings {
+    priv rows: Vec<u64>
+    /// BF16, one embedding after the other.
+    priv values: std.bytes.Bytes
+}
+
+pub fn Embeddings.none() -> Embeddings { Embeddings { rows: [], values: .new() } }
+
+/// Has row `row` of the pass take an embedding of BF16 values.
+pub fn Embeddings.push(mut e: Embeddings, row: u64, values: [u8]) {
+    e.rows.push(row)
+    e.values.push_bytes(values)
+}
+
+pub fn Embeddings.len(e: Embeddings) -> u64 { e.rows.len() }
+
+fn Embeddings.write(e: Embeddings, x: outshine.gpu.Buffer, hidden: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let bytes = hidden * 2
+    outshine.ensure(e.values.len() == e.rows.len() * bytes) { "invalid media embedding" }?
+    let values = e.values.view_of()
+    for i in 0..e.rows.len() { x.write_at(e.rows[i] * bytes, values[i * bytes..(i + 1) * bytes])? }
+}
+
+@derive(Copy)
+enum StepToken {
+    Known(u32)
+    Selected
+}
+
+/// What a batched pass computes for one conversation.
+struct Part {
+    sequence: u64
+    ids: Vec<u32>
+    /// From `store_tree`, where the rows are not consecutive tokens.
+    tree: Option<outshine.gpu.Buffer>
+}
+
+/// `prefill_chunk` is the number of prompt tokens processed per batched pass; 1 selects
+/// token-by-token prefill through the decode path.
+pub fn Model.load(root: str, max_context: u64, prefill_chunk: u64, mode: MemoryMode = .Device) -> Model
+    needs { outshine.gpu.Work, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    let config = outshine.checkpoint.json<Config>(std.path.join(root, "config.json"))?.text_config
+    config.check(max_context)?
+    outshine.ensure(prefill_chunk > 0) { "prefill chunk must be positive" }?
+    let gpu = outshine.gpu.Gpu.new()?
+    errdefer outshine.gpu.Gpu.close(move gpu)
+    let weights = outshine.gpu.Memory.new()
+    errdefer outshine.gpu.Memory.close(move weights)
+    let storage: outshine.gpu.Storage = if mode == .Device { .Device } else { .Mapped }
+    if mode == .LowVram { gpu.lookup_storage = .Mapped }
+    // How far a conversation can step back, and more than a prefill chunk.
+    let reach: u64 = if mode == .Device { 14 << 10 } else { 2 << 10 }
+    let slack = std.num.max(reach, prefill_chunk)
+    let ring_slots = std.num.min(max_context, config.sliding_window + slack)
+    let ck = outshine.checkpoint.Checkpoint.open(root)?
+    let needed = ck.bytes("model.language_model.layers.")? + ck.bytes("lm_head.")?
+    let free = gpu.free_bytes()?
+    if needed >= free {
+        fail .Failed("the weights take ${needed >> 20} MiB of GPU memory, and ${free >> 20} MiB are free. Do other programs use the GPU?")
+    }
+    let embed = Matrix.load(mut ck, gpu, mut weights, "model.language_model.embed_tokens", storage)?
+    outshine.ensure(embed.rows >= config.vocab_size && embed.cols == config.hidden_size) {
+        "the token embedding is smaller than the vocabulary"
+    }?
+    let head = Matrix.load(mut ck, gpu, mut weights, "lm_head")?
+    let final_norm = vector(mut ck, mut weights, "model.language_model.norm.weight")?
+    let layers: Vec<Layer> = Vec.with_capacity(config.num_hidden_layers)
+    let dense: u64 = 1
+    for i in 0..config.num_hidden_layers {
+        let l = Layer.load(mut ck, gpu, mut weights, i)?
+        for m in [l.q, l.k, l.v, l.gate, l.o] {
+            if m.input_scale.is_none() && m.format == .Nvfp4 { dense = std.num.max(dense, m.rows * m.cols) }
+        }
+        layers.push(l)
+        if (i + 1) % 8 == 0 {
+            std.Log.info("loading decoder", [.Uint("loaded", i + 1), .Uint("total", config.num_hidden_layers)])
+        }
+    }
+    let a = Activations.new(config, mut weights)?
+    let chunk: Option<Chunk> = .None
+    if prefill_chunk > 1 {
+        chunk = .Some(Chunk.new(config, mut weights, std.num.min(prefill_chunk, max_context), dense)?)
+    }
+    gpu.sync()?
+    let capped = config.capped()
+    Model {
+        gpu,
+        config,
+        weights,
+        caches: outshine.gpu.Memory.new(),
+        embed,
+        head,
+        compressed_head: .None,
+        final_norm,
+        layers,
+        capped,
+        a,
+        chunk,
+        target: .None,
+        pending: [],
+        ring_slots,
+        max_context,
+    }
+}
+
+pub fn Model.close(move m: Model) needs { outshine.gpu.Kernels } {
+    let Model { gpu, weights, caches, .. } = m
+    outshine.gpu.Memory.close(move caches)
+    outshine.gpu.Memory.close(move weights)
+    outshine.gpu.Gpu.close(move gpu)
+}
+
+/// Shortens the rings so that those of `conversations` take no more room than two of full length.
+/// Each can then step back less far.
+pub fn Model.share_rings(mut m: Model, conversations: u64) {
+    let least = m.config.sliding_window + std.num.max(m.pass_rows(), 2 << 10)
+    let slots = 2 * m.ring_slots / conversations
+    m.ring_slots = std.num.min(m.ring_slots, std.num.max(slots, least))
+}
+
+/// Adds empty GPU memory for a conversation, and returns its number.
+pub fn Model.add_sequence(m: Model, mut all: Sequences) -> u64
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let s = Sequence.new(m.config, all.pool, m.max_context, m.ring_slots, m.pass_rows())?
+    all.items.push_linear(move s)
+    all.items.len() - 1
+}
+
+fn Model.chunk(m: Model) -> Chunk fails { outshine.Error } {
+    let .Some(chunk) = m.chunk else { fail .Failed("no batched passes") }
+    chunk
+}
+
+/// Most tokens of a prompt that one pass reads.
+pub fn Model.pass_rows(m: Model) -> u64 { if m.chunk is .Some(c) { c.rows } else { 1 } }
+
+/// Reads `token` on its own. `step_logits` then gives what follows it.
+pub fn Model.step(mut m: Model, mut all: Sequences, sequence: u64, token: u32)
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    m.forward_token(mut all, sequence, .Known(token), Embeddings.none())?
+}
+
+fn Model.forward_token(
+    mut m: Model,
+    mut all: Sequences,
+    sequence: u64,
+    token: StepToken,
+    media: Embeddings,
+) needs { outshine.gpu.Work } fails { outshine.Error } {
+    let a = m.a
+    let (hidden, eps, post_eps) = (m.config.hidden_size, m.config.rms_norm_eps, m.config.post_norm_eps)
+    let heads = m.config.heads()
+    let pos = all.items[sequence].position
+    outshine.ensure(pos < m.max_context) { "context limit reached" }?
+    all.items[sequence].reserve(m.gpu, mut all.pool, pos + 1)?
+    m.gpu.begin_pass()?
+    if media.rows.is_empty() {
+        let (weight, scales, global) = (m.embed.weight, m.embed.scales()?, m.embed.global)
+        match token {
+            .Known(id) => {
+                outshine.ensure(id.to_u64() < m.config.vocab_size) { "token out of range" }?
+                m.gpu.embed(weight, scales, global, a.x, id.to_u64(), hidden)?
+            }
+            .Selected => m.gpu.embed_rows(weight, scales, global, a.x, a.greedy_id, 1, hidden)?
+        }
+        m.gpu.norm(a.x, .None, a.x, 1, hidden, eps)?
+    } else {
+        media.write(a.x, hidden)?
+    }
+    m.gpu.norm(a.x, .Some(m.layers[0].input_norm), a.normalized, 1, hidden, eps, .OffsetGain)?
+    for i in 0..m.layers.len() {
+        let l = m.layers[i]
+        let next: Option<Layer> = if i + 1 < m.layers.len() { .Some(m.layers[i + 1]) } else { .None }
+        let rotary = m.config.rotary(i)
+        m.gpu.project_attention(a.normalized, l.attention_products(a.attention)?)?
+        if all.items[sequence].caches[i].is_paged() {
+            m.gpu.prepare_qk(a.attention, all.items[sequence].caches[i], pos, 1, heads, rotary)?
+            m.gpu.prefill_attention(a.attention, all.items[sequence].caches[i], pos, 1, heads)?
+        } else {
+            m.gpu.decode_attention(a.attention, all.items[sequence].caches[i], a.workspace, pos, heads, rotary)?
+        }
+        let gate_up = l.gate_up_weights()
+        if l.o.input_scale.is_none() && l.o.format == .Nvfp4 && l.up.packed_scales.is_some() {
+            m.gpu.decode_output(a.attention.out, l.o.product(a.projected)?, gate_up.up, gate_up.gate)?
+        } else {
+            l.o.forward(m.gpu, a.attention.out, a.projected, a.scratch)?
+        }
+        let before_mlp: Option<outshine.gpu.UpPrefetch> = .None
+        if l.gate_up_nibble.is_some() { before_mlp = .Some(.BeforeMlp(gate_up.up)) }
+        let for_mlp = outshine.gpu.NextNorm { gain: l.pre_ffn_norm, out: a.normalized, eps }
+        m.gpu.post_norm(a.projected, l.post_attn_norm, a.x, .Some(for_mlp), 1, hidden, post_eps, before_mlp)?
+        l.gate_up(m.gpu, a.normalized, a.up, a.mlp_gate, 1, a.scratch)?
+        let next_q: Option<outshine.gpu.Buffer> = .None
+        let for_next: Option<outshine.gpu.NextNorm> = .None
+        let before_attention: Option<outshine.gpu.UpPrefetch> = .None
+        if next is .Some(n) {
+            next_q = .Some(n.q.weight)
+            for_next = .Some(outshine.gpu.NextNorm { gain: n.input_norm, out: a.normalized, eps })
+            if n.gate_up_radix is .Some(weights) { before_attention = .Some(.BeforeAttention(weights.up)) }
+        }
+        l.down(mut m.gpu, a.mlp_gate, a.up, next_q, a.projected, 1, a.scratch)?
+        m.gpu.post_norm(a.projected, l.post_ffn_norm, a.x, for_next, 1, hidden, post_eps, before_attention)?
+    }
+    all.items[sequence].advance(1)
+}
+
+/// Normalizes `n` outputs of the last layer for the head.
+fn Model.normalize_hidden(m: Model, x: outshine.gpu.Buffer, out: outshine.gpu.Buffer, n: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    m.gpu.norm(x, .Some(m.final_norm), out, n, m.config.hidden_size, m.config.rms_norm_eps)?
+}
+
+fn Model.project_logits(m: Model) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    let a = m.a
+    m.normalize_hidden(a.x, a.normalized, 1)?
+    if m.compressed_head is .Some(scales) {
+        m.gpu.head_f4e(m.head.weight, scales, m.head.global, a.normalized, a.logits)?
+        return
+    }
+    m.head.forward(m.gpu, a.normalized, a.logits, a.scratch)?
+}
+
+/// Logits after the last token that `step` read.
+pub fn Model.step_logits(m: Model) -> Vec<f32> needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    m.project_logits()?
+    let logits = m.a.logits.read(m.config.vocab_size * 2)?
+    let values: Vec<f32> = Vec.from_fn(m.config.vocab_size, { i =>
+        m.capped[std.bytes.load_u16_le(logits, 2 * i).to_u64()]
+    })
+    if !outshine.sampling.all_finite(values) { fail .Failed("non-finite model logits") }
+    values
+}
+
+/// Draws the token after the last one that `step` read.
+pub fn Model.draw(m: Model, mut sampler: outshine.sampling.Sampler) -> u32
+    needs { outshine.gpu.Kernels, std.Log } fails { outshine.Error }
+{
+    if !sampler.can_verify() { return sampler.sample(m.step_logits()?)? }
+    m.project_logits()?
+    let ranked = m.rank(m.a.logits, 1)?
+    let anchor = outshine.speculative.Tree.new(0)
+    sampler.walk(anchor, { row => ranked[row].clone() }, { row => ranked[row].clone() })?.next
+}
+
+fn Model.queue_greedy(mut m: Model, mut all: Sequences, sequence: u64, token: StepToken, step: u64)
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    m.forward_token(mut all, sequence, token, Embeddings.none())?
+    m.project_logits()?
+    m.gpu.queue_argmax(m.a.logits, m.a.greedy_id, m.config.vocab_size, step)?
+}
+
+/// Passes `first` and the likeliest tokens after it to `feed`, `limit` in all, until that returns
+/// true. The next embedding is queued from the id on the GPU before the CPU waits for the current
+/// one, so the last token can already be in the caches, which its position tells.
+pub fn Model.greedy_tokens(
+    mut m: Model,
+    mut all: Sequences,
+    sequence: u64,
+    first: u32,
+    limit: u64,
+    feed: u32 -> bool fails E,
+) needs { outshine.gpu.Work } fails { E, outshine.Error } {
+    if limit == 0 || feed(first)? { return }
+    for step in 1..limit {
+        if step == 1 { m.queue_greedy(mut all, sequence, .Known(first), step)? }
+        if step + 1 < limit { m.queue_greedy(mut all, sequence, .Selected, step + 1)? }
+        if feed(m.gpu.wait_argmax(step, m.config.vocab_size)?)? { return }
+    }
+}
+
+/// Processes prompt tokens from the current position and returns the logits after the last one.
+/// `observe` gets the row count of each pass once it is queued. `draft_features` holds the taps of
+/// a batched pass until the next.
+pub fn Model.prefill(
+    mut m: Model,
+    mut all: Sequences,
+    sequence: u64,
+    ids: [u32],
+    observe: |Model, Sequence, u64| -> () fails E,
+) -> Vec<f32> needs { outshine.gpu.Work } fails { E, outshine.Error } {
+    outshine.ensure(!ids.is_empty()) { "empty prompt" }?
+    outshine.ensure(all.items[sequence].position + ids.len() <= m.max_context) { "prompt exceeds context" }?
+    let first: u64 = 0
+    let rows: u64 = 0
+    while first < ids.len() {
+        rows = std.num.min(m.pass_rows(), ids.len() - first)
+        let next: Next = if first + rows == ids.len() { .Logits } else { .Tokens }
+        m.read(mut all, sequence, ids[first..first + rows], Embeddings.none(), next)?
+        observe(m, all.items[sequence], rows)?
+        first += rows
+    }
+    m.pass_logits(rows)?
+}
+
+/// Reads up to `pass_rows` prompt tokens in one pass.
+pub fn Model.read(mut m: Model, mut all: Sequences, sequence: u64, ids: [u32], media: Embeddings, next: Next)
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    if m.chunk.is_none() && ids.len() == 1 {
+        m.forward_token(mut all, sequence, .Known(ids[0]), media)?
+        return
+    }
+    m.forward(mut all, [Part { sequence, ids: ids.to_vec(), tree: .None }], media, next)?
+}
+
+/// Leaves the output for the last of the `rows` prompt tokens of a pass where `step` does.
+fn Model.end_pass(m: Model, rows: u64) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    if m.chunk is .Some(c) {
+        let hidden = m.config.hidden_size
+        m.gpu.transfer(c.hidden()?, (rows - 1) * hidden, m.a.x, 0, hidden)?
+    }
+}
+
+/// The logits after a pass of `rows` prompt tokens.
+pub fn Model.pass_logits(m: Model, rows: u64) -> Vec<f32> needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    m.end_pass(rows)?
+    m.step_logits()?
+}
+
+/// Draws the token after a pass of `rows` prompt tokens.
+pub fn Model.draw_after(m: Model, rows: u64, mut sampler: outshine.sampling.Sampler) -> u32
+    needs { outshine.gpu.Kernels, std.Log } fails { outshine.Error }
+{
+    m.end_pass(rows)?
+    m.draw(mut sampler)?
+}
+
+/// Has the last layer keep the keys and values of `rows` rows for later passes. The rest of the
+/// layer only computes outputs.
+fn Model.store_kv(mut m: Model, s: Sequence, rows: u64) needs { outshine.gpu.Work } fails { outshine.Error } {
+    let i = m.layers.len() - 1
+    let l = m.layers[i]
+    let a = m.chunk()?
+    let heads = m.config.heads()
+    let products = [Product { matrix: l.k, out: a.attention.k }, Product { matrix: l.v, out: a.attention.v }]
+    a.project(m.gpu, products, rows)?
+    let keys_only = outshine.gpu.Heads { queries: 0, ..heads }
+    m.gpu.prepare_qk(a.attention, s.caches[i], s.position, rows, keys_only, m.config.rotary(i))?
+    m.gpu.encode_history(a.attention.k, a.attention.v, s.caches[i], s.position, rows, heads)?
+    m.gpu.mark("last_kv")?
+}
+
+/// Embeds the tokens of a pass and normalizes them for the first layer.
+fn Model.embed_pass(mut m: Model, a: Chunk, ids: [u32], media: Embeddings)
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    let (n, hidden, eps) = (ids.len(), m.config.hidden_size, m.config.rms_norm_eps)
+    outshine.ensure(n > 0 && n <= a.rows) { "invalid prefill chunk" }?
+    let bytes: std.bytes.Bytes = .with_capacity(n * 4)
+    for id in ids {
+        outshine.ensure(id.to_u64() < m.config.vocab_size) { "token out of range" }?
+        bytes.push_u32_le(id)
+    }
+    m.gpu.begin_pass()?
+    a.tokens.write(bytes)?
+    m.gpu.embed_rows(m.embed.weight, m.embed.scales()?, m.embed.global, a.x, a.tokens, n, hidden)?
+    m.gpu.norm(a.x, .None, a.x, n, hidden, eps)?
+    media.write(a.x, hidden)?
+    m.gpu.norm(a.x, .Some(m.layers[0].input_norm), a.normalized, n, hidden, eps, .OffsetGain)?
+    m.gpu.mark("embed")?
+}
+
+/// Attention of layer `i` over the rows of all parts.
+fn Model.attend(mut m: Model, all: Sequences, parts: [Part], a: Chunk, i: u64)
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    let (heads, rotary) = (m.config.heads(), m.config.rotary(i))
+    if parts.len() == 1 {
+        let (at, rows, tree) = (parts[0].sequence, parts[0].ids.len(), parts[0].tree)
+        let pos = all.items[at].position
+        m.gpu.prepare_qk(a.attention, all.items[at].caches[i], pos, rows, heads, rotary, tree)?
+        m.gpu.mark("rope")?
+        m.gpu.prefill_attention(a.attention, all.items[at].caches[i], pos, rows, heads, tree)?
+    } else {
+        let lanes: Vec<outshine.gpu.Lane> = Vec.with_capacity(parts.len())
+        for p in parts {
+            let pos = all.items[p.sequence].position
+            lanes.push(all.items[p.sequence].caches[i].lane(pos, p.ids.len(), heads, p.tree)?)
+        }
+        m.gpu.attend_lanes(a.attention, lanes, heads, rotary)?
+    }
+    let paged = all.items[parts[0].sequence].caches[i].is_paged()
+    m.gpu.mark(if paged { "attention_global" } else { "attention_local" })?
+}
+
+/// One batched pass over the rows of all `parts`, one after the other.
+fn Model.forward(mut m: Model, mut all: Sequences, parts: [Part], media: Embeddings, next: Next)
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    let ids: Vec<u32> = []
+    for p in parts {
+        let end = all.items[p.sequence].position + p.ids.len()
+        all.items[p.sequence].reserve(m.gpu, mut all.pool, end)?
+        ids.append_copy(p.ids)
+    }
+    let a = m.chunk()?
+    let n = ids.len()
+    let padded = outshine.gpu.padded(n, 16)
+    let (hidden, eps, post_eps) = (m.config.hidden_size, m.config.rms_norm_eps, m.config.post_norm_eps)
+    m.embed_pass(a, ids, media)?
+    for i in 0..m.layers.len() {
+        let l = m.layers[i]
+        let last = i + 1 == m.layers.len()
+        if last && next == .Tokens && parts.len() == 1 {
+            m.store_kv(all.items[parts[0].sequence], n)?
+            break
+        }
+        l.project_attention(m.gpu, a, n)?
+        m.gpu.mark("qkvg")?
+        m.attend(all, parts, a, i)?
+        l.project_output(m.gpu, a, n)?
+        m.gpu.mark("o")?
+        let for_mlp = outshine.gpu.NextNorm { gain: l.pre_ffn_norm, out: a.normalized, eps }
+        m.gpu.post_norm(a.projected, l.post_attn_norm, a.x, .Some(for_mlp), n, hidden, post_eps)?
+        m.gpu.mark("norm")?
+        if padded > STAGED_MLP_ROWS {
+            l.prefill_mlp(mut m.gpu, a, padded)?
+        } else {
+            l.gate_up(m.gpu, a.normalized, a.up, a.mlp_gate, padded, a.scratch)?
+            m.gpu.mark("gate_up")?
+            l.down(mut m.gpu, a.mlp_gate, a.up, .None, a.projected, padded, a.scratch)?
+        }
+        m.gpu.mark("down")?
+        let for_next: Option<outshine.gpu.NextNorm> = .None
+        if !last { for_next = .Some(outshine.gpu.NextNorm { gain: m.layers[i + 1].input_norm, out: a.normalized, eps }) }
+        m.gpu.post_norm(a.projected, l.post_ffn_norm, a.x, for_next, n, hidden, post_eps)?
+        if m.target is .Some(d) { d.capture(m.gpu, i, a.x, n, hidden)? }
+        m.gpu.mark("norm")?
+    }
+    for p in parts { all.items[p.sequence].advance(p.ids.len()) }
+    if m.target is .Some(d) { m.target = .Some(Target { rows: n, ..d }) }
+    m.chunk = .Some(Chunk { next, ..a })
+}

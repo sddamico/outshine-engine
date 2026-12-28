@@ -1,0 +1,6 @@
+Package {
+    name: "bpe"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Env, .Fs]
+}

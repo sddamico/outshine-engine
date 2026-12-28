@@ -1,4 +1,6 @@
 /target/
+/.blood/
+/engine/lib/
 /reference/
 /artifacts/
 *.partial

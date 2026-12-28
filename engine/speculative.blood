@@ -1,0 +1,282 @@
+/// `DFlash2` keeps drafted tokens only while they match the target's own draws. The drafter
+/// proposes a tree of continuations of the anchor; the target scores every row in one pass and
+/// its draws pick the path. The first draw the tree did not draft becomes the next anchor.
+///
+/// Where the likeliest drafts are one chain as long as the drafter's block, and the text and that
+/// chain repeat earlier text of the request, the tokens that followed there are drafted after it
+/// in place of the other drafts.
+namespace outshine.speculative
+
+/// Rows the drafter fills in at a time, the anchor's included. No draft is deeper.
+pub const BLOCK: u64 = 16
+
+/// Rows of a block with the longest copy.
+pub const LONGEST: u64 = BLOCK + outshine.copy.LONG_EXTENSION
+
+/// Drafted continuations of an anchor, in verification order: row 0 is the anchor and every later
+/// row follows its parent, which precedes it.
+@derive(Eq, Show)
+pub struct Tree {
+    priv tokens: Vec<u32>
+    priv parents: Vec<u64>
+}
+
+/// The rows the target's draws passed through, anchor first, and the draw that left the tree.
+@derive(Eq, Show)
+pub struct Walk {
+    pub path: Vec<u64>
+    pub next: u32
+}
+
+pub fn Tree.new(anchor: u32) -> Tree { Tree { tokens: [anchor], parents: [0] } }
+
+pub fn Tree.chain(anchor: u32, drafts: [u32]) -> Tree {
+    let tree = Tree.new(anchor)
+    tree.extend(drafts)
+    tree
+}
+
+/// Adds a draft after row `parent` and returns its row.
+pub fn Tree.push(mut t: Tree, parent: u64, token: u32) -> u64 {
+    assert parent < t.rows()
+    t.tokens.push(token)
+    t.parents.push(parent)
+    t.rows() - 1
+}
+
+pub fn Tree.rows(t: Tree) -> u64 { t.tokens.len() }
+
+pub fn Tree.drafts(t: Tree) -> u64 { t.rows() - 1 }
+
+pub fn Tree.tokens(t: Tree) -> [u32] { t.tokens.view_of() }
+
+/// Parent of each row; the anchor is its own.
+pub fn Tree.parents(t: Tree) -> [u64] { t.parents.view_of() }
+
+/// Whether the first `rows` rows are one chain.
+fn Tree.starts_with_a_chain(t: Tree, rows: u64) -> bool {
+    if t.rows() < rows { return false }
+    for row in 1..rows {
+        if t.parents[row] != row - 1 { return false }
+    }
+    true
+}
+
+pub fn Tree.is_chain(t: Tree) -> bool { t.starts_with_a_chain(t.rows()) }
+
+fn Tree.truncate(mut t: Tree, rows: u64) {
+    t.tokens.truncate(rows)
+    t.parents.truncate(rows)
+}
+
+/// Adds `drafts` as a chain after the last row.
+pub fn Tree.extend(mut t: Tree, drafts: [u32]) {
+    for token in drafts {
+        let _ = t.push(t.rows() - 1, token)
+    }
+}
+
+/// Drafts between the anchor and each row, the row included.
+pub fn Tree.depths(t: Tree) -> Vec<u64> {
+    let depths: Vec<u64> = Vec.filled(t.rows(), 0)
+    for row in 1..t.rows() { depths[row] = depths[t.parents[row]] + 1 }
+    depths
+}
+
+/// Drops drafts more than `depth` tokens after the anchor.
+pub fn Tree.limit_depth(mut t: Tree, depth: u64) {
+    let depths = t.depths()
+    if depths.all({ d => d <= depth }) { return }
+    let rows: Vec<u64> = Vec.filled(t.rows(), 0)
+    let kept = Tree.new(t.tokens[0])
+    for row in 1..t.rows() {
+        if depths[row] <= depth { rows[row] = kept.push(rows[t.parents[row]], t.tokens[row]) }
+    }
+    t = kept
+}
+
+/// Follows `next`, the target's token after a row, from the anchor through the drafts that match
+/// it.
+pub fn Tree.walk(t: Tree, next: u64 -> u32 fails E) -> Walk fails E {
+    let path: Vec<u64> = [0]
+    let row: u64 = 0
+    loop {
+        let token = next(row)?
+        let child = row + 1
+        while child < t.rows() && (t.parents[child] != row || t.tokens[child] != token) { child += 1 }
+        if child == t.rows() { return Walk { path, next: token } }
+        path.push(child)
+        row = child
+    }
+}
+
+@derive(Copy, Eq, Show, std.Default)
+pub struct Stats {
+    pub verifies: u64
+    pub drafted: u64
+    pub accepted: u64
+    /// Drafts copied from the text, among `drafted`, and those of them accepted.
+    pub copied: u64
+    pub copies_accepted: u64
+    pub draft_ns: u64
+    pub verify_ns: u64
+}
+
+pub fn Stats.acceptance_rate(s: Stats) -> f64 {
+    s.accepted.to_f64() / std.num.max(s.drafted, 1).to_f64()
+}
+
+/// Tokens emitted per target pass: accepted drafts plus the bonus token.
+pub fn Stats.tokens_per_verify(s: Stats) -> f64 {
+    (s.accepted + s.verifies).to_f64() / std.num.max(s.verifies, 1).to_f64()
+}
+
+pub fn Stats.add(mut s: Stats, other: Stats) {
+    s.verifies += other.verifies
+    s.drafted += other.drafted
+    s.accepted += other.accepted
+    s.copied += other.copied
+    s.copies_accepted += other.copies_accepted
+    s.draft_ns += other.draft_ns
+    s.verify_ns += other.verify_ns
+}
+
+/// Why a reply takes no more tokens.
+@derive(Copy, Eq, Show)
+pub enum End {
+    Done
+    Budget
+}
+
+/// The tokens of a reply in the making.
+pub struct Reply {
+    /// The request with the tokens emitted so far.
+    priv text: outshine.copy.Text
+    priv anchor: u32
+    pub tokens: u64
+    priv max_tokens: u64
+    pub stats: Stats
+}
+
+/// Starts after the prompt that `text` holds. `emit` takes the first token.
+pub fn Reply.new(move text: outshine.copy.Text, max_tokens: u64) -> Reply {
+    Reply { text, anchor: 0, tokens: 0, max_tokens, stats: Stats.default() }
+}
+
+pub fn Reply.anchor(r: Reply) -> u32 { r.anchor }
+
+pub fn Reply.into_text(move r: Reply) -> outshine.copy.Text {
+    let Reply { text, .. } = r
+    text
+}
+
+pub fn Reply.remaining(r: Reply) -> u64 { r.max_tokens - r.tokens }
+
+/// Passes `token` on to `feed`, which reports whether the turn is done. It becomes the anchor.
+pub fn Reply.emit(mut r: Reply, token: u32, feed: u32 -> bool fails E) -> Option<End> fails E {
+    r.tokens += 1
+    r.text.push(token)
+    r.anchor = token
+    if feed(token)? { return .Some(.Done) }
+    if r.remaining() == 0 { .Some(.Budget) } else { .None }
+}
+
+/// The drafts of a reply that one pass verifies.
+pub struct Round {
+    pub tree: Tree
+    /// Those of the drafter. A copy follows them.
+    priv drafted: u64
+}
+
+/// Makes the drafter's tree the one to verify in at most `rows` rows.
+pub fn Reply.complete(r: Reply, move tree: Tree, rows: u64) -> Round {
+    let drafted = tree.drafts()
+    if tree.starts_with_a_chain(BLOCK) {
+        let copied = r.text.after(tree.tokens[1..BLOCK]).to_vec()
+        copied.truncate(rows.saturating_sub(BLOCK))
+        if !copied.is_empty() {
+            drafted = BLOCK - 1
+            tree.truncate(BLOCK)
+            tree.extend(copied)
+        }
+    }
+    // The draw after the last kept draft is emitted too.
+    tree.limit_depth(r.remaining() - 1)
+    Round { tree, drafted }
+}
+
+/// Emits what the target drew in `round`.
+pub fn Reply.advance(mut r: Reply, round: Round, walk: Walk, feed: u32 -> bool fails E) -> Option<End>
+    fails E
+{
+    let (drafts, accepted) = (round.tree.drafts(), walk.path.len() - 1)
+    r.stats.verifies += 1
+    r.stats.drafted += drafts
+    r.stats.accepted += accepted
+    r.stats.copied += drafts.saturating_sub(round.drafted)
+    r.stats.copies_accepted += accepted.saturating_sub(round.drafted)
+    for i in 1..=walk.path.len() {
+        let token = if i < walk.path.len() { round.tree.tokens[walk.path[i]] } else { walk.next }
+        if r.emit(token, feed)? is .Some(end) { return .Some(end) }
+    }
+    .None
+}
+
+/// A conversation that replies with drafts.
+pub struct Lane {
+    pub sequence: u64
+    pub context: outshine.draft.Context
+    pub reply: Reply
+    pub sampler: outshine.sampling.Sampler
+}
+
+/// The drafts of a lane and what the target drew from them.
+pub struct Verified {
+    pub round: Round
+    pub walk: Walk
+}
+
+/// Drafts for every lane and has the target verify all in one pass. The sequences and the drafter's
+/// contexts then hold the walked rows, which `Reply.advance` has yet to emit. The context limit
+/// must leave room for every reply's budget, as drafts are only cut to that.
+pub fn round(
+    mut model: outshine.model.Model,
+    mut all: outshine.model.Sequences,
+    drafter: outshine.draft.Draft,
+    mut lanes: Vec<Lane>,
+) -> Vec<Verified> needs { outshine.gpu.Work } fails { outshine.Error } {
+    let started = std.sys.Clock.now()
+    let rows = std.num.min(LONGEST, outshine.model.VERIFY_ROWS / lanes.len())
+    let anchors: Vec<outshine.draft.Anchor> = Vec.with_capacity(lanes.len())
+    for l in lanes {
+        anchors.push(outshine.draft.Anchor {
+            context: l.context.clone(),
+            position: all.items[l.sequence].position,
+            token: l.reply.anchor,
+            noise: l.sampler.noise(),
+        })
+    }
+    let rounds: Vec<Round> = Vec.with_capacity(lanes.len())
+    let drafts: Vec<outshine.model.Drafts> = Vec.with_capacity(lanes.len())
+    for tree in move drafter.propose(model, anchors)? {
+        let l: view Lane = lanes[rounds.len()]
+        let round = l.reply.complete(move tree, rows)
+        drafts.push(outshine.model.Drafts { sequence: l.sequence, tree: round.tree.clone() })
+        rounds.push(move round)
+    }
+    let drafted = std.sys.Clock.now()
+    let scores = model.verify(mut all, drafts)?
+    let verified: Vec<Verified> = Vec.with_capacity(lanes.len())
+    // The GPU keeps the rows of a lane while the host walks the next.
+    for round in move rounds {
+        let i = verified.len()
+        let walk = model.walk(scores, i, round.tree, mut lanes[i].sampler)?
+        let at = lanes[i].sequence
+        let first_row = model.keep(mut all.items[at], i, walk.path)?
+        drafter.observe(mut lanes[i].context, model, all.items[at].position, first_row, walk.path.len())?
+        lanes[i].reply.stats.draft_ns += drafted - started
+        lanes[i].reply.stats.verify_ns += std.sys.Clock.now() - drafted
+        verified.push(Verified { round, walk })
+    }
+    verified
+}

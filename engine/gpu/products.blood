@@ -1,0 +1,649 @@
+namespace outshine.gpu
+
+/// A W4A16 matrix as the checkpoint has it, and where its product goes.
+@derive(Copy)
+pub struct Product {
+    pub weight: Buffer
+    pub scales: Buffer
+    pub global: f32
+    pub out: Buffer
+}
+
+fn Product.projection(p: Product) -> Projection {
+    Projection { weight: p.weight.p(), scales: p.scales.p(), out: p.out.p(), global: p.global }
+}
+
+/// Q and gate (4096 x 6656), K and V (256 x 6656) of one layer over `n` rows.
+fn attention_projections(x: Buffer, products: [Product], n: u64) -> Vec<Projection>
+    fails { outshine.Error }
+{
+    outshine.ensure(products.len() == 4) { "attention has four projections" }?
+    x.fits(n * 6656)?
+    let projections: Vec<Projection> = Vec.with_capacity(4)
+    for i in 0..4 {
+        let p = products[i]
+        let rows: u64 = if i < 2 { 4096 } else { 256 }
+        outshine.ensure(p.weight.bytes == rows * 6656 / 2 && p.scales.bytes == rows * 6656 / 16) {
+            "invalid attention weights"
+        }?
+        p.out.fits(n * rows)?
+        projections.push(p.projection())
+    }
+    projections
+}
+
+/// Projects one row to Q, gate, K and V.
+pub fn Gpu.project_attention(g: Gpu, x: Buffer, products: [Product])
+    needs { Kernels } fails { outshine.Error }
+{
+    let p = attention_projections(x, products, 1)?
+    check(Kernels.project_attention(x.p(), p))?
+}
+
+/// `project_attention` for up to 16 rows.
+pub fn Gpu.project_attention_rows(g: Gpu, x: Buffer, products: [Product], n: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    let p = attention_projections(x, products, n)?
+    check(Kernels.project_attention_rows(x.p(), p, int(n)?))?
+}
+
+/// Multiplies up to 16 rows by a packed W4A16 matrix of `m` x `k`.
+pub fn Gpu.gemm4_rows(g: Gpu, x: Buffer, p: Product, m: u64, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.fits(n * k)?
+    p.out.fits(n * m)?
+    fits_nvfp4(p.weight, p.scales, m * k)?
+    check(Kernels.gemm4_rows([p.projection()], x.p(), int(m)?, int(n)?, int(k)?))?
+}
+
+/// Multiplies one row of attention's output, and prefetches `up` and `gate`.
+pub fn Gpu.decode_output(g: Gpu, x: Buffer, p: Product, up: Buffer, gate: Buffer)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.fits(4096)?
+    p.out.fits(6656)?
+    outshine.ensure(p.weight.bytes == 6656 * 4096 / 2 && p.scales.bytes == 6656 * 4096 / 16) {
+        "invalid attention output weights"
+    }?
+    outshine.ensure(is_mlp_matrix(up) && gate.bytes == up.bytes) { "invalid MLP prefetch size" }?
+    check(Kernels.decode_output(x.p(), [p.projection()], up.p(), gate.p()))?
+}
+
+/// Multiplies one row by a W4A16 matrix of `m` x `k`.
+pub fn Gpu.gemv4(g: Gpu, p: Product, x: Buffer, m: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.fits(k)?
+    p.out.fits(m)?
+    fits_nvfp4(p.weight, p.scales, m * k)?
+    check(Kernels.gemv4(p.weight.p(), p.scales.p(), p.global, x.p(), p.out.p(), int(m)?, int(k)?))?
+}
+
+/// Single-token vocabulary head. Bit-identical to `gemv4` on the raw scales.
+pub fn Gpu.head_f4e(g: Gpu, w: Buffer, scales: CompressedHeadScales, global: f32, x: Buffer, out: Buffer)
+    needs { Kernels } fails { outshine.Error }
+{
+    let rows = scales.rows
+    x.fits(HEAD_COLS)?
+    out.fits(rows)?
+    outshine.ensure(w.bytes >= rows * HEAD_COLS / 2) { "invalid NVFP4 head" }?
+    let words = scales.words.p()
+    let table = scales.table.p()
+    check(Kernels.head_f4e(w.p(), words, table, global, x.p(), out.p(), int(rows)?))?
+}
+
+/// Logits `[n, m]` of `n` activation rows from row `first` of `x` on through a W4A16 head of
+/// `m` rows.
+pub fn Gpu.head_rows(g: Gpu, p: Product, x: Buffer, m: u64, k: u64, first: u64, n: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    let from = x.at(first * k, n * k)?
+    p.out.fits(n * m)?
+    fits_nvfp4(p.weight, p.scales, m * k)?
+    check(Kernels.head_rows(
+        p.weight.p(), p.scales.p(), p.global, from, p.out.p(), int(m)?, int(k)?, int(n)?,
+    ))?
+}
+
+/// Multiplies `n` BF16 rows by a W4A16 matrix of `m` x `k` into floats.
+pub fn Gpu.gemm4_float(g: Gpu, p: Product, x: Buffer, m: u64, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    let from = x.at(0, n * k)?
+    // A float takes the room of two BF16 values.
+    p.out.fits(2 * n * m)?
+    fits_nvfp4(p.weight, p.scales, m * k)?
+    check(Kernels.dr_gemm4(
+        p.weight.p(), p.scales.p(), p.global, from, p.out.p(), int(m)?, int(n)?, int(k)?, 1,
+    ))?
+}
+
+pub fn Gpu.matmul16(g: Gpu, w: Buffer, x: Buffer, out: Buffer, m: u64, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    w.fits(m * k)?
+    x.fits(n * k)?
+    out.fits(m * n)?
+    check(Kernels.matmul16(g.ctx, w.p(), x.p(), out.p(), int(m)?, int(n)?, int(k)?))?
+}
+
+pub fn Gpu.matmul16_bias(g: Gpu, w: Buffer, x: Buffer, b: Buffer, out: Buffer, m: u64, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    w.fits(m * k)?
+    x.fits(n * k)?
+    b.fits(m)?
+    out.fits(m * n)?
+    check(Kernels.matmul16_bias(
+        g.ctx, w.p(), x.p(), b.p(), out.p(), int(m)?, int(n)?, int(k)?,
+    ))?
+}
+
+/// Rows encoded as NVFP4: two values in a byte, and their scales in the swizzled order.
+@derive(Copy)
+pub struct Encoded {
+    pub packed: Buffer
+    pub scales: Buffer
+}
+
+fn Encoded.holds(e: Encoded, n: u64, k: u64) fails { outshine.Error } {
+    outshine.ensure(e.packed.bytes >= n * k / 2 && e.scales.bytes >= swizzled_bytes(n, k)) {
+        "activation buffers too small"
+    }?
+}
+
+/// Encodes `n` rows, multiplied by `up` where there is one (`SwiGLU`). For one row of that
+/// product `down` is prefetched.
+pub fn Gpu.quant4(
+    g: Gpu,
+    x: Buffer,
+    up: Option<Buffer>,
+    down: Option<TiledDown>,
+    out: Encoded,
+    n: u64,
+    k: u64,
+    global: f32,
+) needs { Kernels } fails { outshine.Error } {
+    x.fits(n * k)?
+    outshine.ensure(global > 0.0 && global.is_finite() && k % 16 == 0) {
+        "invalid activation quantization"
+    }?
+    out.holds(n, k)?
+    if up is .Some(factor) { factor.fits(n * k)? }
+    let packed = out.packed.p()
+    let scales = out.scales.p()
+    if down is .Some(tile) {
+        let .Some(factor) = up else { fail .Failed("a tiled down matrix needs a SwiGLU product") }
+        outshine.ensure(n == 1 && k == MLP_ROWS) { "invalid tiled SwiGLU prefetch" }?
+        tile.validate()?
+        if tile is .Radix15(w) {
+            check(Kernels.swiglu_radix15(x.p(), factor.p(), packed, scales, global, w.p()))?
+            return
+        }
+    }
+    let prefetched: Option<Address> = match down {
+        .Some(tile) => .Some(tile.weights().p())
+        .None => .None
+    }
+    check(Kernels.quant4(
+        x.p(), packed, scales, int(n)?, int(k)?, global, place(up), prefetched,
+    ))?
+}
+
+/// Whether the MLP kernels that read tiles of 16 activation rows take `n` rows.
+pub fn is_tiled(n: u64) -> bool { n == 16 || n == 32 || n == 48 }
+
+/// Encodes rows, or their `SwiGLU` products with `up`, in the order in which
+/// `mlp_gate_up_packed` and `mlp_down_rows` read several.
+pub fn Gpu.quant4_tiled(g: Gpu, x: Buffer, up: Option<Buffer>, out: Encoded, n: u64, k: u64, global: f32)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.fits(n * k)?
+    if up is .Some(factor) { factor.fits(n * k)? }
+    outshine.ensure(is_tiled(n) && global > 0.0 && global.is_finite() && k % 64 == 0) {
+        "invalid activation quantization"
+    }?
+    out.holds(n, k)?
+    let (packed, scales) = (out.packed.p(), out.scales.p())
+    check(Kernels.quant4_tiled(x.p(), place(up), packed, scales, int(n)?, int(k)?, global))?
+}
+
+/// Buffers for BF16 rows encoded as two NVFP4 rows that add up to each, times a power of two
+/// whose inverse goes to `inverse`.
+@derive(Copy)
+pub struct Terms {
+    pub packed: Buffer
+    pub scales: Buffer
+    pub inverse: Buffer
+}
+
+fn Terms.holds(t: Terms, n: u64, k: u64) fails { outshine.Error } {
+    outshine.ensure(t.inverse.bytes >= n * 4) { "missing term scales" }?
+    fits_terms(t.packed, t.scales, n, k)?
+}
+
+/// Encodes `n` rows of `x` from row `first` on.
+pub fn Gpu.quant4_terms(g: Gpu, x: Buffer, first: u64, out: Terms, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    let from = x.at(first * k, n * k)?
+    out.holds(n, k)?
+    let (packed, scales, inverse) = (out.packed.p(), out.scales.p(), out.inverse.p())
+    check(Kernels.quant4_terms(from, packed, scales, inverse, int(n)?, int(k)?))?
+}
+
+/// An NVFP4 matrix of `rows` rows with swizzled scales, and where its product goes.
+@derive(Copy)
+pub struct TermProduct {
+    pub weight: Buffer
+    pub swizzled: Buffer
+    pub global: f32
+    pub rows: u64
+    pub out: Buffer
+}
+
+/// Multiplies the `n` rows that `quant4_terms` encoded with matrices of `k` columns.
+pub fn Gpu.multiply_terms(g: Gpu, products: [TermProduct], x: Terms, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    x.holds(n, k)?
+    let count = products.len()
+    let weights: Vec<Address> = Vec.with_capacity(count)
+    let scales: Vec<Address> = Vec.with_capacity(count)
+    let globals: Vec<f32> = Vec.with_capacity(count)
+    let rows: Vec<i32> = Vec.with_capacity(count)
+    let outs: Vec<Address> = Vec.with_capacity(count)
+    for p in products {
+        p.out.fits(p.rows * n)?
+        // The kernel writes the products of eight rows at a time.
+        outshine.ensure(p.rows % 8 == 0) { "term products need a multiple of 8 rows, not ${p.rows}" }?
+        outshine.ensure(p.weight.bytes >= p.rows * k / 2 && p.swizzled.bytes >= swizzled_bytes(p.rows, k)) {
+            "invalid NVFP4 matrix"
+        }?
+        weights.push(p.weight.p())
+        scales.push(p.swizzled.p())
+        globals.push(p.global)
+        rows.push(int(p.rows)?)
+        outs.push(p.out.p())
+    }
+    check(Kernels.multiply_terms(
+        g.ctx, weights, scales, globals, rows, outs, int(count)?,
+        x.packed.p(), x.scales.p(), x.inverse.p(), int(n)?, int(k)?,
+    ))?
+}
+
+/// An NVFP4 matrix with swizzled scales, and the product of its global scale with that of the
+/// activations.
+@derive(Copy)
+pub struct TiledMatrix {
+    pub weight: Buffer
+    pub swizzled: Buffer
+    pub alpha: f32
+}
+
+/// Encodes the `SwiGLU` product of `n` rows with the up and the gate matrix of `m` x `k`. The
+/// same as two `matmul4` and `quant4` with the global scale `global`, for long passes.
+pub fn Gpu.prefill_gate_up(
+    g: Gpu,
+    up: TiledMatrix,
+    gate: TiledMatrix,
+    x: Encoded,
+    out: Encoded,
+    global: f32,
+    m: u64,
+    n: u64,
+    k: u64,
+) needs { Kernels } fails { outshine.Error } {
+    fits_product(up.weight, up.swizzled, m, k)?
+    fits_product(gate.weight, gate.swizzled, m, k)?
+    fits_product(x.packed, x.scales, n, k)?
+    fits_product(out.packed, out.scales, n, m)?
+    outshine.ensure(m % 128 == 0 && k % 128 == 0 && global > 0.0 && global.is_finite()) {
+        "invalid feed-forward product"
+    }?
+    check(Kernels.prefill_gate_up(
+        g.ctx, [up.weight.p(), gate.weight.p()], [up.swizzled.p(), gate.swizzled.p()],
+        [up.alpha, gate.alpha], x.packed.p(), x.scales.p(), out.packed.p(), out.scales.p(),
+        global, int(m)?, int(n)?, int(k)?,
+    ))?
+}
+
+/// `matmul4` for what `prefill_gate_up` encoded.
+pub fn Gpu.prefill_down(g: Gpu, w: TiledMatrix, x: Encoded, out: Buffer, m: u64, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    out.fits(m * n)?
+    fits_product(w.weight, w.swizzled, m, k)?
+    fits_product(x.packed, x.scales, n, k)?
+    outshine.ensure(k % 128 == 0) { "invalid feed-forward product" }?
+    check(Kernels.prefill_down(
+        g.ctx, w.weight.p(), w.swizzled.p(), w.alpha, x.packed.p(), x.scales.p(), out.p(),
+        int(m)?, int(n)?, int(k)?,
+    ))?
+}
+
+/// Multiplies `n` encoded rows by a matrix of `m` x `k`.
+pub fn Gpu.matmul4(g: Gpu, w: TiledMatrix, x: Encoded, out: Buffer, m: u64, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    out.fits(m * n)?
+    fits_product(w.weight, w.swizzled, m, k)?
+    fits_product(x.packed, x.scales, n, k)?
+    check(Kernels.matmul4(
+        g.ctx, w.weight.p(), w.swizzled.p(), x.packed.p(), x.scales.p(), out.p(),
+        int(m)?, int(n)?, int(k)?, w.alpha,
+    ))?
+}
+
+fn packed_mlp(w: TiledMatrix, scales: PackedScales, out: Buffer) -> PackedMlp {
+    PackedMlp {
+        weight: w.weight.p(),
+        packed_scales: scales.data.p(),
+        scale_bases: scales.bases.p(),
+        swizzled_scales: w.swizzled.p(),
+        out: out.p(),
+        alpha: w.alpha,
+    }
+}
+
+/// Multiplies one encoded row by the 6656 x 19968 down matrix, from `tiled` where there is a
+/// copy, and prefetches the query matrix of the next layer.
+pub fn Gpu.matmul4_packed(
+    g: Gpu,
+    w: TiledMatrix,
+    packed: PackedScales,
+    tiled: Option<TiledDown>,
+    next_q: Option<Buffer>,
+    x: Encoded,
+    out: Buffer,
+    m: u64,
+    k: u64,
+) needs { Kernels } fails { outshine.Error } {
+    outshine.ensure(m > 0 && m % 8 == 0 && k > 0 && k % 64 == 0) { "invalid packed FP4 shape ${m}x$k" }?
+    out.fits(m)?
+    outshine.ensure(w.weight.bytes >= m * k / 2 && x.packed.bytes >= k / 2) {
+        "invalid FP4 matmul buffers"
+    }?
+    outshine.ensure(
+        packed.holds(m, k) && w.swizzled.bytes >= swizzled_bytes(m, k)
+            && x.scales.bytes >= swizzled_bytes(1, k),
+    ) { "invalid packed FP4 scale buffers" }?
+    let p = packed_mlp(w, packed, out)
+    let (row, scales) = (x.packed.p(), x.scales.p())
+    let .Some(tile) = tiled else {
+        check(Kernels.matmul4_packed([p], row, scales, int(m)?, int(k)?))?
+        return
+    }
+    outshine.ensure(m == MLP_COLS && k == MLP_ROWS) { "invalid tiled down projection" }?
+    tile.validate()?
+    if next_q is .Some(q) {
+        outshine.ensure(q.bytes >= 4096 * 6656 / 2) { "query matrix too small for prefetch" }?
+    }
+    let from_tile = PackedMlp { weight: tile.weights().p(), ..p }
+    check(match tile {
+        .Plain(_) => Kernels.tiled_down([from_tile], row, scales, place(next_q))
+        .Radix15(_) => Kernels.down_radix15([from_tile], row, scales, place(next_q))
+    })?
+}
+
+/// Multiplies rows from `quant4_tiled` by a down matrix.
+pub fn Gpu.mlp_down_rows(
+    g: Gpu,
+    w: TiledMatrix,
+    packed: Option<PackedScales>,
+    x: Encoded,
+    out: Buffer,
+    n: u64,
+) needs { Kernels } fails { outshine.Error } {
+    out.fits(n * MLP_COLS)?
+    let sound = match packed {
+        .Some(p) => p.holds(MLP_COLS, MLP_ROWS)
+        .None => true
+    }
+    outshine.ensure(
+        sound && is_tiled(n) && w.weight.bytes >= RAW_BYTES
+            && w.swizzled.bytes >= swizzled_bytes(MLP_COLS, MLP_ROWS)
+            && x.packed.bytes >= n * MLP_ROWS / 2 && x.scales.bytes >= swizzled_bytes(n, MLP_ROWS),
+    ) { "invalid tiled down shape or buffers" }?
+    // Without packed scales the kernel reads the swizzled ones only.
+    let (deltas, bases): (Option<Address>, Option<Address>) = match packed {
+        .Some(p) => (.Some(p.data.p()), .Some(p.bases.p()))
+        .None => (.None, .None)
+    }
+    check(Kernels.mlp_down_rows(
+        w.weight.p(), w.swizzled.p(), deltas, bases, x.packed.p(), x.scales.p(), out.p(),
+        int(n)?, w.alpha,
+    ))?
+}
+
+/// A gate or up matrix with its packed scales, and where its product goes.
+@derive(Copy)
+pub struct PackedProduct {
+    pub matrix: TiledMatrix
+    pub scales: PackedScales
+    pub out: Buffer
+}
+
+/// Multiplies `n` rows from `quant4_tiled`, or one row, by the up and the gate matrix.
+pub fn Gpu.mlp_gate_up_packed(g: Gpu, up: PackedProduct, gate: PackedProduct, x: Encoded, m: u64, n: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(m > 0 && m % 8 == 0 && k > 0 && k % 64 == 0) {
+        "invalid packed FP4 gate/up shape ${m}x${n}x$k"
+    }?
+    x.holds(n, k)?
+    let products = [up, gate]
+    for p in products {
+        p.out.fits(m * n)?
+        outshine.ensure(
+            p.matrix.weight.bytes >= m * k / 2 && p.scales.holds(m, k)
+                && p.matrix.swizzled.bytes >= swizzled_bytes(m, k),
+        ) { "invalid packed FP4 gate/up buffers" }?
+    }
+    let up_mlp = packed_mlp(up.matrix, up.scales, up.out)
+    let gate_mlp = packed_mlp(gate.matrix, gate.scales, gate.out)
+    check(Kernels.mlp_gate_up_packed(
+        [up_mlp, gate_mlp], x.packed.p(), x.scales.p(), int(m)?, int(n)?, int(k)?,
+    ))?
+}
+
+/// A gate or up matrix with its scales for single tokens, and where its product goes.
+@derive(Copy)
+pub struct NibbleProduct {
+    pub matrix: TiledMatrix
+    pub scales: NibbleScales
+    pub out: Buffer
+}
+
+fn NibbleProduct.with_weight(p: NibbleProduct, weight: Buffer) -> NibbleMlp {
+    NibbleMlp {
+        weight: weight.p(),
+        body: p.scales.body.p(),
+        side: p.scales.side.p(),
+        swizzled_scales: p.matrix.swizzled.p(),
+        out: p.out.p(),
+        alpha: p.matrix.alpha,
+    }
+}
+
+/// Single-token gate and up products. Bit-identical to `mlp_gate_up_packed` with `n=1`.
+pub fn Gpu.mlp_gate_up_nibble(
+    g: Gpu,
+    up: NibbleProduct,
+    gate: NibbleProduct,
+    radix: Option<RadixWeights>,
+    x: Encoded,
+) needs { Kernels } fails { outshine.Error } {
+    let k = MLP_COLS
+    let rows = up.scales.rows
+    x.holds(1, k)?
+    let products = [up, gate]
+    for p in products {
+        p.out.fits(rows)?
+        outshine.ensure(
+            p.scales.rows == rows && p.matrix.weight.bytes >= rows * k / 2
+                && p.matrix.swizzled.bytes >= swizzled_bytes(rows, k),
+        ) { "invalid nibble gate/up buffers" }?
+    }
+    let (row, scales) = (x.packed.p(), x.scales.p())
+    if radix is .Some(pair) {
+        outshine.ensure(rows == MLP_ROWS) { "invalid radix-15 row count" }?
+        let matrices = [up.with_weight(pair.up), gate.with_weight(pair.gate)]
+        check(Kernels.mlp_gate_up_radix15(matrices, row, scales))?
+        return
+    }
+    let matrices = [up.with_weight(up.matrix.weight), gate.with_weight(gate.matrix.weight)]
+    check(Kernels.mlp_gate_up_nibble(matrices, row, scales, int(rows)?))?
+}
+
+/// The quantized formats that `dequant` expands.
+@derive(Copy, Eq)
+pub enum Quantized {
+    Nvfp4
+    Mxfp8
+}
+
+pub fn Gpu.dequant(g: Gpu, w: Buffer, s: Buffer, out: Buffer, n: u64, format: Quantized, global: f32)
+    needs { Kernels } fails { outshine.Error }
+{
+    out.fits(n)?
+    let mode = match format {
+        .Nvfp4 => {
+            fits_nvfp4(w, s, n)?
+            0
+        }
+        .Mxfp8 => {
+            outshine.ensure(w.bytes >= n && s.bytes >= parts(n, 32)) { "invalid MXFP8 matrix" }?
+            1
+        }
+    }
+    check(Kernels.dequant(w.p(), s.p(), out.p(), n, mode, global))?
+}
+
+pub fn Gpu.embed(g: Gpu, w: Buffer, s: Buffer, global: f32, out: Buffer, token: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    try { fits_nvfp4(w, s, (token + 1) * k)? } catch { e => fail e.during("embedding token out of bounds") }
+    out.fits(k)?
+    check(Kernels.embed(w.p(), s.p(), global, out.p(), int(token)?, int(k)?))?
+}
+
+/// Embeds the ids in `tokens`, which must be below the rows of `w`: only the GPU knows them, and
+/// it does not check them.
+pub fn Gpu.embed_rows(g: Gpu, w: Buffer, s: Buffer, global: f32, out: Buffer, tokens: Buffer, rows: u64, k: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    out.fits(rows * k)?
+    outshine.ensure(tokens.bytes >= rows * 4) { "token buffer too small" }?
+    fits_nvfp4(w, s, k)?
+    outshine.ensure(s.bytes >= w.bytes / 8) { "embedding rows without scales" }?
+    check(Kernels.embed_rows(w.p(), s.p(), global, out.p(), tokens.p(), int(rows)?, int(k)?))?
+}
+
+@derive(Copy)
+pub enum UpPrefetch {
+    BeforeAttention(Buffer)
+    BeforeMlp(Buffer)
+}
+
+/// What `post_norm` normalizes the sum for: the gain of the next operation, and where to.
+@derive(Copy)
+pub struct NextNorm {
+    pub gain: Buffer
+    pub out: Buffer
+    pub eps: f32
+}
+
+/// Normalizes `x`, adds it to `residual` and normalizes that for what comes `next`.
+pub fn Gpu.post_norm(
+    g: Gpu,
+    x: Buffer,
+    w: Buffer,
+    residual: Buffer,
+    next: Option<NextNorm>,
+    rows: u64,
+    width: u64,
+    eps: f32,
+    prefetch: Option<UpPrefetch> = .None,
+) needs { Kernels } fails { outshine.Error } {
+    outshine.ensure(width == 6656) { "unsupported hidden width" }?
+    let (up, before_attention): (Option<Buffer>, bool) = match prefetch {
+        .Some(.BeforeAttention(matrix)) => (.Some(matrix), true)
+        .Some(.BeforeMlp(matrix)) => (.Some(matrix), false)
+        .None => (.None, false)
+    }
+    if up is .Some(matrix) {
+        outshine.ensure(rows == 1 && is_mlp_matrix(matrix)) { "invalid up projection prefetch" }?
+    }
+    x.fits(rows * width)?
+    w.fits(width)?
+    residual.fits(rows * width)?
+    let .Some(n) = next else {
+        check(Kernels.post_norm(x.p(), w.p(), residual.p(), int(rows)?, eps))?
+        return
+    }
+    n.gain.fits(width)?
+    n.out.fits(rows * width)?
+    check(Kernels.residual_norm(
+        x.p(), w.p(), residual.p(), int(rows)?, eps, n.gain.p(), n.out.p(), n.eps,
+        place(up), before_attention,
+    ))?
+}
+
+/// What `norm` does besides dividing by the root mean square.
+@derive(Copy, Eq)
+pub enum Norm {
+    Rms
+    /// The gain is stored as its distance from one.
+    OffsetGain
+    /// Subtracts the mean first.
+    Layer
+}
+
+pub fn Gpu.norm(
+    g: Gpu,
+    x: Buffer,
+    w: Option<Buffer>,
+    out: Buffer,
+    rows: u64,
+    width: u64,
+    eps: f32,
+    kind: Norm = .Rms,
+    bias: Option<Buffer> = .None,
+) needs { Kernels } fails { outshine.Error } {
+    x.fits(rows * width)?
+    out.fits(rows * width)?
+    if w is .Some(gain) { gain.fits(width)? }
+    if bias is .Some(offset) { offset.fits(width)? }
+    let mode = match kind {
+        .Rms => 0
+        .OffsetGain => 1
+        .Layer => 3
+    }
+    check(Kernels.norm(x.p(), place(w), place(bias), out.p(), int(rows)?, int(width)?, eps, mode))?
+}
+
+/// What `element` computes of two values, or of one and zero.
+@derive(Copy, Eq)
+pub enum Element {
+    Add
+    /// `SiLU` of the first, times the second.
+    SwiGlu
+    Gelu
+}
+
+pub fn Gpu.element(g: Gpu, a: Buffer, b: Option<Buffer>, out: Buffer, n: u64, kind: Element)
+    needs { Kernels } fails { outshine.Error }
+{
+    a.fits(n)?
+    out.fits(n)?
+    if b is .Some(second) { second.fits(n)? }
+    let mode = match kind {
+        .Add => 0
+        .SwiGlu => 1
+        .Gelu => 3
+    }
+    check(Kernels.element(a.p(), place(b), out.p(), int(n)?, mode, 1.0))?
+}

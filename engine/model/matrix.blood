@@ -1,0 +1,259 @@
+namespace outshine.model
+
+@derive(Copy, Eq)
+pub enum Format {
+    Nvfp4
+    Mxfp8
+    Bf16
+}
+
+@derive(Copy)
+pub struct Matrix {
+    pub weight: outshine.gpu.Buffer
+    priv scales: Option<outshine.gpu.Buffer>
+    priv swizzled: Option<outshine.gpu.Buffer>
+    pub packed_scales: Option<outshine.gpu.PackedScales>
+    pub global: f32
+    pub input_scale: Option<f32>
+    pub rows: u64
+    pub cols: u64
+    pub format: Format
+}
+
+/// Encoded rows of a pass.
+@derive(Copy)
+pub struct Scratch {
+    pub packed: outshine.gpu.Buffer
+    pub scales: outshine.gpu.Buffer
+}
+
+fn Scratch.encoded(s: Scratch) -> outshine.gpu.Encoded {
+    outshine.gpu.Encoded { packed: s.packed, scales: s.scales }
+}
+
+/// A matrix, and where its product goes.
+@derive(Copy)
+pub struct Product {
+    pub matrix: Matrix
+    pub out: outshine.gpu.Buffer
+}
+
+pub fn Matrix.load(
+    mut ck: outshine.checkpoint.Checkpoint,
+    gpu: outshine.gpu.Gpu,
+    mut memory: outshine.gpu.Memory,
+    name: str,
+    storage: outshine.gpu.Storage = .Device,
+) -> Matrix needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
+    let info = ck.info("$name.weight")?
+    outshine.ensure(info.shape.len() == 2) { "matrix $name must be 2D" }?
+    let format: Format = match info.dtype {
+        .U8 => .Nvfp4
+        .F8E4M3 => .Mxfp8
+        .Bf16 => .Bf16
+        _ => fail .Failed("unsupported matrix dtype ${info.dtype}")
+    }
+    let rows = info.shape[0]
+    let cols = if format == .Nvfp4 { info.shape[1] * 2 } else { info.shape[1] }
+    let weight = ck.upload(mut memory, "$name.weight", storage)?
+    let global: f32 = if format == .Nvfp4 { ck.scalar("$name.weight_scale_2")? } else { 1.0 }
+    let input_scale: Option<f32> = if ck.has("$name.input_scale") {
+        .Some(ck.scalar("$name.input_scale")?)
+    } else {
+        .None
+    }
+    let m = Matrix {
+        weight,
+        scales: .None,
+        swizzled: .None,
+        packed_scales: .None,
+        global,
+        input_scale,
+        rows,
+        cols,
+        format,
+    }
+    if format == .Bf16 {
+        outshine.ensure(input_scale.is_none()) { "an input scale without NVFP4" }?
+        return m
+    }
+    let kind = if format == .Nvfp4 { "weight_scale" } else { "weight_scale_inv" }
+    if input_scale.is_none() {
+        let uploaded = ck.upload(mut memory, "$name.$kind", storage)?
+        m.scales = .Some(uploaded)
+        let attention = (cols == 6656 && (rows == 4096 || rows == 256)) || (rows == 6656 && cols == 4096)
+        if format == .Nvfp4 && attention && gpu.lookup_storage == .Device {
+            m.swizzled = .Some(gpu.swizzle(mut memory, uploaded, rows, cols)?)
+        }
+        return m
+    }
+    // Only the other layouts of these are read.
+    let temporary = outshine.gpu.Memory.new()
+    defer outshine.gpu.Memory.close(move temporary)
+    let uploaded = ck.upload(mut temporary, "$name.$kind", storage)?
+    m.swizzled = .Some(gpu.swizzle(mut memory, uploaded, rows, cols)?)
+    let mlp = (rows == 19968 && cols == 6656) || (rows == 6656 && cols == 19968)
+    if mlp && gpu.lookup_storage == .Device {
+        m.packed_scales = .Some(gpu.pack_scales5(mut memory, uploaded, rows, cols)?)
+    }
+    m
+}
+
+/// The scales of a W4A16 or MXFP8 matrix, as the checkpoint stores them.
+pub fn Matrix.scales(m: Matrix) -> outshine.gpu.Buffer fails { outshine.Error } {
+    let .Some(scales) = m.scales else { fail .Failed("the matrix has no scales") }
+    scales
+}
+
+/// The scales in the order that the tiled products read.
+pub fn Matrix.swizzled(m: Matrix) -> outshine.gpu.Buffer fails { outshine.Error } {
+    let .Some(swizzled) = m.swizzled else { fail .Failed("the matrix has no swizzled scales") }
+    swizzled
+}
+
+fn Matrix.input_scale(m: Matrix) -> f32 fails { outshine.Error } {
+    let .Some(scale) = m.input_scale else { fail .Failed("expected an NVFP4 matrix with an activation scale") }
+    scale
+}
+
+/// Its product with activations that its input scale encoded.
+fn Matrix.tiled(m: Matrix) -> outshine.gpu.TiledMatrix fails { outshine.Error } {
+    outshine.gpu.TiledMatrix {
+        weight: m.weight,
+        swizzled: m.swizzled()?,
+        alpha: m.global * m.input_scale()?,
+    }
+}
+
+/// Its product with BF16 activations.
+fn Matrix.product(m: Matrix, out: outshine.gpu.Buffer) -> outshine.gpu.Product fails { outshine.Error } {
+    outshine.gpu.Product { weight: m.weight, scales: m.scales()?, global: m.global, out }
+}
+
+pub fn Matrix.forward(
+    m: Matrix,
+    gpu: outshine.gpu.Gpu,
+    x: outshine.gpu.Buffer,
+    out: outshine.gpu.Buffer,
+    scratch: Scratch,
+) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    if m.input_scale is .Some(input) {
+        gpu.quant4(x, .None, .None, scratch.encoded(), 1, m.cols, input)?
+        gpu.matmul4(m.tiled()?, scratch.encoded(), out, m.rows, 1, m.cols)?
+        return
+    }
+    match m.format {
+        .Nvfp4 => gpu.gemv4(m.product(out)?, x, m.rows, m.cols)?
+        .Bf16 => gpu.matmul16(m.weight, x, out, m.rows, 1, m.cols)?
+        .Mxfp8 => fail .Failed("MXFP8 linear requires vision execution")
+    }
+}
+
+/// Multiplies `n` activation rows. W4A16 matrices are expanded into `dense` with the same BF16
+/// rounding as the decode GEMV, then multiplied in one BF16 GEMM.
+fn Matrix.forward_rows(
+    m: Matrix,
+    gpu: outshine.gpu.Gpu,
+    x: outshine.gpu.Buffer,
+    out: outshine.gpu.Buffer,
+    n: u64,
+    scratch: Scratch,
+    dense: outshine.gpu.Buffer,
+) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    if m.input_scale is .Some(input) {
+        let rows = outshine.gpu.padded(n, 16)
+        gpu.quant4(x, .None, .None, scratch.encoded(), rows, m.cols, input)?
+        gpu.matmul4(m.tiled()?, scratch.encoded(), out, m.rows, rows, m.cols)?
+        return
+    }
+    if m.multiplies_packed(n) {
+        gpu.gemm4_rows(x, m.product(out)?, m.rows, n, m.cols)?
+        return
+    }
+    let weight = match m.format {
+        .Bf16 => m.weight
+        .Nvfp4 => {
+            m.dense_into(gpu, dense)?
+            dense
+        }
+        .Mxfp8 => fail .Failed("MXFP8 linear requires vision execution")
+    }
+    gpu.matmul16(weight, x, out, m.rows, n, m.cols)?
+}
+
+/// Prepares a W4A16 matrix for `gpu.multiply_terms`.
+pub fn Matrix.with_swizzled_scales(m: Matrix, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory) -> Matrix
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let swizzled = gpu.swizzle(mut memory, m.scales()?, m.rows, m.cols)?
+    Matrix { swizzled: .Some(swizzled), ..m }
+}
+
+fn Matrix.multiplies_terms(m: Matrix, n: u64) -> bool {
+    n > 16 && m.input_scale.is_none() && m.swizzled.is_some()
+}
+
+fn Matrix.multiplies_packed(m: Matrix, n: u64) -> bool {
+    n <= 16 && m.input_scale.is_none() && m.format == .Nvfp4
+}
+
+fn Matrix.dense_into(m: Matrix, gpu: outshine.gpu.Gpu, out: outshine.gpu.Buffer)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    m.expand(gpu, m.weight, m.scales()?, out)?
+}
+
+/// `dense_into` by way of `staging` for a matrix in pinned host memory.
+pub fn Matrix.dense_through(m: Matrix, gpu: outshine.gpu.Gpu, staging: Scratch, out: outshine.gpu.Buffer)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let scales = m.scales()?
+    if m.weight.is_on_gpu() {
+        m.dense_into(gpu, out)?
+        return
+    }
+    gpu.transfer(m.weight, 0, staging.packed, 0, m.weight.bytes / 2)?
+    gpu.transfer(scales, 0, staging.scales, 0, scales.bytes / 2)?
+    m.expand(gpu, staging.packed, staging.scales, out)?
+}
+
+fn Matrix.expand(
+    m: Matrix,
+    gpu: outshine.gpu.Gpu,
+    weight: outshine.gpu.Buffer,
+    scales: outshine.gpu.Buffer,
+    out: outshine.gpu.Buffer,
+) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    let format: outshine.gpu.Quantized = match m.format {
+        .Nvfp4 => .Nvfp4
+        .Mxfp8 => .Mxfp8
+        .Bf16 => fail .Failed("matrix is already dense")
+    }
+    gpu.dequant(weight, scales, out, m.rows * m.cols, format, m.global)?
+}
+
+/// Buffers for BF16 rows encoded as two NVFP4 terms: multiplies the `n` that
+/// `gpu.quant4_terms` encoded with W4A16 matrices of their width.
+pub fn multiply_terms(gpu: outshine.gpu.Gpu, products: [Product], terms: outshine.gpu.Terms, n: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let parts: Vec<outshine.gpu.TermProduct> = Vec.with_capacity(products.len())
+    for p in products {
+        let m = p.matrix
+        parts.push(outshine.gpu.TermProduct {
+            weight: m.weight,
+            swizzled: m.swizzled()?,
+            global: m.global,
+            rows: m.rows,
+            out: p.out,
+        })
+    }
+    gpu.multiply_terms(parts, terms, n, products[0].matrix.cols)?
+}
+
+pub fn vector(mut ck: outshine.checkpoint.Checkpoint, mut memory: outshine.gpu.Memory, name: str)
+    -> outshine.gpu.Buffer needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    outshine.ensure(ck.info(name)?.dtype == .Bf16) { "expected BF16 vector $name" }?
+    ck.upload(mut memory, name)?
+}

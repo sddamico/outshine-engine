@@ -1,0 +1,1397 @@
+/// Tests that need both checkpoints and the whole GPU: `blood test --release --tag gpu`.
+namespace outshine.engine
+
+const CHUNK: u64 = 256
+const CONTEXT: u64 = 32768
+const HOST_CACHE: u64 = 4 << 30
+
+pub bundle Lab = { Services, std.sys.Env, std.sys.Process }
+
+/// An engine for one conversation at a time.
+fn engine(host_cache: u64) -> Engine needs { Lab } fails { outshine.Error } { engine_for(1, CONTEXT, host_cache)? }
+
+fn engine_for(conversations: u64, shared_context: u64, host_cache: u64) -> Engine
+    needs { Lab } fails { outshine.Error }
+{
+    let root = std.sys.Env.var("OUTSHINE_MODEL") ?? "models/Muse-Glimmer-1.5-30B-NVFP4"
+    let library = outshine.media.Library.new()
+    defer outshine.media.Library.close(move library)
+    Engine.load(Settings {
+        root: root.clone()
+        context: CONTEXT
+        conversations
+        shared_context
+        prefill_chunk: CHUNK
+        draft_root: .Some("$root-assistant")
+        seed: .None
+        memory_mode: .Device
+        reasoning_guard: false
+        host_cache
+        cache_file: .None
+        escapes: .ControlTokens
+    }, library)?
+}
+
+/// Lines of this repository's own source.
+fn source(skip: u64, lines: u64) -> str needs { std.sys.Fs } fails { outshine.Error } {
+    let text = std.sys.Fs.read_text("kernels/engine.cu") catch { _ => fail .Failed("run this in the root of the repository") }
+    let all = text.lines()
+    std.text.join(all.slice(std.num.min(skip, all.len()), std.num.min(skip + lines, all.len())), "\n")
+}
+
+fn block(text: str) -> std.json.Value { outshine.json.object([("type", .Str("text")), ("text", .Str(text.clone()))]) }
+
+fn message(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
+    outshine.json.object([("role", .Str(role.clone())), ("content", outshine.json.list(move content))])
+}
+
+/// A request as clients write it.
+struct Question {
+    system: str
+    /// The messages before the question.
+    history: Vec<std.json.Value> = []
+    text: str
+    /// What follows the text in the same message.
+    blocks: Vec<std.json.Value> = []
+    tools: Vec<std.json.Value> = []
+    max_tokens: u64 = 400
+    stream: bool = false
+}
+
+fn Question.message(q: Question) -> std.json.Value {
+    let content: Vec<std.json.Value> = [block(q.text)]
+    for b in q.blocks { content.push(b.clone()) }
+    message("user", move content)
+}
+
+fn Question.prepare(q: Question) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
+    let messages = q.history.clone()
+    messages.push(q.message())
+    let body = outshine.json.object([
+        ("model", .Str(outshine.messages.MODEL))
+        ("system", .Str(q.system.clone()))
+        ("max_tokens", outshine.json.count(q.max_tokens))
+        ("stream", .Bool(q.stream))
+        ("output_config", outshine.json.object([("effort", .Str("low"))]))
+        ("messages", outshine.json.list(move messages))
+        ("tools", outshine.json.list(q.tools.clone()))
+    ])
+    outshine.messages.Request.parse(std.bytes.of_str(body.encode()))?.prepare(0.0)?.0
+}
+
+fn other() -> Question needs { std.sys.Fs } fails { outshine.Error } {
+    Question { system: source(700, 200)?, text: source(900, 200)? }
+}
+
+/// A client that reads its answers when a test asks for them.
+linear struct Caller { answers: std.sync.Channel<Answer> }
+
+fn Caller.new() -> Caller { Caller { answers: .new(0) } }
+
+fn Caller.hang_up(move c: Caller) {
+    let Caller { answers } = c
+    std.sync.Channel.close(answers)
+    std.sync.Channel.release(move answers)
+}
+
+/// What came since the last call.
+fn Caller.receive(c: Caller) -> Vec<Answer> {
+    let all: Vec<Answer> = []
+    loop {
+        match c.answers.try_recv() {
+            .Ok(answer) => all.push(move answer)
+            .Err(_) => return all
+        }
+    }
+}
+
+fn Caller.events(c: Caller) -> Vec<outshine.messages.Event> {
+    let events: Vec<outshine.messages.Event> = []
+    for answer in c.receive() { if answer is .Event(event) { events.push(event.clone()) } }
+    events
+}
+
+/// The whole reply, which has to be there.
+fn Caller.reply(c: Caller) -> outshine.messages.Reply fails { outshine.Error } {
+    let events = c.events()
+    for event in events { if event is .Result { message } { return message.clone() } }
+    fail .Failed("no reply in $events")
+}
+
+fn job(q: Question, caller: Caller, room: u64 = EVENTS) -> Job needs { Lab } fails { outshine.Error } {
+    let prepared = q.prepare()?
+    let library = outshine.media.Library.new()
+    defer outshine.media.Library.close(move library)
+    let (attachments, readers) = library.open(prepared.media, CONTEXT)?
+    readers.close()
+    Job.new(prepared, move attachments, std.sys.Clock.now(), false, Client.of(caller.answers, room))
+}
+
+fn greedy() -> outshine.sampling.Sampler { .new(0.0, 1.0, 1, 0) }
+
+struct Read {
+    seat: u64
+    /// Tokens that were already computed.
+    reused: u64
+    /// After the last token.
+    logits: Vec<f32>
+}
+
+struct Results {
+    reused: u64
+    logits: Vec<f32>
+    /// For a token after the prompt.
+    drafts: outshine.speculative.Tree
+}
+
+fn Engine.encode_all(mut e: Engine, mut arrival: Arrival) needs { Lab } fails { outshine.Error } {
+    while !arrival.job.attachments.is_encoded() { let _ = e.encode(mut arrival)? }
+}
+
+/// Answers a request without a model. Returns the prompt it goes on from and the number of its
+/// messages.
+fn Job.answer(move job: Job, settled: str) -> (str, u64) {
+    let Job { prepared, attachments, client, .. } = job
+    outshine.media.Attachments.close(move attachments)
+    client.tell(.Accepted(outshine.messages.Settled { text: settled.clone() }))
+    client.close()
+    (prepared.before.text, prepared.messages.len())
+}
+
+fn Engine.prompt_for(mut e: Engine, q: Question) -> outshine.prompt.Transcript
+    needs { Lab } fails { outshine.Error }
+{
+    let caller = Caller.new()
+    defer caller.hang_up()
+    let arrival = Arrival { job: job(q, caller)?, pass: .None }
+    let encoded: Result<(), outshine.Error> = try e.encode_all(mut arrival)
+    if encoded is .Err(error) {
+        arrival.close()
+        fail error.clone()
+    }
+    let Arrival { job, pass } = arrival
+    close_pass(move pass)
+    let Job { prepared, attachments, client, .. } = job
+    client.close()
+    let features = outshine.media.Attachments.into_features(move attachments)
+    let transcribed = try e.transcribe(mut prepared, features)
+    // `seat_for` finds them there.
+    outshine.media.Features.close(std.mem.replace(mut e.seats[0].features, move features))
+    transcribed?.0
+}
+
+/// Has the engine accept the request. The caller gets the events that answer it.
+fn Engine.submit(mut e: Engine, q: Question, room: u64 = EVENTS) -> Caller needs { Lab } fails { outshine.Error } {
+    let caller = Caller.new()
+    errdefer caller.hang_up()
+    e.accept(job(q, caller, room)?)
+    caller
+}
+
+fn Engine.finish(mut e: Engine) needs { Lab } { while !e.is_idle() { e.step() } }
+
+/// Puts a request for `prompt` on a seat, which has yet to read it.
+fn Engine.seat_for(mut e: Engine, prompt: outshine.prompt.Transcript, speculative: bool) -> u64
+    needs { Lab } fails { outshine.Error }
+{
+    let request = other()?.prepare()?.generation
+    let .Seat { seat, origin } = e.place(prompt, 1) else { fail .Failed("no seat is free") }
+    let features = outshine.media.Features.none()
+    if prompt.ids.any({ id => e.prompt.is_placeholder(id) }) {
+        for i in 0..e.seats.len_linear() {
+            if e.seats[i].features.len() == 0 || features.len() > 0 { continue }
+            outshine.media.Features.close(std.mem.replace(mut features, e.seats[i].features.share()))
+        }
+    }
+    let caller = Caller.new()
+    let turn = Turn.new(
+        Client.of(caller.answers), request, prompt.clone(), move features, greedy(), speculative, 1, std.sys.Clock.now(),
+    )
+    caller.hang_up()
+    e.start(seat, origin, move turn)?
+    seat
+}
+
+fn Engine.read_all(mut e: Engine, prompt: outshine.prompt.Transcript, speculative: bool = true) -> Read
+    needs { Lab } fails { outshine.Error }
+{
+    let seat = e.seat_for(prompt, speculative)?
+    let start = e.slots.position(seat)
+    while e.read_chunk(seat)?.is_none() { start = e.slots.position(seat) }
+    let logits = e.model.pass_logits(prompt.ids.len() - start)?
+    let .Some(turn) = e.seats[seat].take() else { fail .Failed("the request is gone") }
+    let reused = turn.reused
+    turn.close()
+    Read { seat, reused, logits }
+}
+
+fn Engine.results(mut e: Engine, prompt: outshine.prompt.Transcript) -> Results needs { Lab } fails { outshine.Error } {
+    let Read { seat, reused, logits } = e.read_all(prompt)?
+    let .Some(context) = e.slots.items[seat].context.clone() else { fail .Failed("no context") }
+    let anchor = outshine.draft.Anchor { context, position: e.slots.position(seat), token: 42, noise: greedy().noise() }
+    let drafts = match e.draft {
+        .Some(draft) => draft.propose(e.model, [anchor])?
+        .None => fail .Failed("no drafter")
+    }
+    Results { reused, logits, drafts: drafts[0].clone() }
+}
+
+/// The next request finds nothing on the GPU.
+fn Engine.forget(mut e: Engine) needs { Lab } fails { outshine.Error } {
+    for i in 0..e.seats.len_linear() { e.slots.clear(mut e.model.gpu, i)? }
+}
+
+fn Engine.replace_host_cache(mut e: Engine, bytes: u64) needs { Lab } {
+    let old = std.mem.replace(mut e.host_cache, .new(bytes))
+    old.close()
+}
+
+fn Engine.use_file(mut e: Engine, path: str) needs { Lab } fails { outshine.Error } {
+    e.cache_file = .Some(outshine.cache.file(path, [e.root.clone()], e.slots)?)
+}
+
+/// Keeps only what the cache file holds, and fills the GPU with another conversation.
+fn Engine.restart(mut e: Engine) needs { Lab } fails { outshine.Error, std.sys.IoError } {
+    let folder = std.r#test.TempDir.with_prefix("outshine-restart")?
+    defer { let _ = try folder.close() }
+    e.use_file(folder.join("cache")?)?
+    e.store_cache()
+    e.forget()?
+    let displacing = e.prompt_for(Question { system: source(700, 300)?, text: source(1000, 400)? })?
+    let _ = e.results(displacing)?
+    e.replace_host_cache(HOST_CACHE)
+    e.open_cache()
+}
+
+/// Pads the question until its last token starts a chunk. A server that resumes there repeats the
+/// arithmetic of a cold run, so the results must be equal to the bit.
+fn Engine.align(mut e: Engine, mut q: Question) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
+    let prompt = e.prompt_for(q)?
+    // Only an opening that is worth saving is read on its own.
+    let opening = e.prompt.first_message(prompt.ids)
+    let rows = prompt.ids.len() - 1 - if opening >= WORTH_SAVING { opening } else { 0 }
+    let padding = outshine.gpu.padded(rows, CHUNK) - rows
+    for _ in 0..padding { q.text.push(" a") }
+    let aligned = e.prompt_for(q)?
+    assert aligned.ids.len() == prompt.ids.len() + padding
+    aligned
+}
+
+/// The conversation on `seat`.
+fn Engine.live(e: Engine, seat: u64) -> outshine.prompt.Transcript { e.slots.items[seat].live.clone() }
+
+/// Rows of the model's rings, then of the drafter's, for tokens before they wrap.
+fn Engine.kv(e: Engine, from: u64, to: u64) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
+    let rows: Vec<Vec<u8>> = []
+    for r in e.slots.rings(0, .Read)? {
+        let bytes = r.buffer.read(to * r.width * 2)?
+        rows.push(bytes.slice(from * r.width * 2, bytes.len()))
+    }
+    rows
+}
+
+/// The full pages of codes for the first `tokens` tokens on `seat`.
+fn Engine.codes(e: Engine, seat: u64, tokens: u64) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
+    let codes: Vec<Vec<u8>> = []
+    for i in 0..tokens / outshine.gpu.PAGE_TOKENS {
+        let (buffer, start) = e.slots.sequences.items[seat].page(i)
+        codes.push(buffer.part(start * 2, outshine.gpu.PAGE_BYTES)?.read(outshine.gpu.PAGE_BYTES)?)
+    }
+    codes
+}
+
+fn Engine.any_replies(e: Engine) -> bool {
+    for seat in e.seats { if seat.replies() { return true } }
+    false
+}
+
+/// Requests on seats.
+fn Engine.running(e: Engine) -> u64 {
+    let running: u64 = 0
+    for seat in e.seats { if seat.turn.is_some() { running += 1 } }
+    running
+}
+
+/// Tokens of all replies that are running.
+fn Engine.replied(e: Engine) -> u64 {
+    let tokens: u64 = 0
+    for seat in e.seats { if seat.turn is .Some(turn) { tokens += turn.output_tokens() } }
+    tokens
+}
+
+/// Pages that two seats hold together.
+fn Engine.shared_by(e: Engine, a: u64, b: u64) -> u64 {
+    let of_b = e.slots.sequences.items[b].pages().to_vec()
+    let shared: u64 = 0
+    for page in e.slots.sequences.items[a].pages() { if of_b.contains(page) { shared += 1 } }
+    shared
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "openings that the drafter never saw restore with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(HOST_CACHE)?
+        defer e.close()
+        let plain = e.prompt_for(Question { system: source(0, 200)?, text: "Name one function." })?
+        let _ = e.read_all(plain, false)?
+        e.forget()?
+        let displacing = e.prompt_for(other()?)?
+        let _ = e.results(displacing)?
+
+        let prompt = e.prompt_for(Question { system: source(0, 200)?, text: "Which language is this?" })?
+        let opening = e.prompt.first_message(prompt.ids)
+        assert opening >= WORTH_SAVING
+        let restored = e.results(prompt)?
+        assert restored.reused == opening
+        let .Some(context) = e.slots.items[0].context.clone() else { fail outshine.Error.Failed("no context") }
+        assert context.oldest(prompt.ids.len()) == opening
+
+        e.forget()?
+        e.replace_host_cache(0)
+        let cold = e.results(prompt)?
+        assert cold.reused == 0
+        assert restored.logits == cold.logits
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "the drafter never reads rows of another conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(0)?
+        defer e.close()
+        let long = e.prompt_for(Question { system: source(0, 150)?, text: source(150, 100)? })?
+        let start = long.clone()
+        start.truncate(e.prompt.first_message(long.ids) + 2 * CHUNK)
+        let displacing = e.prompt_for(other()?)?
+        assert displacing.ids.len() > start.ids.len()
+        let drafts: Vec<outshine.speculative.Tree> = []
+        for _ in 0..2 {
+            e.forget()?
+            let _ = e.read_all(start, false)?
+            let results = e.results(long)?
+            assert results.reused == start.ids.len()
+            drafts.push(results.drafts)
+            e.forget()?
+            let _ = e.results(displacing)?
+        }
+        assert drafts[0] == drafts[1]
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "copies of the head follow once memory is free" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = {
+            let other_program = outshine.gpu.Memory.new()
+            defer outshine.gpu.Memory.close(move other_program)
+            let _ = other_program.alloc(10 << 30)?
+            let e = engine(0)?
+            errdefer e.close()
+            e.retry_heads()
+            assert e.heads_missing
+            e
+        }
+        defer e.close()
+        e.retry_heads()
+        assert !e.heads_missing
+    }
+}
+
+/// No error passes for a reply, and the server ends so that another can start.
+@tag("gpu")
+@timeout(ms: 600000)
+test "a GPU that stopped working ends the engine" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(0)?
+        defer e.close()
+        let caller = Caller.new()
+        defer caller.hang_up()
+        let hidden = e.model.config.hidden_size
+        let astray = outshine.gpu.Buffer.astray(2 * hidden)
+        e.model.gpu.norm(astray, .None, astray, 1, hidden, 0.000001)?
+        let first = job(other()?, caller)?
+        let jobs: std.sync.Channel<Job> = .new(1)
+        match jobs.try_send(move first) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+        }
+        jobs.close()
+        let ended: Result<(), outshine.Error> = try e.run(jobs)
+        jobs.close_drain { move job => job.close() }
+        let .Err(.Failed(reason)) = ended else { assert false; return }
+        assert reason.starts_with("the GPU stopped working: ")
+        let events = caller.events()
+        assert events[events.len() - 1] is .Error { .. }
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a client that stops reading loses its reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(0)?
+        defer e.close()
+        let stalled = e.submit(Question { stream: true, ..other()? }, 8)?
+        defer stalled.hang_up()
+        e.finish()
+        assert stalled.receive().len() == 8
+        let next = e.submit(other()?)?
+        defer next.hang_up()
+        e.finish()
+        let _ = next.reply()?
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "cancelled prompts continue where they stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(0)?
+        defer e.close()
+        let prompt = e.prompt_for(Question { system: source(0, 150)?, text: source(150, 150)? })?
+        let whole = e.results(prompt)?
+        e.forget()?
+        let seat = e.seat_for(prompt, true)?
+        for _ in 0..10 { assert e.read_chunk(seat)?.is_none() }
+        e.end(seat, .Err(.Failed("client disconnected")))
+        let continued = e.results(prompt)?
+        let opening = e.prompt.first_message(prompt.ids)
+        assert continued.reused == opening + (10 - outshine.gpu.parts(opening, CHUNK)) * CHUNK
+        assert continued.logits == whole.logits
+        assert continued.drafts == whole.drafts
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a cancelled prompt goes on in its seat" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(2, 2 * CONTEXT, 0)?
+        defer e.close()
+        let prompt = e.prompt_for(Question { system: source(0, 150)?, text: source(150, 600)? })?
+        let seat = e.seat_for(prompt, true)?
+        while e.slots.position(seat) < 2 * WORTH_SAVING { assert e.read_chunk(seat)?.is_none() }
+        let read = e.slots.position(seat)
+        assert read < prompt.ids.len() / 2
+        e.end(seat, .Err(.Failed("client disconnected")))
+        let again = e.read_all(prompt)?
+        assert (again.seat, again.reused) == (seat, read)
+    }
+}
+
+/// A picture as a block of a message. Each `shade` gives another one.
+fn picture(shade: u8) -> std.json.Value fails { outshine.Error } {
+    let ppm: std.bytes.Bytes = .new()
+    ppm.push_str("P6\n224 112\n255\n")
+    for y in 0u8..112 { for x in 0u8..224 { ppm.push_bytes([x, y, shade]) } }
+    let png = try { image.png_encode(image.decode(ppm, .default())?)? } catch { _ => fail .Failed("no picture") }
+    let base64: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(png.len(), .Standard), 0)
+    let _ = std.enc.base64_encode_into(png, .Standard, mut base64)
+    let data = std.text.from_utf8(base64) catch { _ => fail .Failed("no picture") }
+    outshine.json.object([
+        ("type", .Str("image"))
+        ("source", outshine.json.object([
+            ("type", .Str("base64"))
+            ("media_type", .Str("image/png"))
+            ("data", .Str(data))
+        ]))
+    ])
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "images return from host memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(HOST_CACHE)?
+        defer e.close()
+        let q = Question {
+            system: source(0, 200)?
+            text: "Describe the picture."
+            blocks: [picture(90)?, block("Name its colors.")]
+        }
+        let prompt = e.align(mut q)?
+        assert prompt.ids.any({ id => e.prompt.is_placeholder(id) })
+        let first = e.results(prompt)?
+        let displacing = e.prompt_for(other()?)?
+        let _ = e.results(displacing)?
+
+        let again = e.prompt_for(q)?
+        let restored = e.results(again)?
+        assert restored.reused == again.ids.len() - 1
+        assert restored.logits == first.logits
+        assert restored.drafts == first.drafts
+    }
+}
+
+/// A conversation whose latest tokens lie where the rings begin.
+fn wrapped(mut e: Engine) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
+    let full = e.model.ring_slots + 1024
+    let lines: u64 = 1000
+    loop {
+        let q = Question { system: "Review code.", text: source(0, lines)? }
+        if e.prompt_for(q)?.ids.len() > full {
+            let prompt = e.align(mut q)?
+            assert prompt.ids.len() < full + 1024
+            return prompt
+        }
+        lines += 50
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a conversation moves to the host while the next prompt runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(HOST_CACHE)?
+        defer e.close()
+        let prompt = wrapped(mut e)?
+        let displacing = e.prompt_for(other()?)?
+        // The next request saves it, or it is still being saved after a pause.
+        for paused in [false, true] {
+            e.forget()?
+            e.replace_host_cache(HOST_CACHE)
+            let first = e.results(prompt)?
+            if paused { e.back_up() }
+            let _ = e.results(displacing)?
+            let restored = e.results(prompt)?
+            assert restored.reused == prompt.ids.len() - 1
+            assert restored.logits == first.logits
+            assert restored.drafts == first.drafts
+        }
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a conversation continues after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(HOST_CACHE)?
+        defer e.close()
+        let q = Question { system: source(0, 200)?, text: source(200, 300)? }
+        let prompt = e.align(mut q)?
+        let tokens = prompt.ids.len()
+        assert tokens < e.model.ring_slots
+        let first = e.results(prompt)?
+        // What the next token reads.
+        let window = tokens + 1 - e.model.config.sliding_window
+        let expected = e.kv(window, tokens)?
+        let expected_codes = e.codes(0, tokens)?
+        assert !expected_codes.is_empty()
+
+        e.restart()?
+        let restored = e.results(prompt)?
+        assert restored.reused == tokens - 1
+        assert restored.logits == first.logits
+        assert restored.drafts == first.drafts
+        assert e.codes(0, tokens)? == expected_codes
+        assert e.kv(window, tokens)? == expected
+    }
+}
+
+/// Runs `prompt`, if any, between reading and writing the cache file. Returns the number of the
+/// file, as every write makes another one.
+fn Engine.run_with_file(mut e: Engine, path: str, prompt: Option<outshine.prompt.Transcript>) -> u64
+    needs { Lab } fails { outshine.Error, std.sys.IoError }
+{
+    e.use_file(path)?
+    e.open_cache()
+    if prompt is .Some(between) { let _ = e.results(between)? }
+    e.store_cache()
+    e.forget()?
+    e.replace_host_cache(HOST_CACHE)
+    std.sys.Fs.stat(path)?.inode
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "only a server that was used writes the cache file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let folder = std.r#test.TempDir.with_prefix("outshine-unused")?
+        defer { let _ = try folder.close() }
+        let path = folder.join("cache")?
+        let e = engine(HOST_CACHE)?
+        defer e.close()
+        let first = e.prompt_for(Question { system: source(0, 200)?, text: "Go on." })?
+        let _ = e.results(first)?
+        let written = e.run_with_file(path, .None)?
+        assert e.run_with_file(path, .None)? == written
+        let next = e.prompt_for(other()?)?
+        assert e.run_with_file(path, .Some(next))? != written
+    }
+}
+
+fn floats(bytes: [u8]) -> Vec<f32> {
+    Vec.from_fn(bytes.len() / 2, { i => outshine.gpu.from_bf16(std.bytes.load_u16_le(bytes, 2 * i)) })
+}
+
+/// How far `a` is from `b`, as a share of `b`.
+fn distance(a: [f32], b: [f32]) -> f32 {
+    let (error, size) = (0.0f32, 0.0f32)
+    for i in 0..std.num.min(a.len(), b.len()) {
+        error += (a[i] - b[i]) * (a[i] - b[i])
+        size += b[i] * b[i]
+    }
+    std.f32.sqrt(error / size)
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a reply cut off by a stop is kept as far as it was computed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(HOST_CACHE)?
+        defer e.close()
+        // Room for the reasoning, which sends no events, and then the list.
+        let q = Question {
+            system: source(0, 200)?
+            text: "List fifty function names from this code."
+            stream: true
+            max_tokens: 4000
+        }
+        let prompt = e.prompt_for(q)?
+        let caller = e.submit(q)?
+        let events: u64 = 0
+        while events < 40 && !e.is_idle() {
+            e.step()
+            events += caller.events().len()
+        }
+        caller.hang_up()
+        assert !e.is_idle()
+        e.finish()
+        let live = e.live(0)
+        let tokens = live.ids.len()
+        assert tokens > prompt.ids.len()
+        let cut = e.kv(tokens - 1, tokens)?
+        e.restart()?
+        let is_stored = false
+        for i in 0..e.host_cache.len() { if e.host_cache.transcript(i).ids == live.ids { is_stored = true } }
+        assert is_stored
+
+        e.replace_host_cache(0)
+        e.forget()?
+        let _ = e.read_all(live)?
+        let cold = e.kv(tokens - 1, tokens)?
+        // Rounding adds up over the layers when passes are split in another way. The first ones
+        // agree within 0.005, and differ by 0.28 at another token.
+        let least = std.f32.INFINITY
+        for i in 0..e.slots.sequences.items[0].ring_kv(.Read)?.len() {
+            least = std.num.min(least, distance(floats(cut[i]), floats(cold[i])))
+        }
+        assert least < 0.05
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a malformed call keeps the conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine(0)?
+        defer e.close()
+        let tool = std.json.Value.parse("""
+            {"name":"Read","input_schema":{"type":"object","required":["path","limit"],"properties":{
+                "path":{"type":"string"},
+                "limit":{"type":"integer","description":"Lines to read, spelled out as an English word such as seven, never in digits"}
+            }}}
+            """) catch { _ => fail outshine.Error.Failed("the tool is not JSON") }
+        let q = Question {
+            system: source(0, 200)?
+            text: "Call Read for the first twelve lines of a.rs."
+            tools: [tool]
+        }
+        let prompt = e.align(mut q)?
+        let first = e.results(prompt)?
+        e.forget()?
+        let caller = e.submit(q)?
+        defer caller.hang_up()
+        e.finish()
+        let events = caller.events()
+        let failure = if events[events.len() - 1] is .Error { error } { error.message.clone() } else { "no error" }
+        assert failure == "invalid parameter limit"
+        let retried = e.results(prompt)?
+        assert retried.reused == prompt.ids.len() - 1
+        assert retried.logits == first.logits
+    }
+}
+
+/// Questions about different parts of this repository's source, of different length.
+fn questions(system: str) -> Vec<Question> needs { std.sys.Fs } fails { outshine.Error } {
+    let questions: Vec<Question> = []
+    for (skip, lines) in [(100u64, 60u64), (400, 300), (900, 20), (1200, 150)] {
+        questions.push(Question { system: system.clone(), text: "${source(skip, lines)?}\n\nWhat is this code for?" })
+    }
+    questions
+}
+
+fn hang_up_all(move callers: Vec<Caller>) { callers.drain_with { move c => c.hang_up() } }
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "conversations side by side keep to their own text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(4, 2 * CONTEXT, 0)?
+        defer e.close()
+        let callers: Vec<Caller> = Vec.new_linear()
+        defer hang_up_all(move callers)
+        // The shortest prompt is read first and gets the longest reply, so that all of them run
+        // together.
+        let parts: Vec<(u64, u64, u64)> = [(10, 100, 200), (100, 330, 130), (160, 905, 90), (210, 1210, 60)]
+        let codes: Vec<str> = []
+        for i in 0..parts.len() {
+            let (before, skip, lines) = parts[i]
+            let (context, text) = (source(400 * i, before)?, source(skip, lines)?)
+            let task = "Repeat this code exactly, with nothing before or after it:"
+            callers.push_linear(e.submit(Question {
+                system: "Copy code."
+                text: "$context\n\n$task\n$text"
+                max_tokens: 6000
+            })?)
+            codes.push("$context\n$text")
+        }
+        let most: u64 = 0
+        while !e.is_idle() {
+            e.step()
+            let replies: u64 = 0
+            for seat in e.seats { if seat.replies() { replies += 1 } }
+            most = std.num.max(most, replies)
+        }
+        assert most == 4
+        for i in 0..codes.len() {
+            let copy = ""
+            for b in callers[i].reply()?.content { if b is .Text { text, .. } { copy = text.clone() } }
+            let lines = copy.lines()
+            // How much it repeats is up to the model, which also gets a token wrong now and then
+            // when it runs alone.
+            let strays: u64 = 0
+            for line in lines { if !codes[i].contains(line.trim()) { strays += 1 } }
+            assert lines.len() > 10 && strays <= 2
+        }
+    }
+}
+
+/// The tokens of each prompt with its reply, once all of them are answered.
+fn Engine.answered(mut e: Engine, questions: [Question]) -> Vec<outshine.prompt.Transcript>
+    needs { Lab } fails { outshine.Error }
+{
+    let callers: Vec<Caller> = Vec.new_linear()
+    defer hang_up_all(move callers)
+    for q in questions { callers.push_linear(e.submit(q)?) }
+    e.finish()
+    let answered: Vec<outshine.prompt.Transcript> = []
+    for q in questions {
+        let prompt = e.prompt_for(q)?
+        for i in 0..e.seats.len_linear() {
+            if e.slots.items[i].live.common(prompt) == prompt.ids.len() {
+                answered.push(e.live(i))
+                break
+            }
+        }
+    }
+    outshine.ensure(answered.len() == questions.len()) { "a conversation is gone" }?
+    answered
+}
+
+/// How many rows a round verifies depends on the other conversations, and with it the rounding.
+/// Reading one prompt in other chunks moves its best logits by up to 2.7, so replies may part where
+/// two tokens are about as good, but nowhere else.
+@tag("gpu")
+@timeout(ms: 600000)
+test "conversations side by side differ from alone only at ties" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(4, 4 * CONTEXT, 0)?
+        defer e.close()
+        let questions = questions(source(0, 200)?)?
+        for q in mut questions { q.max_tokens = 1500 }
+        let alone: Vec<outshine.prompt.Transcript> = []
+        for i in 0..questions.len() {
+            e.forget()?
+            alone.append_move(e.answered(questions[i..i + 1])?)
+        }
+        e.forget()?
+        let together = e.answered(questions)?
+        for i in 0..questions.len() {
+            let same = alone[i].common(together[i])
+            if same >= alone[i].ids.len() || same >= together[i].ids.len() { continue }
+            let before = alone[i].clone()
+            before.truncate(same)
+            e.forget()?
+            let logits = e.results(before)?.logits
+            let best = std.f32.NEG_INFINITY
+            for x in logits { best = std.num.max(best, x) }
+            for token in [alone[i].ids[same], together[i].ids[same]] { assert best - logits[token.to_u64()] < 2.0 }
+        }
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "parallel requests read a shared system prompt once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        // Without a host cache only the GPU can pass it on.
+        let e = engine_for(4, 4 * CONTEXT, 0)?
+        defer e.close()
+        let questions = questions(source(0, 200)?)?
+        let prompts: Vec<outshine.prompt.Transcript> = []
+        let cold: Vec<Vec<f32>> = []
+        for q in questions {
+            prompts.push(e.prompt_for(q)?)
+            e.forget()?
+            let results = e.results(prompts[prompts.len() - 1])?
+            cold.push(results.logits.clone())
+        }
+        let opening = e.prompt.first_message(prompts[0].ids)
+        e.forget()?
+        let callers: Vec<Caller> = Vec.new_linear()
+        defer hang_up_all(move callers)
+        for q in questions { callers.push_linear(e.submit(q)?) }
+        let reused: Vec<u64> = Vec.filled(4, 0)
+        while !e.is_idle() {
+            e.step()
+            for i in 0..4 { if e.seats[i].turn is .Some(turn) { reused[i] = turn.reused } }
+        }
+        reused.sort()
+        assert reused[0] == 0
+        assert reused[1] >= opening
+
+        // What a slot takes over from another one must be what it would compute.
+        let first: u64 = 0
+        for i in 0..prompts.len() { if e.slots.items[0].live.common(prompts[i]) == prompts[i].ids.len() { first = i } }
+        let next = (first + 1) % prompts.len()
+        for i in 1..4 { e.slots.clear(mut e.model.gpu, i)? }
+        e.slots.rewind(0, opening)
+        e.slots.settle(0)
+        e.seats[0].reply = CONTEXT
+        let read = e.read_all(prompts[next])?
+        assert read.seat != 0
+        assert read.reused == opening
+        assert read.logits == cold[next]
+    }
+}
+
+/// `prompt` up to token `end`, then other text of two chunks and a token.
+fn branch(prompt: outshine.prompt.Transcript, end: u64, first: u32) -> outshine.prompt.Transcript {
+    let branch = prompt.clone()
+    branch.truncate(end)
+    for id in first..first + 2 * CHUNK.to_u32() + 1 { branch.ids.push(id) }
+    branch
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a fork and its original hold their beginning together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let page_tokens = outshine.gpu.PAGE_TOKENS
+        // The pages of one full context, too few for two conversations of this length.
+        let e = engine_for(2, CONTEXT, 0)?
+        defer e.close()
+        let long = e.align(mut Question { system: "Review code.", text: source(0, 1300)? })?
+        let tokens = long.ids.len()
+        assert 2 * tokens > CONTEXT && tokens + 2 * page_tokens < CONTEXT
+        let original = e.read_all(long)?.seat
+        let kept = e.codes(original, tokens)?
+
+        let start = tokens - 1 - 8 * CHUNK
+        let fork = branch(long, start, 1000)
+        let forked = e.read_all(fork)?
+        assert forked.seat != original
+        assert forked.reused == start
+        assert e.shared_by(original, forked.seat) == start / page_tokens
+        assert e.codes(original, tokens)? == kept
+
+        // Now the original goes back to the middle of a page that both hold.
+        let middle = (start / page_tokens - 1) * page_tokens + 3 * CHUNK
+        let kept = e.codes(forked.seat, fork.ids.len())?
+        let early = branch(long, middle, 5000)
+        let rewound = e.read_all(early)?
+        assert (rewound.seat, rewound.reused) == (original, middle)
+        assert e.shared_by(original, forked.seat) == middle / page_tokens
+        assert e.codes(forked.seat, fork.ids.len())? == kept
+
+        let warm = [forked.logits.clone(), rewound.logits.clone()]
+        let prompts = [fork, early]
+        for i in 0..2 {
+            e.forget()?
+            assert e.slots.sequences.pool.free() == e.slots.sequences.pool.size()
+            let cold = e.read_all(prompts[i])?
+            assert cold.reused == 0
+            assert warm[i] == cold.logits
+        }
+    }
+}
+
+/// The rings of the slot have moved on, and those on the host have no use for a second copy of the
+/// pages.
+@tag("gpu")
+@timeout(ms: 600000)
+test "an opening from the host goes on with the pages of a slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(2, 2 * CONTEXT, HOST_CACHE)?
+        defer e.close()
+        let long = e.prompt_for(Question { system: source(0, 300)?, text: source(300, 1300)? })?
+        let short = e.prompt_for(Question { system: source(0, 300)?, text: source(300, 30)? })?
+        let opening = e.prompt.first_message(long.ids)
+        assert opening > outshine.gpu.PAGE_TOKENS
+        let first = e.read_all(long)?.seat
+        assert !e.slots.sequences.items[first].can_resume(opening)
+        let warm = e.read_all(short)?
+        assert warm.reused == opening
+        assert e.shared_by(first, warm.seat) == opening / outshine.gpu.PAGE_TOKENS
+        e.forget()?
+        e.replace_host_cache(0)
+        let cold = e.read_all(short)?
+        assert cold.reused == 0
+        assert warm.logits == cold.logits
+    }
+}
+
+/// Starts a long reply and runs it until it has its first token.
+fn Engine.start_reply(mut e: Engine) -> Caller needs { Lab } fails { outshine.Error } {
+    let caller = e.submit(Question { max_tokens: 4000, ..questions("Review code.")?[0] })?
+    while !e.any_replies() { e.step() }
+    caller
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a reply goes on while images are encoded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(2, 2 * CONTEXT, 0)?
+        defer e.close()
+        let first = e.start_reply()?
+        defer first.hang_up()
+        let pictures: Vec<std.json.Value> = []
+        for shade in 0u8..5 { pictures.push(picture(shade)?) }
+        let second = e.submit(Question { system: "Describe.", text: "These:", blocks: pictures })?
+        defer second.hang_up()
+        let steps: u64 = 0
+        while e.has_media() {
+            let before = e.replied()
+            e.step()
+            assert e.replied() > before
+            steps += 1
+        }
+        assert steps >= 5
+        e.finish()
+        let _ = second.reply()?
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a reply goes on while another prompt is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(2, 2 * CONTEXT, 0)?
+        defer e.close()
+        let first = e.start_reply()?
+        defer first.hang_up()
+        let second = e.submit(Question { system: "Review code.", text: source(300, 400)? })?
+        defer second.hang_up()
+        let chunks: u64 = 0
+        loop {
+            let before = e.replied()
+            e.step()
+            if e.unread(0).is_none() && e.unread(1).is_none() { break }
+            assert e.replied() > before
+            chunks += 1
+        }
+        assert chunks > 10
+    }
+}
+
+/// Tokens that the next step reads of the prompt on `seat`, if passes are as slow as after a million
+/// tokens.
+fn Engine.next_chunk(mut e: Engine, seat: u64) -> u64 needs { Lab } {
+    e.pace.learn(CHUNK, 0, 0.2)
+    let before = e.unread(seat) ?? 0
+    e.step()
+    before - (e.unread(seat) ?? 0)
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "only replies shorten the chunks of a prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(2, 2 * CONTEXT, 0)?
+        defer e.close()
+        let long = e.submit(Question { system: "Review code.", text: source(300, 400)? })?
+        defer long.hang_up()
+        e.step()
+        let reader: u64 = if e.unread(0).is_some() { 0 } else { 1 }
+        assert e.next_chunk(reader) == CHUNK
+
+        let first = e.submit(Question { system: "Be brief.", text: "Count to one hundred.", max_tokens: 4000 })?
+        while !e.any_replies() { e.step() }
+        assert e.next_chunk(reader) == CHUNK / 2
+        first.hang_up()
+        e.step()
+        assert e.next_chunk(reader) == CHUNK
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a short prompt overtakes a long one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(2, 2 * CONTEXT, 0)?
+        defer e.close()
+        let long = e.submit(Question { system: "Review code.", text: source(0, 1200)? })?
+        defer long.hang_up()
+        e.step()
+        let q = Question { system: "Be brief.", text: source(0, 200)? }
+        let chunks = outshine.gpu.parts(e.prompt_for(q)?.ids.len(), CHUNK)
+        let short = e.submit(q)?
+        defer short.hang_up()
+        let steps: u64 = 0
+        while !e.any_replies() {
+            e.step()
+            steps += 1
+        }
+        // The long prompt was neither read first nor did it stand still.
+        assert std.num.max(e.unread(0) ?? 0, e.unread(1) ?? 0) > 0
+        assert steps > chunks
+        assert steps <= 2 * chunks
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "conversations that need the same pages take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        // The pages of one full context for two seats.
+        let e = engine_for(2, CONTEXT, HOST_CACHE)?
+        defer e.close()
+        let callers: Vec<Caller> = Vec.new_linear()
+        defer hang_up_all(move callers)
+        let prompts: Vec<outshine.prompt.Transcript> = []
+        let long: Vec<Question> = []
+        for skip in [0u64, 900] {
+            let q = Question { system: "Review code.", text: source(skip, 1300)?, max_tokens: 20 }
+            prompts.push(e.align(mut q)?)
+            long.push(q)
+        }
+        let tokens = [prompts[0].ids.len(), prompts[1].ids.len()]
+        assert tokens[0] < CONTEXT && tokens[1] < CONTEXT && tokens[0] + tokens[1] > CONTEXT
+        for q in long { callers.push_linear(e.submit(q)?) }
+        let most: u64 = 0
+        while !e.is_idle() {
+            e.step()
+            most = std.num.max(most, e.running())
+        }
+        assert most == 1
+        for i in 0..2 { assert callers[i].reply()?.stop_reason == .MaxTokens }
+        // The first one had to leave and comes back as it was.
+        let restored = e.results(prompts[0])?
+        assert restored.reused == tokens[0] - 1
+        e.forget()?
+        e.replace_host_cache(0)
+        let cold = e.results(prompts[0])?
+        assert restored.logits == cold.logits
+        assert restored.drafts == cold.drafts
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a claimed page stays with its reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let page_tokens = outshine.gpu.PAGE_TOKENS
+        let e = engine_for(3, CONTEXT, 0)?
+        defer e.close()
+        // The rows of the first round already reach into the next page.
+        let seats: Vec<u64> = []
+        for skip in [0u64, 600, 900] {
+            let prompt = e.prompt_for(Question { system: source(skip, 400)?, text: "Go on." })?
+            prompt.truncate(page_tokens - 10)
+            seats.push(e.seat_for(prompt, true)?)
+        }
+        let (first, second, rest) = (seats[0], seats[1], seats[2])
+        let others = e.slots.sequences.items[first].pages().len() + e.slots.sequences.items[second].pages().len()
+        let most = (e.slots.sequences.pool.size() - others) * page_tokens
+        assert e.claim(rest, most)?
+        for seat in [first, second] { assert e.claim(seat, page_tokens - 10 + outshine.model.VERIFY_ROWS)? }
+        e.slots.release(rest, most - page_tokens)
+        assert e.claim(first, 2 * page_tokens + 1)?
+        assert !e.claim(second, 2 * page_tokens + 1)?
+        assert e.slots.sequences.items[first].pages().len() == 3
+    }
+}
+
+const CLIENTS: u64 = 6
+
+/// What clients do to the engine.
+@derive(Copy, Show)
+enum Act {
+    /// The client of a conversation asks about some lines of code, after the messages it keeps. If
+    /// its last request still runs, it hangs up first.
+    Ask { client: u64, kept: u64, skip: u64, lines: u64, max_tokens: u64 }
+    /// A client goes on with the conversation of another one, as a subagent does.
+    Fork { from: u64, to: u64 }
+    HangUp { client: u64 }
+    Steps { steps: u64 }
+    /// No requests for a while, which ends before or after so many parts of a backup.
+    Pause { parts: u64 }
+    Restart
+}
+
+fn act(mut t: std.Tape) -> Act {
+    let kind = t.pick(18)
+    if kind < 6 {
+        return .Ask {
+            client: t.pick(CLIENTS)
+            kept: t.pick(1000)
+            skip: t.pick(1000)
+            lines: 1 + t.pick(399)
+            max_tokens: 1 + t.pick(299)
+        }
+    }
+    if kind < 8 { return .Fork { from: t.pick(CLIENTS), to: t.pick(CLIENTS) } }
+    if kind < 10 { return .HangUp { client: t.pick(CLIENTS) } }
+    if kind < 16 { return .Steps { steps: 1 + t.pick(79) } }
+    if kind < 17 { .Pause { parts: t.pick(60) } } else { .Restart }
+}
+
+/// One of the clients of the property test.
+linear struct Chatter {
+    messages: Vec<std.json.Value>
+    caller: Option<Caller>
+}
+
+fn Chatter.hang_up(mut c: Chatter) {
+    match std.mem.replace(mut c.caller, .None) {
+        .Some(caller) => caller.hang_up()
+        .None => {}
+    }
+}
+
+/// Takes the reply if it is complete.
+fn Chatter.receive(mut c: Chatter) fails { outshine.Error } {
+    let .Some(caller) = c.caller else { return }
+    let reply: Option<std.json.Value> = .None
+    for event in caller.events() {
+        match event {
+            .Error { error } => fail .Failed(error.message.clone())
+            .Result { message: whole } => {
+                let content: Vec<std.json.Value> = []
+                for b in whole.content {
+                    content.push(std.json.Value.parse(std.json.encode(b)) catch { _ => fail .Failed("a block is not JSON") })
+                }
+                reply = .Some(message("assistant", move content))
+            }
+            _ => {}
+        }
+    }
+    if reply is .Some(reply) {
+        c.messages.push(reply.clone())
+        c.hang_up()
+    }
+}
+
+fn close_chatters(move chatters: Vec<Chatter>) {
+    chatters.drain_with { move c =>
+        c.hang_up()
+        let Chatter { caller, .. } = c
+        match move caller {
+            .Some(caller) => caller.hang_up()
+            .None => {}
+        }
+    }
+}
+
+/// What the first layers hold of a conversation. Their numbers depend on little more than the token
+/// and its position, so rounding hardly moves them, and a wrong token does.
+struct Held {
+    conversation: outshine.prompt.Transcript
+    /// The token of the first of `rows`, which hold its key and value in the first layer.
+    oldest: u64
+    rows: Vec<Vec<f32>>
+    /// Codes of the first global layer.
+    tiles: Vec<Vec<f32>>
+}
+
+fn Engine.held(e: Engine, seat: u64) -> Held needs { Lab } fails { outshine.Error } {
+    let tokens = e.slots.position(seat)
+    let conversation = e.live(seat)
+    assert conversation.ids.len() == tokens
+    let oldest = e.slots.sequences.items[seat].oldest_ring_token()
+    // The next token has to read its window.
+    assert oldest <= (tokens + 1).saturating_sub(e.model.config.sliding_window)
+    let rows: Vec<Vec<f32>> = Vec.from_fn(tokens - oldest, { _ => [] })
+    for ring in e.slots.sequences.items[seat].ring_kv(.Read)?.slice(0, 2) {
+        let floats = ring.buffer.to_floats(ring.slots * ring.width)?
+        for token in oldest..tokens {
+            let start = token % ring.slots * ring.width
+            rows[token - oldest].append_copy(floats.slice(start, start + ring.width))
+        }
+    }
+    let share = outshine.gpu.PAGE_BYTES / outshine.gpu.PAGE_LAYERS
+    let tiles: Vec<Vec<f32>> = []
+    for i in 0..e.slots.sequences.items[seat].coded()? / outshine.gpu.PAGE_TOKENS {
+        let (buffer, start) = e.slots.sequences.items[seat].page(i)
+        let bytes = buffer.part(start * 2, share)?.read(share)?
+        for tile in 0..share / (128 * 132) {
+            let codes = tile * 128 * 132
+            tiles.push(Vec.from_fn(128 * 128) { at =>
+                let code = bytes[codes + at].to_i32()
+                (if code < 128 { code } else { code - 256 }).to_f32()
+            })
+        }
+    }
+    Held { conversation, oldest, rows, tiles }
+}
+
+/// The largest differences of a row and of a tile.
+fn Held.distances(h: Held, other: Held) -> (f32, f32) {
+    let first = std.num.max(h.oldest, other.oldest)
+    let (row, tile) = (0.0f32, 0.0f32)
+    for token in first..std.num.min(h.oldest + h.rows.len(), other.oldest + other.rows.len()) {
+        row = std.num.max(row, distance(h.rows[token - h.oldest], other.rows[token - other.oldest]))
+    }
+    for i in 0..std.num.min(h.tiles.len(), other.tiles.len()) {
+        tile = std.num.max(tile, distance(h.tiles[i], other.tiles[i]))
+    }
+    (row, tile)
+}
+
+fn Engine.act(mut e: Engine, mut chatters: Vec<Chatter>, act: Act, path: str)
+    needs { Lab } fails { outshine.Error, std.sys.IoError }
+{
+    match act {
+        .Ask { client, kept, skip, lines, max_tokens } => {
+            chatters[client].hang_up()
+            // Whole turns, so that a question comes next.
+            let turns = chatters[client].messages.len() / 2
+            chatters[client].messages.truncate(2 * (kept % (turns + 1)))
+            let q = Question {
+                system: if client % 2 == 0 { source(0, 200)? } else { source(700, 60)? }
+                history: chatters[client].messages.clone()
+                text: source(skip, lines)?
+                max_tokens
+            }
+            chatters[client].messages.push(q.message())
+            let caller = e.submit(q)?
+            let old = std.mem.replace(mut chatters[client].caller, .Some(move caller))
+            match move old {
+                .Some(old) => old.hang_up()
+                .None => {}
+            }
+        }
+        .Fork { from, to } => {
+            // Clients with the same system prompt.
+            let to = to / 2 * 2 + from % 2
+            chatters[to].hang_up()
+            chatters[to].messages = chatters[from].messages.clone()
+        }
+        .HangUp { client } => chatters[client].hang_up()
+        .Steps { steps } => for _ in 0..steps { e.step() }
+        .Pause { parts } => {
+            e.finish()
+            let left = parts
+            for seat in 0..e.seats.len_linear() { while left > 0 && e.back_up_part(seat) { left -= 1 } }
+            if left > 0 { e.back_up() }
+        }
+        .Restart => {
+            e.finish()
+            e.use_file(path)?
+            e.store_cache()
+            e.forget()?
+            e.replace_host_cache(HOST_CACHE)
+            if std.sys.Fs.exists(path)? {
+                e.open_cache()
+                std.sys.Fs.remove(path)?
+            }
+        }
+    }
+    for i in 0..chatters.len_linear() { chatters[i].receive()? }
+    let held: Set<u16> = .new()
+    for i in 0..e.seats.len_linear() { for page in e.slots.sequences.items[i].pages() { let _ = held.insert(page) } }
+    outshine.ensure(e.slots.sequences.pool.free() + held.len() == CONTEXT / outshine.gpu.PAGE_TOKENS) {
+        "pages got lost"
+    }?
+}
+
+/// Plays `acts` on an engine that holds nothing, then compares what each slot holds with what the
+/// same conversation computes to when it is read at once.
+fn Engine.play(mut e: Engine, acts: [Act], path: str) needs { Lab } fails { outshine.Error, std.sys.IoError } {
+    // The last run may have failed anywhere.
+    while !e.waiting.is_empty_linear() { e.drop_waiting(0) }
+    for i in 0..e.seats.len_linear() {
+        match e.seats[i].take() {
+            .Some(turn) => turn.close()
+            .None => {}
+        }
+    }
+    e.forget()?
+    e.replace_host_cache(HOST_CACHE)
+    let chatters: Vec<Chatter> = Vec.new_linear()
+    defer close_chatters(move chatters)
+    for _ in 0..CLIENTS { chatters.push_linear(Chatter { messages: [], caller: .None }) }
+    for a in acts { e.act(mut chatters, a, path)? }
+    e.finish()
+    for i in 0..CLIENTS {
+        chatters[i].receive()?
+        outshine.ensure(chatters[i].caller.is_none()) { "a request has no answer" }?
+    }
+
+    let held: Vec<Held> = []
+    for i in 0..e.seats.len_linear() {
+        if !e.slots.items[i].live.ids.is_empty() { held.push(e.held(i)?) }
+    }
+    // Whole pages were copied ahead, and nothing can resume from them yet. The last token is always
+    // read again, so of `WORTH_SAVING` tokens too few are left to bring back.
+    let stored: Vec<outshine.prompt.Transcript> = []
+    for i in 0..e.host_cache.len() {
+        let tokens = e.host_cache.transcript(i).ids.len()
+        if stored.len() < 4 && tokens > WORTH_SAVING && tokens % outshine.gpu.PAGE_TOKENS != 0 {
+            stored.push(e.host_cache.transcript(i).to_owned())
+        }
+    }
+    for conversation in stored {
+        e.forget()?
+        let read = e.read_all(conversation)?
+        outshine.ensure(read.reused == conversation.ids.len() - 1) { "only ${read.reused} tokens came back" }?
+        held.push(e.held(read.seat)?)
+    }
+    e.replace_host_cache(0)
+    for h in held {
+        e.forget()?
+        let read = e.read_all(h.conversation)?
+        outshine.ensure(read.reused == 0) { "${read.reused} tokens were left" }?
+        let (row, tile) = h.distances(e.held(read.seat)?)
+        // Rounding moves them by up to 0.01 and 0.05, and one wrong token by more.
+        outshine.ensure(row < 0.05 && tile < 0.1) { "the rows differ by $row and the codes by $tile" }?
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 3600000)
+test "whatever clients do every slot holds its conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let folder = std.r#test.TempDir.with_prefix("outshine-acts")?
+        defer { let _ = try folder.close() }
+        // The rings of eight conversations are the shortest, so that most prompts wrap.
+        let e = engine_for(8, CONTEXT, HOST_CACHE)?
+        defer e.close()
+        while e.seats.len_linear() > 3 {
+            match e.seats.try_remove(3) {
+                .Some(seat) => seat.close()
+                .None => {}
+            }
+        }
+        let path = folder.join("cache")?
+        let trials = std.num.parse_u64(std.sys.Env.var("OUTSHINE_TEST_CASES") ?? "6")?
+        verify.property(seed: 0x6f75_7473, trials: trials) { mut t =>
+            let acts: Vec<Act> = [act(mut t), act(mut t), act(mut t), act(mut t), act(mut t)]
+            acts.append_move(t.vec(35, { t => act(mut t) }))
+            let failure: Option<str> = try {
+                e.play(acts, path)?
+                .None
+            } catch {
+                std.sys.IoError { path, kind } => .Some("$path: ${kind.message()}")
+                error => .Some(error.text())
+            }
+            if failure is .Some(why) { std.sys.Stdio.eprintln("$why after $acts") }
+            failure.is_none()
+        }
+    }
+}

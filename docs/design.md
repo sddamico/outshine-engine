@@ -12,10 +12,18 @@ The size of a chunk decides how its sums are rounded, and with it the reply wher
 
 ## Long conversations on the host
 
-A client sends its whole conversation with every turn, 4 MB of text for a million tokens. All of it is rendered and compared again, but only what is new is encoded:
+A client sends its whole conversation with every turn, 4 MB of text for a million tokens. Most of it repeats the request before, so the server keeps the beginning of each body, up to its last reply, and the prompt it became. A [follow-up](../GLOSSARY.md) whose body starts with the same bytes is parsed, translated and rendered from there on. The reply itself is read again, as is the message after it: Claude Code marks the last message of each request for the cache, which changes its bytes in the next one. From the first image or video on, every request is read again. All of it is read if its system prompt, tools or effort changed, or if the rest is refused.
 
-- Threads render 128 messages each. The template writes a message without regard to the others, except for the role of the next one, for which each part ends with an empty message
+The kept text is the same whatever comes after it. The template writes each message on its own, with the reasoning of all turns, and only the end of a call depends on whose message is next, so the text never ends with a message of the assistant. The calls in it stay as fresh in the store of the arguments that the model wrote as if they were read again. The beginnings of 32 conversations are kept, in 128 MiB at most.
+
+Threads share what has to be read, rendered and encoded:
+
+- One thread looks for the places of the messages in the body, and all threads read them, unless the body is shorter than 64 KB or has more than 65,536 of them. If anything is wrong with the body, one thread reads it again from the start, so that a refusal names the first problem
+- Threads render 48 messages each. The template writes a message without regard to the others, except for the role of the next one, for which each part ends with an empty message
 - Text without known tokens is encoded in pieces of 32 KB on all threads. A piece ends with a line whose next one starts with a visible ASCII character other than a slash, since the tokenizer joins nothing there
+
+The whole prompt is still compared with the conversations that the engine holds, and only what is new is encoded:
+
 - Known and new tokens are compared in blocks of 512
 - The index that finds [copies](#speculative-decoding) keeps each place in the text with 32 bits of a hash and looks the tokens up in the text
 

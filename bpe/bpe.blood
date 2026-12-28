@@ -1,0 +1,140 @@
+namespace bpe
+
+/// Why a `tokenizer.json` can't be used.
+@derive(Eq, Show)
+pub enum Error {
+    /// It isn't one, or contradicts itself.
+    Malformed(str)
+    /// It asks for something that this package doesn't do.
+    Unsupported(str)
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Malformed(text) | .Unsupported(text) => text.clone()
+    }
+}
+
+/// A byte-level BPE tokenizer. It gives the same ids as the crate `tokenizers`, which is what
+/// `tokenizer.json` is written for.
+pub struct Tokenizer {
+    /// The bytes that each token of the vocabulary stands for.
+    priv vocabulary: Words
+    priv merges: Merges
+    priv added: Added
+    /// The text of each token as the file has it, with a letter for each byte.
+    priv letters: str
+    priv letter_starts: Vec<u32>
+    /// The `sets` of each code point.
+    priv sets: Vec<u8>
+}
+
+/// Tokens in the vocabulary, without the added ones.
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 { t.vocabulary.len() }
+
+/// The texts of the added tokens. Their ids follow those of the vocabulary in this order.
+pub fn Tokenizer.added(t: Tokenizer) -> [str] { t.added.texts }
+
+pub fn Tokenizer.id_of(t: Tokenizer, token: str) -> Option<u32> {
+    if t.added.longest(token, 0) is .Some(i) && t.added.texts[i].len() == token.len() {
+        return .Some((t.vocab_size() + i).to_u32())
+    }
+    let bytes: std.bytes.Bytes = .with_capacity(token.len())
+    if !push_bytes_of(mut bytes, token) { return .None }
+    t.vocabulary.find(bytes, 0, bytes.len())
+}
+
+/// The text of a token as the file has it, with a letter for each byte.
+pub fn Tokenizer.token_of(t: Tokenizer, id: u32) -> Option<view str> {
+    let plain = t.vocab_size()
+    if id < plain {
+        let from = t.letter_starts[id].to_u64()
+        let to = t.letter_starts[id.to_u64() + 1].to_u64()
+        return .Some(t.letters[from..to])
+    }
+    t.added.texts.get_view(id.to_u64() - plain)
+}
+
+/// The bytes that a token stands for, which can be a part of a character. None for an unknown id.
+pub fn Tokenizer.bytes_of(t: Tokenizer, id: u32) -> [u8] {
+    let plain = t.vocab_size()
+    if id < plain { return t.vocabulary.at(id.to_u64()) }
+    let i = id.to_u64() - plain
+    if i < t.added.texts.len() { t.added.texts[i] } else { b"" }
+}
+
+/// The text that `ids` stand for, with a replacement character for what isn't UTF-8.
+/// It leaves out unknown ids.
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u32]) -> str {
+    let bytes: std.bytes.Bytes = .with_capacity(ids.len() * 4)
+    for id in ids { bytes.push_bytes(t.bytes_of(id)) }
+    std.bytes.Bytes.into_str_lossy(move bytes)
+}
+
+/// The ids of `text`. Nothing is put around them, whatever the file's post-processor says.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let bytes: [u8] = text
+    let ids: Vec<u32> = Vec.with_capacity(bytes.len() / 4 + 1)
+    let merging = Merging.new()
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        at = std.bytes.find(bytes, at, bytes.len(), t.added.opening)
+        if t.added.longest(bytes, at) is .Some(i) {
+            t.encode_plain(bytes, from, at, mut ids, mut merging)
+            ids.push((t.vocab_size() + i).to_u32())
+            at += t.added.texts[i].len()
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    t.encode_plain(bytes, from, bytes.len(), mut ids, mut merging)
+    ids
+}
+
+/// Encodes `text[from..to]`, which has no added token.
+priv fn Tokenizer.encode_plain(t: Tokenizer, text: [u8], from: u64, to: u64, mut ids: Vec<u32>, mut merging: Merging) {
+    let sets: [u8] = t.sets
+    let at = from
+    while at < to {
+        let end = word_end(sets, text, at, to)
+        if t.vocabulary.find(text, at, end) is .Some(id) {
+            ids.push(id)
+        } else {
+            t.merges.push_ids(text[at..end], mut merging, mut ids)
+        }
+        at = end
+    }
+}
+
+/// Adds the bytes that the letters of a token stand for. Printable bytes of Latin-1 stand for
+/// themselves, and the others follow it in order. False if a letter stands for none.
+fn push_bytes_of(mut bytes: std.bytes.Bytes, letters: [u8]) -> bool {
+    let at: u64 = 0
+    while at < letters.len() {
+        let first = letters[at]
+        at += 1
+        if first >= 0x21 && first <= 0x7e {
+            bytes.push_byte(first)
+            continue
+        }
+        // The last letter is U+0143, which takes two bytes of UTF-8.
+        if first < 0xc2 || first > 0xc5 || at == letters.len() { return false }
+        let letter = (first.to_u32() & 0x1f) << 6 | (letters[at].to_u32() & 0x3f)
+        at += 1
+        let byte = if letter >= 0xa1 && letter <= 0xff && letter != 0xad {
+            letter
+        } else if letter >= 0x100 && letter <= 0x120 {
+            letter - 0x100
+        } else if letter >= 0x121 && letter <= 0x142 {
+            letter - 0x121 + 0x7f
+        } else if letter == 0x143 {
+            0xad
+        } else {
+            return false
+        }
+        bytes.push_byte(byte.to_u8())
+    }
+    true
+}

@@ -1,0 +1,248 @@
+namespace outshine.media
+
+/// Conversations on disk know a file by its hash.
+test "the hash of a file stays the same" {
+    assert hash_of(.Image, "aGVsbG8=") == 0x3d20_9b8d_41aa_2494
+    assert hash_of(.Video, "aGVsbG8=") == 0xef0f_44cd_5060_af5e
+}
+
+/// SipHash takes words of eight bytes, and the texts end at each place in one.
+test "a file is hashed as its kind and text in one piece" {
+    let text = "SGVsbG8sIHdvcmxkIQ=="
+    for n in 0..text.len() + 1 {
+        for (media, kind) in [(Media.Image, 0u8), (Media.Video, 1)] {
+            let whole: std.bytes.Bytes = .new()
+            whole.push_u64_le(kind.to_u64())
+            whole.push_str(text[..n])
+            whole.push_byte(255)
+            assert hash_of(media, text[..n]) == std.crypto.siphash13(0, 0, whole)
+        }
+    }
+}
+
+fn of_bytes(media: Media, bytes: [u8]) -> (Media, outshine.messages.Source) {
+    let data = std.enc.base64_str(bytes, .Standard)
+    (media, outshine.messages.Source { type: "base64", media_type: "", data })
+}
+
+fn file(media: Media, name: str) -> (Media, outshine.messages.Source)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    of_bytes(media, std.sys.Fs.read("engine/testdata/$name")?)
+}
+
+/// Features of `count` embeddings of two values.
+fn features(count: u64) -> std.sync.Shared<MediaFeatures> {
+    let embeddings: Vec<u8> = Vec.from_fn(count * 4, { i => i.to_u8() })
+    std.sync.Shared.new(MediaFeatures { media: .Image, replacement: "", embeddings, width: 4 })
+}
+
+/// The next pair, as the encoder gets it.
+fn Decoded.pair(d: Decoded) -> outshine.vision.Patches fails { outshine.Error } {
+    let next = d.pairs.recv() catch { _ => fail .Failed("no pair is left") }
+    match move next? {
+        .Twice(picture) => outshine.vision.Patches.of(picture, picture)?
+        .Pair(patches) => patches
+    }
+}
+
+fn Library.refuses(l: Library, files: [(Media, outshine.messages.Source)], max_tokens: u64) -> bool
+    needs { outshine.Ids, std.Log, std.sys.Fs, std.sys.Process }
+{
+    match move try l.open(files, max_tokens) {
+        .Ok((attachments, readers)) => {
+            attachments.close()
+            readers.close()
+            false
+        }
+        .Err(error) => error is .Invalid(_)
+    }
+}
+
+/// Whether videos left nothing in the directory of this test.
+fn Library.is_clean(l: Library) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(l.temporary)?.is_empty()
+}
+
+/// Whether nothing of these is left to encode.
+fn Library.knows(l: Library, files: [(Media, outshine.messages.Source)]) -> bool
+    needs { outshine.Ids, std.Log, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let (attachments, readers) = l.open(files, 0)?
+    let is_known = attachments.is_encoded()
+    attachments.close()
+    readers.close()
+    is_known
+}
+
+test "features are found while somebody holds them" {
+    provide { std.sys.Host, std.Log.Null, outshine.Ids.Test } {
+        let library = Library.new()
+        defer library.close()
+        let files = [file(.Image, "photo.jpg")?]
+        let hash = hash_of(.Image, files[0].1.data)
+        let items = Vec.new_linear<Held>()
+        items.push_linear(Held { hash, features: features(3) })
+        library.shelf.add(items[0])
+        let first = Features { items, shelf: .Some(library.shelf.share()) }
+        let second = first.share()
+        first.close()
+        assert (second.len(), second.hash(0), second.count(0)) == (1, hash, 3)
+        second.with_embedding(0, 2) { bytes => assert bytes == [8u8, 9, 10, 11] }
+        let is_known = try library.knows(files)
+        second.close()
+        assert is_known?
+        assert !library.knows(files)?
+    }
+}
+
+test "media come in the order of the request" {
+    provide { std.sys.Host, std.Log.Null, outshine.Ids.Test } {
+        let library = Library.new()
+        defer library.close()
+        let files = [file(.Image, "photo.jpg")?, file(.Image, "lossy.webp")?, file(.Image, "inner.gif")?]
+        let hashes = [hash_of(.Image, f.1.data) for f in files]
+        let known = Held { hash: hashes[1], features: features(1) }
+        defer known.release()
+        library.shelf.add(known)
+        let (attachments, readers) = library.open(files, 0)?
+        readers.close()
+        defer attachments.close()
+        for hash in [hashes[0], hashes[2]] {
+            let .Some((next, decoded)) = move attachments.next() else { fail outshine.Error.Failed("too few") }
+            assert next == hash
+            let encoded = Held { hash: next, features: features(1) }
+            attachments.encoded.push_linear(encoded)
+            decoded.close()
+        }
+        assert attachments.is_encoded()
+        assert [h.hash for h in attachments.encoded.view_linear()] == hashes
+    }
+}
+
+test "an image becomes one pair of frames" {
+    provide { std.sys.Host } {
+        let decoded = Decoded.image(std.sys.Fs.read("engine/testdata/photo.jpg")?)?
+        defer decoded.close()
+        assert decoded.replacement == "<|image_start|><|patch|><|image_end|>"
+        let patches = decoded.pair()?
+        assert (patches.rows, patches.columns) == (2, 2)
+        assert (try decoded.pairs.recv()).is_err()
+    }
+}
+
+/// The first red value of a frame of the video `clip.mp4`, whose frames get lighter by 7 each.
+fn lightness(frame: u64) -> f32 { (frame * 7).to_f32() / 127.5 - 1.0 }
+
+/// Takes the pairs of `clip.mp4` and `still.mp4`.
+fn Attachments.take_videos(mut a: Attachments) needs { std.test.Asserts } fails { outshine.Error } {
+    let .Some((_, clip)) = move a.next() else { fail .Failed("no video") }
+    defer clip.close()
+    assert clip.tokens == 3 * 20
+    let times = clip.replacement.replace("<|video|>", "").split("<|vid_frame_separator|>")
+    assert std.text.join(times, " ") == "<|vid_start|>Time: 0.0s Time: 1.1s Time: 2.3s<|vid_end|>"
+    for (first, second) in [(0u64, 5u64), (11, 17), (23, 29)] {
+        let patches = clip.pair()?
+        assert (patches.rows, patches.columns) == (16, 20)
+        let values = outshine.vision.floats(patches.pixels)
+        assert (values[0] - lightness(first)).abs() < 0.03
+        assert (values[3 * outshine.vision.PATCH * outshine.vision.PATCH] - lightness(second)).abs() < 0.03
+    }
+    assert (try clip.pair()).is_err()
+    let .Some((_, still)) = move a.next() else { fail .Failed("no video") }
+    defer still.close()
+    // Its only frame pairs with itself.
+    assert still.pair()?.rows == 4
+    assert (try still.pair()).is_err()
+}
+
+test "videos are read ahead in pairs of frames, and leave nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Test } {
+        let dir = std.r#test.TempDir.with_prefix("videos")?
+        defer dir.close_quiet()
+        let library = Library { shelf: .new(), temporary: dir.path() }
+        defer library.close()
+        let (attachments, readers) = library.open([file(.Video, "clip.mp4")?, file(.Video, "still.mp4")?], 100)?
+        defer readers.close()
+        let taken: Result<(), outshine.Error> = scope {
+            let reading = fork { readers.run() }
+            let taken = try attachments.take_videos()
+            attachments.close()
+            reading.join_ok()
+            taken
+        }
+        taken?
+        assert library.is_clean()?
+    }
+}
+
+/// Takes one pair of the next video, and what features it makes of that.
+fn Attachments.cut_off(mut a: Attachments) -> MediaFeatures needs { std.test.Asserts } fails { outshine.Error } {
+    let .Some((_, clip)) = move a.next() else { fail .Failed("no video") }
+    assert (try clip.pair()).is_ok()
+    clip.into_features(4)?
+}
+
+test "a video whose request ends early is not read on, and gives no features" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Test } {
+        let dir = std.r#test.TempDir.with_prefix("videos")?
+        defer dir.close_quiet()
+        let library = Library { shelf: .new(), temporary: dir.path() }
+        defer library.close()
+        let (attachments, readers) = library.open([file(.Video, "clip.mp4")?], 100)?
+        defer readers.close()
+        let features = scope {
+            let reading = fork { readers.run() }
+            let features = try attachments.cut_off()
+            attachments.close()
+            reading.join_ok()
+            features
+        }
+        assert features is .Err(.Invalid(_))
+        assert library.is_clean()?
+    }
+}
+
+test "what cannot be decoded is refused, and leaves nothing behind" {
+    provide { std.sys.Host, std.Log.Null, outshine.Ids.Test } {
+        let dir = std.r#test.TempDir.with_prefix("videos")?
+        defer dir.close_quiet()
+        let library = Library { shelf: .new(), temporary: dir.path() }
+        defer library.close()
+        let clip = file(.Video, "clip.mp4")?
+        let broken = (Media.Image, outshine.messages.Source { type: "base64", media_type: "", data: "a" })
+        for bad in [broken, of_bytes(.Image, [1, 2, 3]), of_bytes(.Video, [1, 2, 3])] {
+            assert library.refuses([clip.clone(), bad.clone()], 100)
+        }
+        // It takes 60 tokens.
+        assert library.refuses([clip], 59)
+        assert library.is_clean()?
+    }
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "an image and a video are encoded once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live, outshine.gpu.Kernels } {
+        let gpu = outshine.gpu.Gpu.new()?
+        defer outshine.gpu.Gpu.close(move gpu)
+        let vision = outshine.vision.Vision.load(outshine.prompt.root(), gpu)?
+        defer vision.close()
+        let library = Library.new()
+        defer library.close()
+        let files = [file(.Image, "photo.jpg")?, file(.Video, "clip.mp4")?]
+        let (attachments, readers) = library.open(files, 100)?
+        defer readers.close()
+        let encoded: Result<(), outshine.Error> = scope {
+            let reading = fork { readers.run() }
+            let encoded = try attachments.encode_all(library, mut vision, gpu)
+            reading.cancel()
+            encoded
+        }
+        let features = attachments.into_features()
+        defer features.close()
+        encoded?
+        assert (features.len(), features.count(0), features.count(1)) == (2, 1, 60)
+        assert library.knows(files)?
+    }
+}

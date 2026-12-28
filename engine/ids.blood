@@ -1,0 +1,29 @@
+/// Ids of messages, calls and files.
+namespace outshine
+
+pub shareable service Ids {
+    /// An id that no other run of the server uses, as conversations outlive a restart.
+    fn next() -> str;
+    /// Not for secrets.
+    fn random() -> u64;
+}
+
+pub layer Ids.Live: Ids needs { std.sys.Random } fails { std.os.Errno } {
+    let run: u64 = drawn()?
+    let ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    let draws: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn next() -> str { "${std.text.fmt_hex_u64(run, 0)}_${std.text.fmt_hex_u64(ids.fetch_add(1, .Relaxed), 0)}" }
+    fn random() -> u64 { std.rand.splitmix_word(run, draws.fetch_add(1, .Relaxed)) }
+}
+
+/// The same ids in every run: `1`, `2` and so on.
+pub layer Ids.Test: Ids {
+    let ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    let draws: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn next() -> str { std.text.fmt_hex_u64(ids.fetch_add(1, .Relaxed), 0) }
+    fn random() -> u64 { std.rand.splitmix_word(0, draws.fetch_add(1, .Relaxed)) }
+}
+
+priv fn drawn() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
+}

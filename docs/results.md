@@ -1,6 +1,57 @@
 # Results
 
-Validated on December 19–27, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Rust 1.100.1. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+Validated on December 19–27, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Blood 0.0.23. Sections that name a commit up to `075adfe` measured the engine when it was written in Rust, with the same kernels. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+
+## The engine in Blood against the one in Rust at `075adfe`
+
+Measured on 2026-12-27 with the settings of a server for four conversations that share
+1,048,576 tokens, after [rows 228 to 237](optimization-ledger.md) of the ledger. The kernels are the
+same.
+
+| | Rust | Blood |
+| --- | ---: | ---: |
+| Generation after 2,048 tokens (tokens/s, two runs) | 413.1, 410.8 | 412.0, 413.3 |
+| Generation after 30,000 tokens (tokens/s, two runs) | 340.3, 340.4 | 340.3, 339.8 |
+| Reading a new prompt of 30,000 tokens (tokens/s, two runs) | 17,689, 17,415 | 17,491, 17,311 |
+| Next turn after 120,000 tokens, time to read what is new (tokens/s, two runs) | 1,863, 1,863 | 2,111, 2,106 |
+| Next turn after 246,000 tokens until its first token (ms, two runs) | 19.4, 19.0 | 15.7, 15.8 |
+| 16 more tokens after 4,096 and 32,768 (ms) | 12.2, 12.4 | 11.2, 11.4 |
+| 1,024 more tokens after 4,096 and 32,768 (ms) | 59.4, 70.2 | 59.0, 70.1 |
+| Start without a cache file, model in memory (s, two runs) | 9.2, 9.3 | 2.9, 2.7 |
+| GPU memory (MiB) | 29,412 | 29,412 |
+
+Host time for the next turn of a conversation of 1.17 million tokens, in ms:
+
+| Step | Rust | Blood |
+| --- | ---: | ---: |
+| Read and prepare a request of the Messages API | 9.4 | 4.5 |
+| Read and prepare one of the Responses API | 12.6 | 5.1 |
+| Read and prepare one of the Gemini API | 12.1 | 6.0 |
+| Render the template | 6.7 | 2.1 |
+| Find the known tokens and encode what is new | 2.7 | 0.6 |
+| Tokenize all of it, only for a new conversation | 126 | 9.4 |
+| Index it for copies, only for a new conversation | 35 | 6.7 |
+
+These are medians of five runs in turns. A [follow-up](../GLOSSARY.md) skips most of the first four
+steps: what it adds is read and rendered in 0.5 ms.
+
+- **Outputs**: the embeddings of a test image and a test video are the same bit for bit, and the
+  mean loss over 512 tokens is the same to 16 digits
+- **Tokenizer**: the same ids as the crate `tokenizers` for 135.7 MB of text
+- **Template**: 2,600 of 2,600 random conversations render as with the crate `minijinja`
+- **Replies**: 6,246 random replies parsed to the same events
+- **Random clients**: seven on one server for 45 minutes with 824 questions, 82 damaged requests, 62
+  hang-ups and 2 restarts. All 682 answers that could be checked were right, no reply held the code
+  word of another client, and at least 603 MiB of GPU memory stayed free
+- **Images**: 122 decoded to the same pixels. Truncated JPEGs and some other damaged files that the
+  Rust engine showed the model are refused now, and so are images of more than 67 megapixels
+- **Requests**: a key given twice in the input of a tool or a part of the Gemini API is refused.
+  The last one counted before
+- **Connections**: at most 190 at a time, where the Rust engine had no limit, and a client that
+  sends nothing for ten minutes loses its place. A stop during a video ends `ffmpeg` at once
+- **Errors**: a reply that fails names the cause, not only the step that failed
+- **Cache file**: neither engine reads the file of the other, so each conversation is read once more
+  after the change
 
 ## A night of random clients and fuzzing at `e3765cd`
 

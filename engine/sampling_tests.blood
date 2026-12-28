@@ -1,0 +1,196 @@
+namespace outshine.sampling
+
+fn sorted(logits: [f32]) -> Vec<outshine.gpu.Candidate> {
+    let all: Vec<outshine.gpu.Candidate> = Vec.from_fn(logits.len()) { id =>
+        outshine.gpu.Candidate { logit: logits[id], id: id.to_u32() }
+    }
+    all.sort_by { a, b => if better(a, b) { Ordering.Less } else { Ordering.Greater } }
+    all
+}
+
+test "a walk draws once per emitted token whatever was drafted" {
+    provide { std.Log.Null } {
+        let logits: Vec<f32> = Vec.from_fn(257) { id => -((id * 23 % 73).to_f32()) / 16.0 }
+        let row = sorted(logits)
+        row.truncate(outshine.gpu.TOP)
+        let settings: Vec<(f32, f32, u64)> = [(1.0, 0.95, 64), (0.7, 0.8, 17), (0.9, 1.0, 1)]
+        for (temperature, top_p, top_k) in settings {
+            let sequential = Sampler.new(temperature, top_p, top_k, 0x4db1_20cc_6171_abf9)
+            let truth: Vec<u32> = []
+            for _ in 0..17 { truth.push(sequential.sample(logits)?) }
+            for n in 0..=7 {
+                // The true continuation for n tokens, each after a wrong sibling.
+                let tree = outshine.speculative.Tree.new(0)
+                let path: Vec<u64> = [0]
+                for token in truth[..n] {
+                    let parent = path[path.len() - 1]
+                    let _ = tree.push(parent, std.u32.MAX)
+                    path.push(tree.push(parent, token))
+                }
+                let _ = tree.push(path[path.len() - 1], std.u32.MAX)
+                let sampler = Sampler.new(temperature, top_p, top_k, 0x4db1_20cc_6171_abf9)
+                let walk = sampler.walk(
+                    tree,
+                    { _ => Ranked.exact(row.clone()) },
+                    { _ => fail outshine.Error.Failed("the row settles every draw") },
+                )?
+                assert walk == outshine.speculative.Walk { path, next: truth[n] }
+                assert sampler.sample(logits)? == truth[n + 1]
+            }
+        }
+        assert !Sampler.new(1.0, 0.95, 65, 1).can_verify()
+    }
+}
+
+fn random(i: u64, salt: u64) -> f32 { (noise_bits(salt, 0, i.to_u32()).to_f64() / 18446744073709551615.0).to_f32() }
+
+test "a draw settled without all logits is the draw from all" {
+    provide { std.Log.Null } {
+        let settings: Vec<(f32, f32, u64)> = [(1.0, 0.95, 64), (0.8, 0.7, 20), (0.0, 1.0, 1)]
+        for (temperature, top_p, top_k) in settings {
+            let counts: Vec<u64> = [0, 0]
+            for case in 0..4000 {
+                // Steep rows and flat ones, in steps coarse enough to tie.
+                let spread = 4.0 + 40.0 * random(0, case)
+                let logits: Vec<f32> = Vec.from_fn(300) { i =>
+                    let x = spread * random(i, case + 5000)
+                    (x * x / 40.0 * 4.0).round() / 4.0
+                }
+                let order = sorted(logits)
+                // Of the tokens up to the limit only some are listed.
+                let limit = order[noise_bits(case, 0, 1) % 60].logit
+                let most = if temperature == 0.0 { outshine.gpu.TOP } else { top_k }
+                let ranked: Vec<outshine.gpu.Candidate> = []
+                for c in order {
+                    if ranked.len() < most && (c.logit > limit || random(c.id.to_u64(), case + 9000) < 0.5) {
+                        ranked.push(c)
+                    }
+                }
+                let sampler = Sampler.new(temperature, top_p, top_k, case)
+                match sampler.settle(ranked, limit) {
+                    .Some(token) => {
+                        counts[1] += 1
+                        assert token == sampler.sample(logits)?
+                    }
+                    .None => { counts[0] += 1 }
+                }
+            }
+            assert counts[0] > 200 && counts[1] > 200
+        }
+    }
+}
+
+/// Fails if `count` of `draws` is too far from the share `p`.
+fn near(count: u64, draws: u64, p: f64) -> bool {
+    let expected = draws.to_f64() * p
+    (count.to_f64() - expected).abs() <= 4.5 * std.f64.sqrt(expected * (1.0 - p))
+}
+
+@timeout(ms: 60000)
+test "draws follow the probabilities of the nucleus into its tail" {
+    provide { std.Log.Null } {
+        let draws: u64 = 1_000_000
+        // At temperature 0.8 each token has e^-0.25 of the weight of the one before it, down to 2e-6
+        // of the mass for the last.
+        let logits: Vec<f32> = Vec.from_fn(48) { i => -0.2 * i.to_f32() }
+        let weights: Vec<f64> = Vec.from_fn(48) { i => std.f64.exp(-0.25 * i.to_f64()) }
+        let total: f64 = 0.0
+        for w in weights { total += w }
+        let shares: Vec<f32> = [1.0, 0.9]
+        for top_p in shares {
+            // The nucleus ends with the first token that reaches top-p.
+            let mass: f64 = 0.0
+            let nucleus: u64 = 0
+            while nucleus < 48 && mass / total < top_p.to_f64() {
+                mass += weights[nucleus]
+                nucleus += 1
+            }
+            let sampler = Sampler.new(0.8, top_p, 64, 0x4db1_20cc_6171_abf9)
+            let counts: Vec<u64> = Vec.filled(48, 0)
+            for _ in 0..draws { counts[sampler.sample(logits)?.to_u64()] += 1 }
+            for count in counts[nucleus..] { assert count == 0 }
+            // Tokens too rare to count one by one are counted together.
+            let (rare, p): (u64, f64) = (0, 0.0)
+            for token in 0..nucleus {
+                if draws.to_f64() * weights[token] / mass >= 30.0 {
+                    assert near(counts[token], draws, weights[token] / mass)
+                } else {
+                    rare += counts[token]
+                    p += weights[token] / mass
+                }
+            }
+            if p > 0.0 { assert near(rare, draws, p) }
+        }
+    }
+}
+
+test "no two draws share noise within or across requests" {
+    // A configured seed gives consecutive requests consecutive seeds.
+    let seen: Set<u64> = Set.new()
+    for request in 0..3 {
+        for draw in 0..2000 {
+            for token in 0..64 {
+                assert seen.insert(noise_bits(0x8ebb_c34a_8823_1d65 + request, draw, token.to_u32()))
+            }
+        }
+    }
+}
+
+test "the noise tells what the next draws take" {
+    provide { std.Log.Null } {
+        let logits: Vec<f32> = Vec.from_fn(40) { id => -((id * 23 % 73).to_f32()) / 16.0 }
+        let sampler = Sampler.new(0.7, 1.0, 64, 0x8ebb_c34a_8823_1d65)
+        for _ in 0..50 {
+            let foretold: Vec<u32> = []
+            for ahead in 0..4 {
+                let noisy: Vec<f32> = Vec.from_fn(40) { id => logits[id] + sampler.noise().of(ahead, id.to_u32()) }
+                foretold.push(likeliest(noisy)?)
+            }
+            for token in foretold { assert sampler.sample(logits)? == token }
+        }
+    }
+}
+
+@tag("gpu")
+test "the GPU ranks 64 tokens as a full stable sort does" {
+    provide { outshine.gpu.Kernels } {
+        let vocab: u64 = 202_048
+        let gpu = outshine.gpu.Gpu.new()?
+        defer outshine.gpu.Gpu.close(move gpu)
+        let memory = outshine.gpu.Memory.new()
+        defer outshine.gpu.Memory.close(move memory)
+        let logits: Vec<f32> = Vec.from_fn(16 * vocab) { at =>
+            let (i, j) = (at / vocab, at % vocab)
+            if i == 0 { -3.0 } else if j == vocab - i { 31.0 } else { ((j * i * 7919 % 213).to_f32() - 112.0) * 0.125 }
+        }
+        let buffer = memory.floats(logits)?
+        for rows in [1u64, 5, 16] {
+            let ranked = gpu.top64(buffer, vocab, rows)?
+            for row in 0..rows {
+                let expected = sorted(logits[row * vocab..(row + 1) * vocab])
+                for i in 0..outshine.gpu.TOP { assert ranked[row * outshine.gpu.TOP + i] == expected[i] }
+            }
+        }
+        buffer.write(outshine.gpu.bf16_bytes([std.f32.NEG_INFINITY]))?
+        assert (try gpu.top64(buffer, vocab, 1)).is_err()
+    }
+}
+
+test "a greedy draw and one from a single token take the likeliest" {
+    let logits: Vec<f32> = [-2.0, 9.0, 1.0]
+    let (greedy, narrow) = (Sampler.new(0.0, 1.0, 3, 123), Sampler.new(1.0, 1.0, 1, 123))
+    provide { std.Log.Null } {
+        assert greedy.sample(logits)? == 1
+        assert narrow.sample(logits)? == 1
+    }
+}
+
+test "logits that aren't finite are refused" {
+    provide { std.Log.Null } {
+        let sampler = Sampler.new(1.0, 1.0, 64, 0)
+        assert (try sampler.sample([std.f32.MIN, -0.0, std.f32.MAX])).is_ok()
+        for broken in [std.f32.NAN, -std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+            assert (try sampler.sample([0.0, broken, 1.0])).is_err()
+        }
+    }
+}

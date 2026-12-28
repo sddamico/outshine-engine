@@ -1,0 +1,61 @@
+namespace outshine.engine
+
+/// Tokens, history and milliseconds of passes on an RTX 5090.
+const TIMES: [(u64, u64, f64); 6] = [
+    (400, 131072, 46.6),
+    (1024, 131072, 107.6),
+    (400, 524288, 105.4),
+    (1024, 524288, 264.2),
+    (400, 1040000, 190.9),
+    (1024, 1040000, 491.6),
+]
+
+test "chunks beside others keep to their share whatever was timed last" {
+    for (tokens, history, ms) in TIMES {
+        let pace = Pace.new()
+        pace.learn(tokens, history, ms / 1000.0)
+        for (tokens, history, ms) in TIMES {
+            let took = ms * pace.tokens(history, 1536).to_f64() / tokens.to_f64()
+            assert took >= 40.0 && took < 150.0
+        }
+    }
+}
+
+test "a chunk of a short conversation keeps its size" {
+    assert Pace.new().tokens(30000, 1536) == 1536
+    assert Pace.new().tokens(30000, 400) == 400
+}
+
+test "a chunk has tokens but not too many" {
+    verify.property(seed: 3, trials: 1000) { mut t =>
+        let pace = Pace.new()
+        pace.learn(1 + t.pick(5000), t.pick(1 << 20), t.pick(10_000_000).to_f64() / 1e6)
+        let most = 1 + t.pick(3000)
+        let chunk = pace.tokens(t.pick(1 << 20), most)
+        chunk > 0 && chunk <= most && (chunk == most || chunk % STEP == 0)
+    }
+}
+
+test "short prompts wait little and a long one goes on" {
+    verify.property(seed: 4, trials: 300) { mut t =>
+        let readers: Readers = std.Default.default()
+        // The long one, and one short one after another, each as soon as the last is read.
+        let left: Vec<u64> = [1000, 0]
+        let all: u64 = 0
+        let holds = true
+        for started in 1..=1 + t.pick(49) {
+            let tokens = 1 + t.pick(19)
+            left[1] = tokens
+            let chunks: u64 = 0
+            while left[1] > 0 {
+                let long = Unread { seat: 0, tokens: left[0], started: 0 }
+                let short = Unread { seat: 1, tokens: left[1], started }
+                left[readers.next([long, short]) ?? 0] -= 1
+                chunks += 1
+            }
+            holds = holds && chunks <= tokens + outshine.gpu.parts(tokens, OVERTAKING)
+            all += tokens
+        }
+        holds && 1000 - left[0] == (all - 1) / OVERTAKING
+    }
+}

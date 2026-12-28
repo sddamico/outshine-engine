@@ -1,0 +1,134 @@
+/// The places of the conversations on the GPU.
+namespace outshine.slot
+
+/// A conversation on the GPU, next to the sequence with its keys and values.
+pub struct Slot {
+    /// Present with a drafter, whether or not it saw the conversation.
+    pub context: Option<outshine.draft.Context>
+    /// The conversation. The sequence may not have come to its end yet.
+    pub live: outshine.prompt.Transcript
+}
+
+/// Sequence `i` belongs to slot `i`.
+pub linear struct Slots {
+    pub sequences: outshine.model.Sequences
+    pub items: Vec<Slot>
+}
+
+pub fn Slots.new(move pool: outshine.gpu.PagePool) -> Slots {
+    Slots { sequences: .new(move pool), items: [] }
+}
+
+pub fn Slots.close(move s: Slots) needs { outshine.gpu.Kernels } {
+    let Slots { sequences, .. } = s
+    outshine.model.Sequences.close(move sequences)
+}
+
+pub fn Slots.add(mut s: Slots, model: outshine.model.Model, move context: Option<outshine.draft.Context>)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let _ = model.add_sequence(mut s.sequences)?
+    s.items.push(Slot { context, live: .new() })
+}
+
+pub fn Slots.position(s: Slots, i: u64) -> u64 { s.sequences.items[i].position }
+
+/// The tokens of `prompt` that need not be computed again on slot `i`. Its last one is not among
+/// them, as the logits after it are not kept.
+pub fn Slots.resident(s: Slots, i: u64, prompt: outshine.prompt.Transcript) -> u64 {
+    let common = std.num.min(s.items[i].live.common(prompt), s.position(i))
+    let tokens = std.num.min(common, prompt.ids.len() - 1)
+    if s.sequences.items[i].can_resume(tokens) { tokens } else { 0 }
+}
+
+/// Goes back to the first `tokens` tokens. Without any the slot can start over.
+pub fn Slots.rewind(mut s: Slots, i: u64, tokens: u64) {
+    s.sequences.items[i].position = tokens
+    let .Some(context) = std.mem.replace(mut s.items[i].context, .None) else { return }
+    context.rewind(tokens)
+    s.items[i].context = .Some(move context)
+}
+
+/// Has slot `to` take over the first `tokens` tokens of slot `from`, which are resident there. Both
+/// hold the pages of these from then on.
+pub fn Slots.copy_tokens(mut s: Slots, mut gpu: outshine.gpu.Gpu, from: u64, to: u64, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    // Copies to the host may still read what this overwrites.
+    gpu.wait_aside()?
+    s.sequences.copy_tokens(gpu, from, to, tokens)?
+    let .Some(context) = std.mem.replace(mut s.items[to].context, .None) else { return }
+    let copied: Result<(), outshine.Error> = match s.items[from].context {
+        .Some(source) => try context.copy_from(gpu, source, tokens)
+        .None => .Ok(())
+    }
+    s.items[to].context = .Some(move context)
+    copied?
+}
+
+/// Gives up the conversation but for the codes of its first `tokens` tokens, for the host cache to
+/// complete.
+pub fn Slots.keep_codes(mut s: Slots, mut gpu: outshine.gpu.Gpu, i: u64, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    gpu.wait_aside()?
+    s.sequences.items[i].keep_codes(mut s.sequences.pool, tokens)?
+}
+
+/// `keep_codes` on slot `to` with those of slot `from`.
+pub fn Slots.share_codes(mut s: Slots, mut gpu: outshine.gpu.Gpu, from: u64, to: u64, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    gpu.wait_aside()?
+    s.sequences.share_codes(from, to, tokens)?
+    s.items[to].live = s.items[from].live.clone()
+}
+
+/// Holds pages for `tokens` tokens on slot `i`.
+pub fn Slots.reserve(mut s: Slots, gpu: outshine.gpu.Gpu, i: u64, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    s.sequences.items[i].reserve(gpu, mut s.sequences.pool, tokens)?
+}
+
+/// Gives back the pages of slot `i` that its first `tokens` tokens do not need, which copies to the
+/// host may still read.
+pub fn Slots.release(mut s: Slots, i: u64, tokens: u64) {
+    s.sequences.items[i].release(mut s.sequences.pool, tokens)
+}
+
+/// Slot `i` holds a sequence of `position` tokens whose rings start at `oldest`, and those of the
+/// drafter at `draft_oldest`. The pages have the codes of the first `coded` tokens.
+pub fn Slots.resume_from(mut s: Slots, i: u64, position: u64, oldest: u64, coded: u64, draft_oldest: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    s.sequences.items[i].resume_from(position, oldest, coded)?
+    let .Some(context) = std.mem.replace(mut s.items[i].context, .None) else { return }
+    context.resume_from(position, draft_oldest)
+    s.items[i].context = .Some(move context)
+}
+
+/// Cuts the conversation to what both the sequence and the transcript hold.
+pub fn Slots.settle(mut s: Slots, i: u64) {
+    s.items[i].live.truncate(s.position(i))
+    s.sequences.items[i].position = s.items[i].live.ids.len()
+}
+
+/// Forgets the conversation and gives back its pages, which copies to the host may still read.
+pub fn Slots.clear(mut s: Slots, mut gpu: outshine.gpu.Gpu, i: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    gpu.wait_aside()?
+    s.items[i].live = .new()
+    s.rewind(i, 0)
+    s.release(i, 0)
+}
+
+/// The rings of slot `i`, those of the drafter last.
+pub fn Slots.rings(s: Slots, i: u64, access: outshine.gpu.Access) -> Vec<outshine.model.Rows>
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let rings = s.sequences.items[i].ring_kv(access)?
+    if s.items[i].context is .Some(context) { rings.append_move(context.ring_kv()) }
+    rings
+}

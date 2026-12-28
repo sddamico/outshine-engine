@@ -1,0 +1,407 @@
+namespace jinja
+
+priv fn kind(v: Val) -> str {
+    match v {
+        .Undefined => "undefined"
+        .None => "none"
+        .Bool(_) => "bool"
+        .Int(_) | .Number(_) => "number"
+        .Text(_) => "string"
+        .Array(_) | .Nodes(_) | .Pairs(_) | .Items(_) => "sequence"
+        .Object(_) | .Map(_) | .Namespace(_) => "map"
+    }
+}
+
+priv fn is_list(v: Val) -> bool { v is .Array(_) | .Nodes(_) | .Pairs(_) | .Items(_) }
+
+priv fn is_mapping(v: Val) -> bool { v is .Object(_) | .Map(_) | .Namespace(_) }
+
+/// How many items a list or mapping has.
+priv fn len_of(s: Source, st: State, v: Val) -> u32 {
+    match v {
+        .Array(node) | .Object(node) => items_of(s, node).len
+        .Nodes(run) | .Pairs(run) | .Items(run) | .Map(run) => run.len
+        .Namespace(space) => st.namespaces[space.to_u64()].len().to_u32()
+        _ => 0
+    }
+}
+
+/// The item `i` of a list, or the key `i` of a mapping.
+priv fn element(s: Source, mut st: State, v: Val, i: u32) -> Val {
+    match v {
+        .Array(node) => value_of(s, items_of(s, node).from + i)
+        .Object(node) => .Text(key_of(s, items_of(s, node).from + i))
+        .Nodes(run) => value_of(s, run.from + i)
+        .Pairs(run) => .Items(add_list(mut st, [.Text(key_of(s, run.from + i)), value_of(s, run.from + i)]))
+        .Items(run) => st.items[(run.from + i).to_u64()]
+        .Map(run) => st.items[(run.from + 2 * i).to_u64()]
+        .Namespace(space) => {
+            let name = st.namespaces[space.to_u64()][i.to_u64()].name
+            .Text(Text { place: .Literal(name), from: 0, to: s.template.texts[name.to_u64()].len().to_u32() })
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn add_list(mut st: State, items: Vec<Val>) -> Run {
+    let from = st.items.len().to_u32()
+    st.items.append_copy(items)
+    Run { from, len: items.len().to_u32() }
+}
+
+/// What a loop over `v` goes through.
+priv fn iterable(s: Source, mut st: State, v: Val) -> Option<Val> {
+    match v {
+        .Undefined | .None => .Some(.Items(Run { from: 0, len: 0 }))
+        .Bool(_) | .Int(_) | .Number(_) => .None
+        .Text(t) => {
+            let t = whole(s, mut st.texts, t)
+            let chars: Vec<Val> = []
+            let at: u64 = 0
+            while at < size(t).to_u64() {
+                let end = at + std.text.decode_char(view_of(s, st.texts, t), at).len
+                chars.push(.Text(part(t, at, end)))
+                at = end
+            }
+            .Some(.Items(add_list(mut st, chars)))
+        }
+        _ => .Some(v)
+    }
+}
+
+/// The keys of `of` with their values, if it is a mapping.
+priv fn pairs_of(s: Source, mut st: State, of: Val) -> Option<Val> {
+    if of is .Object(node) { return .Some(.Pairs(items_of(s, node))) }
+    if !is_mapping(of) { return .None }
+    let pairs: Vec<Val> = []
+    for i in 0..len_of(s, st, of) {
+        let key = element(s, mut st, of, i)
+        let value = item_of(s, mut st, of, key)
+        pairs.push(.Items(add_list(mut st, [key, value])))
+    }
+    .Some(.Items(add_list(mut st, pairs)))
+}
+
+/// The value of `name` in a mapping.
+priv fn lookup(s: Source, st: State, of: Val, name: str) -> Val {
+    match of {
+        .Object(node) => {
+            let .Object { keys, .. } = s.nodes[node.to_u64()].value else { return .Undefined }
+            for i in 0..keys.len() {
+                let last = keys.len() - 1 - i
+                if keys[last] == name { return value_of(s, items_of(s, node).from + last.to_u32()) }
+            }
+        }
+        .Map(run) => {
+            for i in 0..run.len {
+                let key = st.items[(run.from + 2 * i).to_u64()]
+                if key is .Text(key) && view_of(s, st.texts, key) == name { return st.items[(run.from + 2 * i + 1).to_u64()] }
+            }
+        }
+        .Namespace(space) => {
+            for field in st.namespaces[space.to_u64()] {
+                if s.template.texts[field.name.to_u64()] == name { return field.value }
+            }
+        }
+        _ => {}
+    }
+    .Undefined
+}
+
+/// `of[key]`
+priv fn item_of(s: Source, mut st: State, of: Val, key: Val) -> Val {
+    if key is .Text(name) {
+        let name = whole(s, mut st.texts, name)
+        return lookup(s, st, of, view_of(s, st.texts, name))
+    }
+    let index = index_of(s, key) ?? return .Undefined
+    if of is .Text(t) {
+        let t = whole(s, mut st.texts, t)
+        let from = char_offset(view_of(s, st.texts, t), index)
+        let to = if index == -1 { size(t).to_u64() } else { char_offset(view_of(s, st.texts, t), index + 1) }
+        return if from < to { .Text(part(t, from, to)) } else { .Undefined }
+    }
+    if !is_list(of) { return .Undefined }
+    let count = len_of(s, st, of).to_i64()
+    let index = if index < 0 { index + count } else { index }
+    if index < 0 || index >= count { return .Undefined }
+    element(s, mut st, of, index.to_u32())
+}
+
+/// `of[from:to]`
+priv fn slice_of(s: Source, mut st: State, of: Val, from: Val, to: Val, line: u32) -> Val fails { Error } {
+    let start = bound(s, from, 0, line)?
+    let end = bound(s, to, std.i64.MAX, line)?
+    if of is .Text(t) {
+        let t = whole(s, mut st.texts, t)
+        let text: view str = view_of(s, st.texts, t)
+        let first = char_offset(text, start)
+        let behind = if end == std.i64.MAX { text.len() } else { char_offset(text, end) }
+        return .Text(part(t, first, std.num.max(first, behind)))
+    }
+    if of is .Undefined | .None { return .Items(Run { from: 0, len: 0 }) }
+    if !is_list(of) { fail invalid(line, "value of type ${kind(of)} cannot be sliced") }
+    let count = len_of(s, st, of).to_i64()
+    let first = clamp_index(start, count)
+    let len = std.num.max(clamp_index(end, count) - first, 0).to_u32()
+    let skipped = first.to_u32()
+    match of {
+        .Array(node) => .Nodes(Run { from: items_of(s, node).from + skipped, len })
+        .Nodes(all) => .Nodes(Run { from: all.from + skipped, len })
+        .Pairs(all) => .Pairs(Run { from: all.from + skipped, len })
+        .Items(all) => .Items(Run { from: all.from + skipped, len })
+        _ => of
+    }
+}
+
+/// A bound of a slice, or `open` if it is left out.
+priv fn bound(s: Source, v: Val, open: i64, line: u32) -> i64 fails { Error } {
+    if v is .Undefined | .None { return open }
+    index_of(s, v) ?? fail invalid(line, "a slice cannot start or end at a ${kind(v)}")
+}
+
+priv fn clamp_index(i: i64, count: i64) -> i64 { std.num.clamp(if i < 0 { i + count } else { i }, 0, count) }
+
+/// The byte where character `i` starts, counted from the end if it is negative, or the nearest
+/// end of `text` if there is none.
+priv fn char_offset(text: str, i: i64) -> u64 {
+    if i < 0 {
+        let at = text.len()
+        for _ in i..0 {
+            if at == 0 { break }
+            at = std.text.char_start_before(text, at)
+        }
+        return at
+    }
+    let at: u64 = 0
+    for _ in 0..i {
+        if at == text.len() { break }
+        at += std.text.decode_char(text, at).len
+    }
+    at
+}
+
+@derive(Copy)
+priv enum Number {
+    Whole(i64)
+    Real(f64)
+}
+
+/// The number that `v` counts as, where a bool is 0 or 1.
+priv fn number_of(s: Source, v: Val) -> Option<Number> {
+    match v {
+        .Bool(b) => .Some(.Whole(if b { 1 } else { 0 }))
+        .Int(i) => .Some(.Whole(i))
+        .Number(node) => {
+            let value: view std.json.Value = s.nodes[node.to_u64()].value
+            if value.as_i64() is .Some(i) { .Some(.Whole(i)) } else { .Some(.Real(value.as_f64() ?? 0.0)) }
+        }
+        _ => .None
+    }
+}
+
+priv fn index_of(s: Source, v: Val) -> Option<i64> {
+    match number_of(s, v) {
+        .Some(.Whole(i)) => .Some(i)
+        .Some(.Real(x)) => if x == x.floor() && x.abs() < 9e15 { .Some(x.to_i64()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn truthy(s: Source, st: State, v: Val) -> bool {
+    match v {
+        .Undefined | .None => false
+        .Bool(_) | .Int(_) | .Number(_) => match number_of(s, v) {
+            .Some(.Whole(i)) => i != 0
+            .Some(.Real(x)) => x != 0.0
+            .None => false
+        }
+        .Text(t) => size(t) > 0
+        _ => len_of(s, st, v) > 0
+    }
+}
+
+priv fn equal(s: Source, mut st: State, a: Val, b: Val) -> bool {
+    if a is .Text(left) && b is .Text(right) {
+        if size(left) != size(right) { return false }
+        let one = whole(s, mut st.texts, left)
+        let other = whole(s, mut st.texts, right)
+        return view_of(s, st.texts, one) == view_of(s, st.texts, other)
+    }
+    if number_of(s, a) is .Some(left) && number_of(s, b) is .Some(right) {
+        return match (left, right) {
+            (.Whole(i), .Whole(j)) => i == j
+            (.Whole(i), .Real(x)) | (.Real(x), .Whole(i)) => i.to_f64() == x
+            (.Real(x), .Real(y)) => x == y
+        }
+    }
+    let lists = is_list(a) && is_list(b)
+    if !lists && !(is_mapping(a) && is_mapping(b)) { return a == b }
+    let count = len_of(s, st, a)
+    if count != len_of(s, st, b) { return false }
+    for i in 0..count {
+        let left = element(s, mut st, a, i)
+        let right = element(s, mut st, b, i)
+        if !lists {
+            right = item_of(s, mut st, b, left)
+            left = item_of(s, mut st, a, left)
+        }
+        if !equal(s, mut st, left, right) { return false }
+    }
+    true
+}
+
+/// `item in list`
+priv fn contains(s: Source, mut st: State, list: Val, item: Val, line: u32) -> bool fails { Error } {
+    if list is .Text(t) {
+        let t = whole(s, mut st.texts, t)
+        let part = display(s, mut st, item)
+        let part = whole(s, mut st.texts, part)
+        return view_of(s, st.texts, t).contains(view_of(s, st.texts, part))
+    }
+    if is_mapping(list) { return item is .Text(_) && item_of(s, mut st, list, item) != .Undefined }
+    if list == .Undefined { return false }
+    if !is_list(list) { fail invalid(line, "cannot perform a containment check on this value") }
+    for i in 0..len_of(s, st, list) {
+        let other = element(s, mut st, list, i)
+        if equal(s, mut st, item, other) { return true }
+    }
+    false
+}
+
+/// `a + b`
+priv fn add(s: Source, mut st: State, a: Val, b: Val, line: u32) -> Val fails { Error } {
+    if a is .Text(left) && b is .Text(right) { return .Text(join(mut st.texts, left, right)) }
+    if is_list(a) && is_list(b) {
+        let left = as_items(s, mut st, a)
+        let right = as_items(s, mut st, b)
+        return .Items(concat(mut st, left, right))
+    }
+    if number_of(s, a) is .Some(.Whole(i)) && number_of(s, b) is .Some(.Whole(j)) {
+        return .Int(std.i64.checked_add(i, j) catch { std.Overflow { .. } => fail invalid(line, "a sum is too large") })
+    }
+    fail invalid(line, "tried to use + operator on unsupported types ${kind(a)} and ${kind(b)}")
+}
+
+/// Two lists in `items` as one. Often `left` is the last list there, or `right` is just behind it,
+/// so a list that grows in a loop is copied once and not in each turn.
+priv fn concat(mut st: State, left: Run, right: Run) -> Run {
+    let len = left.len + right.len
+    if left.from + left.len == right.from { return Run { from: left.from, len } }
+    let from = left.from
+    if left.from + left.len != st.items.len().to_u32() {
+        from = st.items.len().to_u32()
+        copy_items(mut st, left)
+    }
+    copy_items(mut st, right)
+    Run { from, len }
+}
+
+priv fn copy_items(mut st: State, items: Run) {
+    for i in items.from..items.from + items.len { st.items.push(st.items[i.to_u64()]) }
+}
+
+/// The items of a list or the keys of a mapping, in `items` of `st`.
+priv fn as_items(s: Source, mut st: State, v: Val) -> Run {
+    if v is .Items(run) { return run }
+    let items: Vec<Val> = []
+    for i in 0..len_of(s, st, v) { items.push(element(s, mut st, v, i)) }
+    add_list(mut st, items)
+}
+
+/// `v` as text.
+priv fn display(s: Source, mut st: State, v: Val) -> Text {
+    match v {
+        .Text(t) => t
+        .Undefined => EMPTY
+        _ => {
+            let out = ""
+            show(s, mut st, v, mut out)
+            if v is .Number(_) { out = in_full(out) }
+            make(mut st.texts, out)
+        }
+    }
+}
+
+/// Appends `v` as `minijinja` shows it in a list, except that `out` gets all characters above
+/// U+009F as they are.
+priv fn show(s: Source, mut st: State, v: Val, mut out: str) {
+    match v {
+        .Undefined => out.push("undefined")
+        .None => out.push("None")
+        .Bool(b) => out.push(if b { "True" } else { "False" })
+        .Int(i) => std.text.push_i64(mut out, i)
+        .Number(node) => push_number(mut out, s.nodes[node.to_u64()].value)
+        .Text(t) => {
+            let t = whole(s, mut st.texts, t)
+            push_quoted(mut out, view_of(s, st.texts, t))
+        }
+        _ => {
+            let mapping = is_mapping(v)
+            out.push(if mapping { "{" } else { "[" })
+            for i in 0..len_of(s, st, v) {
+                if i > 0 { out.push(", ") }
+                let item = element(s, mut st, v, i)
+                show(s, mut st, item, mut out)
+                if mapping {
+                    out.push(": ")
+                    let value = item_of(s, mut st, v, item)
+                    show(s, mut st, value, mut out)
+                }
+            }
+            out.push(if mapping { "}" } else { "]" })
+        }
+    }
+}
+
+priv fn push_number(mut out: str, value: std.json.Value) {
+    let .Number { value: number } = value else { return }
+    if number.text != "-0" && (value.as_i64().is_some() || value.as_u64().is_some()) {
+        out.push(number.text)
+    } else {
+        std.text.push_f64_shortest(mut out, value.as_f64() ?? 0.0)
+    }
+}
+
+/// `number` without an exponent: `1.5e-7` is `0.00000015`.
+priv fn in_full(move number: str) -> str {
+    let e = number.find("e") catch { std.NotFound { .. } => return number }
+    let exponent = std.num.parse_i64(number[e + 1..number.len()]) ?? 0
+    let out = if number.starts_with("-") { "-" } else { "" }
+    let digits = ""
+    for c in number[0..e].chars() { if c != '-' && c != '.' { std.text.push_char(mut digits, c) } }
+    let point = exponent + 1
+    if point <= 0 {
+        out.push("0.")
+        for _ in point..0 { out.push("0") }
+        out.push(digits)
+        return out
+    }
+    for _ in digits.len().to_i64()..point + 1 { digits.push("0") }
+    out.push(digits[0..point.to_u64()])
+    out.push(".")
+    out.push(digits[point.to_u64()..digits.len()])
+    out
+}
+
+priv fn push_quoted(mut out: str, text: str) {
+    out.push("\"")
+    for c in text.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            '\0' => out.push("\\0")
+            _ => if c < 0x20 || (c >= 0x7f && c < 0xa0) {
+                out.push("\\u{")
+                std.text.push_hex_u64(mut out, c.to_u64(), if c < 0x10 { 1 } else { 2 })
+                out.push("}")
+            } else {
+                std.text.push_char(mut out, c)
+            }
+        }
+    }
+    out.push("\"")
+}

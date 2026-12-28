@@ -1,0 +1,678 @@
+namespace jinja
+
+priv struct Parser {
+    tokens: Vec<Token>
+    at: u64
+    made: Template
+    /// Places in the `texts` of the template.
+    texts: Map<str, u32>
+    /// The outermost names, those of the macro around `at`, and those of the loops around it.
+    scopes: Vec<Scope>
+    /// Slots of the macro around `at`.
+    locals: Option<u32>
+    loops: u64
+    /// Statements around `at`.
+    depth: u64
+    /// Names of the parameters of each macro.
+    params: Vec<Vec<u32>>
+    /// Names called as functions, though there was no such macro.
+    unknown: Vec<u32>
+}
+
+priv struct Scope {
+    names: Map<u32, Slot>
+    fresh: Vec<Fresh>
+}
+
+/// An argument of a call.
+@derive(Copy)
+priv struct Arg {
+    name: Option<u32>
+    value: u32
+}
+
+/// Parses the text of a template.
+pub fn Template.parse(source: str) -> Template needs { Host } fails { Error } {
+    let p = Parser {
+        tokens: lex(source)?
+        at: 0
+        made: Template {
+            exprs: [], lines: [], stmts: [], bodies: [], args: [], fields: [], targets: [], fresh: []
+            macros: [], texts: [], items: [], inputs: [], slots: 0, body: Run { from: 0, len: 0 }
+        }
+        texts: Map.new()
+        scopes: [Scope { names: Map.new(), fresh: [] }]
+        locals: .None
+        loops: 0
+        depth: 0
+        params: []
+        unknown: []
+    }
+    // The place of `EMPTY`.
+    p.intern("")
+    p.made.body = p.body([])?
+    p.made
+}
+
+priv fn Parser.kind(p: Parser) -> Kind { p.tokens[p.at].kind }
+priv fn Parser.line(p: Parser) -> u32 { p.tokens[p.at].line }
+
+/// Whether the next token is the name or sign `text`.
+priv fn Parser.sees(p: Parser, text: str) -> bool {
+    let token = p.tokens[p.at]
+    (token.kind == .Name || token.kind == .Sign) && token.text == text
+}
+
+/// Passes the next token if it is the name or sign `text`.
+priv fn Parser.passes(mut p: Parser, text: str) -> bool {
+    let seen = p.sees(text)
+    if seen { p.at += 1 }
+    seen
+}
+
+priv fn Parser.expect(mut p: Parser, text: str) fails { Error } {
+    if !p.passes(text) { fail p.unexpected("`$text`") }
+}
+
+priv fn Parser.expect_end(mut p: Parser, kind: Kind) fails { Error } {
+    if p.kind() != kind { fail p.unexpected("the end of the tag") }
+    p.at += 1
+}
+
+priv fn Parser.unexpected(p: Parser, wanted: str) -> Error {
+    syntax(p.line(), "unexpected `${p.tokens[p.at].text}`, expected $wanted")
+}
+
+/// The place of `text` in the texts of the template.
+priv fn Parser.intern(mut p: Parser, text: str) -> u32 {
+    if p.texts.lookup(text) is .Some(place) { return place }
+    let place = p.made.texts.len().to_u32()
+    p.made.texts.push(text.clone())
+    p.texts.insert(text.clone(), place)
+    place
+}
+
+const KEYWORDS: [str; 7] = ["and", "else", "if", "in", "is", "not", "or"]
+
+priv fn Parser.name(mut p: Parser) -> u32 fails { Error } {
+    if p.kind() != .Name || KEYWORDS.any({ word => p.sees(word) }) { fail p.unexpected("a name") }
+    let name = p.tokens[p.at].text.clone()
+    p.at += 1
+    p.intern(name)
+}
+
+priv fn Parser.add(mut p: Parser, e: Expr, line: u32) -> u32 {
+    p.made.exprs.push(e)
+    p.made.lines.push(line)
+    (p.made.exprs.len() - 1).to_u32()
+}
+
+priv fn Parser.line_of(p: Parser, e: u32) -> u32 { p.made.lines[e.to_u64()] }
+
+priv fn Parser.constant(p: Parser, e: u32) -> Option<Val> {
+    if p.made.exprs[e.to_u64()] is .Const(v) { .Some(v) } else { .None }
+}
+
+priv fn Parser.text(mut p: Parser, text: str) -> Expr {
+    let place = p.intern(text)
+    .Const(.Text(Text { place: .Literal(place), from: 0, to: text.len().to_u32() }))
+}
+
+// Names
+
+priv fn Parser.new_slot(mut p: Parser) -> Slot {
+    if p.locals is .Some(n) {
+        p.locals = .Some(n + 1)
+        return .Local(n)
+    }
+    p.made.slots += 1
+    .Global(p.made.slots - 1)
+}
+
+/// Where `name` has its value for the innermost `scopes` that know it.
+priv fn Parser.find(mut p: Parser, name: u32, scopes: u64) -> Slot {
+    for i in 0..scopes {
+        if p.scopes[scopes - 1 - i].names.lookup(name) is .Some(slot) { return slot }
+    }
+    let slot = p.made.slots
+    p.made.slots += 1
+    p.made.inputs.push(Input { name, slot })
+    p.scopes[0].names.insert(name, .Global(slot))
+    .Global(slot)
+}
+
+priv fn Parser.read(mut p: Parser, name: u32) -> Slot { p.find(name, p.scopes.len()) }
+
+/// The slot for a `set` of `name`.
+priv fn Parser.assign(mut p: Parser, name: u32) -> Slot {
+    let inner = p.scopes.len() - 1
+    if inner == 0 { return p.read(name) }
+    if p.scopes[inner].names.lookup(name) is .Some(slot) { return slot }
+    let from = p.find(name, inner)
+    let slot = p.new_slot()
+    p.scopes[inner].names.insert(name, slot)
+    p.scopes[inner].fresh.push(Fresh { slot, from })
+    slot
+}
+
+/// Ends the innermost scope.
+priv fn Parser.leave(mut p: Parser) -> Run {
+    let from = p.made.fresh.len().to_u32()
+    if (try p.scopes.pop()).ok() is .Some(scope) { p.made.fresh.append_copy(scope.fresh) }
+    Run { from, len: p.made.fresh.len().to_u32() - from }
+}
+
+// Statements
+
+/// The statements up to a tag that begins with one of `ends`, which stays the next token, or
+/// up to the end of the template if there are none.
+priv fn Parser.body(mut p: Parser, ends: [str]) -> Run needs { Host } fails { Error } {
+    let stmts: Vec<u32> = []
+    loop {
+        let line = p.line()
+        let kind = p.kind()
+        if kind == .Nothing && ends.is_empty() { break }
+        if kind == .Nothing { fail p.unexpected("`${ends[ends.len() - 1]}`") }
+        let text = p.tokens[p.at].text.clone()
+        p.at += 1
+        let stmt: Stmt = match kind {
+            .Raw => {
+                let e = p.text(text)
+                .Emit(p.add(e, line))
+            }
+            .Open => {
+                let e = p.expr()?
+                p.expect_end(.Close)?
+                .Emit(e)
+            }
+            _ => {
+                if ends.any({ end => p.sees(end) }) { break }
+                p.depth += 1
+                let stmt = p.statement()?
+                p.depth -= 1
+                if stmt is .Some(stmt) { stmt } else { continue }
+            }
+        }
+        p.made.stmts.push(stmt)
+        stmts.push((p.made.stmts.len() - 1).to_u32())
+    }
+    let from = p.made.bodies.len().to_u32()
+    p.made.bodies.append_copy(stmts)
+    Run { from, len: stmts.len().to_u32() }
+}
+
+priv fn Parser.statement(mut p: Parser) -> Option<Stmt> needs { Host } fails { Error } {
+    if p.passes("set") { return .Some(p.set()?) }
+    if p.passes("if") { return .Some(p.if_statement()?) }
+    if p.passes("for") { return .Some(p.for_loop()?) }
+    if p.sees("macro") && p.depth == 1 {
+        p.at += 1
+        p.macro()?
+        return .None
+    }
+    fail p.unexpected(if p.sees("macro") { "it outside of other statements" } else { "`set`, `if`, `for` or `macro`" })
+}
+
+priv fn Parser.set(mut p: Parser) -> Stmt needs { Host } fails { Error } {
+    let line = p.line()
+    let name = p.name()?
+    if p.passes(".") {
+        let field = p.name()?
+        p.expect("=")?
+        let value = p.expr()?
+        p.expect_end(.End)?
+        let slot = p.read(name)
+        let of = p.add(.Read(slot), line)
+        return .SetField { of, name: field, value }
+    }
+    p.expect("=")?
+    let value = p.expr()?
+    p.expect_end(.End)?
+    .Set { slot: p.assign(name), value }
+}
+
+priv fn Parser.if_statement(mut p: Parser) -> Stmt needs { Host } fails { Error } {
+    let cond = p.expr()?
+    p.expect_end(.End)?
+    let yes = p.body(["elif", "else", "endif"])?
+    if p.passes("elif") {
+        let other = p.if_statement()?
+        p.made.stmts.push(other)
+        p.made.bodies.push((p.made.stmts.len() - 1).to_u32())
+        return .If { cond, yes, no: Run { from: (p.made.bodies.len() - 1).to_u32(), len: 1 } }
+    }
+    let no = Run { from: 0, len: 0 }
+    if p.passes("else") {
+        p.expect_end(.End)?
+        no = p.body(["endif"])?
+    }
+    p.expect("endif")?
+    p.expect_end(.End)?
+    .If { cond, yes, no }
+}
+
+priv fn Parser.for_loop(mut p: Parser) -> Stmt needs { Host } fails { Error } {
+    let line = p.line()
+    let names: Vec<u32> = [p.name()?]
+    while p.passes(",") { names.push(p.name()?) }
+    p.expect("in")?
+    // An `if` here would filter the items, which it doesn't do.
+    let over = p.any()?
+    p.expect_end(.End)?
+    p.scopes.push(Scope { names: Map.new(), fresh: [] })
+    p.loops += 1
+    let slots: Vec<Slot> = []
+    for name in names {
+        let slot = p.new_slot()
+        p.scopes[p.scopes.len() - 1].names.insert(name, slot)
+        slots.push(slot)
+    }
+    let target: Target = if slots.len() == 1 {
+        .One(slots[0])
+    } else {
+        let from = p.made.targets.len().to_u32()
+        p.made.targets.append_copy(slots)
+        .Many { slots: Run { from, len: slots.len().to_u32() }, line }
+    }
+    let body = p.body(["endfor"])?
+    p.expect("endfor")?
+    p.expect_end(.End)?
+    p.loops -= 1
+    .For { target, over, fresh: p.leave(), body }
+}
+
+priv fn Parser.macro(mut p: Parser) needs { Host } fails { Error } {
+    let line = p.line()
+    let name = p.name()?
+    if p.unknown.contains(name) {
+        fail syntax(line, "the macro `${p.made.texts[name.to_u64()]}` is called before it")
+    }
+    p.locals = .Some(0)
+    let names: Map<u32, Slot> = Map.new()
+    let params: Vec<u32> = []
+    let defaults: Vec<Val> = []
+    p.expect("(")?
+    while !p.passes(")") {
+        if !defaults.is_empty() { p.expect(",")? }
+        let param = p.name()?
+        params.push(param)
+        names.insert(param, p.new_slot())
+        defaults.push(if p.passes("=") {
+            let line = p.line()
+            let value = p.expr()?
+            p.constant(value) ?? fail syntax(line, "the default of a parameter must be a constant")
+        } else {
+            .Undefined
+        })
+    }
+    p.expect_end(.End)?
+    p.scopes.push(Scope { names, fresh: [] })
+    let body = p.body(["endmacro"])?
+    p.expect("endmacro")?
+    p.expect_end(.End)?
+    let fresh = p.leave()
+    let slots = p.locals ?? 0
+    p.locals = .None
+    let defaults = p.items(defaults)
+    p.made.macros.push(Macro { name, defaults, slots, fresh, body })
+    p.params.push(params)
+}
+
+priv fn Parser.items(mut p: Parser, items: Vec<Val>) -> Run {
+    let from = p.made.items.len().to_u32()
+    p.made.items.append_copy(items)
+    Run { from, len: items.len().to_u32() }
+}
+
+// Expressions
+//
+// The line of an expression is the one that `minijinja` has for an error in it: that of the last
+// operand, and its own if it has none.
+
+priv fn Parser.expr(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let e = p.any()?
+    while p.passes("if") {
+        let cond = p.any()?
+        let no = if p.passes("else") { p.expr()? } else { p.add(.Const(.Undefined), p.line_of(e)) }
+        e = p.add(.If { cond, yes: e, no }, p.line_of(no))
+    }
+    e
+}
+
+priv fn Parser.any(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let left = p.all()?
+    while p.passes("or") {
+        let right = p.all()?
+        left = p.add(.Or { left, right }, p.line_of(right))
+    }
+    left
+}
+
+priv fn Parser.all(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let left = p.not()?
+    while p.passes("and") {
+        let right = p.not()?
+        left = p.add(.And { left, right }, p.line_of(right))
+    }
+    left
+}
+
+priv fn Parser.not(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    if !p.passes("not") { return p.comparison()? }
+    let e = p.not()?
+    p.add(.Not(e), p.line_of(e))
+}
+
+priv fn Parser.comparison(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let left = p.sum()?
+    let equal = p.passes("==")
+    let differ = !equal && p.passes("!=")
+    let outside = !equal && !differ && p.passes("not")
+    if outside && !p.sees("in") { fail p.unexpected("`in`") }
+    if !equal && !differ && !p.passes("in") { return left }
+    let right = p.sum()?
+    let line = p.line_of(right)
+    let e = p.add(if equal || differ { .Equal { left, right } } else { .In { left, right } }, line)
+    if ["==", "!=", "in", "not"].any({ sign => p.sees(sign) }) {
+        fail p.unexpected("only one comparison")
+    }
+    if differ || outside { p.add(.Not(e), line) } else { e }
+}
+
+priv fn Parser.sum(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let left = p.joined()?
+    while p.passes("+") {
+        let right = p.joined()?
+        left = p.add(.Add { left, right }, p.line_of(right))
+    }
+    left
+}
+
+priv fn Parser.joined(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let left = p.filtered()?
+    while p.passes("~") {
+        let right = p.filtered()?
+        left = p.add(.Join { left, right }, p.line_of(right))
+    }
+    left
+}
+
+priv fn Parser.filtered(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let e = p.operand()?
+    loop {
+        if p.passes("|") {
+            e = p.filter(e)?
+        } else if p.passes("is") {
+            let not = p.passes("not")
+            e = p.is(e)?
+            if not { e = p.add(.Not(e), p.line_of(e)) }
+        } else {
+            return e
+        }
+    }
+}
+
+/// A value with the fields, items, slices and methods behind it.
+priv fn Parser.operand(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let e = p.value()?
+    loop {
+        if p.passes("[") {
+            let from = if p.sees(":") { p.add(.Const(.None), p.line_of(e)) } else { p.expr()? }
+            if p.passes(":") {
+                let to = if p.sees("]") { p.add(.Const(.None), p.line_of(from)) } else { p.expr()? }
+                e = p.add(.Slice { of: e, from, to }, p.line_of(to))
+            } else {
+                e = p.add(.Item { of: e, key: from }, p.line_of(from))
+            }
+            p.expect("]")?
+        } else if p.passes(".") {
+            let name = p.name()?
+            e = if p.passes("(") { p.method(e, name)? } else { p.add(.Attribute { of: e, name }, p.line_of(e)) }
+        } else {
+            return e
+        }
+    }
+}
+
+priv fn Parser.method(mut p: Parser, of: u32, name: u32) -> u32 needs { Host } fails { Error } {
+    let line = p.line()
+    let args = p.args()?
+    let last = p.line_of(if args.is_empty() { of } else { args[args.len() - 1].value })
+    let text = p.made.texts[name.to_u64()].clone()
+    if text == "items" {
+        p.positional(args, 0, "items", line)?
+        return p.add(.Items(of), last)
+    }
+    if text != "get" { return p.add(.UnknownMethod { of, name }, last) }
+    if args.len() == 1 { args.push(Arg { name: .None, value: p.add(.Const(.None), last) }) }
+    p.positional(args, 2, "get", line)?
+    p.add(.Get { of, key: args[0].value, other: args[1].value }, last)
+}
+
+/// Refuses `args` if they aren't `count` without names.
+priv fn Parser.positional(p: Parser, args: [Arg], count: u64, name: str, line: u32) fails { Error } {
+    let named = args.any() { a => a.name.is_some() }
+    if named || args.len() != count { fail syntax(line, "`$name` doesn't take these arguments") }
+}
+
+/// The arguments behind `(`.
+priv fn Parser.args(mut p: Parser) -> Vec<Arg> needs { Host } fails { Error } {
+    let args: Vec<Arg> = []
+    while !p.passes(")") {
+        if !args.is_empty() { p.expect(",")? }
+        let named = p.kind() == .Name && p.tokens[p.at + 1].kind == .Sign && p.tokens[p.at + 1].text == "="
+        let name: Option<u32> = if named { .Some(p.name()?) } else { .None }
+        if named { p.at += 1 }
+        args.push(Arg { name, value: p.expr()? })
+    }
+    args
+}
+
+priv fn Parser.value(mut p: Parser) -> u32 needs { Host } fails { Error } {
+    let line = p.line()
+    let kind = p.kind()
+    if kind == .Text {
+        let text = p.tokens[p.at].text.clone()
+        p.at += 1
+        let e = p.text(text)
+        return p.add(e, line)
+    }
+    if kind == .Whole { return p.whole(1)? }
+    if kind == .Sign {
+        if p.passes("-") { return p.whole(-1)? }
+        if p.passes("(") {
+            let e = p.expr()?
+            p.expect(")")?
+            return e
+        }
+        if p.passes("[") { return p.list(line)? }
+        if p.passes("{") { return p.mapping(line)? }
+    }
+    if kind != .Name { fail p.unexpected("a value") }
+    let name = p.name()?
+    let text = p.made.texts[name.to_u64()].clone()
+    let constant: Option<Val> = match text {
+        "true" | "True" => .Some(.Bool(true))
+        "false" | "False" => .Some(.Bool(false))
+        "none" | "None" => .Some(.None)
+        _ => .None
+    }
+    if constant is .Some(v) { return p.add(.Const(v), line) }
+    if p.passes("(") { return p.call(name, line)? }
+    if p.made.macros.any({ m => m.name == name }) { fail syntax(line, "the macro `$text` isn't called") }
+    if text == "loop" && p.loops > 0 {
+        p.expect(".")?
+        let field = p.loop_field()?
+        return p.add(.Loop(field), line)
+    }
+    let slot = p.read(name)
+    p.add(.Read(slot), line)
+}
+
+priv fn Parser.loop_field(mut p: Parser) -> LoopField fails { Error } {
+    let field: LoopField = match p.tokens[p.at].text {
+        "first" => .First
+        "index" => .Index
+        "index0" => .Index0
+        "last" => .Last
+        "length" => .Length
+        _ => fail p.unexpected("a field of `loop`")
+    }
+    p.at += 1
+    field
+}
+
+priv fn Parser.whole(mut p: Parser, sign: i64) -> u32 fails { Error } {
+    let line = p.line()
+    if p.kind() != .Whole { fail p.unexpected("a whole number") }
+    let n = std.num.parse_i64(p.tokens[p.at].text) catch { _ => fail p.unexpected("a whole number") }
+    p.at += 1
+    p.add(.Const(.Int(sign * n)), line)
+}
+
+priv fn Parser.list(mut p: Parser, line: u32) -> u32 needs { Host } fails { Error } {
+    let items: Vec<u32> = []
+    let constants: Vec<Val> = []
+    while !p.passes("]") {
+        if !items.is_empty() { p.expect(",")? }
+        let item = p.expr()?
+        if p.constant(item) is .Some(v) { constants.push(v) }
+        items.push(item)
+    }
+    if constants.len() == items.len() {
+        let run = p.items(constants)
+        return p.add(.Const(.Items(run)), line)
+    }
+    let last = p.line_of(items[items.len() - 1])
+    let from = p.made.args.len().to_u32()
+    p.made.args.append_copy(items)
+    p.add(.List(Run { from, len: items.len().to_u32() }), last)
+}
+
+priv fn Parser.mapping(mut p: Parser, line: u32) -> u32 needs { Host } fails { Error } {
+    let items: Vec<Val> = []
+    while !p.passes("}") {
+        if !items.is_empty() { p.expect(",")? }
+        let at = p.line()
+        let key = p.expr()?
+        p.expect(":")?
+        let value = p.expr()?
+        if p.constant(key) is .Some(.Text(key)) && p.constant(value) is .Some(value) {
+            items.push(.Text(key))
+            items.push(value)
+        } else {
+            fail syntax(at, "a mapping must have constant texts as keys, and constant values")
+        }
+    }
+    let run = p.items(items)
+    p.add(.Const(.Map(Run { from: run.from, len: run.len / 2 })), line)
+}
+
+priv fn Parser.call(mut p: Parser, name: u32, line: u32) -> u32 needs { Host } fails { Error } {
+    let args = p.args()?
+    let last = if args.is_empty() { line } else { p.line_of(args[args.len() - 1].value) }
+    let text = p.made.texts[name.to_u64()].clone()
+    if text == "namespace" {
+        let from = p.made.fields.len().to_u32()
+        for arg in args {
+            let field = arg.name ?? fail syntax(line, "`namespace` takes only arguments with names")
+            p.made.fields.push(Field { name: field, value: arg.value })
+        }
+        return p.add(.Namespace(Run { from, len: args.len().to_u32() }), last)
+    }
+    for i in 0..p.made.macros.len() {
+        if p.made.macros[i].name == name { return p.call_macro(i.to_u32(), args, line, last)? }
+    }
+    if Host.knows(text) {
+        p.positional(args, 1, text, line)?
+        return p.add(.Host { name, of: args[0].value }, last)
+    }
+    p.unknown.push(name)
+    let slot = p.read(name)
+    p.add(.UnknownFunction { slot, name }, last)
+}
+
+priv fn Parser.call_macro(mut p: Parser, called: u32, args: [Arg], line: u32, last: u32) -> u32 fails { Error } {
+    let names = p.params[called.to_u64()].clone()
+    let values: Vec<Option<u32>> = Vec.filled(names.len(), .None)
+    for i in 0..args.len() {
+        let at = if args[i].name is .Some(name) { names.find_index() { n => n == name } ?? names.len() } else { i }
+        if at >= names.len() || values[at].is_some() {
+            fail syntax(line, "`${p.made.texts[p.made.macros[called.to_u64()].name.to_u64()]}` doesn't take these arguments")
+        }
+        values[at] = .Some(args[i].value)
+    }
+    let given: Vec<u32> = []
+    for value in values { given.push(value ?? p.add(.Const(.Undefined), last)) }
+    let from = p.made.args.len().to_u32()
+    p.made.args.append_copy(given)
+    p.add(.Call { called, args: Run { from, len: given.len().to_u32() } }, last)
+}
+
+/// The filter behind `|`.
+priv fn Parser.filter(mut p: Parser, of: u32) -> u32 needs { Host } fails { Error } {
+    let line = p.line()
+    let name = p.name()?
+    let text = p.made.texts[name.to_u64()].clone()
+    let args = if p.passes("(") { p.args()? } else { [] }
+    let last = p.line_of(if args.is_empty() { of } else { args[args.len() - 1].value })
+    let filter: Filter = match text {
+        "default" => {
+            let falsy = args.len() == 2 && p.is_true(args[1].value)
+            p.positional(args, if falsy { 2 } else { 1 }, text, line)?
+            .Default { other: args[0].value, falsy }
+        }
+        "join" => {
+            p.positional(args, 1, text, line)?
+            .Join(args[0].value)
+        }
+        "replace" => {
+            p.positional(args, 2, text, line)?
+            .Replace { from: args[0].value, to: args[1].value }
+        }
+        "sort" | "unique" => {
+            let cased = args.len() == 1 && p.is_true(args[0].value) && args[0].name == .Some(p.intern("case_sensitive"))
+            if !cased { fail syntax(line, "`$text` needs `case_sensitive=true`") }
+            // No operand sets the line for a constant.
+            last = p.line_of(of)
+            if text == "sort" { .Sort } else { .Unique }
+        }
+        _ => {
+            let filter: Option<Filter> = match text {
+                "length" => .Some(.Length)
+                "list" => .Some(.List)
+                "lower" => .Some(.Lower)
+                "trim" => .Some(.Trim)
+                _ => .None
+            }
+            if filter.is_none() && !Host.knows(text) { fail syntax(line, "unknown filter `$text`") }
+            p.positional(args, 0, text, line)?
+            filter ?? return p.add(.Host { name, of }, last)
+        }
+    }
+    p.add(.Filter { of, filter }, last)
+}
+
+priv fn Parser.is_true(p: Parser, e: u32) -> bool { p.constant(e) == .Some(.Bool(true)) }
+
+/// The test behind `is`.
+priv fn Parser.is(mut p: Parser, of: u32) -> u32 needs { Host } fails { Error } {
+    let line = p.line()
+    let name = p.name()?
+    let last = p.line_of(of)
+    let what: Test = match p.made.texts[name.to_u64()] {
+        "boolean" => .Boolean
+        "defined" => .Defined
+        "iterable" => .Iterable
+        "mapping" => .Mapping
+        "none" => .None
+        "sameas" => {
+            let other = p.operand()?
+            last = p.line_of(other)
+            .SameAs(other)
+        }
+        "string" => .String
+        other => fail syntax(line, "unknown test `$other`")
+    }
+    p.add(.Is { of, what }, last)
+}

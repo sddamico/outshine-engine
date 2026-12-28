@@ -1,0 +1,19 @@
+namespace outshine.gpu
+
+@tag("gpu")
+test "an allocation that does not fit says how much it asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Kernels } {
+        let gpu = Gpu.new()?
+        defer Gpu.close(move gpu)
+        let memory = Memory.new()
+        defer Memory.close(move memory)
+        let text = match try memory.alloc(1 << 45) {
+            .Ok(_) => "it fits"
+            .Err(e) => e.text()
+        }
+        assert text.starts_with("cannot allocate 34359738368 KiB: ")
+    }
+}
+
+/// Memory that nobody allocated. A kernel that reads it breaks the GPU for the rest of the process.
+pub fn Buffer.astray(bytes: u64) -> Buffer { Buffer { start: Address { raw: 1 << 16 }, bytes, storage: .Device } }

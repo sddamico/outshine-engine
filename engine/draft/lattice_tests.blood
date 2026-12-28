@@ -1,0 +1,79 @@
+namespace outshine.draft
+
+fn quiet(_step: u64, _token: u32) -> f32 { 0.0 }
+
+/// A drafted block as the GPU leaves it.
+fn words(candidates: [u32], unary: [f32], transitions: [f32]) -> Vec<u8> {
+    let words: std.bytes.Bytes = .new()
+    for id in candidates { words.push_u32_le(id) }
+    for score in unary { words.push_u32_le(score.to_bits()) }
+    for score in transitions { words.push_u32_le(score.to_bits()) }
+    std.bytes.Bytes.into_vec(move words)
+}
+
+struct Path { tokens: Vec<u32>, probability: f32 }
+
+/// Adds every path through the lattice after `path`, whose last token is candidate `previous` of
+/// the step before `step`.
+fn add_paths(l: Lattice, step: u64, previous: u64, path: Path, mut all: Vec<Path>) {
+    if step == l.steps { return }
+    let (own, probabilities): (Vec<f32>, Vec<f32>) = ([], [])
+    l.push_own(mut own, step, { s, t => quiet(s, t) })
+    l.push_paths(mut probabilities, own, step, previous, path.probability)
+    for c in 0..l.top_k {
+        let tokens = path.tokens.clone()
+        tokens.push(l.candidate(step, c))
+        let next = Path { tokens, probability: probabilities[c] }
+        add_paths(l, step + 1, c, next, mut all)
+        all.push(move next)
+    }
+}
+
+/// The tokens from the anchor to each draft.
+fn drafted(tree: outshine.speculative.Tree) -> Vec<Vec<u32>> {
+    let paths: Vec<Vec<u32>> = [[]]
+    for row in 1..tree.rows() {
+        let path = paths[tree.parents()[row]].clone()
+        path.push(tree.tokens()[row])
+        paths.push(move path)
+    }
+    paths.slice(1, paths.len())
+}
+
+const TOP_K: u64 = 3
+
+const BLOCK: u64 = 3
+
+fn scores(mut t: std.Tape, count: u64) -> Vec<f32> {
+    Vec.from_fn(count, { _ => t.pick(6000).to_f32() / 1000.0 - 3.0 })
+}
+
+test "the tree holds the likeliest paths whatever their shape" {
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let words = words(
+            [1, 2, 3, 3, 4, 5, 0, 1, 2], scores(mut t, BLOCK * TOP_K), scores(mut t, BLOCK * TOP_K * TOP_K),
+        )
+        let lattice = Lattice { words: words.view_of(), block: BLOCK, steps: 1 + t.pick(BLOCK), top_k: TOP_K }
+        let rows = 1 + t.pick(49)
+        let ranked: Vec<Path> = []
+        add_paths(lattice, 0, 0, Path { tokens: [], probability: 1.0 }, mut ranked)
+        ranked.sort_by { a, b => std.Ord.cmp(b.probability, a.probability) }
+        let drafts = std.num.min(rows - 1, ranked.len())
+        // Which of two equal paths gets the last row is open.
+        let open = drafts > 0 && drafts < ranked.len()
+            && ranked[drafts - 1].probability == ranked[drafts].probability
+        let grown = drafted(lattice.grow(0, rows, { s, t => quiet(s, t) }))
+        let expected: Vec<Vec<u32>> = Vec.from_fn(drafts, { i => ranked[i].tokens.clone() })
+        grown.sort()
+        expected.sort()
+        open || grown == expected
+    }
+}
+
+test "the noise of the draw favors its token" {
+    let words = words([1, 2, 3], [1.0, 0.8, -1.0], [0.0f32; 9])
+    let lattice = Lattice { words: words.view_of(), block: 1, steps: 1, top_k: 3 }
+    assert lattice.grow(0, 2, { s, t => quiet(s, t) }).tokens() == [0u32, 1]
+    let favored = lattice.grow(0, 2, { step, token => if step == 0 && token == 3 { 9.0 } else { 0.0 } })
+    assert favored.tokens() == [0u32, 3]
+}

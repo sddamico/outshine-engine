@@ -1,0 +1,207 @@
+namespace outshine.gpu
+
+/// `n` NVFP4 values as the checkpoint has them: two in a byte, and a scale for 16.
+pub fn fits_nvfp4(w: Buffer, scales: Buffer, n: u64) fails { outshine.Error } {
+    outshine.ensure(w.bytes >= parts(n, 2) && scales.bytes >= parts(n, 16)) { "invalid NVFP4 matrix" }?
+}
+
+/// Whether NVFP4 rows with swizzled scales, padded as cuBLASLt reads them, are an operand of
+/// `rows` x `k`.
+fn fits_product(w: Buffer, scales: Buffer, rows: u64, k: u64) fails { outshine.Error } {
+    outshine.ensure(w.bytes >= rows * k / 2 && scales.bytes >= swizzled_bytes(rows, k)) {
+        "invalid NVFP4 operand of $rows x $k"
+    }?
+}
+
+/// Second terms start at a multiple of 128 rows, where a block of scales does.
+fn fits_terms(packed: Buffer, scales: Buffer, n: u64, k: u64) fails { outshine.Error } {
+    let rows = padded(n, 128) + n
+    outshine.ensure(packed.bytes >= rows * k / 2 && scales.bytes >= swizzled_bytes(rows, k)) {
+        "activation term buffers too small"
+    }?
+}
+
+pub fn Gpu.swizzle(g: Gpu, mut memory: Memory, src: Buffer, rows: u64, k: u64) -> Buffer
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(k % 64 == 0) { "NVFP4 K must be multiple of 64" }?
+    outshine.ensure(src.bytes >= rows * (k / 16)) { "NVFP4 scales exceed buffer" }?
+    // The kernel counts the scales in an `int`.
+    let _ = int(rows * (k / 16))?
+    let dst = memory.alloc(swizzled_bytes(rows, k))?
+    check(Kernels.swizzle(src.p(), dst.p(), int(rows)?, int(k / 16)?))?
+    dst
+}
+
+/// The scales of a matrix in five bits each: 20 bytes for eight rows of 64 values, and a base
+/// for each row.
+@derive(Copy)
+pub struct PackedScales {
+    pub data: Buffer
+    pub bases: Buffer
+}
+
+fn PackedScales.data_bytes(rows: u64, k: u64) -> u64 { (rows / 8) * (k / 64) * 20 }
+
+fn PackedScales.holds(s: PackedScales, rows: u64, k: u64) -> bool {
+    s.data.bytes >= PackedScales.data_bytes(rows, k) && s.bases.bytes >= rows
+}
+
+pub fn Gpu.pack_scales5(g: Gpu, mut memory: Memory, src: Buffer, rows: u64, k: u64) -> PackedScales
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(rows > 0 && rows % 8 == 0 && k > 0 && k % 64 == 0) {
+        "invalid packed NVFP4 scale shape ${rows}x$k"
+    }?
+    outshine.ensure(src.bytes >= rows * (k / 16)) { "NVFP4 scales exceed buffer" }?
+    let data = memory.alloc(PackedScales.data_bytes(rows, k))?
+    let bases = memory.alloc(rows)?
+    check(Kernels.pack_scales5(src.p(), data.p(), bases.p(), int(rows)?, int(k)?))?
+    PackedScales { data, bases }
+}
+
+/// Second layout of a gate or up matrix's NVFP4 scales for `n=1` decode, described in
+/// `kernels/mlp_nibble.cuh`. The swizzled scales stay the authority for outliers.
+@derive(Copy)
+pub struct NibbleScales {
+    priv rows: u64
+    priv body: Buffer
+    priv side: Buffer
+}
+
+/// Columns of a gate or up matrix.
+pub const MLP_COLS: u64 = 6656
+
+fn NibbleScales.body_bytes(rows: u64) -> u64 { rows * (MLP_COLS / 64) * 2 }
+
+fn NibbleScales.side_bytes(rows: u64) -> u64 { rows / 8 * 64 }
+
+pub fn NibbleScales.bytes(rows: u64) -> u64 {
+    NibbleScales.body_bytes(rows) + NibbleScales.side_bytes(rows)
+}
+
+pub fn Gpu.pack_nibble_scales(g: Gpu, mut memory: Memory, swizzled: Buffer, rows: u64) -> NibbleScales
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(rows > 0 && rows % 8 == 0) { "invalid nibble scale rows $rows" }?
+    outshine.ensure(swizzled.bytes >= swizzled_bytes(rows, MLP_COLS)) { "NVFP4 scales exceed buffer" }?
+    let body = memory.alloc(NibbleScales.body_bytes(rows))?
+    let side = memory.alloc(NibbleScales.side_bytes(rows))?
+    check(Kernels.pack_nibble_scales(swizzled.p(), body.p(), side.p(), int(rows)?))?
+    NibbleScales { rows, body, side }
+}
+
+/// Rows of a gate or up matrix, and columns of a down matrix.
+const MLP_ROWS: u64 = 19968
+
+/// Bytes of an MLP matrix as the checkpoint has it, and in the radix-15 layout.
+const RAW_BYTES: u64 = MLP_ROWS * MLP_COLS / 2
+
+const RADIX_BYTES: u64 = RAW_BYTES / 64 * 63
+
+/// The two single-token MLP weight streams. An encoded pair always has the fixed shape consumed
+/// by the radix-15 kernel.
+@derive(Copy)
+pub struct RadixWeights {
+    pub up: Buffer
+    pub gate: Buffer
+}
+
+pub const RADIX_PAIR_BYTES: u64 = 2 * RADIX_BYTES
+
+/// Whether an MLP matrix of so many bytes can be prefetched.
+fn is_mlp_matrix(b: Buffer) -> bool { b.bytes == RAW_BYTES || b.bytes == RADIX_BYTES }
+
+/// `invalid` is a flag of four bytes that the GPU sets if a weight has no radix-15 code.
+pub fn Gpu.pack_radix15(g: Gpu, mut memory: Memory, up: Buffer, gate: Buffer, invalid: Buffer) -> RadixWeights
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(invalid.bytes == 4) { "invalid radix-15 flag" }?
+    outshine.ensure(up.bytes == RAW_BYTES && gate.bytes == RAW_BYTES) { "invalid gate/up projection size" }?
+    let packed = RadixWeights { up: memory.alloc(RADIX_BYTES)?, gate: memory.alloc(RADIX_BYTES)? }
+    check(Kernels.pack_radix15(up.p(), packed.up.p(), invalid.p()))?
+    check(Kernels.pack_radix15(gate.p(), packed.gate.p(), invalid.p()))?
+    packed
+}
+
+@derive(Copy)
+pub enum TiledDown {
+    Plain(Buffer)
+    Radix15(Buffer)
+}
+
+pub fn TiledDown.weights(d: TiledDown) -> Buffer {
+    match d {
+        .Plain(w) | .Radix15(w) => w
+    }
+}
+
+fn TiledDown.validate(d: TiledDown) fails { outshine.Error } {
+    let sound = match d {
+        .Plain(w) => w.bytes == RAW_BYTES
+        .Radix15(w) => w.bytes == RADIX_BYTES
+    }
+    outshine.ensure(sound) { "invalid down projection layout" }?
+}
+
+pub fn Gpu.pack_down_radix15(g: Gpu, mut memory: Memory, w: Buffer, invalid: Buffer) -> TiledDown
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(w.bytes == RAW_BYTES && invalid.bytes == 4) { "invalid down pack buffers" }?
+    let out = memory.alloc(RADIX_BYTES)?
+    check(Kernels.pack_down_radix15(w.p(), out.p(), invalid.p()))?
+    .Radix15(out)
+}
+
+pub fn Gpu.tile_down(g: Gpu, mut memory: Memory, w: Buffer) -> TiledDown
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(w.bytes == RAW_BYTES) { "invalid down projection size" }?
+    let out = memory.alloc(w.bytes)?
+    check(Kernels.tile_down(w.p(), out.p()))?
+    .Plain(out)
+}
+
+/// F4E layout of the vocabulary head's E4M3 scales for `n=1` decode, described in
+/// `kernels/head_f4e.cuh`.
+@derive(Copy)
+pub struct CompressedHeadScales {
+    priv rows: u64
+    priv words: Buffer
+    priv table: Buffer
+    pub exception_lanes: u64
+}
+
+pub const HEAD_COLS: u64 = 6656
+
+/// `gemv4` takes the two-row warp kernel that this layout reproduces from here up.
+pub const HEAD_MIN_ROWS: u64 = 32768
+
+const EXCEPTION_BYTES: u64 = 16
+
+fn CompressedHeadScales.word_bytes(rows: u64) -> u64 { rows * 32 * 8 }
+
+/// Peak bytes while packing, before the exception table.
+pub fn CompressedHeadScales.packing_bytes(rows: u64) -> u64 {
+    CompressedHeadScales.word_bytes(rows) + (rows + 1) * 4
+}
+
+pub fn CompressedHeadScales.bytes(s: CompressedHeadScales) -> u64 { s.words.bytes + s.table.bytes }
+
+pub fn Gpu.pack_head_scales(g: Gpu, mut memory: Memory, raw: Buffer, rows: u64) -> CompressedHeadScales
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(rows >= HEAD_MIN_ROWS && raw.bytes >= rows * (HEAD_COLS / 16)) {
+        "invalid head scales for $rows rows"
+    }?
+    let temporary = Memory.new()
+    defer Memory.close(move temporary)
+    let words = memory.alloc(CompressedHeadScales.word_bytes(rows))?
+    let offsets = temporary.alloc((rows + 1) * 4)?
+    let exceptions: u32 = 0
+    check(Kernels.pack_head_scales(raw.p(), words.p(), offsets.p(), int(rows)?, mut exceptions))?
+    let exception_lanes = exceptions.to_u64()
+    let table = memory.alloc(std.num.max(exception_lanes, 1) * EXCEPTION_BYTES)?
+    check(Kernels.fill_head_exceptions(raw.p(), words.p(), offsets.p(), table.p(), int(rows)?))?
+    CompressedHeadScales { rows, words, table, exception_lanes }
+}

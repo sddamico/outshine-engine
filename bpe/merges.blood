@@ -1,0 +1,159 @@
+namespace bpe
+
+/// Bits of an id, and of a rank, in a slot of `Merges`.
+const BITS: u64 = 21
+/// More tokens or merges than this don't fit in a slot.
+const MOST: u64 = (1 << BITS) - 1
+const NO_SLOT: u64 = std.u64.MAX
+/// The rank of tokens that don't merge.
+const NEVER: u32 = std.u32.MAX
+/// Instead of a place in a word.
+const NONE: u32 = std.u32.MAX
+/// Tokens of a word up to which it's faster to look at all of them for the next merge.
+const FEW: u64 = 64
+
+/// Which two tokens merge to one. The lowest rank goes first.
+struct Merges {
+    /// The token of each byte.
+    bytes: [u32; 256]
+    /// Open addressing by a pair of tokens: the left one, the right one, and their rank.
+    slots: Vec<u64>
+    /// The rank by a pair of bytes, for the tokens that a word starts from.
+    byte_ranks: Vec<u32>
+    /// The token that each rank makes.
+    made: Vec<u32>
+}
+
+/// `pairs` and what they make, in the order of their ranks. Of a pair that comes twice, the
+/// last one counts.
+fn Merges.from_pairs(bytes: [u32; 256], pairs: [u64], move made: Vec<u32>) -> Merges {
+    let slots: Vec<u64> = Vec.filled(slots_for(pairs.len()), NO_SLOT)
+    let mask = slots.len() - 1
+    for rank in 0..pairs.len() {
+        let pair = pairs[rank]
+        let at = mixed(pair) & mask
+        while slots[at] != NO_SLOT && slots[at] >> BITS != pair { at = (at + 1) & mask }
+        slots[at] = pair << BITS | rank
+    }
+    let m = Merges { bytes, slots, byte_ranks: Vec.filled(1 << 16, NEVER), made }
+    for a in 0..256 {
+        for b in 0..256 { m.byte_ranks[a << 8 | b] = m.rank(bytes[a], bytes[b]) }
+    }
+    m
+}
+
+@inline
+fn pair_of(left: u32, right: u32) -> u64 { left.to_u64() << BITS | right.to_u64() }
+
+@inline
+priv fn Merges.rank(m: Merges, left: u32, right: u32) -> u32 {
+    let pair = pair_of(left, right)
+    let mask = m.slots.len() - 1
+    let at = mixed(pair) & mask
+    while true {
+        let slot = m.slots[at]
+        if slot >> BITS == pair { return (slot & MOST).to_u32() }
+        if slot == NO_SLOT { return NEVER }
+        at = (at + 1) & mask
+    }
+    NEVER
+}
+
+/// Memory to merge in, which words use one after the other.
+struct Merging {
+    ids: Vec<u32>
+    /// The rank of each token with the next one.
+    ranks: Vec<u32>
+    /// For long words: the neighbours of each token, and the merges to come.
+    before: Vec<u32>
+    after: Vec<u32>
+    next: std.BinaryHeap<std.Reverse<u64>>
+}
+
+fn Merging.new() -> Merging {
+    Merging { ids: [], ranks: [], before: [], after: [], next: .new() }
+}
+
+/// Adds the tokens of `word`.
+fn Merges.push_ids(m: Merges, word: [u8], mut merging: Merging, mut ids: Vec<u32>) {
+    m.start(word, mut merging)
+    if word.len() <= FEW { m.merge_few(mut merging) } else { m.merge_many(mut merging) }
+    ids.append_copy(merging.ids)
+}
+
+fn Merges.start(m: Merges, word: [u8], mut merging: Merging) {
+    merging.ids.clear()
+    merging.ranks.clear()
+    for i in 0..word.len() {
+        merging.ids.push(m.bytes[word[i]])
+        merging.ranks.push(if i + 1 < word.len() { m.byte_ranks[word[i].to_u64() << 8 | word[i + 1].to_u64()] } else { NEVER })
+    }
+}
+
+fn Merges.merge_few(m: Merges, mut merging: Merging) {
+    let count = merging.ids.len()
+    while true {
+        let ids = merging.ids.view_of_mut()
+        let ranks = merging.ranks.view_of_mut()
+        let at: u64 = 0
+        let lowest = NEVER
+        for i in 0..count {
+            if ranks[i] < lowest {
+                lowest = ranks[i]
+                at = i
+            }
+        }
+        if lowest == NEVER { break }
+        ids[at] = m.made[lowest]
+        count -= 1
+        for i in at + 1..count {
+            ids[i] = ids[i + 1]
+            ranks[i] = ranks[i + 1]
+        }
+        ranks[at] = if at + 1 < count { m.rank(ids[at], ids[at + 1]) } else { NEVER }
+        if at > 0 { ranks[at - 1] = m.rank(ids[at - 1], ids[at]) }
+    }
+    merging.ids.truncate(count)
+}
+
+/// Merges in a time that grows little faster than the word. A list links the tokens that are
+/// left, and a heap has the merges by rank and place, also those that no longer hold.
+fn Merges.merge_many(m: Merges, mut merging: Merging) {
+    let count = merging.ids.len()
+    merging.before.clear()
+    merging.after.clear()
+    merging.next.clear()
+    for i in 0..count {
+        merging.before.push(if i > 0 { (i - 1).to_u32() } else { NONE })
+        merging.after.push(if i + 1 < count { (i + 1).to_u32() } else { NONE })
+        merging.plan(i.to_u32(), merging.ranks[i])
+    }
+    while merging.next.pop() is .Some(next) {
+        let rank = (next.value >> 32).to_u32()
+        let at = next.value.to_u32()
+        if merging.ranks[at] != rank { continue }
+        let gone = merging.after[at]
+        let right = merging.after[gone]
+        let left = merging.before[at]
+        merging.ids[at] = m.made[rank]
+        merging.ranks[gone] = NEVER
+        merging.after[at] = right
+        if right != NONE { merging.before[right] = at }
+        merging.plan(at, if right != NONE { m.rank(merging.ids[at], merging.ids[right]) } else { NEVER })
+        if left != NONE { merging.plan(left, m.rank(merging.ids[left], merging.ids[at])) }
+    }
+    let kept: u64 = 0
+    let at: u32 = 0
+    while at != NONE {
+        merging.ids[kept] = merging.ids[at]
+        kept += 1
+        at = merging.after[at]
+    }
+    merging.ids.truncate(kept)
+}
+
+/// Notes the rank of the token at `at` with the next one.
+priv fn Merging.plan(mut g: Merging, at: u32, rank: u32) {
+    g.ranks[at] = rank
+    if rank != NEVER { g.next.push(std.Reverse { value: rank.to_u64() << 32 | at.to_u64() }) }
+}

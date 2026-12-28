@@ -1,0 +1,11 @@
+namespace outshine
+
+test "ids differ within a run and between runs" {
+    let ids: Set<str> = Set.new()
+    for _ in 0..3 {
+        provide { std.sys.Host, Ids.Live } {
+            for _ in 0..100 { assert ids.insert(Ids.next()) }
+            assert Ids.random() != Ids.random()
+        }
+    }
+}

@@ -2,7 +2,8 @@
 
 `docs/comparison/turns.jsonl.xz`, `docs/comparison/turns-rendered.jsonl.xz`, `tests/fixtures/replies.json` and
 `tests/fixtures/tool_conversation.txt` hold recorded sessions and prompts with text of the projects below. The
-engine contains none of this. [NOTICE](NOTICE) lists the code it adapts, and `Cargo.lock` lists the libraries it
+engine contains none of this but three lines of the chat template, and `jinja/chats_tests.blood` has wording of the
+template. [NOTICE](NOTICE) lists the code it adapts, and `package.lock` lists the libraries it
 links.
 
 - [sqlfmt](https://github.com/tconbeer/sqlfmt), Copyright 2021 Ted Conbeer, under the [Apache License 2.0](LICENSE)

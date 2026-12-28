@@ -1,0 +1,30 @@
+namespace outshine
+
+/// Why something failed, as far as anyone handles it differently.
+@derive(Eq, Show)
+pub enum Error {
+    /// The input is at fault: a request, a setting or a checkpoint.
+    Invalid(str)
+    /// The GPU, a file or a program failed, for which no client is to blame.
+    Failed(str)
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Invalid(text) | .Failed(text) => text.clone()
+    }
+}
+
+/// `e` with what was going on in front.
+pub fn Error.during(e: Error, what: str) -> Error {
+    match e {
+        .Invalid(text) => .Invalid("$what: $text")
+        .Failed(text) => .Failed("$what: $text")
+    }
+}
+
+/// Fails with `message` as the input's fault unless `ok`.
+@inline
+pub fn ensure(ok: bool, message: || -> str from {}) fails { Error } {
+    if !ok { fail .Invalid(message()) }
+}

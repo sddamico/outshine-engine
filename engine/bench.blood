@@ -1,0 +1,281 @@
+/// Offline benchmark on real text. Reports cold prefill at depth, short follow-up prompts on a long
+/// history, time per operation, and the negative log-likelihood of the text itself, which catches
+/// kernels that are fast because they are wrong.
+namespace outshine.bench
+
+const SUFFIXES: [u64; 4] = [16, 64, 400, 1024]
+
+/// Score one row in this many. A row costs a full vocabulary download.
+const SCORE_STRIDE: u64 = 8
+
+const PASS_ROWS: [u64; 13] = [1, 4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 96, 128]
+
+/// Rows of the passes that score the text.
+const SCORED_ROWS: [u64; 3] = [16, 32, 128]
+
+/// Rows of the branching trees whose passes are timed.
+const TREE_ROWS: [u64; 4] = [16, 20, 24, 32]
+
+const PASS_SAMPLES: u64 = 12
+
+const ROUND_TOKENS: u64 = 300
+
+const VERIFIED_TOKENS: u64 = 4096
+
+/// Tokens before the first rounds, which load kernels and are not reported.
+const WARM_UP: u64 = 1024
+
+/// What the benchmarks need.
+pub bundle Host = { outshine.gpu.Work, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Log }
+
+pub struct Options {
+    pub depths: Vec<u64>
+    /// Tokens to score, or none.
+    pub score: u64
+    pub profile: bool
+}
+
+fn print(report: std.json.Value) needs { std.sys.Stdio } fails { outshine.Error } {
+    std.sys.Stdio.write_out("${report.encode()}\n") catch { e => fail .Failed(e.kind.message()) }
+}
+
+fn milliseconds(started: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - started).to_f64() / 1e6
+}
+
+fn float(x: f64) -> std.json.Value { .from_f64(x) }
+
+fn median(move samples: Vec<f64>) -> f64 {
+    samples.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    samples[samples.len() / 2]
+}
+
+/// The tokens of the text, which has to have at least `least` of them.
+fn tokens(root: str, text: str, least: u64) -> Vec<u32> needs { Host } fails { outshine.Error } {
+    let read = std.sys.Fs.read_text(text) catch { _ => fail .Failed("cannot read $text") }
+    let ids = outshine.prompt.Prompt.load(root)?.encode(read)
+    outshine.ensure(ids.len() >= least) { "text has ${ids.len()} tokens, of which $least are needed" }?
+    ids
+}
+
+fn deepest(depths: [u64]) -> u64 fails { outshine.Error } {
+    let deepest: u64 = 0
+    for d in depths { deepest = std.num.max(deepest, d) }
+    outshine.ensure(deepest > 0) { "no depths" }?
+    deepest
+}
+
+/// A model with one empty sequence.
+linear struct Loaded {
+    model: outshine.model.Model
+    all: outshine.model.Sequences
+}
+
+fn Loaded.new(root: str, context: u64, chunk: u64) -> Loaded needs { Host } fails { outshine.Error } {
+    let model = outshine.model.Model.load(root, context, chunk)?
+    errdefer outshine.model.Model.close(move model)
+    let all = outshine.model.Sequences.new(outshine.gpu.PagePool.new(model.max_context)?)
+    errdefer outshine.model.Sequences.close(move all)
+    let _ = model.add_sequence(mut all)?
+    Loaded { model, all }
+}
+
+fn Loaded.close(move l: Loaded) needs { outshine.gpu.Kernels } {
+    let Loaded { model, all } = l
+    outshine.model.Sequences.close(move all)
+    outshine.model.Model.close(move model)
+}
+
+fn Loaded.prefill(mut l: Loaded, ids: [u32]) -> Vec<f32> needs { Host } fails { outshine.Error } {
+    l.model.prefill(mut l.all, 0, ids, { _, _, _ => {} })?
+}
+
+/// Goes back to the first `tokens` tokens. The rings lose rows that later ones displaced, but
+/// timing is unaffected and each segment only needs plausible keys.
+fn Loaded.rewind(mut l: Loaded, tokens: u64) { l.all.items[0].position = tokens }
+
+pub fn run(root: str, text: str, chunk: u64, options: Options) needs { Host } fails { outshine.Error } {
+    let deepest = deepest(options.depths)?
+    let margin = std.num.max(chunk, SUFFIXES[SUFFIXES.len - 1])
+    let ids = tokens(root, text, std.num.max(deepest + margin, options.score + 1))?
+    let l = Loaded.new(root, deepest + 2 * margin, chunk)?
+    defer l.close()
+    // cuBLAS plans and first touches stay out of the measurement.
+    let _ = l.prefill(ids[..2 * chunk])?
+    let depths = options.depths.clone()
+    depths.sort()
+    let cold: Vec<std.json.Value> = []
+    let warm: Vec<std.json.Value> = []
+    let elapsed: f64 = 0.0
+    let start: u64 = 0
+    for depth in depths {
+        l.rewind(start)
+        let started = std.sys.Clock.now()
+        let _ = l.prefill(ids[start..depth])?
+        elapsed += milliseconds(started)
+        cold.push(outshine.json.object([("tokens", outshine.json.count(depth)), ("ms", float(elapsed))]))
+        for n in SUFFIXES {
+            let samples: Vec<f64> = []
+            for _ in 0..5 {
+                l.rewind(depth)
+                let started = std.sys.Clock.now()
+                let _ = l.prefill(ids[depth..depth + n])?
+                samples.push(milliseconds(started))
+            }
+            warm.push(outshine.json.object([
+                ("depth", outshine.json.count(depth))
+                ("tokens", outshine.json.count(n))
+                ("ms", float(median(move samples)))
+            ]))
+        }
+        start = depth
+    }
+    let report: Vec<(str, std.json.Value)> = [
+        ("chunk", outshine.json.count(chunk))
+        ("cold", outshine.json.list(cold))
+        ("warm", outshine.json.list(warm))
+    ]
+    if options.score > 0 {
+        l.rewind(0)
+        report.push(("score", scored(l.model.score(mut l.all, 0, ids[..options.score + 1], SCORE_STRIDE)?)))
+    }
+    if options.profile {
+        l.rewind(0)
+        let _ = l.prefill(ids[..deepest])?
+        for n in [chunk, 400, 64] {
+            l.rewind(deepest)
+            l.model.gpu.start_profile()?
+            let _ = l.prefill(ids[deepest..deepest + n])?
+            let times: Vec<(str, std.json.Value)> = []
+            for (name, ms) in l.model.gpu.finish_profile() { times.push((name.clone(), float(ms))) }
+            report.push(("profile_$n", outshine.json.object(times)))
+        }
+    }
+    print(outshine.json.object(report))?
+}
+
+fn scored(rows: [outshine.model.Score]) -> std.json.Value {
+    let total: f64 = 0.0
+    for r in rows { total += r.nll }
+    outshine.json.object([
+        ("rows", outshine.json.count(rows.len))
+        ("mean_nll", float(total / rows.len.to_f64()))
+        ("nll", outshine.json.list(rows.to_vec().map { r => float(r.nll) }))
+        ("top1", outshine.json.list(rows.to_vec().map { r => outshine.json.count(r.likeliest) }))
+    ])
+}
+
+fn sampler() -> outshine.sampling.Sampler { .new(1.0, 0.95, 64, 0x8ebb_c34a_8823_1d65) }
+
+/// Median time of a verify pass over `tree`, in milliseconds.
+fn Loaded.verify_time(mut l: Loaded, tree: outshine.speculative.Tree) -> f64 needs { Host } fails { outshine.Error } {
+    let samples: Vec<f64> = []
+    for _ in 0..PASS_SAMPLES {
+        let started = std.sys.Clock.now()
+        let scores = l.model.verify(mut l.all, [outshine.model.Drafts { sequence: 0, tree: tree.clone() }])?
+        let sampler = sampler()
+        let _ = l.model.walk(scores, 0, tree, mut sampler)?
+        samples.push(milliseconds(started))
+        let _ = l.model.keep(mut l.all.items[0], 0, [])?
+    }
+    median(move samples)
+}
+
+/// A tree of `rows` rows where two drafts follow each row, as far as the rows go.
+fn branching(ids: [u32], rows: u64) -> outshine.speculative.Tree {
+    let tree = outshine.speculative.Tree.new(ids[0])
+    for row in 1..rows { let _ = tree.push((row - 1) / 2, ids[row]) }
+    tree
+}
+
+/// Times plain decode steps, verify passes by row count and whole speculative rounds after `depths`
+/// tokens of the text, and scores the text after the last of them in verify passes.
+pub fn rounds(root: str, draft_root: str, text: str, chunk: u64, depths: [u64])
+    needs { Host } fails { outshine.Error }
+{
+    let deepest = deepest(depths)?
+    let ids = tokens(root, text, deepest + VERIFIED_TOKENS + 1)?
+    let l = Loaded.new(root, deepest + VERIFIED_TOKENS + chunk, chunk)?
+    defer l.close()
+    l.model.enable_dflash()?
+    let draft = outshine.draft.Draft.load(draft_root, l.model)?
+    defer outshine.draft.Draft.close(move draft)
+    let context = draft.add_context()?
+    let _ = draft.screen_head(l.model)?
+    let _ = l.model.screen_head()?
+    let _ = l.rounds_at(draft, mut context, ids, WARM_UP)?
+    let report: Vec<std.json.Value> = []
+    for depth in depths { report.push(l.rounds_at(draft, mut context, ids, depth)?) }
+    let scores: Vec<std.json.Value> = []
+    for rows in SCORED_ROWS {
+        l.rewind(0)
+        let _ = l.prefill(ids[..deepest])?
+        let score = l.model.score_verified(mut l.all, 0, ids[deepest..deepest + VERIFIED_TOKENS + 1], rows)?
+        scores.push(outshine.json.object([("rows", outshine.json.count(rows)), ("score", scored(score))]))
+    }
+    print(outshine.json.object([("rounds", outshine.json.list(report)), ("scores", outshine.json.list(scores))]))?
+}
+
+fn Loaded.rounds_at(
+    mut l: Loaded,
+    draft: outshine.draft.Draft,
+    mut context: outshine.draft.Context,
+    ids: [u32],
+    depth: u64,
+) -> std.json.Value needs { Host } fails { outshine.Error } {
+    l.rewind(0)
+    let logits = l.model.prefill(mut l.all, 0, ids[..depth], { model, s, rows =>
+        draft.observe_prompt(mut context, model, s.position, rows, depth)?
+    })?
+    let next = ids[depth..]
+    let passes: Vec<std.json.Value> = []
+    for rows in PASS_ROWS {
+        let ms = l.verify_time(outshine.speculative.Tree.chain(next[0], next[1..rows]))?
+        passes.push(outshine.json.object([("rows", outshine.json.count(rows)), ("ms", float(ms))]))
+    }
+    let trees: Vec<std.json.Value> = []
+    for rows in TREE_ROWS {
+        let ms = l.verify_time(branching(next, rows))?
+        trees.push(outshine.json.object([("rows", outshine.json.count(rows)), ("ms", float(ms))]))
+    }
+    let plain: Vec<f64> = []
+    for _ in 0..PASS_SAMPLES {
+        let started = std.sys.Clock.now()
+        l.model.step(mut l.all, 0, next[0])?
+        l.model.gpu.sync()?
+        plain.push(milliseconds(started))
+        l.rewind(depth)
+    }
+    let sampler = sampler()
+    let text = outshine.copy.Text.new()
+    text.resume(ids[..depth])
+    let started = std.sys.Clock.now()
+    let reply = outshine.speculative.Reply.new(move text, ROUND_TOKENS)
+    let end = reply.emit(sampler.sample(logits)?, { _ => false })
+    let lanes: Vec<outshine.speculative.Lane> =
+        [outshine.speculative.Lane { sequence: 0, context: context.clone(), reply, sampler }]
+    while end.is_none() {
+        for v in outshine.speculative.round(mut l.model, mut l.all, draft, mut lanes)? {
+            let lane = lanes.pop() catch { _ => fail .Failed("no lane") }
+            end = lane.reply.advance(v.round, v.walk, { _ => false })
+            lanes.push(move lane)
+        }
+    }
+    let elapsed = milliseconds(started)
+    context = lanes[0].context.clone()
+    let stats = lanes[0].reply.stats
+    let rounds = stats.verifies.to_f64()
+    outshine.json.object([
+        ("tokens", outshine.json.count(depth))
+        ("plain_ms", float(median(move plain)))
+        ("pass_ms", outshine.json.list(passes))
+        ("tree_ms", outshine.json.list(trees))
+        ("tokens_per_verify", float(stats.tokens_per_verify()))
+        ("rounds", outshine.json.count(stats.verifies))
+        ("copied", outshine.json.count(stats.copied))
+        ("copies_accepted", outshine.json.count(stats.copies_accepted))
+        ("round_ms", float(elapsed / rounds))
+        ("verify_ms", float(stats.verify_ns.to_f64() / 1e6 / rounds))
+        ("draft_ms", float(stats.draft_ns.to_f64() / 1e6 / rounds))
+    ])
+}

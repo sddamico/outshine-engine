@@ -1,0 +1,94 @@
+/// Reads of a request only what it adds to an earlier one. Agents send the whole conversation
+/// with each turn, of which most stays the same to the byte.
+namespace outshine.followup
+
+/// Beginnings of the latest conversations, those first that were read longest ago.
+pub struct Earlier {
+    priv kept: Vec<Kept> = []
+}
+
+/// Bytes to keep, more than the bodies and prompts of ten conversations of a million tokens have.
+const MOST: u64 = 128 << 20
+/// Each is compared with every request.
+const MOST_KEPT: u64 = 32
+
+/// The APIs that a client can speak.
+@derive(Copy, Eq, Show)
+pub enum Api { Messages, Responses, Gemini }
+
+/// The beginning of a body, and what became of it.
+pub struct Kept {
+    priv api: Api
+    /// The body up to the message that the next request is read from.
+    priv head: std.bytes.Bytes
+    /// Bytes of the whole body and of `begun`.
+    priv size: u64
+    priv begun: outshine.messages.Begun
+}
+
+pub fn Earlier.new() -> Earlier { Earlier {} }
+
+/// Takes out what `body` goes on from.
+pub fn Earlier.take(mut e: Earlier, api: Api, body: [u8]) -> Option<Kept> {
+    let best: Option<u64> = .None
+    for i in 0..e.kept.len() {
+        let is_longer = if best is .Some(best) { e.kept[i].head.len() > e.kept[best].head.len() } else { true }
+        if is_longer && e.kept[i].api == api && body.starts_with(e.kept[i].head) { best = .Some(i) }
+    }
+    if best is .Some(best) { e.kept.try_remove(best) } else { .None }
+}
+
+/// Keeps the beginning of a request that was accepted, whose settled messages became `settled`.
+pub fn Earlier.keep(mut e: Earlier, move reading: Reading, move settled: outshine.messages.Settled) {
+    let .Some(kept) = reading.into_kept(settled) else { return }
+    e.kept.push(kept)
+    let bytes = e.kept.fold(0, { sum, kept => sum + kept.size })
+    while bytes > MOST || e.kept.len() > MOST_KEPT {
+        let .Some(oldest) = e.kept.try_remove(0) else { return }
+        bytes -= oldest.size
+    }
+}
+
+/// A body that is read.
+pub struct Reading {
+    api: Api
+    body: std.bytes.Bytes
+    /// The body without the items that are known, if it is read like that.
+    rest: Option<std.bytes.Bytes> = .None
+    /// What the next request can go on from.
+    next: Option<outshine.messages.Begun> = .None
+}
+
+/// Bytes that were read of the body.
+pub fn Reading.bytes(r: Reading) -> u64 { if r.rest is .Some(rest) { rest.len() } else { r.body.len() } }
+
+/// Reads `body`, which goes on from `kept`. `parse` gets the body of a request and what its
+/// messages go on from, and returns what the next request can go on from too.
+pub fn read<T>(
+    move kept: Option<Kept>,
+    api: Api,
+    move body: std.bytes.Bytes,
+    parse: ([u8], move Option<outshine.messages.Begun>) -> Result<(T, Option<outshine.messages.Begun>), outshine.Error>,
+) -> (T, Reading) fails { outshine.Error } {
+    if move kept is .Some(Kept { head, begun, .. }) {
+        let rest: std.bytes.Bytes = .with_capacity(begun.first + body.len() - head.len())
+        rest.push_bytes(body.view_range(0, begun.first))
+        rest.push_bytes(body.view_range(head.len(), body.len()))
+        // Whatever is wrong with the request, the whole of it tells where.
+        if move parse(rest, .Some(begun)) is .Ok((made, next)) {
+            return (made, Reading { api, body, rest: .Some(rest), next })
+        }
+    }
+    let (made, next) = (move parse(body, .None))?
+    (made, Reading { api, body, next })
+}
+
+priv fn Reading.into_kept(move r: Reading, move settled: outshine.messages.Settled) -> Option<Kept> {
+    let Reading { api, body, rest, next } = r
+    let .Some(begun) = move next else { return .None }
+    begun.settled = settled
+    let size = body.len() + begun.memory()
+    let known = if rest is .Some(rest) { body.len() - rest.len() } else { 0 }
+    body.truncate(known + begun.end)
+    .Some(Kept { api, head: body, size, begun })
+}

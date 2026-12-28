@@ -1,0 +1,36 @@
+namespace outshine.checkpoint
+
+test "a tensor has as many bytes as its shape says" {
+    verify.property(seed: 1, trials: 400) { mut t =>
+        let kinds: Vec<(str, u64)> = [("F32", 4), ("BF16", 2), ("U8", 1)]
+        let (dtype, width) = kinds[t.pick(3)]
+        let shape: Vec<u64> = t.vec(2, { mut t => if t.pick(2) == 0 { t.pick(5) } else { 1u64 << 62 } })
+        let start = t.pick(10)
+        let length = t.pick(200)
+        let size = t.pick(200)
+        let end = start + length
+        let header = "{\"w\":{\"dtype\":\"$dtype\",\"shape\":${std.json.encode(shape)},\"data_offsets\":[$start,$end]}}"
+        let huge = shape.contains(1u64 << 62)
+        let bytes: u64 = width
+        if !huge { for d in shape { bytes *= d } }
+        let read = (try tensors(std.bytes.of_str(header), size)).is_ok()
+        // Some products overflow before a zero.
+        if huge { !read || shape.contains(0) } else { read == (end <= size && bytes == length) }
+    }
+}
+
+/// Headers that break off, or have a byte or a number changed.
+test "a damaged header is refused or keeps every tensor inside the file" {
+    verify.property(seed: 2, trials: 2000) { mut t =>
+        let offsets: Vec<u64> = [0, 1, 6, 12, std.u64.MAX]
+        let entry = "{\"dtype\":\"BF16\",\"shape\":[2,3],\"data_offsets\":[${offsets[t.pick(5)]},${offsets[t.pick(5)]}]}"
+        let header = std.bytes.of_str("{\"__metadata__\":{\"format\":\"pt\"},\"a\":$entry,\"b\":$entry}")
+        match t.pick(4) {
+            0 => header.truncate(t.pick(header.len()))
+            1 => header[t.pick(header.len())] = t.pick(256).to_u8()
+            _ => {}
+        }
+        let size = offsets[t.pick(5)]
+        (try outshine.properties.header(header, size)).is_ok()
+    }
+}

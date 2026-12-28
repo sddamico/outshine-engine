@@ -1,0 +1,1367 @@
+/// The Messages API, which is also the engine's own contract: the other APIs are translated to
+/// its requests and from its events.
+namespace outshine.messages
+
+pub const MODEL: str = "muse-glimmer-1.5-30b"
+
+@derive(std.Json)
+pub struct Request {
+    pub model: str
+    pub messages: Turns
+    /// Required in a Messages request. Without one the reply can fill the context.
+    pub max_tokens: Option<u64>
+    pub system: Option<Content<Block>>
+    pub tools: Vec<Tool> = []
+    pub stream: bool = false
+    pub temperature: Option<f32>
+    pub top_p: Option<f32>
+    pub top_k: Option<u64>
+    pub stop_sequences: Vec<str> = []
+    pub tool_choice: std.json.Value = .Null
+    pub thinking: Option<Thinking>
+    pub output_config: Option<OutputConfig>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputConfig {
+    pub effort: Option<outshine.prompt.Effort>
+}
+
+/// The levels as the Messages API names them.
+impl std.Json for outshine.prompt.Effort {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let name = match x { .Low => "low", .Medium => "medium", .High => "high", .XHigh => "xhigh" }
+        std.Json.to_json(name, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let name: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match name {
+            "low" => .Low
+            "medium" => .Medium
+            "high" => .High
+            "xhigh" | "max" => .XHigh
+            _ => fail std.json.Bad { at: start, field: .None, expected: "Effort", found: .Str }
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Effort", found: .Missing }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Thinking {
+    pub type: ThinkingType
+    pub display: Option<ThinkingDisplay>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ThinkingType { Disabled, Enabled, Adaptive }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ThinkingDisplay { Summarized, Omitted, Updates }
+
+/// What the client sees of the private `self` channel. Every variant but
+/// `Dropped` returns the reasoning in the block's signature, so the next
+/// request can put it back into the prompt.
+@derive(Copy, Eq, Show)
+pub enum Reasoning { Dropped, Signed, Shown }
+
+priv fn Thinking.reasoning(t: Thinking) -> Reasoning {
+    if t.type == .Disabled { return .Dropped }
+    match t.display {
+        .Some(.Omitted | .Updates) => .Signed
+        .Some(.Summarized) | .None => .Shown
+    }
+}
+
+const SIGNATURE: str = "glimmer-reasoning.v1:"
+
+priv fn sign(reasoning: str) -> str {
+    "$SIGNATURE${std.enc.base64_str(reasoning, .Standard)}"
+}
+
+/// The reasoning in a signature of this engine. Blocks from other models keep
+/// only their visible text.
+priv fn signed_reasoning(signature: str) -> Option<str> fails { outshine.Error } {
+    if !signature.starts_with(SIGNATURE) { return .None }
+    let data = signature[SIGNATURE.len()..]
+    let reasoning = std.enc.base64_decode_vec(data, .Standard) catch { std.Malformed { at } =>
+        fail .Invalid("malformed thinking signature: invalid base64 at byte $at")
+    }
+    .Some(reasoning.into_str() catch { std.Malformed { .. } =>
+        fail .Invalid("malformed thinking signature: reasoning is not valid UTF-8")
+    })
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Role { User, Assistant, System, Developer }
+
+@derive(std.Json)
+pub struct Message {
+    pub role: Role
+    pub content: Content<Block>
+}
+
+/// Text, or a list of blocks.
+@derive(Eq, Show)
+pub enum Content<B> {
+    Text(str)
+    Blocks(Vec<B>)
+}
+
+impl<B: std.Json> std.Json for Content<B> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(text) => std.Json.to_json(text, mut out, mut at)
+            .Blocks(blocks) => std.Json.to_json(blocks, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            .Text(std.Json.from_json_at(bytes, mut at, depth)?)
+        } else {
+            .Blocks(std.Json.from_json_at(bytes, mut at, depth)?)
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Content", found: .Missing }
+    }
+}
+
+priv fn into_blocks(move content: Content<Block>) -> Vec<Block> {
+    match move content {
+        .Text(text) => [.Text { text }]
+        .Blocks(blocks) => blocks
+    }
+}
+
+/// The messages of a conversation. Places are where the items of the client's list start in the
+/// body.
+pub struct Turns {
+    pub list: Vec<Message> = []
+    priv first: u64 = 0
+    priv last: u64 = 0
+    /// Where the next request can be read from: at the last reply that starts with an item and has
+    /// no image or video before it, or else at the first item.
+    priv reply: u64 = 0
+    /// Messages before that.
+    priv settled: u64 = 0
+    priv has_media: bool = false
+}
+
+pub fn Turns.new() -> Turns { Turns {} }
+
+impl std.Json for Turns {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.list, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        .from_places(std.Json.from_json_at(bytes, mut at, depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } { Turns { list: std.Json.absent()? } }
+}
+
+priv fn Turns.from_places(move messages: Vec<outshine.json.Placed<Message>>) -> Turns {
+    let turns = Turns.new()
+    for message in move messages { turns.push(message.place, message.value) }
+    turns
+}
+
+priv fn Turns.push(mut t: Turns, place: u64, move message: Message) {
+    let count = t.list.len()
+    let is_reply = count > 0 && message.role == .Assistant && place != t.last && t.list[count - 1].role != .Assistant
+    if count == 0 { t.first = place }
+    if count == 0 || is_reply && !t.has_media {
+        t.reply = place
+        t.settled = count
+    }
+    t.last = place
+    if message.has_media() { t.has_media = true }
+    t.list.push(message)
+}
+
+priv fn Message.has_media(m: Message) -> bool {
+    let .Blocks(blocks) = m.content else { return false }
+    blocks.any { block =>
+        match block {
+            .Image { .. } | .Video { .. } => true
+            .ToolResult { content: .Some(.Blocks(parts)), .. } => parts.any { part => part is .Image { .. } }
+            _ => false
+        }
+    }
+}
+
+/// Adds what `role` wrote in the item at `place`. Other APIs split the reasoning, text and calls
+/// of a reply, which are one turn here.
+pub fn Turns.add(mut t: Turns, place: u64, role: Role, move blocks: Vec<Block>) {
+    let last: Option<Message> = try t.list.pop()
+    if move last is .Some(before) {
+        if role == .Assistant && before.role == .Assistant {
+            let turn = into_blocks(before.content)
+            turn.append_move(blocks)
+            t.list.push(Message { role, content: .Blocks(turn) })
+            t.last = place
+            return
+        }
+        t.list.push(before)
+    }
+    t.push(place, Message { role, content: .Blocks(blocks) })
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Block {
+    Text { text: str }
+    Image { source: Source }
+    Video { source: Source }
+    ToolAddition { tool: ToolAddition }
+    ToolUse { id: str, name: str, input: outshine.json.Plain }
+    ToolResult { tool_use_id: str, content: Option<Content<ResultPart>>, is_error: bool = false }
+    Thinking { thinking: str = "", signature: str = "" }
+    RedactedThinking
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ResultPart {
+    Text { text: str }
+    Image { source: Source }
+    ToolReference { tool_name: str }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ToolAddition {
+    ToolReference { name: str }
+    ToolDefinition { definition: Tool }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Source {
+    pub type: str
+    pub media_type: str
+    pub data: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Tool {
+    pub name: str
+    pub description: str = ""
+    pub input_schema: outshine.json.Plain
+    pub defer_loading: bool = false
+    pub within: Namespace = .None
+}
+
+/// Where a tool belongs, for which the Messages API has no word. The tool's name starts with
+/// the name of its namespace.
+@derive(Eq, Show)
+pub enum Namespace {
+    None
+    Named { name: str, description: str }
+}
+
+/// Only a translation puts tools in a namespace, so whatever a client sends there is ignored.
+impl std.Json for Namespace {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(std.json.Value.Null, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        std.json.skip_value_at(bytes, mut at, depth)?
+        .None
+    }
+    fn absent() -> Self fails { std.json.Bad } { .None }
+}
+
+/// What the settled messages of a conversation became: those that its next request repeats.
+pub struct Settled {
+    /// The prompt up to their end.
+    pub text: str = ""
+    /// Ids of the calls in them that the model made.
+    pub calls: Vec<str> = []
+}
+
+pub struct Prepared {
+    /// What came before `messages`. Empty if they are the whole conversation.
+    pub before: Settled
+    /// The messages and tools as the chat template takes them.
+    pub messages: Vec<std.json.Value>
+    /// How many of `messages` the next request repeats, if it goes on from this one.
+    pub settled: u64
+    pub tools: std.json.Value
+    pub media: Vec<(outshine.media.Media, Source)>
+    pub effort: outshine.prompt.Effort
+    pub generation: Generation
+}
+
+/// The whole prompt, and what its settled messages became.
+pub fn Prepared.render(mut p: Prepared, prompt: outshine.prompt.Prompt) -> (str, Settled)
+    needs { std.tasks.Tasks } fails { outshine.Error }
+{
+    let Settled { text, calls } = std.mem.replace(mut p.before, Settled {})
+    prompt.render_more(mut text, p.messages, p.tools, p.effort, 0, p.settled)?
+    let settled = Settled { text: text.clone(), calls }
+    prompt.render_more(mut text, p.messages, p.tools, p.effort, p.settled, p.messages.len())?
+    (text, settled)
+}
+
+/// A conversation up to its last reply, or to an earlier one if images or videos follow that.
+/// Of a request that repeats it, only the rest has to be read.
+pub struct Begun {
+    /// Where the client's list starts in the body that was read, and where the reply starts.
+    pub first: u64
+    pub end: u64
+    pub settled: Settled = Settled {}
+    priv instructions: Instructions
+    priv context: Context
+}
+
+/// About the bytes of memory that it takes, apart from texts that the body has too.
+pub fn Begun.memory(b: Begun) -> u64 {
+    let known = b.context.tools
+    let tools = known.available.fold(0, { sum, tool => sum + outshine.json.memory(tool.input_schema.value) })
+    known.deferred.for_each { _, tool => tools += outshine.json.memory(tool.input_schema.value) }
+    // The instructions have most of them again.
+    b.settled.text.len() + 2 * tools
+}
+
+/// What a prompt starts with, as the client sent it.
+@derive(Eq)
+priv struct Instructions {
+    system: Vec<Block>
+    tools: Vec<Tool>
+    shows_tools: bool
+    effort: outshine.prompt.Effort
+}
+
+/// What a message can refer to.
+priv struct Context {
+    /// Names of the tools whose calls have no result yet, by the call's id.
+    calls: std.BTreeMap<str, str>
+    tools: Tools
+}
+
+pub struct Generation {
+    pub stream: bool
+    pub max_tokens: Option<u64>
+    pub temperature: f32
+    pub top_p: f32
+    pub top_k: u64
+    pub stop_sequences: Vec<str>
+    pub tools: Vec<Tool>
+    pub reasoning: Reasoning
+}
+
+pub fn validate_temperature(t: f32) -> f32 fails { outshine.Error } {
+    outshine.ensure(t >= 0.0 && t <= 1.0) { "temperature must be between 0 and 1" }?
+    t
+}
+
+priv fn is_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn Tool.validate(t: Tool) fails { outshine.Error } {
+    outshine.ensure(is_valid_name(t.name)) { "invalid tool name" }?
+    outshine.ensure(outshine.json.text(t.input_schema.value, "type") == .Some("object")) {
+        "tool input schema must be an object"
+    }?
+}
+
+priv fn Tool.search_result(t: Tool) -> str {
+    "<functions>\n<function>${t.function()}</function>\n</functions>"
+}
+
+/// The name within the namespace.
+pub fn Tool.short_name(t: Tool) -> view str {
+    if t.within is .Named { name, .. } && t.name.starts_with(name) && t.name[name.len()..].starts_with(".") {
+        return t.name[name.len() + 1..]
+    }
+    t.name
+}
+
+priv fn Tool.function(t: Tool) -> std.json.Value {
+    outshine.json.object([
+        ("name", .Str(t.short_name().to_owned()))
+        ("description", .Str(t.description.clone()))
+        ("parameters", t.input_schema.value.clone())
+    ])
+}
+
+/// Claude Code sends newly discovered schemas back in the top-level tools
+/// array. Expand them at ToolSearch's result to keep the prompt prefix stable.
+priv struct Tools {
+    available: Vec<Tool>
+    deferred: std.BTreeMap<str, Tool>
+}
+
+priv fn Tools.new(move tools: Vec<Tool>) -> Tools fails { outshine.Error } {
+    let names: std.BTreeSet<str> = .new()
+    let all = Tools { available: [], deferred: .new() }
+    for tool in move tools {
+        tool.validate()?
+        outshine.ensure(names.insert(tool.name.clone())) { "duplicate tool name" }?
+        if tool.defer_loading {
+            all.deferred.insert(tool.name.clone(), tool)
+        } else {
+            all.available.push(tool)
+        }
+    }
+    all
+}
+
+/// The number of tools that the prompt starts with. More can come, but none goes.
+priv fn Tools.shown(t: Tools) -> u64 { t.available.count { tool => !tool.defer_loading } }
+
+priv fn Tools.definitions(t: Tools) -> std.json.Value {
+    let shown = [i for i in 0..t.available.len() if !t.available[i].defer_loading]
+    let definitions: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while at < shown.len() {
+        let first = shown[at]
+        match t.available[first].within {
+            .None => {
+                definitions.push(t.available[first].definition())
+                at += 1
+            }
+            .Named { name, description } => {
+                let members: Vec<std.json.Value> = []
+                while at < shown.len() && t.available[shown[at]].is_in(name) {
+                    members.push(t.available[shown[at]].definition())
+                    at += 1
+                }
+                definitions.push(outshine.json.object([
+                    ("type", .Str("namespace"))
+                    ("name", .Str(name.clone()))
+                    ("description", .Str(description.clone()))
+                    ("tools", outshine.json.list(members))
+                ]))
+            }
+        }
+    }
+    if definitions.is_empty() { .Null } else { outshine.json.list(definitions) }
+}
+
+priv fn Tool.is_in(t: Tool, space: str) -> bool { t.within is .Named { name, .. } && name == space }
+
+priv fn Tool.definition(t: Tool) -> std.json.Value {
+    outshine.json.object([("type", .Str("function")), ("function", t.function())])
+}
+
+priv fn position(tools: [Tool], name: str) -> Option<u64> {
+    for i in 0..tools.len() {
+        if tools[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Makes the tool `name` available, and returns where it is.
+priv fn Tools.load(mut t: Tools, name: str) -> u64 fails { outshine.Error } {
+    if t.deferred.remove(name) is .Some(tool) { t.available.push(tool.clone()) }
+    let .Some(at) = position(t.available, name) else {
+        fail .Invalid("tool reference has no matching definition")
+    }
+    at
+}
+
+priv fn Tools.announce(mut t: Tools, move addition: ToolAddition) -> str fails { outshine.Error } {
+    let name = match move addition {
+        .ToolReference { name } => name
+        .ToolDefinition { definition } => {
+            definition.validate()?
+            let name = definition.name.clone()
+            if !t.deferred.contains(name) && position(t.available, name).is_none() {
+                t.available.push(definition)
+            }
+            name
+        }
+    }
+    let tool = t.available[t.load(name)?]
+    if tool.defer_loading { tool.search_result() } else { "Tool available: $name" }
+}
+
+/// The content of a message. The template escapes each part separately, so adjacent text is
+/// joined first: a control token split across two parts is then escaped as a single string.
+priv struct Parts {
+    closed: Vec<std.json.Value> = []
+    text: Option<str> = .None
+}
+
+priv fn Parts.push_text(mut p: Parts, move more: str) {
+    match move p.text.take() {
+        .Some(text) => {
+            text.push(more)
+            p.text = .Some(text)
+        }
+        .None => { p.text = .Some(more) }
+    }
+}
+
+priv fn Parts.push_media(mut p: Parts, kind: outshine.media.Media) {
+    let name = match kind { .Image => "image", .Video => "video" }
+    p.close_text()
+    p.closed.push(outshine.json.object([("type", .Str(name))]))
+}
+
+priv fn Parts.close_text(mut p: Parts) {
+    if move p.text.take() is .Some(text) {
+        p.closed.push(outshine.json.object([("type", .Str("text")), ("text", .Str(text))]))
+    }
+}
+
+/// The content so far, which leaves none. The template writes a text like a list that has only that.
+priv fn Parts.take(mut p: Parts) -> Option<std.json.Value> {
+    if p.closed.is_empty() {
+        let .Some(text) = move p.text.take() else { return .None }
+        return .Some(.Str(text))
+    }
+    p.close_text()
+    .Some(outshine.json.list(std.mem.take(mut p.closed)))
+}
+
+priv fn check_media(source: Source, kind: outshine.media.Media) fails { outshine.Error } {
+    outshine.ensure(source.type == "base64") { "media source must use base64" }?
+    let is_supported = match kind {
+        .Image => match source.media_type {
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" => true
+            _ => false
+        }
+        .Video => source.media_type == "video/mp4"
+    }
+    outshine.ensure(is_supported) { "unsupported media type" }?
+}
+
+/// Arguments of recent tool calls as the model wrote them. Clients fill in
+/// defaults before they send a call back, which would change tokens that are
+/// already in the KV cache.
+@derive(Default)
+pub struct GeneratedCalls {
+    /// By the call's id, those first that no request had for longest.
+    priv inputs: std.OrderedMap<str, outshine.json.Plain>
+}
+
+/// A million tokens of a coding session have some 2,000 calls.
+const CALLS: u64 = 32768
+
+pub fn GeneratedCalls.remember(mut c: GeneratedCalls, blocks: [Block]) {
+    for block in blocks {
+        if block is .ToolUse { id, input, .. } {
+            c.inputs.insert(id.clone(), input.clone())
+            if c.inputs.len() > CALLS {
+                let oldest: Option<str> = try c.inputs.key_at(0)
+                let _ = c.inputs.remove(oldest ?? "")
+            }
+        }
+    }
+}
+
+/// Undoes the additions of the client.
+///
+/// The calls of conversations that go on stay the longest. Without the arguments of an early one,
+/// most of its conversation would have to be read again.
+pub fn GeneratedCalls.restore(mut c: GeneratedCalls, mut p: Prepared) {
+    for id in p.before.calls { if c.inputs.remove(id) is .Some(written) { c.inputs.insert(id.clone(), written) } }
+    for i in 0..p.messages.len() {
+        if c.restore_call(mut p.messages[i]) is .Some(id) && i < p.settled { p.before.calls.push(id) }
+    }
+}
+
+/// Returns the id of the call that `message` is, if the model made it. One whose arguments the
+/// client changed stays as it is.
+fn GeneratedCalls.restore_call(mut c: GeneratedCalls, mut message: std.json.Value) -> Option<str> {
+    let .Some((id, name, arguments)) = called(message) else { return .None }
+    let .Some(written) = c.inputs.remove(id) else { return .None }
+    let id = id.to_owned()
+    if written.value != arguments && is_within(written.value, arguments) {
+        message = call(id.clone(), name.to_owned(), written.value.clone())
+    }
+    c.inputs.insert(id.clone(), written)
+    .Some(id)
+}
+
+/// The calls as the cache's file has them.
+@derive(std.Json)
+priv struct StoredCalls {
+    inputs: Map<str, outshine.json.Plain>
+    order: Vec<str>
+}
+
+impl std.Json for GeneratedCalls {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let stored = StoredCalls { inputs: Map.with_capacity(x.inputs.len()), order: x.inputs.keys() }
+        x.inputs.for_each { id, input => stored.inputs.insert(id.clone(), input.clone()) }
+        std.Json.to_json(stored, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let stored: StoredCalls = std.Json.from_json_at(bytes, mut at, depth)?
+        let calls: GeneratedCalls = std.Default.default()
+        for id in move stored.order {
+            if stored.inputs.remove(id) is .Some(input) { calls.inputs.insert(id, input.clone()) }
+        }
+        calls
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "GeneratedCalls", found: .Missing }
+    }
+}
+
+/// Whether `arguments` has every field of `written` as it is there.
+priv fn is_within(written: std.json.Value, arguments: std.json.Value) -> bool {
+    let .Object { keys, values } = written else { return false }
+    for i in 0..keys.len() {
+        let .Some(value) = arguments.get_view(keys.get(i)) else { return false }
+        if !same(value, values.get(i)) { return false }
+    }
+    true
+}
+
+/// Equal once JavaScript has parsed and printed both, which turns `1.0` into `1`.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Number { .. }, .Number { .. }) => a.as_f64() == b.as_f64()
+        (.List { items }, .List { items: others }) => {
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() {
+                if !same(items.get(i), others.get(i)) { return false }
+            }
+            true
+        }
+        (.Object { keys, .. }, .Object { keys: others, .. }) => keys.len() == others.len() && is_within(a, b)
+        _ => a == b
+    }
+}
+
+/// The message in which the model calls a tool.
+priv fn call(move id: str, move name: str, move arguments: std.json.Value) -> std.json.Value {
+    let function = outshine.json.object([("name", .Str(name)), ("arguments", arguments)])
+    let call = outshine.json.object([("id", .Str(id)), ("type", .Str("function")), ("function", function)])
+    outshine.json.object([("role", .Str("assistant")), ("tool_calls", outshine.json.list([call]))])
+}
+
+/// The id, name and arguments of the call that `message` is, if it is one.
+priv fn called(message: std.json.Value) -> Option<(view str, view str, view std.json.Value)> {
+    let .Some(calls) = message.get_view("tool_calls") else { return .None }
+    let .Some(call) = calls.at_view(0) else { return .None }
+    let .Some(id) = outshine.json.text(call, "id") else { return .None }
+    let .Some(function) = call.get_view("function") else { return .None }
+    let .Some(name) = outshine.json.text(function, "name") else { return .None }
+    let .Some(arguments) = function.get_view("arguments") else { return .None }
+    .Some((id, name, arguments))
+}
+
+/// Claude Code opens its system prompt with accounting for Anthropic. It holds
+/// a hash that differs in every conversation, so none could share a prefix.
+const BILLING_HEADER: str = "x-anthropic-billing-header:"
+
+/// `blocks` without that header.
+priv fn without_billing(move blocks: Vec<Block>) -> Vec<Block> {
+    let kept = Vec.with_capacity<Block>(blocks.len())
+    for block in move blocks {
+        if block is .Text { text } && text.starts_with(BILLING_HEADER) {
+            let header: Option<std.text.Pair> = try text.split_once("\n")
+            if move header is .Some(header) { kept.push(.Text { text: header.after }) }
+        } else {
+            kept.push(block)
+        }
+    }
+    kept
+}
+
+priv fn is_blank(text: str) -> bool {
+    for c in text.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) { return false }
+    }
+    true
+}
+
+/// Renders each block as the separate Glimmer message it was generated as, so
+/// the prompt repeats the tokens already in the KV cache. Blocks without
+/// content have no message.
+priv fn assistant_turn(
+    move blocks: Vec<Block>,
+    mut calls: std.BTreeMap<str, str>,
+) -> Vec<Option<std.json.Value>> fails { outshine.Error } {
+    let calls_left = blocks.count { block => block is .ToolUse { .. } }
+    let turn = Vec.with_capacity<Option<std.json.Value>>(blocks.len())
+    for block in move blocks {
+        turn.push(match move block {
+            // Clients drop blank text, which the Messages API rejects.
+            .Text { text } => if is_blank(text) { .None } else {
+                let recipient = if calls_left > 0 { "commentary" } else { "user" }
+                .Some(outshine.json.object([
+                    ("role", .Str("assistant"))
+                    ("content", .Str(text))
+                    ("recipient", .Str(recipient))
+                ]))
+            }
+            .Thinking { thinking, signature } => {
+                let reasoning = signed_reasoning(signature)? ?? thinking
+                if reasoning.is_empty() { .None } else {
+                    .Some(outshine.json.object([
+                        ("role", .Str("assistant"))
+                        ("reasoning_content", .Str(reasoning))
+                    ]))
+                }
+            }
+            .RedactedThinking => .None
+            .ToolUse { id, name, input } => {
+                outshine.ensure(is_valid_name(name) && input.value.is_object()) { "invalid tool_use" }?
+                outshine.ensure(!calls.contains(id)) { "duplicate tool_use id" }?
+                calls.insert(id.clone(), name.clone())
+                calls_left -= 1
+                .Some(call(id, name, input.value))
+            }
+            .Image { .. } | .Video { .. } | .ToolResult { .. } | .ToolAddition { .. } => {
+                fail .Invalid("assistant messages take text, thinking and tool_use")
+            }
+        })
+    }
+    turn
+}
+
+/// The turns of a request as the chat template takes them.
+priv struct Conversation {
+    messages: Vec<std.json.Value> = []
+    media: Vec<(outshine.media.Media, Source)> = []
+    context: Context
+}
+
+priv fn Conversation.add(mut c: Conversation, move message: Message) fails { outshine.Error } {
+    let role = message.role
+    let blocks = into_blocks(message.content)
+    if role == .Assistant {
+        for turn in move assistant_turn(blocks, mut c.context.calls)? {
+            if move turn is .Some(turn) { c.messages.push(turn) }
+        }
+        return
+    }
+    c.add_blocks(role, if role == .System { without_billing(blocks) } else { blocks })?
+}
+
+/// Adds what anyone but the assistant said.
+priv fn Conversation.add_blocks(mut c: Conversation, role: Role, move blocks: Vec<Block>) fails { outshine.Error } {
+    let content = Parts {}
+    for block in move blocks {
+        match move block {
+            .Text { text } => content.push_text(text)
+            .Image { source } => c.add_media(role, source, .Image, mut content)?
+            .Video { source } => c.add_media(role, source, .Video, mut content)?
+            .ToolAddition { tool } => {
+                outshine.ensure(role == .System || role == .Developer) {
+                    "tool_addition requires a system or developer message"
+                }?
+                content.push_text(c.context.tools.announce(tool)?)
+            }
+            .ToolResult { tool_use_id, content: result, is_error } => {
+                outshine.ensure(role == .User) { "tool_result requires user role" }?
+                let .Some(name) = c.context.calls.remove(tool_use_id) else {
+                    fail .Invalid("tool_result has no preceding tool_use")
+                }
+                c.push(role, mut content)
+                c.add_result(result, is_error, mut content)?
+                c.messages.push(outshine.json.object([
+                    ("role", .Str("tool"))
+                    ("tool_call_id", .Str(tool_use_id))
+                    ("name", .Str(name))
+                    ("content", content.take() ?? .Str(""))
+                ]))
+            }
+            .ToolUse { .. } | .Thinking { .. } | .RedactedThinking => {
+                fail .Invalid("tool_use and thinking require assistant role")
+            }
+        }
+    }
+    c.push(role, mut content)
+}
+
+/// Adds what a tool returned to `content`.
+priv fn Conversation.add_result(
+    mut c: Conversation,
+    move result: Option<Content<ResultPart>>,
+    is_error: bool,
+    mut content: Parts,
+) fails { outshine.Error } {
+    if is_error { content.push_text("Tool error: ") }
+    let parts: Vec<ResultPart> = match move result {
+        .None => []
+        .Some(.Text(text)) => [.Text { text }]
+        .Some(.Blocks(parts)) => parts
+    }
+    for part in move parts {
+        match move part {
+            .Text { text } => content.push_text(text)
+            .Image { source } => c.add_media(.User, source, .Image, mut content)?
+            .ToolReference { tool_name } => {
+                let at = c.context.tools.load(tool_name)?
+                content.push_text(c.context.tools.available[at].search_result())
+            }
+        }
+    }
+}
+
+priv fn Conversation.add_media(
+    mut c: Conversation,
+    role: Role,
+    move source: Source,
+    kind: outshine.media.Media,
+    mut content: Parts,
+) fails { outshine.Error } {
+    outshine.ensure(role == .User) { "media requires a user message" }?
+    check_media(source, kind)?
+    c.media.push((kind, source))
+    content.push_media(kind)
+}
+
+/// Adds the message of `role` that `content` has, if any, and empties `content`.
+priv fn Conversation.push(mut c: Conversation, role: Role, mut content: Parts) {
+    let .Some(said) = move content.take() else { return }
+    let name = match role {
+        .User => "user"
+        .Assistant => "assistant"
+        .System => "system"
+        .Developer => "developer"
+    }
+    c.messages.push(outshine.json.object([("role", .Str(name)), ("content", said)]))
+}
+
+/// Reads the body of a Messages request.
+pub fn Request.parse(body: [u8]) -> Request needs { std.tasks.Tasks } fails { outshine.Error } {
+    let request = Request.read(body)?
+    outshine.ensure(request.max_tokens.is_some()) { "missing field `max_tokens`" }?
+    request
+}
+
+/// Reads a request whose tokens are only counted, which needs no `max_tokens`.
+pub fn Request.parse_to_count(body: [u8]) -> Request needs { std.tasks.Tasks } fails { outshine.Error } {
+    let request = Request.read(body)?
+    request.max_tokens = .Some(1)
+    request
+}
+
+priv fn Request.read(body: [u8]) -> Request needs { std.tasks.Tasks } fails { outshine.Error } {
+    outshine.json.read_long<Request, outshine.json.Placed<Message>>(body, "messages") { mut r, move messages =>
+        r.messages = .from_places(messages)
+    }?
+}
+
+priv fn Request.validate(r: Request) fails { outshine.Error } {
+    outshine.ensure(r.model == MODEL) { "unknown model; use $MODEL" }?
+    outshine.ensure(!r.messages.list.is_empty()) { "messages cannot be empty" }?
+    outshine.ensure(r.max_tokens != .Some(0)) { "max_tokens must be positive" }?
+    let top_p = r.top_p ?? 1.0
+    outshine.ensure(top_p > 0.0 && top_p <= 1.0) { "top_p must be in (0,1]" }?
+    outshine.ensure(r.top_k != .Some(0)) { "top_k must be positive" }?
+    outshine.ensure(!r.stop_sequences.any({ stop => stop.is_empty() })) { "stop sequences cannot be empty" }?
+}
+
+/// How much to think, which without an effort depends on whether to think at all.
+priv fn Request.effort(r: Request) -> outshine.prompt.Effort {
+    if r.output_config is .Some(config) && config.effort is .Some(effort) { return effort }
+    if r.thinking is .Some(thinking) && thinking.type == .Disabled { .Low } else { .XHigh }
+}
+
+/// Prepares a request, whose messages go on from `begun` if there is one. Returns too what the
+/// next request can go on from. Fails if the prompt starts differently now.
+pub fn Request.prepare(
+    move r: Request,
+    default_temperature: f32,
+    move begun: Option<Begun> = .None,
+) -> (Prepared, Option<Begun>) fails { outshine.Error } {
+    r.validate()?
+    let temperature = validate_temperature(r.temperature ?? default_temperature)?
+    let shows_tools = match outshine.json.text(r.tool_choice, "type") {
+        .None | .Some("auto") => true
+        .Some("none") => false
+        .Some(_) => fail .Invalid("tool_choice currently supports auto and none")
+    }
+    let reasoning = if r.thinking is .Some(thinking) { thinking.reasoning() } else { Reasoning.Dropped }
+    let effort = r.effort()
+    let system: Vec<Block> = if move r.system is .Some(content) { without_billing(into_blocks(content)) } else { [] }
+    let instructions = Instructions { system, tools: r.tools, shows_tools, effort }
+    let is_begun = begun.is_some()
+    let (before, conversation) = match move begun {
+        .Some(Begun { settled, instructions: earlier, context, .. }) => {
+            outshine.ensure(earlier == instructions) { "the prompt starts differently" }?
+            (settled, Conversation { context })
+        }
+        .None => (Settled {}, instructions.open()?)
+    }
+    let shown = conversation.context.tools.shown()
+    let Turns { list, first, reply, settled: before_reply, .. } = r.messages
+    let settled: u64 = 0
+    let context: Option<Context> = .None
+    let at: u64 = 0
+    for message in move list {
+        let has_opening = is_begun || at > 0 && !conversation.messages.is_empty()
+        if at == before_reply && has_opening && conversation.is_settled() {
+            settled = conversation.messages.len()
+            context = .Some(conversation.context.clone())
+        }
+        conversation.add(message)?
+        at += 1
+    }
+    let Conversation { messages, media, context: Context { tools, .. } } = conversation
+    // The prompt starts with tools that a message defined too.
+    outshine.ensure(!is_begun || tools.shown() == shown) { "the prompt starts with another tool" }?
+    outshine.ensure(!is_begun || !messages.is_empty()) { "nothing follows" }?
+    let next: Option<Begun> = .None
+    if move context is .Some(context) && context.tools.shown() == tools.shown() && settled < messages.len() {
+        next = .Some(Begun { first, end: reply, instructions, context })
+    }
+    let prepared = Prepared {
+        before
+        messages
+        settled
+        tools: if shows_tools && !is_begun { tools.definitions() } else { .Null }
+        media
+        effort
+        generation: Generation {
+            stream: r.stream
+            max_tokens: r.max_tokens
+            temperature
+            top_p: r.top_p ?? 0.95
+            top_k: r.top_k ?? 64
+            stop_sequences: r.stop_sequences
+            tools: if shows_tools { tools.available } else { [] }
+            reasoning
+        }
+    }
+    (prepared, next)
+}
+
+priv fn Instructions.open(i: Instructions) -> Conversation fails { outshine.Error } {
+    let conversation = Conversation { context: Context { calls: .new(), tools: Tools.new(i.tools.clone())? } }
+    conversation.add_blocks(.System, i.system.clone())?
+    conversation
+}
+
+/// Whether the prompt so far stays the same whatever comes next. How a message of the assistant
+/// ends depends on the next one.
+priv fn Conversation.is_settled(c: Conversation) -> bool {
+    let count = c.messages.len()
+    count == 0 || outshine.json.text(c.messages[count - 1], "role") != .Some("assistant")
+}
+
+/// What a JSON schema allows, as far as the reading of a parameter depends on it.
+@derive(Copy, Default)
+priv struct Types {
+    string: bool
+    null: bool
+    /// Any other type that the schema names.
+    other: bool
+    /// It can allow types that it does not name.
+    unnamed: bool
+}
+
+/// Those of the parameter `name` of a tool.
+priv fn Types.of(input_schema: std.json.Value, name: str) -> Types {
+    let types: Types = std.Default.default()
+    if input_schema.get_view("properties") is .Some(all) && all.get_view(name) is .Some(schema) {
+        types.add(schema)
+    } else {
+        types.unnamed = true
+    }
+    types
+}
+
+priv fn Types.add(mut t: Types, schema: std.json.Value) {
+    for key in ["anyOf", "oneOf"] {
+        if schema.get_view(key) is .Some(members) && members.is_array() {
+            for i in 0..members.len() {
+                if members.at_view(i) is .Some(member) { t.add(member) }
+            }
+            return
+        }
+    }
+    let .Some(type) = schema.get_view("type") else {
+        t.unnamed = true
+        return
+    }
+    match type {
+        .Str { value } => t.add_name(value)
+        .List { items } => for i in 0..items.len() {
+            if items.get(i) is .Str(name) { t.add_name(name) }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => { t.unnamed = true }
+    }
+}
+
+priv fn Types.add_name(mut t: Types, name: str) {
+    match name {
+        "string" => { t.string = true }
+        "null" => { t.null = true }
+        _ => { t.other = true }
+    }
+}
+
+/// ATEM leaves strings unquoted. Where the schema also allows other types, what is no JSON
+/// is a string.
+priv fn atem_parameter(types: Types, move raw: str) -> std.json.Value fails { std.json.Bad } {
+    if types.string && !types.other && !types.unnamed && !(types.null && raw == "null") {
+        return .Str(raw)
+    }
+    match try std.json.decode<outshine.json.Plain>(raw) {
+        .Ok(parsed) => parsed.value
+        .Err(bad) => if types.string || types.unnamed { .Str(raw) } else { fail bad }
+    }
+}
+
+const PARAMETER: str = "<atem:parameter name=\""
+
+/// The text of `body` from `at` to the next `mark`, and where that mark ends.
+priv fn until(body: str, at: u64, mark: str, missing: str) -> (view str, u64) from { body } fails { outshine.Error } {
+    let .Some(end) = std.text.find_sub_in(body, at, body.len(), mark) else { fail .Failed(missing.clone()) }
+    (body[at..end], end + mark.len())
+}
+
+/// The call that the model wrote as `body` to `recipient`.
+pub fn tool_block(body: str, recipient: str, tools: [Tool], move id: str) -> Block fails { outshine.Error } {
+    let .Some(tool) = position(tools, recipient) else { fail .Failed("model requested an undeclared tool") }
+    let schema = tools[tool].input_schema.value
+    let (_, at) = until(body, 0, "<atem:invoke name=\"", "invalid tool call envelope")?
+    let (invoked, at) = until(body, at, "\">", "invalid tool call envelope")?
+    // Glimmer sometimes repeats a plain tool name as its namespace (Read.Read).
+    // The recipient must be declared and an actual qualified name wins.
+    let repeats = !recipient.contains(".") && invoked == "$recipient.$recipient"
+    if invoked != recipient && (!repeats || position(tools, invoked).is_some()) {
+        fail .Failed("invoked tool does not match the recipient")
+    }
+    let fields: Vec<(str, std.json.Value)> = []
+    let end: u64 = 0
+    loop {
+        // An argument can hold the end tag too.
+        if end < at {
+            let .Some(next) = std.text.find_sub_in(body, at, body.len(), "</atem:invoke>") else {
+                fail .Failed("incomplete tool call")
+            }
+            end = next
+        }
+        let .Some(start) = std.text.find_sub_in(body, at, end, PARAMETER) else { break }
+        let (name, from) = until(body, start + PARAMETER.len(), "\">", "invalid tool parameter")?
+        let (value, next) = until(body, from, "</atem:parameter>", "incomplete tool parameter")?
+        at = next
+        if fields.any({ field => field.0 == name }) { fail .Failed("duplicate tool parameter") }
+        match try atem_parameter(Types.of(schema, name), value.to_owned()) {
+            .Ok(parsed) => fields.push((name.to_owned(), parsed))
+            .Err(_) => fail .Failed("invalid parameter $name")
+        }
+    }
+    if schema.get_view("required") is .Some(required) {
+        for i in 0..required.len() {
+            let .Some(name) = required.at_view(i) else { break }
+            let .Some(name) = name.as_str_view() else { fail .Failed("invalid schema required") }
+            if !fields.any({ field => field.0 == name }) { fail .Failed("missing required tool parameter") }
+        }
+    }
+    .ToolUse { id, name: recipient.clone(), input: outshine.json.Plain { value: outshine.json.object(fields) } }
+}
+
+/// What the engine tells the server about a reply, and a streaming client gets as it is.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Event {
+    MessageStart { message: Opening }
+    ContentBlockStart { index: u64, content_block: Block }
+    ContentBlockDelta { index: u64, delta: Delta }
+    ContentBlockStop { index: u64 }
+    MessageDelta { delta: Ending, usage: Written }
+    MessageStop
+    Ping
+    Error { error: Failure }
+    /// The whole reply, for a client that does not stream.
+    Result { message: Reply }
+    /// The answer to a request that only counts tokens.
+    Count { message: Counted }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Delta {
+    TextDelta { text: str }
+    ThinkingDelta { thinking: str }
+    SignatureDelta { signature: str }
+    InputJsonDelta { partial_json: str }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum StopReason { EndTurn, MaxTokens, StopSequence, ToolUse }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Usage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+/// A message before its content.
+@derive(Eq, Show, std.Json)
+pub struct Opening {
+    pub id: str
+    pub type: str = "message"
+    pub role: Role = .Assistant
+    pub content: Vec<Block> = []
+    pub model: str = MODEL
+    pub stop_reason: Option<StopReason> = .None
+    pub stop_sequence: Option<str> = .None
+    pub usage: Usage
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Reply {
+    pub id: str
+    pub type: str = "message"
+    pub role: Role = .Assistant
+    pub model: str = MODEL
+    pub content: Vec<Block>
+    pub stop_reason: StopReason
+    pub stop_sequence: Option<str>
+    pub usage: Usage
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Ending {
+    pub stop_reason: StopReason
+    pub stop_sequence: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Written {
+    pub output_tokens: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Counted {
+    pub input_tokens: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Failure {
+    pub type: FailureType
+    pub message: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FailureType { ApiError, InvalidRequestError }
+
+/// Turns the tokens of a reply into the events of a Messages stream.
+pub struct Output {
+    priv stream: bool
+    priv reasoning: Reasoning
+    /// Every token of the turn.
+    pub ids: Vec<u32> = []
+    /// Ends of the messages that the client can send back, and their blocks.
+    priv finished: Vec<(u64, Option<u64>)> = []
+    pub blocks: Vec<Block> = []
+    pub stop: Option<str> = .None
+    priv header: str = ""
+    priv recipient: Option<str> = .None
+    /// What the model wrote in the open message, but for the text in `pending` and before.
+    priv body: Vec<u8> = []
+    priv pending: str = ""
+    /// Text or reasoning of the open block that `pending` already gave up. The block gets it
+    /// when it ends.
+    priv written: str = ""
+    priv is_open: bool = false
+}
+
+pub fn Output.new(stream: bool, reasoning: Reasoning) -> Output { Output { stream, reasoning } }
+
+/// Takes the next token of the reply. Returns whether the reply ends with it.
+pub fn Output.feed(
+    mut o: Output,
+    id: u32,
+    p: outshine.prompt.Prompt,
+    tools: [Tool],
+    stops: [str],
+    emit: (Event) -> () fails E,
+) -> bool needs { outshine.Ids } fails { outshine.Error, E } {
+    o.ids.push(id)
+    let starts = p.starts_message(id)
+    let opens = p.opens_body(id)
+    let turn_ends = p.ends_turn(id)
+    // A new message ends one that the model left open.
+    let interrupts = starts || opens
+    let end = interrupts || turn_ends || p.ends_message(id)
+    if move o.recipient.take() is .Some(recipient) {
+        let drops = recipient == "self" && o.reasoning == .Dropped
+        if !end && !drops { o.body.push_bytes(p.bytes(id)) }
+        o.read(recipient, end, tools, stops, emit)?
+        if o.stop.is_some() || end {
+            // The client never gets dropped reasoning or text after a stop.
+            if o.stop.is_none() && !drops {
+                let block: Option<u64> = if o.is_open { .Some(o.blocks.len() - 1) } else { .None }
+                o.finished.push((if interrupts { o.ids.len() - 1 } else { o.ids.len() }, block))
+            }
+            o.close_block(emit)?
+            o.header.clear()
+        } else {
+            o.recipient = .Some(recipient)
+        }
+    } else if !end {
+        o.header.push(std.text.from_utf8_lossy(p.bytes(id)))
+    }
+    if starts { o.header.clear() }
+    if opens && o.stop.is_none() {
+        let named: Option<std.text.Pair> = try o.header.split_once("to=")
+        o.recipient = .Some(if move named is .Some(named) { named.after.trim() } else { "user" })
+        o.body.clear()
+    }
+    o.stop.is_some() || turn_ends
+}
+
+/// Hands on what is new in the open message.
+priv fn Output.read(
+    mut o: Output,
+    recipient: str,
+    end: bool,
+    tools: [Tool],
+    stops: [str],
+    emit: (Event) -> () fails E,
+) needs { outshine.Ids } fails { outshine.Error, E } {
+    match recipient {
+        "self" => if end || (o.stream && o.reasoning == .Shown) { o.flush_reasoning(end, emit)? }
+        "user" | "commentary" => if end || o.stream || !stops.is_empty() { o.flush_text(stops, end, emit)? }
+        tool => if end { o.call(tool, tools, emit)? }
+    }
+}
+
+priv fn Output.call(
+    mut o: Output,
+    tool: str,
+    tools: [Tool],
+    emit: (Event) -> () fails E,
+) needs { outshine.Ids } fails { outshine.Error, E } {
+    let body = std.text.from_utf8_lossy(o.body)
+    let block = tool_block(body, tool, tools, "toolu_${outshine.Ids.next()}")?
+    let .ToolUse { id, name, input } = block else { return }
+    let empty = outshine.json.Plain { value: outshine.json.object([]) }
+    let index = o.open_block(.ToolUse { id: id.clone(), name: name.clone(), input: empty }, emit)?
+    let arguments = input.value.encode()
+    o.blocks[index] = block
+    emit(.ContentBlockDelta { index, delta: .InputJsonDelta { partial_json: arguments } })?
+}
+
+/// The finished messages as they will read once the client returns them.
+pub fn Output.finished(
+    o: Output,
+    p: outshine.prompt.Prompt,
+) -> Vec<outshine.prompt.Generated> needs { std.tasks.Tasks } fails { outshine.Error } {
+    let calls: std.BTreeMap<str, str> = .new()
+    let texts = p.render_turn(assistant_turn(o.blocks.clone(), mut calls)?)?
+    let finished = Vec.with_capacity<outshine.prompt.Generated>(o.finished.len())
+    for (end, block) in o.finished {
+        let text = if block is .Some(i) { std.mem.take(mut texts[i]) } else { "" }
+        finished.push(outshine.prompt.Generated { end, text })
+    }
+    finished
+}
+
+/// Moves the text of `body` to `pending`. Glimmer's byte-level tokens can end in the
+/// middle of a code point, whose bytes wait for the next token. A message that ends
+/// there loses them.
+priv fn Output.decode_body(mut o: Output, end: bool) {
+    let whole = std.bytes.utf8_safe_prefix_len(o.body, o.body.len())
+    o.pending.push(std.text.from_utf8_lossy(o.body[..whole]))
+    o.body = if end { [] } else { o.body[whole..].to_vec() }
+}
+
+/// Returns the index of the open block, which is `block` if there was none.
+priv fn Output.open_block(
+    mut o: Output,
+    move block: Block,
+    emit: (Event) -> () fails E,
+) -> u64 fails E {
+    if !o.is_open {
+        emit(.ContentBlockStart { index: o.blocks.len(), content_block: block.clone() })?
+        o.blocks.push(block)
+        o.is_open = true
+    }
+    o.blocks.len() - 1
+}
+
+priv fn Output.flush_reasoning(mut o: Output, end: bool, emit: (Event) -> () fails E) fails E {
+    o.decode_body(end)
+    if o.pending.is_empty() && !o.is_open { return }
+    let index = o.open_block(.Thinking { thinking: "", signature: "" }, emit)?
+    let is_shown = o.reasoning == .Shown
+    let new = std.mem.take(mut o.pending)
+    o.written.push(new)
+    if is_shown && !new.is_empty() {
+        emit(.ContentBlockDelta { index, delta: .ThinkingDelta { thinking: new } })?
+    }
+    if end {
+        let thinking = std.mem.take(mut o.written)
+        let signature = sign(thinking)
+        emit(.ContentBlockDelta { index, delta: .SignatureDelta { signature: signature.clone() } })?
+        o.blocks[index] = .Thinking { thinking: if is_shown { thinking } else { "" }, signature }
+    }
+}
+
+priv fn Output.flush_text(
+    mut o: Output,
+    stops: [str],
+    end: bool,
+    emit: (Event) -> () fails E,
+) fails E {
+    o.decode_body(end)
+    let ready = o.pending.len()
+    let stopped = false
+    for stop in stops {
+        if std.text.find_sub_in(o.pending, 0, o.pending.len(), stop) is .Some(at) && (!stopped || at < ready) {
+            ready = at
+            stopped = true
+            o.stop = .Some(stop.clone())
+        }
+    }
+    if !stopped && !end { ready = o.pending.len() - held_back(o.pending, stops) }
+    if ready == 0 { return }
+    let index = o.open_block(.Text { text: "" }, emit)?
+    let new = o.pending[..ready].clone()
+    o.pending = o.pending[ready..].clone()
+    o.written.push(new)
+    emit(.ContentBlockDelta { index, delta: .TextDelta { text: new } })?
+}
+
+/// The length of the longest end of `text` that could still become a stop sequence.
+priv fn held_back(text: str, stops: [str]) -> u64 {
+    let longest: u64 = 0
+    for stop in stops { longest = std.num.max(longest, stop.len()) }
+    let from = if text.len() > longest { text.len() - longest } else { 0 }
+    for at in from..text.len() {
+        if text.is_char_boundary(at) && stops.any({ stop => stop.starts_with(text[at..]) }) {
+            return text.len() - at
+        }
+    }
+    0
+}
+
+priv fn Output.close_block(mut o: Output, emit: (Event) -> () fails E) fails E {
+    if !o.is_open { return }
+    let index = o.blocks.len() - 1
+    if o.blocks[index] is .Text { .. } {
+        o.blocks[index] = .Text { text: std.mem.take(mut o.written) }
+    }
+    emit(.ContentBlockStop { index })?
+    o.is_open = false
+}
+
+/// Ends a reply that no token has to end, as one at its limit.
+pub fn Output.finish(mut o: Output, emit: (Event) -> () fails E) fails E {
+    match o.recipient {
+        .Some("self") => o.flush_reasoning(true, emit)?
+        .Some("user" | "commentary") => if o.stop.is_none() { o.flush_text([], true, emit)? }
+        .Some(_) | .None => {}
+    }
+    o.close_block(emit)?
+}

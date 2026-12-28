@@ -1,0 +1,200 @@
+namespace bpe
+
+/// How the text is split before the merges, the only way that `Tokenizer.encode` knows.
+/// `%` stands for the pattern.
+const PRE_TOKENIZER: str = r#"{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":%},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]}"#
+const DECODER: str = r#"{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}"#
+
+/// Reads a `tokenizer.json`. It refuses settings that `Tokenizer` doesn't follow.
+pub fn Tokenizer.parse(json: [u8]) -> Tokenizer fails { Error } {
+    try { read(json)? } catch {
+        std.json.Bad { at, expected, .. } => fail .Malformed("byte $at: expected $expected")
+        e => fail e
+    }
+}
+
+priv fn read(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
+    let settings: Settings = .new()
+    let added: Vec<AddedToken> = []
+    let model: Option<Model> = .None
+    let file = std.json.Cursor.new(json)
+    while file.next_field()? is .Some(field) {
+        let name = name_of(field)?
+        match name {
+            "added_tokens" => { added = field.value.decode()? }
+            "model" => { model = .Some(read_model(field.value)?) }
+            _ => { settings.values.insert(move name, field.value.decode()?) }
+        }
+    }
+    settings.demand("version", "\"1.0\"")?
+    settings.demand("truncation", "null")?
+    settings.demand("padding", "null")?
+    settings.demand("normalizer", "null")?
+    settings.demand("pre_tokenizer", PRE_TOKENIZER.replace("%", std.json.encode(PATTERN)))?
+    settings.demand("decoder", DECODER)?
+    // It puts tokens around a text, and only if the caller asks for them.
+    let _ = settings.values.remove("post_processor")
+    settings.demand_empty()?
+    let .Some(model) = model else { fail .Malformed("there is no model") }
+
+    let texts = added_texts(added, model.vocabulary.len())?
+    let Model { vocabulary, letters, letter_starts, merges } = move model
+    Tokenizer { vocabulary, merges, added: .from_texts(move texts), letters, letter_starts, sets: sets() }
+}
+
+/// The settings of a JSON object that nothing has looked at yet.
+priv struct Settings { values: Map<str, std.json.Value> }
+
+priv fn Settings.new() -> Settings { Settings { values: Map.new() } }
+
+/// Fails unless the setting `name` is the JSON `known`, for which `null` may be left out.
+priv fn Settings.demand(mut s: Settings, name: str, known: str) fails { Error, std.json.Bad } {
+    let value = s.values.remove(name) ?? .Null
+    if value != std.json.decode<std.json.Value>(known)? {
+        let text = std.json.encode(value)
+        fail .Unsupported("$name is ${text[..text.floor_char_boundary(200)]}")
+    }
+}
+
+priv fn Settings.demand_empty(s: Settings) fails { Error } {
+    if !s.values.is_empty() { fail .Unsupported("there is a setting ${s.values.keys_view()[0]}") }
+}
+
+@derive(std.Json)
+priv struct AddedToken {
+    id: u64
+    content: str
+    single_word: bool
+    lstrip: bool
+    rstrip: bool
+    normalized: bool
+    special: bool
+}
+
+/// The texts of added tokens, whose ids go on from `first`.
+priv fn added_texts(tokens: [AddedToken], first: u64) -> Vec<str> fails { Error } {
+    let texts: Vec<str> = []
+    for token in tokens {
+        if token.single_word || token.lstrip || token.rstrip || token.normalized || token.content.is_empty() {
+            fail .Unsupported("a setting of the added token \"${token.content}\"")
+        }
+        if token.id != first + texts.len() {
+            fail .Unsupported("the added token \"${token.content}\" has the id ${token.id}, which isn't the next one")
+        }
+        texts.push(token.content.clone())
+    }
+    if first + texts.len() > MOST { fail .Unsupported("more than $MOST tokens") }
+    texts
+}
+
+priv struct Model {
+    vocabulary: Words
+    letters: str
+    letter_starts: Vec<u32>
+    merges: Merges
+}
+
+priv fn read_model(object: std.json.Cursor) -> Model fails { Error, std.json.Bad } {
+    let settings: Settings = .new()
+    let vocabulary: Words = .new()
+    let letters: std.bytes.Bytes = .new()
+    let letter_starts: Vec<u32> = [0]
+    let word: std.bytes.Bytes = .new()
+    let merges: Option<Merges> = .None
+    let fields = object
+    while fields.next_field()? is .Some(field) {
+        let name = name_of(field)?
+        match name {
+            "vocab" => {
+                let tokens = field.value
+                while tokens.next_field()? is .Some(token) {
+                    let id = vocabulary.len()
+                    if token.value.as_u64()? != id { fail .Unsupported("the token $id isn't in the order of the ids") }
+                    let from = letters.len()
+                    push_text(mut letters, token.key_raw)?
+                    word.clear()
+                    if !push_bytes_of(mut word, letters.view_range(from, letters.len())) || word.is_empty() {
+                        fail .Unsupported("the token $id isn't byte-level")
+                    }
+                    vocabulary.push(word)
+                    letter_starts.push(letters.len().to_u32())
+                }
+                if vocabulary.index() is .Some(id) { fail .Malformed("the token $id comes twice") }
+            }
+            "merges" => {
+                if vocabulary.len() == 0 { fail .Unsupported("the merges come before the vocabulary") }
+                merges = .Some(read_merges(field.value, vocabulary)?)
+            }
+            _ => { settings.values.insert(move name, field.value.decode()?) }
+        }
+    }
+    settings.demand("type", "\"BPE\"")?
+    settings.demand("dropout", "null")?
+    settings.demand("unk_token", "null")?
+    settings.demand("continuing_subword_prefix", "null")?
+    settings.demand("end_of_word_suffix", "null")?
+    settings.demand("fuse_unk", "false")?
+    settings.demand("byte_fallback", "false")?
+    settings.demand("ignore_merges", "true")?
+    settings.demand_empty()?
+    let .Some(merges) = merges else { fail .Malformed("there are no merges") }
+    Model { vocabulary, letters: std.bytes.Bytes.into_str_lossy(move letters), letter_starts, merges }
+}
+
+priv fn read_merges(list: std.json.Cursor, vocabulary: Words) -> Merges fails { Error, std.json.Bad } {
+    let bytes: [u32; 256] = [0; 256]
+    for byte in 0..256 {
+        let one: [u8; 1] = [byte.to_u8()]
+        let .Some(id) = vocabulary.find(one, 0, 1) else { fail .Unsupported("no token for the byte $byte") }
+        bytes[byte] = id
+    }
+    let pairs: Vec<u64> = []
+    let made: Vec<u32> = []
+    let word: std.bytes.Bytes = .new()
+    let letters: std.bytes.Bytes = .new()
+    let merges = list
+    while merges.next_elem()? is .Some(merge) {
+        let tokens = merge
+        let known = true
+        let middle: u64 = 0
+        let count: u64 = 0
+        word.clear()
+        while tokens.next_elem()? is .Some(token) {
+            middle = word.len()
+            count += 1
+            letters.clear()
+            push_text(mut letters, token.as_str_raw()?)?
+            known = push_bytes_of(mut word, letters) && known
+        }
+        let left = vocabulary.find(word, 0, middle)
+        let right = vocabulary.find(word, middle, word.len())
+        let both = vocabulary.find(word, 0, word.len())
+        if known && count == 2 && left is .Some(left) && right is .Some(right) && both is .Some(both) {
+            pairs.push(pair_of(left, right))
+            made.push(both)
+        } else {
+            fail .Malformed("the merge ${pairs.len()} isn't of two tokens to a third")
+        }
+    }
+    if pairs.len() > MOST { fail .Unsupported("more than $MOST merges") }
+    Merges.from_pairs(bytes, pairs, move made)
+}
+
+/// Adds the text of a JSON string from what is between its quotes.
+priv fn push_text(mut text: std.bytes.Bytes, raw: [u8]) fails { std.json.Bad } {
+    if raw.find_byte(0, raw.len(), '\\') == raw.len() {
+        text.push_bytes(raw)
+        return
+    }
+    let quoted: std.bytes.Bytes = .with_capacity(raw.len() + 2)
+    quoted.push_byte('"')
+    quoted.push_bytes(raw)
+    quoted.push_byte('"')
+    text.push_str(std.json.Cursor.new(quoted).as_str()?)
+}
+
+priv fn name_of(field: std.json.Field) -> str fails { std.json.Bad } {
+    let name: std.bytes.Bytes = .new()
+    push_text(mut name, field.key_raw)?
+    std.bytes.Bytes.into_str_lossy(move name)
+}

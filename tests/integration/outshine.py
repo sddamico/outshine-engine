@@ -89,11 +89,11 @@ class Server:
     def open(self, path: str, body: object, timeout: float = 240) -> HTTPResponse:
         return self.send(path, json.dumps(body).encode(), timeout)
 
-    def send(self, path: str, body: bytes, timeout: float = 240) -> HTTPResponse:
+    def send(
+        self, path: str, body: bytes, timeout: float = 240, kind: str = "application/json"
+    ) -> HTTPResponse:
         request = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}{path}",
-            body,
-            {"Content-Type": "application/json"},
+            f"http://127.0.0.1:{self.port}{path}", body, {"Content-Type": kind}
         )
         return urllib.request.urlopen(request, timeout=timeout)
 

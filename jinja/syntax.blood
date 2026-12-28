@@ -1,0 +1,120 @@
+namespace jinja
+
+/// Neighbors in one of the lists of a [[Template]] or [[State]].
+@derive(Copy, Eq)
+priv struct Run {
+    from: u32
+    len: u32
+}
+
+/// Where the value of a name is during a rendering.
+@derive(Copy, Eq)
+priv enum Slot {
+    Global(u32)
+    /// Counted from the first slot of the macro that runs.
+    Local(u32)
+}
+
+/// A name that a loop or macro sets for itself. Each turn or call starts with the value that
+/// the name has around it.
+@derive(Copy)
+priv struct Fresh {
+    slot: Slot
+    from: Slot
+}
+
+/// A name that the context can have a value for.
+@derive(Copy)
+priv struct Input {
+    name: u32
+    slot: u32
+}
+
+@derive(Copy)
+priv struct Field {
+    name: u32
+    value: u32
+}
+
+@derive(Copy)
+priv struct Macro {
+    name: u32
+    /// In `items`, one for each parameter. The parameters have the first slots.
+    defaults: Run
+    slots: u32
+    fresh: Run
+    body: Run
+}
+
+@derive(Copy)
+priv enum LoopField { First, Index, Index0, Last, Length }
+
+/// Numbers are places in `exprs`, and a `name` is one in `texts`.
+@derive(Copy)
+priv enum Expr {
+    Const(Val)
+    Read(Slot)
+    Loop(LoopField)
+    List(Run)
+    Namespace(Run)
+    Attribute { of: u32, name: u32 }
+    Item { of: u32, key: u32 }
+    Slice { of: u32, from: u32, to: u32 }
+    Not(u32)
+    And { left: u32, right: u32 }
+    Or { left: u32, right: u32 }
+    If { cond: u32, yes: u32, no: u32 }
+    Equal { left: u32, right: u32 }
+    In { left: u32, right: u32 }
+    Add { left: u32, right: u32 }
+    Join { left: u32, right: u32 }
+    Filter { of: u32, filter: Filter }
+    Is { of: u32, what: Test }
+    Host { name: u32, of: u32 }
+    Get { of: u32, key: u32, other: u32 }
+    Items(u32)
+    Call { called: u32, args: Run }
+    UnknownFunction { slot: Slot, name: u32 }
+    UnknownMethod { of: u32, name: u32 }
+}
+
+@derive(Copy)
+priv enum Filter {
+    /// `falsy`: also instead of a value that is there, but empty, zero, false or none.
+    Default { other: u32, falsy: bool }
+    Join(u32)
+    Length
+    List
+    Lower
+    Replace { from: u32, to: u32 }
+    Sort
+    Trim
+    Unique
+}
+
+@derive(Copy)
+priv enum Test {
+    Boolean
+    Defined
+    Iterable
+    Mapping
+    None
+    SameAs(u32)
+    String
+}
+
+@derive(Copy)
+priv enum Target {
+    One(Slot)
+    /// The slots are in `targets`.
+    Many { slots: Run, line: u32 }
+}
+
+@derive(Copy)
+priv enum Stmt {
+    Emit(u32)
+    Set { slot: Slot, value: u32 }
+    SetField { of: u32, name: u32, value: u32 }
+    If { cond: u32, yes: Run, no: Run }
+    For { target: Target, over: u32, fresh: Run, body: Run }
+}

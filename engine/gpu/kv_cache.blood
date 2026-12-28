@@ -1,0 +1,289 @@
+namespace outshine.gpu
+
+/// What a caller does with the buffers of a `KvCache`.
+@derive(Copy)
+pub enum Access {
+    Read
+    /// Writes no position before this one.
+    WriteFrom(u64)
+}
+
+/// Positions that attention encodes together, and the bytes of their keys or values for one KV
+/// head.
+const TILE: u64 = 128
+
+const TILE_BYTES: u64 = 128 * 128 + 128 * 4
+
+/// Tiles of keys and of values, for each of two KV heads.
+const KINDS: u64 = 4
+
+const PAGE_TILES: u64 = 16
+
+/// Positions in a page.
+pub const PAGE_TOKENS: u64 = PAGE_TILES * TILE
+
+/// Global attention layers of the model, whose codes a page holds.
+pub const PAGE_LAYERS: u64 = 13
+
+pub const PAGE_BYTES: u64 = PAGE_LAYERS * KINDS * PAGE_TILES * TILE_BYTES
+
+/// Pages of a conversation that the kernels can address.
+const MOST_PAGES: u64 = 512
+
+/// GPU memory for the codes of the global layers, which conversations share.
+pub linear struct PagePool {
+    priv memory: Memory
+    priv tiles: Buffer
+    /// Numbers of the pages that nobody holds. The last one goes first.
+    priv free: Vec<u16>
+    /// How many conversations hold each page.
+    priv holders: Vec<u32>
+}
+
+/// Room for `tokens` positions.
+pub fn PagePool.new(tokens: u64) -> PagePool needs { Kernels } fails { outshine.Error } {
+    let pages = parts(tokens, PAGE_TOKENS)
+    outshine.ensure(pages <= std.u16.MAX.to_u64()) { "too many pages" }?
+    let memory = Memory.new()
+    errdefer Memory.close(move memory)
+    let tiles = memory.alloc(pages * PAGE_BYTES)?
+    let free: Vec<u16> = Vec.with_capacity(pages)
+    for i in 0..pages { free.push((pages - 1 - i).to_u16()) }
+    PagePool { memory, tiles, free, holders: Vec.filled(pages, 0) }
+}
+
+pub fn PagePool.close(move p: PagePool) needs { Kernels } {
+    let PagePool { memory, .. } = p
+    Memory.close(move memory)
+}
+
+pub fn PagePool.free(p: PagePool) -> u64 { p.free.len() }
+
+/// All pages, free or not.
+pub fn PagePool.size(p: PagePool) -> u64 { p.holders.len() }
+
+fn PagePool.take(mut p: PagePool) -> u16 fails { outshine.Error } {
+    let .Some(page) = p.free.try_pop() else { fail .Failed("no free page for the KV cache") }
+    p.holders[page.to_u64()] = 1
+    page
+}
+
+fn PagePool.hold(mut p: PagePool, page: u16) { p.holders[page.to_u64()] += 1 }
+
+fn PagePool.give_back(mut p: PagePool, page: u16) {
+    p.holders[page.to_u64()] -= 1
+    if p.holders[page.to_u64()] == 0 { p.free.push(page) }
+}
+
+/// The codes of a conversation's global layers, in the order of its positions.
+///
+/// Conversations with a common beginning hold its pages together. Nobody writes to such a page:
+/// `reserve` gives a conversation its own before a pass can. All methods take the pool that the
+/// pages are from, and `release(0)` has to come before the end.
+pub struct Pages {
+    priv tiles: Buffer
+    priv held: Vec<u16>
+    /// Numbers of the pages held, where the kernels read them.
+    priv table: Buffer
+}
+
+/// Bytes that `Pages.new` takes for a page table.
+pub fn Pages.table_bytes(max_context: u64) -> u64 { parts(max_context, PAGE_TOKENS) * 2 }
+
+pub fn Pages.new(pool: PagePool, table: Buffer, max_context: u64) -> Pages fails { outshine.Error } {
+    outshine.ensure(parts(max_context, PAGE_TOKENS) <= MOST_PAGES) { "context exceeds the page table" }?
+    outshine.ensure(table.bytes == Pages.table_bytes(max_context)) { "invalid page table" }?
+    Pages { tiles: pool.tiles, held: [], table }
+}
+
+fn Pages.set(p: Pages, i: u64, page: u16) needs { Kernels } fails { outshine.Error } {
+    let entry: std.bytes.Bytes = .new()
+    entry.push_u16_le(page)
+    p.table.poke(i * 2, entry)?
+}
+
+/// Those of its pages up to position `tokens` that others hold too and that a pass which writes
+/// from position `first` on would change.
+fn Pages.shared(p: Pages, pool: PagePool, first: u64, tokens: u64) -> Vec<u64> {
+    let end = std.num.min(p.held.len(), parts(tokens, PAGE_TOKENS))
+    let shared: Vec<u64> = []
+    for i in first / PAGE_TOKENS..end {
+        if pool.holders[p.held[i].to_u64()] > 1 { shared.push(i) }
+    }
+    shared
+}
+
+/// Free pages that `reserve` would take.
+pub fn Pages.lacking(p: Pages, pool: PagePool, first: u64, tokens: u64) -> u64 {
+    parts(tokens, PAGE_TOKENS).saturating_sub(p.held.len()) + p.shared(pool, first, tokens).len()
+}
+
+/// Holds the pages of the first `tokens` positions, and alone those that a pass which writes
+/// from position `first` on changes.
+pub fn Pages.reserve(mut p: Pages, gpu: Gpu, mut pool: PagePool, first: u64, tokens: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    for i in p.shared(pool, first, tokens) {
+        let page = pool.take()?
+        let before = p.held[i]
+        p.held[i] = page
+        pool.give_back(before)
+        if i * PAGE_TOKENS < first {
+            let n = PAGE_BYTES / 2
+            gpu.transfer(p.tiles, before.to_u64() * n, p.tiles, page.to_u64() * n, n)?
+        }
+        p.set(i, page)?
+    }
+    while p.held.len() * PAGE_TOKENS < tokens {
+        let page = pool.take()?
+        p.held.push(page)
+        p.set(p.held.len() - 1, page)?
+    }
+}
+
+/// Holds `numbers`, the first pages of another conversation, in place of its own.
+pub fn Pages.share(mut p: Pages, mut pool: PagePool, numbers: [u16])
+    needs { Kernels } fails { outshine.Error }
+{
+    // First, so that a page which both hold stays held.
+    for page in numbers { pool.hold(page) }
+    p.release(mut pool, 0)
+    for page in numbers {
+        p.held.push(page)
+        p.set(p.held.len() - 1, page)?
+    }
+}
+
+/// The numbers of the pages of the first `tokens` positions.
+pub fn Pages.first(p: Pages, tokens: u64) -> Vec<u16> { p.held.slice(0, parts(tokens, PAGE_TOKENS)) }
+
+/// Keeps only the pages of the first `tokens` positions.
+pub fn Pages.release(mut p: Pages, mut pool: PagePool, tokens: u64) {
+    let count = parts(tokens, PAGE_TOKENS)
+    while p.held.len() > count {
+        if p.held.try_pop() is .Some(page) { pool.give_back(page) }
+    }
+}
+
+/// The numbers of the pages held.
+pub fn Pages.numbers(p: Pages) -> [u16] { p.held.view_of() }
+
+/// The buffer of all pages, and where the page of positions `PAGE_TOKENS * i` on starts in it,
+/// in elements.
+pub fn Pages.page(p: Pages, i: u64) -> (Buffer, u64) { (p.tiles, p.held[i].to_u64() * PAGE_BYTES / 2) }
+
+/// Slots of a layer's KV cache, reused in turn, and the newest keys a query reads from it,
+/// itself included. The slots beyond the window keep recent history, so a sequence can step back
+/// without recomputing it. A global layer reads codes in pages for what its ring no longer holds.
+@derive(Copy, Eq, Show)
+pub struct Ring {
+    pub slots: u64
+    pub window: u64
+}
+
+fn Ring.valid(r: Ring) -> bool { r.window > 0 && r.window <= r.slots }
+
+/// The codes of a layer, `HistoryCodes` in `kernels/chunk_attention.cuh`, lie in host memory. C
+/// moves their ends when it encodes, and `KvCache.buffers` when somebody overwrites positions.
+pub const CODES_BYTES: u64 = 40
+
+const CODES_FIRST: u64 = 24
+
+const CODES_END: u64 = 28
+
+/// A position as the kernels count. Codes end long before those that no `int` holds, so the last
+/// one stands for them.
+fn position(tokens: u64) -> u32 { std.num.min(tokens, MOST_COUNTED).to_u32() }
+
+/// Nothing outside of this file can write to the buffers without saying where, and the codes end
+/// there.
+///
+/// A sliding layer's ring holds its window. A global layer has codes of its whole history in
+/// `Pages`, and a ring of the latest positions from which attention completes a tile and a
+/// sequence can step back.
+pub struct KvCache {
+    priv keys: Buffer
+    priv values: Buffer
+    pub ring: Ring
+    priv codes: Buffer
+    /// Positions that the page table can list, for a global layer.
+    priv listed: Option<u64>
+}
+
+/// The cache of a sliding layer for passes of up to `rows` rows, with `width` elements for the
+/// key of a position and for its value. `codes` is host memory of `CODES_BYTES`.
+pub fn KvCache.sliding(mut memory: Memory, codes: Buffer, ring: Ring, width: u64, rows: u64) -> KvCache
+    needs { Kernels } fails { outshine.Error }
+{
+    let positions = std.num.min(ring.window + rows, ring.slots)
+    let bytes = Kernels.history_codes(codes.bytes_at(0, CODES_BYTES)?, int(positions)?)
+    let tiles = memory.alloc(bytes)?
+    let start: std.bytes.Bytes = .new()
+    start.push_u64_le(tiles.start.raw)
+    codes.poke(0, start)?
+    let (keys, values) = (memory.zeros(ring.slots * width)?, memory.zeros(ring.slots * width)?)
+    KvCache { keys, values, ring, codes, listed: .None }
+}
+
+/// The cache of global layer `layer`, counted among those.
+pub fn KvCache.paged(mut memory: Memory, codes: Buffer, ring: Ring, width: u64, pages: Pages, layer: u64) -> KvCache
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(layer < PAGE_LAYERS) { "a page has no room for the layer" }?
+    let share = KINDS * PAGE_TILES * TILE_BYTES
+    let most = pages.table.bytes / 2
+    let state: std.bytes.Bytes = .with_capacity(CODES_BYTES)
+    state.push_u64_le(pages.tiles.bytes_at(layer * share, share)?.raw)
+    state.push_u32_le(int(most * PAGE_TILES)?.to_u32())
+    state.push_u32_le(PAGE_TILES.to_u32())
+    state.push_u32_le((PAGE_BYTES / TILE_BYTES).to_u32())
+    // Padding, and no positions yet.
+    state.push_u32_le(0)
+    state.push_u64_le(0)
+    state.push_u64_le(pages.table.start.raw)
+    codes.poke(0, state)?
+    let (keys, values) = (memory.zeros(ring.slots * width)?, memory.zeros(ring.slots * width)?)
+    KvCache { keys, values, ring, codes, listed: .Some(most * PAGE_TOKENS) }
+}
+
+pub fn KvCache.is_paged(c: KvCache) -> bool { c.listed.is_some() }
+
+/// A pass over `rows` tokens from `pos` on finds all that it reads, and the page table, of which
+/// C reads the pages up to its last row, goes that far.
+fn KvCache.holds(c: KvCache, pos: u64, rows: u64) -> bool {
+    let end = pos + rows
+    let (read, listed) = match c.listed {
+        .Some(most) => (TILE, end <= most)
+        .None => (c.ring.window, true)
+    }
+    listed && (end <= c.ring.slots || read + rows <= c.ring.slots)
+}
+
+/// End of the positions that have codes.
+pub fn KvCache.coded(c: KvCache) -> u64 needs { Kernels } fails { outshine.Error } {
+    let end = std.Vec.zeroed_u8(4)
+    c.codes.peek(CODES_END, mut end)?
+    std.bytes.load_u32_le(end, 0).to_u64()
+}
+
+/// The pages hold the codes of the first `tokens` positions.
+pub fn KvCache.set_coded(c: KvCache, tokens: u64) needs { Kernels } fails { outshine.Error } {
+    let ends: std.bytes.Bytes = .with_capacity(8)
+    ends.push_u32_le(0)
+    ends.push_u32_le(position(tokens))
+    c.codes.poke(CODES_FIRST, ends)?
+}
+
+/// The keys and the values.
+pub fn KvCache.buffers(c: KvCache, access: Access) -> (Buffer, Buffer)
+    needs { Kernels } fails { outshine.Error }
+{
+    if access is .WriteFrom(first) {
+        if first < c.coded()? {
+            let end: std.bytes.Bytes = .with_capacity(4)
+            end.push_u32_le(position(first))
+            c.codes.poke(CODES_END, end)?
+        }
+    }
+    (c.keys, c.values)
+}

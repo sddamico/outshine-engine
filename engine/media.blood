@@ -1,0 +1,474 @@
+/// Images and videos on their way from a request to the embeddings in its prompt.
+///
+/// Decoding takes no GPU and happens before a request reaches the engine. The engine
+/// encodes one pair of frames at a time, layer by layer, so that replies go on in between.
+namespace outshine.media
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Media {
+    Image
+    Video
+}
+
+/// The placeholder of one embedding in a prompt.
+pub fn Media.token(m: Media) -> str {
+    match m {
+        .Image => "<|patch|>"
+        .Video => "<|video|>"
+    }
+}
+
+/// Embeddings that an image, or a pair of video frames, can take.
+pub fn Media.max_tokens(m: Media) -> u64 {
+    match m {
+        .Image => 4096
+        .Video => 256
+    }
+}
+
+/// Patches along each side of the square that is averaged before patches are merged.
+fn Media.pool(m: Media) -> u64 {
+    match m {
+        .Image => 1
+        .Video => 2
+    }
+}
+
+/// Pixels along each side of the square that one embedding covers.
+fn Media.token_side(m: Media) -> u64 { outshine.vision.PATCH * outshine.vision.MERGE * m.pool() }
+
+/// Embeddings of an image of this size, or of a pair of frames.
+fn Media.tokens(m: Media, height: u32, width: u32) -> u64 {
+    let side = m.token_side()
+    (height.to_u64() / side) * (width.to_u64() / side)
+}
+
+/// How long the encoder waits for the frames of a video before it lets replies go on.
+const PATIENCE_NS: u64 = 10_000_000
+
+struct MediaFeatures {
+    media: Media
+    /// What stands for it in the prompt, with a placeholder for each embedding.
+    replacement: str
+    /// BF16 values, one embedding after the other.
+    embeddings: Vec<u8>
+    /// Bytes of an embedding.
+    width: u64
+}
+
+fn MediaFeatures.count(m: MediaFeatures) -> u64 { m.embeddings.len() / m.width }
+
+/// Encoded features, with the hash of their file.
+linear struct Held {
+    hash: u64
+    features: std.sync.Shared<MediaFeatures>
+}
+
+fn Held.share(h: Held) -> Held { Held { hash: h.hash, features: h.features.share() } }
+
+fn Held.release(move h: Held) {
+    let Held { features, .. } = h
+    features.release()
+}
+
+/// The features that somebody holds, as clients send every image again with each turn.
+struct Shelf { held: std.sync.Shared<std.sync.Mutex<Vec<Held>>> }
+
+fn Shelf.new() -> Shelf { Shelf { held: std.sync.Shared.new_mutex(Vec.new_linear<Held>()) } }
+
+fn Shelf.share(s: Shelf) -> Shelf { Shelf { held: s.held.share() } }
+
+fn Shelf.find(s: Shelf, hash: u64) -> Option<Held> {
+    s.held.with_mutex({ mut held =>
+        let found = held.view_linear().find_index({ h => h.hash == hash })
+        if found is .Some(i) { .Some(held[i].share()) } else { .None }
+    })
+}
+
+fn Shelf.add(s: Shelf, h: Held) { s.held.with_mutex({ mut held => held.push_linear(h.share()) }) }
+
+/// Lets go of what nobody else holds.
+fn Shelf.sweep(s: Shelf) {
+    let unused = s.held.with_mutex({ mut held =>
+        let (used, unused) = (Vec.new_linear<Held>(), Vec.new_linear<Held>())
+        while (try held.pop_linear()) is .Ok(h) {
+            if h.features.strong_count() > 1 { used.push_linear(move h) } else { unused.push_linear(move h) }
+        }
+        std.mem.replace(mut held, move used).drain_with({ move h => h.release() })
+        unused
+    })
+    // This can free hundreds of megabytes, for which nobody has to wait.
+    unused.drain_with({ move h => h.release() })
+}
+
+fn Shelf.close(move s: Shelf) {
+    let Shelf { held } = s
+    held.release_mutex_with({ move held => held.drain_with({ move h => h.release() }) })
+}
+
+/// Finds the features that a conversation still holds.
+pub struct Library {
+    priv shelf: Shelf
+    /// Where videos are while they are read.
+    priv temporary: str
+}
+
+pub fn Library.new() -> Library needs { std.sys.Env } {
+    Library { shelf: .new(), temporary: std.sys.Env.var("TMPDIR") ?? "/tmp" }
+}
+
+pub fn Library.share(l: Library) -> Library { Library { shelf: l.shelf.share(), temporary: l.temporary.clone() } }
+
+pub fn Library.close(move l: Library) {
+    let Library { shelf, .. } = l
+    shelf.close()
+}
+
+/// Decodes the images and videos that are not known yet, which can take a minute for a video.
+/// The readers have to run while the engine encodes the attachments.
+pub fn Library.open(l: Library, media: [(Media, outshine.messages.Source)], max_tokens: u64) -> (Attachments, Readers)
+    needs { outshine.Ids, std.Log, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let attachments = Attachments {
+        encoded: Vec.new_linear<Held>(),
+        waiting: Vec.new_linear<Waiting>(),
+        shelf: l.shelf.share(),
+    }
+    errdefer attachments.close()
+    let readers = Readers { waiting: std.sync.Channel.unbounded<outshine.video.Reader>() }
+    errdefer readers.close()
+    for (kind, source) in media {
+        let hash = hash_of(kind, source.data)
+        if l.shelf.find(hash) is .Some(held) {
+            attachments.waiting.push_linear(Waiting.Encoded(held))
+            continue
+        }
+        let bytes = std.enc.base64_decode_vec(source.data, .Standard) catch {
+            _ => fail .Invalid("invalid media base64")
+        }
+        let decoded = match kind {
+            .Image => Decoded.image(bytes)?
+            .Video => {
+                let (video, reader) = outshine.video.open(l.temporary, bytes, max_tokens)?
+                readers.add(move reader)
+                video
+            }
+        }
+        attachments.waiting.push_linear(Waiting.Decoded(hash, decoded))
+    }
+    readers.waiting.close()
+    attachments.waiting.reverse()
+    if attachments.next() is .Some((hash, decoded)) { attachments.wait_for(hash, move decoded) }
+    (attachments, readers)
+}
+
+/// The same for the same file. Conversations on disk refer to it: it is the SipHash-1-3 with the key 0
+/// of the kind of file as eight bytes, the text and a byte 255.
+fn hash_of(media: Media, text: str) -> u64 {
+    let kind: u64 = match media {
+        .Image => 0
+        .Video => 1
+    }
+    let hash = Sip {}
+    hash.add(kind)
+    let bytes: [u8] = text
+    let words = bytes.len() / 8
+    for i in 0..words { hash.add(std.bytes.load_u64_le(bytes, 8 * i)) }
+    // What is left, filled up to whole words that end with the length of all.
+    let end: std.bytes.Bytes = .with_capacity(16)
+    end.push_bytes(bytes[8 * words..])
+    end.push_byte(255)
+    while end.len() % 8 != 7 { end.push_byte(0) }
+    end.push_byte(((8 + bytes.len() + 1) % 256).to_u8())
+    for i in 0..end.len() / 8 { hash.add(std.bytes.load_u64_le(end, 8 * i)) }
+    hash.finish()
+}
+
+/// A SipHash-1-3 with the key 0. `std.crypto.siphash13` takes all bytes at once, which would need a
+/// copy of a text of megabytes to put the kind in front.
+@derive(Copy)
+struct Sip {
+    a: u64 = 0x736f_6d65_7073_6575
+    b: u64 = 0x646f_7261_6e64_6f6d
+    c: u64 = 0x6c79_6765_6e65_7261
+    d: u64 = 0x7465_6462_7974_6573
+}
+
+@inline
+@overflow(wrap)
+fn Sip.round(mut s: Sip) {
+    s.a += s.b
+    s.c += s.d
+    s.b = std.u64.rotate_left(s.b, 13) ^ s.a
+    s.d = std.u64.rotate_left(s.d, 16) ^ s.c
+    s.a = std.u64.rotate_left(s.a, 32)
+    s.c += s.b
+    s.a += s.d
+    s.b = std.u64.rotate_left(s.b, 17) ^ s.c
+    s.d = std.u64.rotate_left(s.d, 21) ^ s.a
+    s.c = std.u64.rotate_left(s.c, 32)
+}
+
+@inline
+fn Sip.add(mut s: Sip, word: u64) {
+    s.d ^= word
+    s.round()
+    s.a ^= word
+}
+
+fn Sip.finish(mut s: Sip) -> u64 {
+    s.c ^= 255
+    for _ in 0..3 { s.round() }
+    s.a ^ s.b ^ s.c ^ s.d
+}
+
+/// Reads the frames of the videos of a request ahead of the encoder, in a task of the request.
+pub struct Readers { priv waiting: std.sync.Channel<outshine.video.Reader> }
+
+fn Readers.add(r: Readers, move reader: outshine.video.Reader) needs { std.Log, std.sys.Fs } {
+    match r.waiting.send(move reader) {
+        .Ok(_) => ()
+        .Err(.Closed { item } | .Full { item }) => item.close()
+    }
+}
+
+/// Returns once the encoder has all frames or the attachments are closed. One video after the
+/// other, as the encoder takes them in this order, too.
+pub fn Readers.run(r: Readers) needs { std.Log, std.sys.Fs } {
+    while (try r.waiting.recv()) is .Ok(reader) { reader.run() }
+}
+
+pub fn Readers.close(move r: Readers) needs { std.Log, std.sys.Fs } {
+    let Readers { waiting } = r
+    waiting.close_drain({ move reader => reader.close() })
+}
+
+/// An image or a video that the encoder has yet to see, or not to its end.
+pub linear struct Decoded {
+    priv media: Media
+    priv replacement: str
+    /// Embeddings that it will have.
+    priv tokens: u64
+    priv embeddings: Vec<u8>
+    priv pairs: std.sync.Channel<std.Result<outshine.vision.Frames, outshine.Error>>
+}
+
+/// A video whose reader sends the pairs of its frames.
+pub fn Decoded.video(
+    move replacement: str,
+    tokens: u64,
+    move pairs: std.sync.Channel<std.Result<outshine.vision.Frames, outshine.Error>>,
+) -> Decoded {
+    Decoded { media: .Video, replacement, tokens, embeddings: [], pairs }
+}
+
+fn Decoded.image(bytes: [u8]) -> Decoded fails { outshine.Error } {
+    let media = Media.Image
+    let picture = outshine.vision.fit(outshine.vision.decode(bytes)?, media)?
+    let tokens = media.tokens(picture.height, picture.width)
+    let replacement = "<|image_start|>"
+    for _ in 0..tokens { replacement.push(media.token()) }
+    replacement.push("<|image_end|>")
+    let pairs = std.sync.Channel.new<std.Result<outshine.vision.Frames, outshine.Error>>(1)
+    let _ = pairs.send(.Ok(.Twice(picture)))
+    pairs.close()
+    Decoded { media, replacement, tokens, embeddings: [], pairs }
+}
+
+/// Starts, continues or finishes the pass of a pair of frames. False if none is left.
+fn Decoded.encode(
+    mut d: Decoded,
+    mut pass: Option<outshine.vision.Pass>,
+    mut vision: outshine.vision.Vision,
+    gpu: outshine.gpu.Gpu,
+) -> bool needs { outshine.gpu.Work, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
+    let taken = std.mem.replace(mut pass, .None)
+    let next: Option<outshine.vision.Pass> = match move taken {
+        .Some(running) => {
+            errdefer running.close()
+            if vision.run_layer(gpu, mut running)? {
+                .Some(running)
+            } else {
+                d.take(vision.finish(gpu, running)?, vision.embedding_bytes())
+                running.close()
+                .None
+            }
+        }
+        .None => match move d.pairs.recv_timeout(PATIENCE_NS) {
+            .Ok(.Ok(frames)) => .Some(vision.start(gpu, frames, d.media)?)
+            .Ok(.Err(e)) => fail e
+            .Err(.Timeout) => .None
+            .Err(.Closed) => return false
+        }
+    }
+    // `pass` is empty by now, which the compiler does not see.
+    if move std.mem.replace(mut pass, next) is .Some(left) { left.close() }
+    true
+}
+
+/// Adds the embeddings of a pair of frames.
+fn Decoded.take(mut d: Decoded, move embeddings: Vec<u8>, width: u64) {
+    if embeddings.len() == d.tokens * width {
+        d.embeddings = embeddings
+        return
+    }
+    if d.embeddings.is_empty() { d.embeddings.reserve(d.tokens * width) }
+    d.embeddings.push_bytes(embeddings)
+}
+
+/// The features, once all pairs are encoded. An embedding has `width` bytes.
+fn Decoded.into_features(move d: Decoded, width: u64) -> MediaFeatures fails { outshine.Error } {
+    let Decoded { media, replacement, tokens, embeddings, pairs } = d
+    pairs.release()
+    // A reader can stop early when its request ends, and others must not get to see the result.
+    outshine.ensure(embeddings.len() == tokens * width) { "the frames of the video are not complete" }?
+    MediaFeatures { media, replacement, embeddings, width }
+}
+
+fn Decoded.close(move d: Decoded) {
+    let Decoded { pairs, .. } = d
+    pairs.release()
+}
+
+linear enum Waiting {
+    Encoded(Held)
+    /// With the hash of its file.
+    Decoded(u64, Decoded)
+}
+
+fn Waiting.close(move w: Waiting) {
+    match move w {
+        .Encoded(held) => held.release()
+        .Decoded(_, decoded) => decoded.close()
+    }
+}
+
+/// The images and videos of a request.
+pub linear struct Attachments {
+    /// In the order of the request.
+    priv encoded: Vec<Held>
+    /// Those that follow, the next one last.
+    priv waiting: Vec<Waiting>
+    priv shelf: Shelf
+}
+
+pub fn Attachments.close(move a: Attachments) {
+    let Attachments { encoded, waiting, shelf } = a
+    encoded.drain_with({ move held => held.release() })
+    waiting.drain_with({ move w => w.close() })
+    shelf.sweep()
+    shelf.close()
+}
+
+pub fn Attachments.is_encoded(a: Attachments) -> bool { a.waiting.is_empty_linear() }
+
+/// Takes over those that are encoded already, up to the next one that is not.
+fn Attachments.next(mut a: Attachments) -> Option<(u64, Decoded)> {
+    while (try a.waiting.pop_linear()) is .Ok(next) {
+        match move next {
+            .Encoded(held) => a.encoded.push_linear(held)
+            .Decoded(hash, decoded) => return .Some((hash, decoded))
+        }
+    }
+    .None
+}
+
+fn Attachments.wait_for(mut a: Attachments, hash: u64, move decoded: Decoded) {
+    a.waiting.push_linear(Waiting.Decoded(hash, decoded))
+}
+
+/// Encodes the next piece of what `library` does not have by now. `pass` belongs to this
+/// request. False if nothing is left.
+pub fn Attachments.encode(
+    mut a: Attachments,
+    mut pass: Option<outshine.vision.Pass>,
+    library: Library,
+    mut vision: outshine.vision.Vision,
+    gpu: outshine.gpu.Gpu,
+) -> bool needs { outshine.gpu.Work, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
+    while a.next() is .Some((hash, decoded)) {
+        if pass.is_none() {
+            if library.shelf.find(hash) is .Some(held) {
+                decoded.close()
+                a.encoded.push_linear(held)
+                continue
+            }
+        }
+        let step = try decoded.encode(mut pass, mut vision, gpu)
+        if step is .Ok(false) {
+            let features = decoded.into_features(vision.embedding_bytes())?
+            let held = Held { hash, features: std.sync.Shared.new(features) }
+            library.shelf.add(held)
+            a.encoded.push_linear(held)
+            continue
+        }
+        a.wait_for(hash, move decoded)
+        return step?
+    }
+    false
+}
+
+/// Encodes all that is left, while the readers run.
+pub fn Attachments.encode_all(
+    mut a: Attachments,
+    library: Library,
+    mut vision: outshine.vision.Vision,
+    gpu: outshine.gpu.Gpu,
+) needs { outshine.gpu.Work, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
+    let pass: Option<outshine.vision.Pass> = .None
+    let encoded: Result<(), outshine.Error> = try { while a.encode(mut pass, library, mut vision, gpu)? {} }
+    if move pass is .Some(left) { left.close() }
+    encoded?
+}
+
+/// The features, once all are encoded.
+pub fn Attachments.into_features(move a: Attachments) -> Features {
+    let Attachments { encoded, waiting, shelf } = a
+    waiting.drain_with({ move w => w.close() })
+    Features { items: encoded, shelf: .Some(shelf) }
+}
+
+/// Encoded images and videos in the order of a request.
+pub linear struct Features {
+    priv items: Vec<Held>
+    /// Where they are found while somebody holds them.
+    priv shelf: Option<Shelf>
+}
+
+pub fn Features.none() -> Features { Features { items: Vec.new_linear<Held>(), shelf: .None } }
+
+/// Another holder of the same features.
+pub fn Features.share(f: Features) -> Features {
+    let items = Vec.new_linear<Held>()
+    for i in 0..f.len() { items.push_linear(f.items[i].share()) }
+    Features { items, shelf: if f.shelf is .Some(shelf) { .Some(shelf.share()) } else { .None } }
+}
+
+pub fn Features.close(move f: Features) {
+    let Features { items, shelf } = f
+    items.drain_with({ move held => held.release() })
+    if move shelf is .Some(shelf) {
+        shelf.sweep()
+        shelf.close()
+    }
+}
+
+pub fn Features.len(f: Features) -> u64 { f.items.len_linear() }
+
+/// The hash of the file.
+pub fn Features.hash(f: Features, i: u64) -> u64 { f.items[i].hash }
+
+pub fn Features.media(f: Features, i: u64) -> Media { f.items[i].features.with({ m => m.media }) }
+
+/// What stands for it in the prompt, with a placeholder for each embedding.
+pub fn Features.replacement(f: Features, i: u64) -> str {
+    f.items[i].features.with({ m => m.replacement.clone() })
+}
+
+/// The number of its embeddings.
+pub fn Features.count(f: Features, i: u64) -> u64 { f.items[i].features.with({ m => m.count() }) }
+
+/// Lends the BF16 values of its embedding `n` to `use`.
+pub fn Features.with_embedding(f: Features, i: u64, n: u64, use: |[u8]| -> () from { use }) {
+    f.items[i].features.with({ m => use(m.embeddings[n * m.width..(n + 1) * m.width]) })
+}

@@ -21,7 +21,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 @pytest.fixture(scope="session")
 def server(tmp_path_factory: pytest.TempPathFactory) -> Generator[Server]:
     """One server for all tests, as the GPU has room for one."""
-    binary = os.environ.get("OUTSHINE_BINARY", ROOT / "target/release/outshine-engine")
+    binary = os.environ.get("OUTSHINE_BINARY", ROOT / "target/outshine-engine")
     checkpoint = os.environ.get("OUTSHINE_MODEL", ROOT / "models/Muse-Glimmer-1.5-30B-NVFP4")
     server = Server(Path(binary), Path(checkpoint).resolve(), tmp_path_factory.mktemp("server"))
     server.start()

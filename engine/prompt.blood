@@ -1,0 +1,551 @@
+namespace outshine.prompt
+
+@derive(Copy, Eq, Show)
+pub enum Effort {
+    Low
+    Medium
+    High
+    XHigh
+}
+
+/// The nearest to a level of the clients that name more of them than Glimmer has.
+pub fn Effort.named(level: str) -> Effort fails { outshine.Error } {
+    match level {
+        "none" | "minimal" | "low" => .Low
+        "medium" => .Medium
+        "high" => .High
+        "xhigh" | "max" => .XHigh
+        _ => fail .Invalid("unknown reasoning effort $level")
+    }
+}
+
+/// The level as the template knows it.
+priv fn Effort.level(e: Effort) -> str {
+    match e {
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .XHigh => "xhigh"
+    }
+}
+
+/// `json.dumps(value, ensure_ascii=False)`, which rendered the tool schemas and
+/// arguments Glimmer was trained on.
+priv fn push_python_json(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Number(n) => out.push_str(python_number(n))
+        .Str(text) => std.json.push_str_with(mut out, text, .{})
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                push_python_json(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(", ") }
+                std.json.push_str_with(mut out, keys[i], .{})
+                out.push_str(": ")
+                push_python_json(mut out, values[i])
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// `repr(number)`. An integer that 64 bits can't hold becomes a float.
+priv fn python_number(number: std.json.Number) -> str {
+    let value = std.json.Value.Number(number.clone())
+    if number.text != "-0" && (value.as_i64() is .Some(_) || value.as_u64() is .Some(_)) { return number.text.clone() }
+    python_float(std.num.parse_f64(number.text) ?? 0.0)
+}
+
+/// `repr(value)`, which writes an exponent with its sign and at least two digits.
+priv fn python_float(value: f64) -> str {
+    let text: str = ""
+    std.text.push_f64_shortest(mut text, value)
+    let .Ok(e) = try text.find("e") else { return text }
+    let exponent: view str = text[e + 1..]
+    let negative = exponent.starts_with("-")
+    let digits: view str = if negative { exponent[1..] } else { exponent }
+    "${text[..e]}e${if negative { "-" } else { "+" }}${if digits.len() < 2 { "0" } else { "" }}$digits"
+}
+
+/// How the prompt shows text from users, tools and earlier replies that could
+/// read as a control token.
+@derive(Copy, Eq, Show)
+pub enum Escapes {
+    /// Breaks up strings that spell a control token. Code such as `f <| x`,
+    /// `a <|> b` or `<video>` stays as it is.
+    ControlTokens
+    /// Breaks up every `<|`, `<image>` and `<video>`, as the checkpoint's
+    /// template does.
+    Template
+}
+
+/// Messages that one thread renders at a time.
+const PART: u64 = 48
+/// The part of the template that `Escapes.ControlTokens` replaces.
+const TEMPLATE_ESCAPES: str = "| replace('<|', '< |')\n        | replace('<image>', '< image>')\n        | replace('<video>', '< video>')"
+
+/// The filters and functions of the template that Jinja doesn't have, or not as in Python.
+layer jinja.Host.Chat(tokenizer: view bpe.Tokenizer): jinja.Host {
+    fn knows(name: str) -> bool {
+        name == "tojson" || name == "string" || name == "raise_exception" || name == "break_control_tokens"
+    }
+    fn apply(name: str, given: jinja.Given) -> Option<str> fails { jinja.Refused } {
+        match name {
+            "tojson" => .Some(to_json(given))
+            "string" => if given is .Json(.Number(n)) { .Some(python_number(n)) } else { .None }
+            "break_control_tokens" => if given is .Text(text) { break_control_tokens(tokenizer, text) } else { .None }
+            _ => fail jinja.Refused { reason: if given is .Text(text) { text.to_owned() } else { to_json(given) } }
+        }
+    }
+}
+
+priv fn to_json(given: jinja.Given) -> str {
+    let out: std.bytes.Bytes = .new()
+    match given {
+        .Undefined => out.push_str("null")
+        .Text(text) => std.json.push_str_with(mut out, text, .{})
+        .Json(value) => push_python_json(mut out, value)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// `text` with a space in each string that spells a control token. None if it spells none.
+priv fn break_control_tokens(tokenizer: bpe.Tokenizer, text: str) -> Option<str> {
+    let bytes: [u8] = text
+    let out: std.bytes.Bytes = .new()
+    let kept: u64 = 0
+    let at = bytes.find(0, bytes.len(), "<|")
+    while at < bytes.len() {
+        let end = at + 2
+        while end < bytes.len() && is_name(bytes[end]) { end += 1 }
+        if bytes[end..].starts_with("|>") && is_control(tokenizer, text[at..end + 2]) {
+            if kept == 0 { out.reserve(bytes.len() + 64) }
+            out.push_bytes(bytes[kept..at])
+            out.push_str("< |")
+            kept = at + 2
+        }
+        at = bytes.find(at + 2, bytes.len(), "<|")
+    }
+    if kept == 0 { return .None }
+    out.push_bytes(bytes[kept..])
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+@inline
+priv fn is_name(byte: u8) -> bool { byte >= '0' && byte <= '9' || (byte | 0x20) >= 'a' && (byte | 0x20) <= 'z' || byte == '_' }
+
+priv fn is_control(tokenizer: bpe.Tokenizer, token: str) -> bool {
+    tokenizer.id_of(token) is .Some(id) && id >= tokenizer.vocab_size()
+}
+
+pub struct Prompt {
+    pub tokenizer: bpe.Tokenizer
+    priv template: jinja.Template
+    priv cuts: [u32; 4]
+    priv assistant: u32
+    /// Every control token comes after the plain ones.
+    priv first_control: u32
+    priv placeholders: [u32; 2]
+    priv turn_ends: [u32; 2]
+}
+
+priv fn token_id(tokenizer: bpe.Tokenizer, text: str) -> u32 fails { outshine.Error } {
+    let .Some(id) = tokenizer.id_of(text) else { fail .Invalid("missing token $text") }
+    id
+}
+
+/// Text of a conversation, as the template renders it, with the token ids it
+/// stands for. Generated turns keep the ids the model sampled, even where they
+/// spell something else than the turn the client sends back.
+@derive(std.Json)
+pub struct Transcript {
+    priv text: str
+    pub ids: Vec<u32>
+    /// Edges of control tokens. The tokenizer never merges across them, so the
+    /// text after a cut can be encoded on its own.
+    priv cuts: Vec<Cut>
+    /// First token of each image or video, with a hash of its data.
+    priv media: Vec<Placed>
+}
+
+/// An image or video whose first token is at `token`.
+@derive(Copy, Eq, std.Json)
+priv struct Placed {
+    token: u64
+    hash: u64
+}
+
+@derive(Copy, std.Json)
+priv struct Cut {
+    byte: u64
+    token: u64
+}
+
+const BLOCK: u64 = 512
+
+/// Length of the beginning that two lists share. Whole blocks are compared at once, as a
+/// conversation can have a million tokens.
+pub fn shared<T: Eq>(a: [T], b: [T]) -> u64 {
+    let most = std.num.min(a.len(), b.len())
+    let same: u64 = 0
+    while same + BLOCK <= most && std.slice.eq(a[same..same + BLOCK], b[same..same + BLOCK]) { same += BLOCK }
+    while same < most && a[same] == b[same] { same += 1 }
+    same
+}
+
+/// Bytes of a text that one thread encodes at a time, and after which it can be split.
+pub const PIECE: u64 = 32 << 10
+
+/// Splits `text` into pieces that encode to the same tokens as the whole. The tokenizer
+/// joins a line break only with what is before it, and with white space and slashes after it.
+priv fn pieces(text: str) -> Vec<view str> {
+    let bytes: [u8] = text
+    let pieces: Vec<view str> = []
+    let start: u64 = 0
+    let from = PIECE
+    while from < bytes.len() {
+        let after = bytes.find_byte(from, bytes.len(), '\n') + 1
+        if after >= bytes.len() { break }
+        from = after
+        if bytes[after] > ' ' && bytes[after] < 0x7f && bytes[after] != '/' {
+            let piece: view str = text[start..after]
+            pieces.push(move piece)
+            start = after
+            from = after + PIECE
+        }
+    }
+    let last: view str = text[start..]
+    pieces.push(move last)
+    pieces
+}
+
+const CUTS: [str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+const ASSISTANT: str = "assistant"
+
+/// A message the model finished.
+pub struct Generated {
+    /// End of its tokens in the turn.
+    pub end: u64
+    /// The message in the next prompt, from its role on. Empty if clients leave
+    /// it out.
+    pub text: str
+}
+
+pub fn Transcript.new() -> Transcript { Transcript { text: "", ids: [], cuts: [], media: [] } }
+
+/// Leading tokens that both conversations agree on.
+pub fn Transcript.common(t: Transcript, other: Transcript) -> u64 {
+    let n = shared(t.ids, other.ids)
+    // Placeholders are the same for every image.
+    for m in t.media { if !other.media.contains(m) { n = std.num.min(n, m.token) } }
+    for m in other.media { if !t.media.contains(m) { n = std.num.min(n, m.token) } }
+    n
+}
+
+pub fn Transcript.truncate(mut t: Transcript, tokens: u64) {
+    if tokens >= t.ids.len() { return }
+    t.ids.truncate(tokens)
+    t.cuts.truncate(t.cuts.view_of().partition_point { c => c.token <= tokens })
+    t.media.retain { m => m.token < tokens }
+    // Only the text up to the last cut still has its tokens.
+    t.text = t.text[..t.end_of(t.cuts.len())].clone()
+}
+
+pub fn Transcript.add_media(mut t: Transcript, token: u64, hash: u64) { t.media.push(Placed { token, hash }) }
+
+/// Bytes of the text before the last of the first `cuts` cuts.
+priv fn Transcript.end_of(t: Transcript, cuts: u64) -> u64 {
+    if cuts == 0 { 0 } else { t.cuts[cuts - 1].byte }
+}
+
+/// The number of cuts up to the last one inside the text shared with `text`.
+priv fn Transcript.shared_cuts(t: Transcript, text: str) -> u64 {
+    let bytes: [u8] = text
+    let shared = std.bytes.common_prefix_len(t.text, bytes)
+    let cuts = t.cuts.view_of().partition_point { c => c.byte <= shared }
+    // Content never spells a control token, because the template breaks it.
+    while cuts > 0 {
+        let byte = t.cuts[cuts - 1].byte
+        for cut in CUTS {
+            if bytes[byte..].starts_with(cut) || bytes[..byte].ends_with(cut) { return cuts }
+        }
+        cuts -= 1
+    }
+    0
+}
+
+/// How many bytes of `text` the transcript has the tokens of, in `Prompt.transcribe`.
+pub fn Transcript.covers(t: Transcript, text: str) -> u64 { t.end_of(t.shared_cuts(text)) }
+
+pub fn Prompt.load(root: str) -> Prompt needs { std.sys.Fs } fails { outshine.Error } {
+    Prompt.with_escapes(root, .ControlTokens)?
+}
+
+pub fn Prompt.with_escapes(root: str, escapes: Escapes) -> Prompt needs { std.sys.Fs } fails { outshine.Error } {
+    let tokenizer = read_tokenizer(std.path.join(root, "tokenizer.json")) catch {
+        e => fail e.during("cannot read tokenizer.json of the checkpoint")
+    }
+    let source = std.sys.Fs.read_text(std.path.join(root, "chat_template.jinja")) catch {
+        std.sys.IoError { kind, .. } => fail .Invalid("cannot read chat_template.jinja of the checkpoint: $kind")
+        std.Malformed { .. } => fail .Invalid("cannot read chat_template.jinja of the checkpoint: it isn't UTF-8")
+    }
+    source = source.replace("{%- generation %}", "").replace("{%- endgeneration %}", "")
+    if escapes is .ControlTokens {
+        outshine.ensure(source.contains(TEMPLATE_ESCAPES) && tokenizer.added().all { token => is_spelled_as_control(token) }) {
+            "unknown control tokens; use the template's own escapes"
+        }?
+        source = source.replace(TEMPLATE_ESCAPES, "| break_control_tokens")
+    }
+    let template = provide { jinja.Host.Chat(tokenizer) } {
+        jinja.Template.parse(source) catch { e => fail .Invalid(e.text(TEMPLATE)) }
+    }
+    let cuts: [u32; 4] = [0; 4]
+    for i in 0..CUTS.len() { cuts[i] = token_id(tokenizer, CUTS[i])? }
+    Prompt {
+        template
+        cuts
+        assistant: token_id(tokenizer, ASSISTANT)?
+        first_control: tokenizer.vocab_size().to_u32()
+        placeholders: [token_id(tokenizer, outshine.media.Media.Image.token())?, token_id(tokenizer, outshine.media.Media.Video.token())?]
+        turn_ends: [token_id(tokenizer, "<|eot|>")?, token_id(tokenizer, "<|end_of_text|>")?]
+        tokenizer
+    }
+}
+
+/// What errors call the template.
+const TEMPLATE: str = "chat"
+
+priv fn read_tokenizer(path: str) -> bpe.Tokenizer needs { std.sys.Fs } fails { outshine.Error } {
+    let json = std.sys.Fs.read(path) catch { e => fail .Invalid("${e.kind}") }
+    bpe.Tokenizer.parse(json) catch { e => fail .Invalid(e.text()) }
+}
+
+/// Whether `token` is a name between `<|` and `|>`, the only form that
+/// `break_control_tokens` looks for.
+priv fn is_spelled_as_control(token: str) -> bool {
+    let bytes: [u8] = token
+    if bytes.len() < 4 || !bytes.starts_with("<|") || !bytes.ends_with("|>") { return false }
+    for byte in bytes[2..bytes.len() - 2] { if !is_name(byte) { return false } }
+    true
+}
+
+/// The prompt for a list of messages.
+pub fn Prompt.render(p: Prompt, messages: [std.json.Value], tools: std.json.Value, effort: Effort) -> str needs { std.tasks.Tasks } fails { outshine.Error } {
+    let text = ""
+    p.render_more(mut text, messages, tools, effort, 0, messages.len(), PART)?
+    text
+}
+
+/// Adds `messages[from..to]` to `text`, the prompt before them. Several threads share many
+/// messages, `size` at a time. The template writes each on its own but for the end of a tool
+/// call, which depends on whose message is next.
+pub fn Prompt.render_more(
+    p: Prompt,
+    mut text: str,
+    messages: [std.json.Value],
+    tools: std.json.Value,
+    effort: Effort,
+    from: u64,
+    to: u64,
+    size: u64 = PART,
+) needs { std.tasks.Tasks } fails { outshine.Error } {
+    let is_first = text.is_empty()
+    let starts = Vec.from_fn((to - from + size - 1) / size, { i => from + i * size })
+    let parts = std.tasks.par_map_dynamic(starts, 1) { start =>
+        let end = std.num.min(start + size, to)
+        try p.render_part(messages, tools, effort, start, end, is_first && start == from)
+    }
+    for part in move parts { text.push((move part)?) }
+}
+
+/// The part of the prompt that `messages[from..to]` make, which has the instructions and the
+/// tools if it is the first, and the opening of the reply if it is the last.
+priv fn Prompt.render_part(p: Prompt, messages: [std.json.Value], tools: std.json.Value, effort: Effort, from: u64, to: u64, is_first: bool) -> str fails { outshine.Error } {
+    // Another part opens with a system message of its own, which is cut off again.
+    let system = placeholder("\"system\"")
+    let opening: view std.json.Value = system
+    let next: Option<std.json.Value> = if to < messages.len() {
+        let role = messages[to].get_view("role")
+        .Some(placeholder(if role is .Some(role) { role.encode() } else { "null" }))
+    } else {
+        .None
+    }
+    let shown: Vec<view std.json.Value> = []
+    if !is_first { shown.push(move opening) }
+    for i in from..to {
+        let message: view std.json.Value = messages[i]
+        shown.push(move message)
+    }
+    if next is .Some(next) {
+        let closing: view std.json.Value = next
+        shown.push(move closing)
+    }
+
+    let nothing: std.json.Value = .Null
+    let level: std.json.Value = .Str(effort.level())
+    let is_last: std.json.Value = .Bool(next is .None)
+    let begin: std.json.Value = .Str("<|begin_of_text|>")
+    let context = jinja.Context.new()
+    context.set_list("messages", move shown)
+    if is_first { context.set("tools", tools) } else { context.set("tools", nothing) }
+    context.set("reasoning_effort", level)
+    context.set("add_generation_prompt", is_last)
+    context.set("bos_token", begin)
+    context.set("current_date", nothing)
+    let text = provide { jinja.Host.Chat(p.tokenizer) } {
+        p.template.render(context) catch { e => fail .Invalid(e.text(TEMPLATE)) }
+    }
+    let start = if is_first { 0 } else {
+        let end = text.find(CUTS[3]) catch { std.NotFound => fail .Failed("no system message") }
+        end + CUTS[3].len()
+    }
+    let end = if next is .None { text.len() } else {
+        text.rfind(CUTS[0]) catch { std.NotFound => fail .Failed("no next message") }
+    }
+    if start == 0 && end == text.len() { return text }
+    text[start..end].clone()
+}
+
+/// A message that stands for another one with the same role, which is JSON.
+priv fn placeholder(role: str) -> std.json.Value {
+    std.json.decode("{\"role\":$role,\"name\":\"-\",\"content\":\"-\"}") ?? .Null
+}
+
+/// Encodes `text`, taking the tokens of its longest beginning that `known` has from there.
+pub fn Prompt.transcribe(p: Prompt, move text: str, known: Transcript) -> Transcript needs { std.tasks.Tasks } {
+    let shared = known.shared_cuts(text)
+    let tokens = if shared == 0 { 0 } else { known.cuts[shared - 1].token }
+    let at = known.end_of(shared)
+    let tail = p.encode(text[at..])
+    let cuts = known.cuts[..shared].to_vec()
+    for i in 0..tail.len() {
+        if tail[i] < p.first_control { continue }
+        let .Some(control) = p.cuts[..].find_index({ cut => cut == tail[i] }) else { continue }
+        let .Ok(found) = try text.find_from(CUTS[control], at) else { break }
+        at = found + CUTS[control].len()
+        cuts.push(Cut { byte: at, token: tokens + i + 1 })
+    }
+    let ids = Vec.with_capacity<u32>(known.ids.len() + tail.len())
+    ids.append_copy(known.ids)
+    ids.truncate(tokens)
+    ids.append_copy(tail)
+    Transcript { text, ids, cuts, media: [] }
+}
+
+/// Length of the first message, which holds the instructions and tools.
+pub fn Prompt.first_message(p: Prompt, ids: [u32]) -> u64 {
+    for i in 0..ids.len() { if ids[i] == p.cuts[3] { return i + 1 } }
+    0
+}
+
+/// The text of each message of an assistant turn, from its role on. Empty for one that
+/// isn't there.
+pub fn Prompt.render_turn(p: Prompt, messages: [Option<std.json.Value>]) -> Vec<str> needs { std.tasks.Tasks } fails { outshine.Error } {
+    let present: Vec<std.json.Value> = []
+    for message in messages { if message is .Some(message) { present.push(message.clone()) } }
+    let text = p.render(present, .Null, .Low)?
+    let rendered = text.split_views(CUTS[0].clone())
+    // The system message comes before the turn.
+    let at: u64 = 2
+    let texts: Vec<str> = []
+    for message in messages {
+        if message is .Some(_) && at < rendered.len() {
+            texts.push(rendered[at].to_owned())
+            at += 1
+        } else {
+            texts.push("")
+        }
+    }
+    texts
+}
+
+/// Adds a turn the model generated, whose first messages are `finished`.
+/// The next prompt that repeats their text gets the tokens in `ids`.
+pub fn Prompt.append_generated(p: Prompt, mut transcript: Transcript, ids: [u32], finished: [Generated]) fails { outshine.Error } {
+    // The prompt ends with the role of the first message.
+    let open = true
+    let start: u64 = 0
+    for message in finished {
+        let end = message.end
+        if !p.is_message(ids[start..end], start == 0) { break }
+        let token = transcript.ids.len() + end - start
+        if message.text.starts_with(ASSISTANT) {
+            if !open {
+                transcript.text.push(CUTS[0])
+                transcript.text.push(ASSISTANT)
+            }
+            open = false
+            transcript.text.push(message.text[ASSISTANT.len()..])
+            // The KV cache often lacks the last token of a turn.
+            let last = transcript.text.rfind("<|") catch { std.NotFound => fail .Failed("open message") }
+            transcript.cuts.push(Cut { byte: last, token: token - 1 })
+        }
+        for id in ids[start..end] { transcript.ids.push(id) }
+        transcript.cuts.push(Cut { byte: transcript.text.len(), token })
+        start = end
+    }
+    // No cuts in the rest, whose plain tokens can spell control tokens.
+    for id in ids[start..] { transcript.ids.push(id) }
+}
+
+/// Whether `ids` are one assistant message without control tokens in its
+/// content. The client gets those as text, and sending that text back must
+/// not turn it into control tokens.
+priv fn Prompt.is_message(p: Prompt, ids: [u32], role_in_prompt: bool) -> bool {
+    let from: u64 = 0
+    if !role_in_prompt {
+        if ids.len() < 2 || ids[0] != p.cuts[0] || ids[1] != p.assistant { return false }
+        from = 2
+    }
+    let control: Vec<u32> = []
+    for id in ids[from..] { if id >= p.first_control { control.push(id) } }
+    control.len() == 2 && control[0] == p.cuts[1] && control[1] == ids[ids.len() - 1]
+}
+
+pub fn Prompt.encode(p: Prompt, text: str) -> Vec<u32> needs { std.tasks.Tasks } {
+    let pieces = pieces(text)
+    if pieces.len() == 1 { return p.tokenizer.encode(text) }
+    let encoded = std.tasks.par_map_dynamic(pieces, 1) { piece => p.tokenizer.encode(piece) }
+    let ids: Vec<u32> = Vec.with_capacity(encoded.fold(0, { n, ids => n + ids.len() }))
+    for piece in encoded { ids.append_copy(piece) }
+    ids
+}
+
+pub fn Prompt.decode(p: Prompt, ids: [u32]) -> str { p.tokenizer.decode(ids) }
+
+/// The bytes that the token `id` stands for, which can be a part of a character.
+pub fn Prompt.bytes(p: Prompt, id: u32) -> [u8] { p.tokenizer.bytes_of(id) }
+
+pub fn Prompt.token(p: Prompt, text: str) -> u32 fails { outshine.Error } { token_id(p.tokenizer, text)? }
+
+/// How many of `ids` stand for an embedding of an image or a video.
+pub fn Prompt.placeholders_in(p: Prompt, ids: [u32]) -> u64 {
+    let (image, video) = (p.placeholders[0], p.placeholders[1])
+    let count: u64 = 0
+    for id in ids { if id == image || id == video { count += 1 } }
+    count
+}
+
+/// Whether `id` stands for one embedding of an image or a video.
+pub fn Prompt.is_placeholder(p: Prompt, id: u32) -> bool { id == p.placeholders[0] || id == p.placeholders[1] }
+
+/// Whether a message starts with `id`.
+pub fn Prompt.starts_message(p: Prompt, id: u32) -> bool { id == p.cuts[0] }
+
+/// Whether the header of a message ends with `id`.
+pub fn Prompt.opens_body(p: Prompt, id: u32) -> bool { id == p.cuts[1] }
+
+/// Whether a message ends with `id` and the turn goes on.
+pub fn Prompt.ends_message(p: Prompt, id: u32) -> bool { id == p.cuts[2] }
+
+/// Whether the model ends its turn with `id`.
+pub fn Prompt.ends_turn(p: Prompt, id: u32) -> bool { id == p.turn_ends[0] || id == p.turn_ends[1] }

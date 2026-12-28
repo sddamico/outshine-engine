@@ -1,0 +1,272 @@
+namespace outshine.speculative
+
+const GARBAGE: u32 = std.u32.MAX
+
+const PROMPT: u64 = 7
+
+/// A greedy target whose continuation is `truth`: after a sequence that is a prefix of `truth` it
+/// predicts the token that follows. A drafter proposes the true continuation, corrupted after
+/// `correct[call]` tokens. With `decoys`, a wrong draft precedes every true one. `spare` wrong
+/// drafts follow the chain of the others.
+struct Fakes {
+    truth: Vec<u32>
+    /// Tokens fed to the target after the prompt.
+    fed: Vec<u32>
+    deepest: u64
+    correct: Vec<u64>
+    decoys: bool
+    spare: u64
+    calls: u64
+    /// Where the kept rows of each round start, and how many they are.
+    observed: Vec<(u64, u64)>
+    anchors: Vec<u64>
+}
+
+fn Fakes.new(truth: Vec<u32>, correct: Vec<u64>, decoys: bool, spare: u64 = 0) -> Fakes {
+    Fakes {
+        truth: truth.clone(),
+        fed: [],
+        deepest: PROMPT,
+        correct: correct.clone(),
+        decoys,
+        spare,
+        calls: 0,
+        observed: [(0, PROMPT)],
+        anchors: [],
+    }
+}
+
+fn Fakes.position(f: Fakes) -> u64 { PROMPT + f.fed.len() }
+
+fn Fakes.propose(mut f: Fakes, token: u32) -> Tree {
+    f.anchors.push(f.position())
+    let good = f.correct.get_cloned(f.calls) ?? 15
+    f.calls += 1
+    let tree = Tree.new(token)
+    let row: u64 = 0
+    let length: u64 = if f.decoys { 7 } else { 15 }
+    for i in 0..length {
+        if f.decoys {
+            let _ = tree.push(row, GARBAGE - 2)
+        }
+        let at = f.fed.len() + 1 + i
+        row = tree.push(row, if i < good && at < f.truth.len() { f.truth[at] } else { GARBAGE - 1 })
+    }
+    for _ in 0..f.spare {
+        let _ = tree.push(0, GARBAGE - 2)
+    }
+    tree
+}
+
+/// Tokens from the anchor to `row`.
+fn tokens_to(tree: Tree, row: u64) -> Vec<u32> {
+    let tokens: Vec<u32> = [tree.tokens[row]]
+    let at = row
+    while at != 0 {
+        at = tree.parents[at]
+        tokens.push(tree.tokens[at])
+    }
+    tokens.reverse()
+    tokens
+}
+
+fn Fakes.verify(mut f: Fakes, tree: Tree) -> Walk {
+    for row in 0..tree.rows() {
+        f.deepest = std.num.max(f.deepest, f.position() + tokens_to(tree, row).len())
+    }
+    tree.walk { row =>
+        let seen = f.fed.clone()
+        seen.append_copy(tokens_to(tree, row))
+        if seen.len() < f.truth.len() && f.truth[..seen.len()] == seen[..] { f.truth[seen.len()] } else { GARBAGE }
+    }
+}
+
+fn Fakes.observes_in_order(f: Fakes) -> bool {
+    let next: u64 = 0
+    for i in 0..f.observed.len() {
+        let (start, rows) = f.observed[i]
+        if start != next { return false }
+        next += rows
+        // Each proposal is anchored at the first position that is not in the KV cache yet.
+        if i < f.anchors.len() && f.anchors[i] != next { return false }
+    }
+    next == f.position()
+}
+
+struct Decoded {
+    emitted: Vec<u32>
+    tokens: u64
+    end: End
+    stats: Stats
+}
+
+/// Decodes the truth as the reply to a request whose text is `prompt`.
+fn Fakes.run(mut f: Fakes, prompt: [u32], max_tokens: u64, stop: Option<u32> = .None) -> Decoded {
+    let text = outshine.copy.Text.new()
+    text.resume(prompt)
+    let emitted: Vec<u32> = []
+    let reply = Reply.new(move text, max_tokens)
+    let first = f.truth[0]
+    let end = reply.emit(first) { t =>
+        emitted.push(t)
+        stop == Option.Some(t)
+    }
+    while end is .None {
+        let round = reply.complete(f.propose(reply.anchor()), LONGEST)
+        let walk = f.verify(round.tree)
+        f.observed.push((f.position(), walk.path.len()))
+        for row in walk.path { f.fed.push(round.tree.tokens[row]) }
+        end = reply.advance(round, walk) { t =>
+            emitted.push(t)
+            stop == Option.Some(t)
+        }
+    }
+    Decoded { emitted, tokens: reply.tokens, end: end ?? .Done, stats: reply.stats }
+}
+
+fn truth() -> Vec<u32> { Vec.from_fn(100) { i => 100 + i.to_u32() } }
+
+fn always(good: u64) -> Vec<u64> { Vec.filled(10, good) }
+
+test "a walk takes the drafted branch the target draws" {
+    let tree = Tree.new(1)
+    let a = tree.push(0, 10)
+    let b = tree.push(0, 20)
+    let _ = tree.push(a, 11)
+    let c = tree.push(b, 21)
+    let next: Vec<u32> = [20, 0, 21, 0, 22]
+    assert tree.walk({ row => next[row] }) == Walk { path: [0, b, c], next: 22 }
+    // A draw matching a draft under another parent leaves the tree.
+    assert tree.walk({ _ => 21 }) == Walk { path: [0], next: 21 }
+}
+
+test "a reply is what the target alone would write" {
+    verify.property(seed: 1, trials: 300) { mut t =>
+        // Few tokens, so that the text repeats and copies go on into other places.
+        let prompt: Vec<u32> = t.vec(80, { mut t => t.pick(3).to_u32() })
+        let truth: Vec<u32> = []
+        for _ in 0..150 { truth.push(t.pick(3).to_u32()) }
+        let correct: Vec<u64> = t.vec(40, { mut t => t.pick(16) })
+        let fakes = Fakes.new(truth, correct, t.draw<bool>(), t.pick(3))
+        let max_tokens = 1 + t.pick(99)
+        let stop: Option<u32> = if t.draw<bool>() { .Some(t.pick(4).to_u32()) } else { .None }
+        let decoded = fakes.run(prompt, max_tokens, stop)
+        let length = max_tokens
+        let end: End = .Budget
+        for at in 0..max_tokens {
+            if stop == Option.Some(truth[at]) {
+                length = at + 1
+                end = .Done
+                break
+            }
+        }
+        let stats = decoded.stats
+        decoded.emitted == truth.slice(0, length) && decoded.tokens == length && decoded.end == end
+            // Like plain decode, never feeds the target the last token of the budget.
+            && fakes.deepest < PROMPT + max_tokens
+            && stats.accepted <= stats.drafted && stats.copies_accepted <= stats.copied
+            && fakes.observes_in_order()
+    }
+}
+
+/// Each token and that of its parent.
+fn edges(tree: Tree) -> Vec<(u32, u32)> {
+    Vec.from_fn(tree.rows()) { row => (tree.tokens[row], tree.tokens[tree.parents[row]]) }
+}
+
+test "a tree cut to a depth keeps the paths up to there" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let tree = Tree.new(0)
+        for token in 1..=t.pick(40) {
+            let _ = tree.push(t.pick(tree.rows()), token.to_u32())
+        }
+        let depth = t.pick(8)
+        // Each token occurs once and so names its row.
+        let depths = tree.depths()
+        let expected = edges(tree)
+        expected.retain { edge => depths[edge.0.to_u64()] <= depth }
+        tree.limit_depth(depth)
+        edges(tree) == expected
+    }
+}
+
+test "a copy goes on from a chain and only from a chain" {
+    let truth = truth()
+    // The reply repeats the prompt's first 40 tokens: the first round drafts 15 and copies 16,
+    // and no later chain ends in the prompt.
+    let chains = Fakes.new(truth, always(15), false)
+    let decoded = chains.run(truth[..40], 60)
+    assert decoded.emitted == truth.slice(0, 60)
+    assert (decoded.stats.verifies, decoded.stats.copied, decoded.stats.copies_accepted) == (3, 16, 16)
+    // A copy that leaves the reply after 8 tokens keeps those.
+    let prompt = truth.slice(0, 24)
+    prompt.append_copy(Vec.filled(30, 7))
+    let chains = Fakes.new(truth, always(15), false)
+    let decoded = chains.run(prompt, 60)
+    assert decoded.emitted == truth.slice(0, 60)
+    assert (decoded.stats.copied, decoded.stats.copies_accepted) == (16, 8)
+    let trees = Fakes.new(truth, always(15), true)
+    assert trees.run(truth, 60).stats.copied == 0
+    // The copy takes the place of drafts beside the chain, which stay without one.
+    let spare = Fakes.new(truth, always(15), false, 8)
+    let decoded = spare.run(truth, 33)
+    assert (decoded.stats.drafted, decoded.stats.copied) == (31, 16)
+    let spare = Fakes.new(truth, always(15), false, 8)
+    let decoded = spare.run([], 33)
+    assert (decoded.stats.drafted, decoded.stats.copied) == (46, 0)
+}
+
+test "stats count drafted and accepted tokens" {
+    let fakes = Fakes.new(truth(), [15, 4, 0], false)
+    let decoded = fakes.run([], 40)
+    let stats = decoded.stats
+    // Blocks accept 15, 4, 0, then 15; the fifth verify has no budget left for drafts and only
+    // yields the final token.
+    assert decoded.emitted.len() == 40
+    assert (stats.verifies, stats.drafted, stats.accepted) == (5, 60, 34)
+    assert stats.accepted + stats.verifies + 1 == 40
+}
+
+test "the budget caps drafts and nothing is fed past max tokens" {
+    let truth = truth()
+    // After a prompt that holds the reply, every chain goes on with a copy.
+    let cases: Vec<(bool, u64)> = [(false, 0), (true, 0), (false, 100)]
+    let budgets: Vec<u64> = [1, 2, 3, 16, 17, 18, 24, 32, 33, 34]
+    for (decoys, repeated) in cases {
+        for max_tokens in budgets {
+            let fakes = Fakes.new(truth, always(15), decoys)
+            let decoded = fakes.run(truth[..repeated], max_tokens)
+            assert decoded.emitted == truth.slice(0, max_tokens)
+            assert decoded.tokens == max_tokens
+            // Like plain decode, the last emitted token is never fed to the target.
+            assert fakes.deepest == PROMPT + max_tokens - 1
+        }
+    }
+}
+
+test "a stop inside an accepted block ends the turn there" {
+    let truth = truth()
+    // The 10th token is drafted, the 25th copied from the prompt.
+    let cases: Vec<(u64, u64)> = [(0, 9), (100, 24)]
+    for (repeated, stop) in cases {
+        let fakes = Fakes.new(truth, always(15), false)
+        let decoded = fakes.run(truth[..repeated], 60, .Some(truth[stop]))
+        assert decoded.emitted == truth.slice(0, stop + 1)
+        assert (decoded.tokens, decoded.end) == (stop + 1, .Done)
+    }
+}
+
+test "the drafter observes every kept row once in order" {
+    let truth = truth()
+    let trees = Fakes.new(truth, [2, 15, 0, 5], true)
+    let _ = trees.run([], 50)
+    assert trees.observes_in_order()
+    // Chains whose copies the target follows for 16 tokens and for 8.
+    let prompt = truth.slice(0, 32)
+    prompt.append_copy(Vec.filled(30, 7))
+    prompt.append_copy(truth.slice(32, 56))
+    let chains = Fakes.new(truth, always(15), false)
+    let _ = chains.run(prompt, 80)
+    assert chains.observed.slice(1, 3) == [(PROMPT, 32), (PROMPT + 32, 24)]
+    assert chains.observes_in_order()
+}

@@ -5,10 +5,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python=$(command -v "${PYTHON:-python3}")
-# A server may be running from target/release, and must not come back as this build.
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target/tests}
 export OUTSHINE_MODEL=${OUTSHINE_MODEL:-models/Muse-Glimmer-1.5-30B-NVFP4}
-export OUTSHINE_BINARY=$CARGO_TARGET_DIR/release/outshine-engine
+# A server may be running from target/outshine-engine, and must not come back as this build.
+export OUTSHINE_BINARY=$PWD/target/tests/outshine-engine
 suites=(integration kernels engine)
 case ${1:-} in
   integration | kernels | engine)
@@ -37,10 +36,11 @@ kernels() {
   "$OUTSHINE_BINARY" video "$OUTSHINE_MODEL" artifacts/moving-ball.mp4
   "$python" tests/vision_reference.py video
 }
-engine() { cargo test --release --locked -- --ignored --test-threads=1; }
+# Each test loads the model, so only one runs at a time.
+engine() { BLOOD_JOBS=1 blood test --release --tag gpu; }
 
 mkdir -p artifacts
-cargo build --release --locked
+tools/build.sh "$OUTSHINE_BINARY"
 failed=()
 for suite in "${suites[@]}"; do
   echo "== $suite"

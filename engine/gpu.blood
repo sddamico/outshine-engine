@@ -1,0 +1,358 @@
+namespace outshine.gpu
+
+/// `n` as the kernels count. They must not get a number that wrapped.
+@inline
+pub fn int(n: u64) -> i32 fails { outshine.Error } {
+    if n > MOST_COUNTED { fail .Invalid("$n is more than the kernels can count") }
+    n.to_i32()
+}
+
+const MOST_COUNTED: u64 = 0x7fff_ffff
+
+/// The first position of a pass and its rows. Kernels take positions modulo the slots of
+/// a ring, so one that wrapped would lie before the buffer.
+pub fn positions(pos: u64, rows: u64) -> (i32, i32) fails { outshine.Error } {
+    let _ = int(pos + rows)?
+    (int(pos)?, int(rows)?)
+}
+
+/// How many parts of `size` hold `n`.
+@inline
+pub fn parts(n: u64, size: u64) -> u64 {
+    if n % size == 0 { n / size } else { n / size + 1 }
+}
+
+/// `n` rounded up to a multiple of `of`.
+@inline
+pub fn padded(n: u64, of: u64) -> u64 { parts(n, of) * of }
+
+/// Bytes of the scales of `rows` x `k` NVFP4 values in the order that the FP4 Tensor Cores
+/// read, `scale_idx` in the kernels: blocks of 128 rows by four scales.
+pub fn swizzled_bytes(rows: u64, k: u64) -> u64 { padded(rows, 128) * padded(k / 16, 4) }
+
+/// What the last kernel that failed reported.
+@cold
+fn failure() -> outshine.Error needs { Kernels } {
+    .Failed(Kernels.error().to_str() ?? "the kernels failed without a reason")
+}
+
+@inline
+pub fn check(code: i32) needs { Kernels } fails { outshine.Error } {
+    if code != 0 { fail failure() }
+}
+
+/// What a kernel that returned `code` made. It leaves null when it fails.
+fn made(code: i32, place: Option<Address>) -> Address needs { Kernels } fails { outshine.Error } {
+    check(code)?
+    let .Some(address) = place else { fail failure() }
+    address
+}
+
+pub fn bf16(x: f32) -> u16 {
+    let bits = x.to_bits()
+    (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16).to_u16()
+}
+
+@inline
+pub fn from_bf16(x: u16) -> f32 { std.f32.from_bits(x.to_u32() << 16) }
+
+/// The BF16 values of `xs` as the GPU stores them.
+pub fn bf16_bytes(xs: [f32]) -> Vec<u8> {
+    let bytes: std.bytes.Bytes = .with_capacity(xs.len() * 2)
+    for x in xs { bytes.push_u16_le(bf16(x)) }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Storage {
+    Device
+    /// Host memory that kernels read.
+    Mapped
+    /// Host memory that only copies touch. It takes less time to allocate.
+    Pinned
+}
+
+/// A part of a `Memory`. It must not be used once that is closed.
+@derive(Copy, Eq, Show)
+pub struct Buffer {
+    priv start: Address
+    pub bytes: u64
+    pub storage: Storage
+}
+
+/// Buffers that live and end together.
+pub linear struct Memory { priv buffers: Vec<Buffer> }
+
+pub fn Memory.new() -> Memory { Memory { buffers: [] } }
+
+/// Bytes of all its buffers.
+pub fn Memory.bytes(m: Memory) -> u64 {
+    let bytes: u64 = 0
+    for b in m.buffers { bytes += b.bytes }
+    bytes
+}
+
+pub fn Memory.alloc(mut m: Memory, bytes: u64, storage: Storage = .Device) -> Buffer
+    needs { Kernels } fails { outshine.Error }
+{
+    outshine.ensure(bytes > 0) { "empty GPU allocation" }?
+    let start: Option<Address> = .None
+    let code = match storage {
+        .Device => Kernels.alloc(mut start, bytes)
+        .Mapped => Kernels.alloc_mapped(mut start, bytes)
+        .Pinned => Kernels.alloc_pinned(mut start, bytes)
+    }
+    let start = made(code, start) catch { e => fail e.during("cannot allocate ${parts(bytes, 1024)} KiB") }
+    let b = Buffer { start, bytes, storage }
+    m.buffers.push(b)
+    b
+}
+
+/// Room for `n` BF16 values.
+pub fn Memory.zeros(mut m: Memory, n: u64) -> Buffer needs { Kernels } fails { outshine.Error } {
+    m.alloc(n * 2)?
+}
+
+pub fn Memory.upload(mut m: Memory, data: [u8], storage: Storage = .Device) -> Buffer
+    needs { Kernels } fails { outshine.Error }
+{
+    let b = m.alloc(data.len(), storage)?
+    b.write(data)?
+    b
+}
+
+/// `xs` as BF16 values.
+pub fn Memory.floats(mut m: Memory, xs: [f32]) -> Buffer needs { Kernels } fails { outshine.Error } {
+    m.upload(bf16_bytes(xs))?
+}
+
+/// Takes over the buffers of `other`.
+pub fn Memory.absorb(mut m: Memory, move other: Memory) {
+    let Memory { buffers } = other
+    m.buffers.append_move(move buffers)
+}
+
+/// Frees the buffers. Each call waits for the kernels that may still use the memory.
+pub fn Memory.close(move m: Memory) needs { Kernels } {
+    let Memory { buffers } = m
+    for b in buffers {
+        match b.storage {
+            .Device => Kernels.free(b.start)
+            .Mapped => Kernels.free_mapped(b.start)
+            .Pinned => Kernels.free_pinned(b.start)
+        }
+    }
+}
+
+pub fn Buffer.p(b: Buffer) -> Address { b.start }
+
+/// Where an operand is that may be missing.
+fn place(b: Option<Buffer>) -> Option<Address> {
+    let .Some(present) = b else { return .None }
+    .Some(present.start)
+}
+
+pub fn Buffer.is_on_gpu(b: Buffer) -> bool { b.storage == .Device }
+
+/// The first `n` elements of two bytes are there, and an `int` can count them, as many
+/// kernels do.
+pub fn Buffer.fits(b: Buffer, n: u64) fails { outshine.Error } {
+    let _ = int(n)?
+    outshine.ensure(n * 2 <= b.bytes) { "GPU operation exceeds buffer" }?
+}
+
+/// Where `n` elements of two bytes from `first` on start, if they are there.
+pub fn Buffer.at(b: Buffer, first: u64, n: u64) -> Address fails { outshine.Error } {
+    b.bytes_at(first * 2, n * 2)?
+}
+
+pub fn Buffer.bytes_at(b: Buffer, offset: u64, len: u64) -> Address fails { outshine.Error } {
+    outshine.ensure(offset <= b.bytes && len <= b.bytes - offset) { "GPU operation exceeds buffer" }?
+    Address { raw: b.start.raw + offset }
+}
+
+/// `len` bytes of it from `offset` on.
+pub fn Buffer.part(b: Buffer, offset: u64, len: u64) -> Buffer fails { outshine.Error } {
+    Buffer { start: b.bytes_at(offset, len)?, bytes: len, ..b }
+}
+
+/// `n` elements of two bytes from `first` on.
+pub fn Buffer.elements(b: Buffer, first: u64, n: u64) -> Buffer fails { outshine.Error } {
+    b.part(first * 2, n * 2)?
+}
+
+pub fn Buffer.write(b: Buffer, data: [u8]) needs { Kernels } fails { outshine.Error } {
+    b.write_at(0, data)?
+}
+
+pub fn Buffer.write_at(b: Buffer, offset: u64, data: [u8]) needs { Kernels } fails { outshine.Error } {
+    let to = b.bytes_at(offset, data.len())?
+    check(Kernels.upload(to, data, data.len()))?
+}
+
+/// Its first `n` bytes.
+pub fn Buffer.read(b: Buffer, n: u64) -> Vec<u8> needs { Kernels } fails { outshine.Error } {
+    let from = b.bytes_at(0, n)?
+    let data: Vec<u8> = Vec.filled(n, 0)
+    check(Kernels.download(mut data, from, n))?
+    data
+}
+
+/// Its first `n` BF16 values.
+pub fn Buffer.to_floats(b: Buffer, n: u64) -> Vec<f32> needs { Kernels } fails { outshine.Error } {
+    let bytes = b.read(n * 2)?
+    let floats: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        floats.push(from_bf16(bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)))
+    }
+    floats
+}
+
+/// Reads host memory. No copy may still be writing to it.
+pub fn Buffer.peek(b: Buffer, offset: u64, mut data: [u8]) needs { Kernels } fails { outshine.Error } {
+    outshine.ensure(!b.is_on_gpu()) { "the host cannot read GPU memory" }?
+    let from = b.bytes_at(offset, data.len())?
+    let _ = Kernels.peek(mut data, from, data.len())
+}
+
+/// Writes host memory. No copy may still be reading it.
+pub fn Buffer.poke(b: Buffer, offset: u64, data: [u8]) needs { Kernels } fails { outshine.Error } {
+    outshine.ensure(!b.is_on_gpu()) { "the host cannot write GPU memory" }?
+    let to = b.bytes_at(offset, data.len())?
+    let _ = Kernels.poke(to, data, data.len())
+}
+
+/// Copies on the second stream.
+@derive(Copy, Eq)
+enum Aside {
+    Done
+    /// They may run next to one pass.
+    Queued
+    /// That pass is queued as well.
+    BesidePass
+}
+
+/// The time that the operations of each name took.
+struct Profile {
+    last: u64
+    nanoseconds: Map<str, u64>
+}
+
+/// What everything that runs passes needs.
+pub bundle Work = { Kernels, std.sys.Clock, std.Log }
+
+/// The CUDA context. Its methods launch the kernels.
+///
+/// Each method checks that the buffers hold what its kernel touches. C reads structs and arrays
+/// of the host before it returns, and reports shapes that it has no kernel for. No shape reaches
+/// it wrapped, as `int` refuses it, and `Buffer.fits` does the same for the products of a shape
+/// that kernels compute in an `int`.
+pub linear struct Gpu {
+    priv ctx: Address
+    pub lookup_storage: Storage
+    priv aside: Aside
+    priv profile: Option<Profile>
+}
+
+pub fn Gpu.new() -> Gpu needs { Kernels } fails { outshine.Error } {
+    let ctx: Option<Address> = .None
+    let code = Kernels.init(mut ctx)
+    Gpu { ctx: made(code, ctx)?, lookup_storage: .Device, aside: .Done, profile: .None }
+}
+
+pub fn Gpu.close(move g: Gpu) needs { Kernels } {
+    let Gpu { ctx, .. } = g
+    Kernels.destroy(ctx)
+}
+
+pub fn Gpu.sync(g: Gpu) needs { Kernels } fails { outshine.Error } { check(Kernels.sync())? }
+
+pub fn Gpu.free_bytes(g: Gpu) -> u64 needs { Kernels } fails { outshine.Error } {
+    let bytes: u64 = 0
+    check(Kernels.free_bytes(mut bytes))?
+    bytes
+}
+
+/// Attributes GPU time to the operations named by `mark`, waiting for the device at each one.
+/// The total is therefore longer than a normal run.
+pub fn Gpu.start_profile(mut g: Gpu) needs { Kernels, std.sys.Clock } fails { outshine.Error } {
+    g.sync()?
+    g.profile = .Some(Profile { last: std.sys.Clock.now(), nanoseconds: Map.new() })
+}
+
+/// The milliseconds of each operation.
+pub fn Gpu.finish_profile(mut g: Gpu) -> Vec<(str, f64)> {
+    let .Some(profile) = std.mem.replace(mut g.profile, .None) else { return [] }
+    let times: Vec<(str, f64)> = []
+    for name in profile.nanoseconds.keys_view() {
+        times.push((name.clone(), (profile.nanoseconds.lookup(name) ?? 0).to_f64() / 1e6))
+    }
+    times
+}
+
+pub fn Gpu.mark(mut g: Gpu, name: str) needs { Kernels, std.sys.Clock } fails { outshine.Error } {
+    let .Some(profile) = std.mem.replace(mut g.profile, .None) else { return }
+    g.sync()?
+    let now = std.sys.Clock.now()
+    let before = profile.nanoseconds.lookup(name) ?? 0
+    profile.nanoseconds.insert(name.clone(), before + (now - profile.last))
+    profile.last = now
+    g.profile = .Some(move profile)
+}
+
+/// Copies `n` elements.
+pub fn Gpu.transfer(g: Gpu, src: Buffer, src_offset: u64, dst: Buffer, dst_offset: u64, n: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    let from = src.at(src_offset, n)?
+    let to = dst.at(dst_offset, n)?
+    check(Kernels.copy(to, from, n * 2))?
+}
+
+/// Copies `rows` runs of `n` elements between buffers whose rows are `src_stride` and
+/// `dst_stride` elements apart.
+pub fn Gpu.copy_strided(
+    g: Gpu,
+    src: Buffer,
+    src_offset: u64,
+    src_stride: u64,
+    dst: Buffer,
+    dst_offset: u64,
+    dst_stride: u64,
+    n: u64,
+    rows: u64,
+) needs { Kernels } fails { outshine.Error } {
+    outshine.ensure(rows > 0 && n <= src_stride && n <= dst_stride) { "invalid strided copy" }?
+    let from = src.at(src_offset, (rows - 1) * src_stride + n)?
+    let to = dst.at(dst_offset, (rows - 1) * dst_stride + n)?
+    check(Kernels.copy_strided(to, dst_stride * 2, from, src_stride * 2, n * 2, rows))?
+}
+
+/// `copy_aside` copies what the work queued up to here leaves behind.
+pub fn Gpu.open_aside(g: Gpu) needs { Kernels } fails { outshine.Error } {
+    check(Kernels.open_aside())?
+}
+
+/// Copies on a second stream, next to the pass that is queued next. That one must not write to
+/// `src`; the passes after it wait, as `begin_pass` sees to.
+pub fn Gpu.copy_aside(mut g: Gpu, src: Buffer, src_offset: u64, dst: Buffer, dst_offset: u64, n: u64)
+    needs { Kernels } fails { outshine.Error }
+{
+    let from = src.at(src_offset, n)?
+    let to = dst.at(dst_offset, n)?
+    g.aside = .Queued
+    check(Kernels.copy_aside(to, from, n * 2))?
+}
+
+/// Holds back all that is queued from here on until those copies are done.
+pub fn Gpu.wait_aside(mut g: Gpu) needs { Kernels } fails { outshine.Error } {
+    if std.mem.replace(mut g.aside, .Done) != .Done { check(Kernels.wait_aside())? }
+}
+
+pub fn Gpu.begin_pass(mut g: Gpu) needs { Kernels } fails { outshine.Error } {
+    match g.aside {
+        .Done => {}
+        .Queued => { g.aside = .BesidePass }
+        .BesidePass => g.wait_aside()?
+    }
+}

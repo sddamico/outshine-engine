@@ -1,0 +1,131 @@
+/// A request repeats its own text: the wrapping of a tool call, a path, the lines an edit
+/// quotes. Where the last tokens occurred before, the tokens that followed them are drafts for
+/// what follows now.
+namespace outshine.copy
+
+/// Tokens two places share before one counts as an occurrence of the other.
+const MATCH: u64 = 8
+
+/// Latest occurrences compared for the one that shares most.
+const OCCURRENCES: u64 = 8
+
+/// Tokens compared between occurrences.
+const SHARED: u64 = 64
+
+/// The drafts a copy adds to a round. With a whole block they fill the 32 rows of every other
+/// pass, and fewer than half are accepted.
+const EXTENSION: u64 = 16
+
+/// The drafts it adds once `SHARED` tokens agree, as in a file written anew: most are accepted,
+/// and 64 rows take 2 ms more than 32.
+pub const LONG_EXTENSION: u64 = 48
+
+/// An odd number whose bits have no pattern, by which hashes of runs are multiplied.
+const MIXER: u64 = 0x9e37_79b9_7f4a_7c15
+
+/// Occurrences are known by the number of tokens up to their end. No run ends at 0, which
+/// stands for none.
+const NONE: u32 = 0
+
+/// The tokens of a request, prompt and reply, and where every run of `MATCH` of them occurs.
+pub struct Text {
+    priv tokens: Vec<u32>
+    /// The latest run at the place that the hash of each says. Others can share it, as finding out
+    /// here takes longer than passing over the few of them in `after`.
+    priv latest: Vec<u32>
+    /// For the run ending at each token, the one before it at the same place.
+    priv earlier: Vec<u32>
+}
+
+@overflow(wrap)
+fn hash_of(run: [u32]) -> u64 {
+    let hash: u64 = 0
+    for i in 0..MATCH / 2 {
+        let mixed = (hash ^ run[2 * i].to_u64() ^ (run[2 * i + 1].to_u64() << 32)) * MIXER
+        hash = mixed ^ (mixed >> 32)
+    }
+    hash
+}
+
+pub fn Text.new() -> Text { Text { tokens: [], latest: [NONE], earlier: [] } }
+
+/// Makes `ids` the text, keeping what is known of the tokens it shares with the last one unless
+/// forgetting the others takes longer than reading the shared ones again.
+pub fn Text.resume(mut t: Text, ids: [u32]) {
+    let shared = outshine.prompt.shared(t.tokens, ids)
+    if shared < t.tokens.len() - shared {
+        t = Text.new()
+        shared = 0
+    }
+    while t.tokens.len() > shared { t.pop() }
+    t.append(ids[shared..])
+}
+
+pub fn Text.push(mut t: Text, token: u32) { t.append([token]) }
+
+fn Text.append(mut t: Text, tokens: [u32]) {
+    let first = t.tokens.len() + 1
+    t.tokens.reserve(tokens.len())
+    for token in tokens { t.tokens.push(token) }
+    if t.tokens.len() > 2 * t.latest.len() {
+        let places: u64 = 1
+        while places < t.tokens.len() { places *= 2 }
+        t.latest = Vec.filled(places, NONE)
+        t.earlier.clear()
+        first = 1
+    }
+    t.earlier.reserve(t.tokens.len() - t.earlier.len())
+    for end in first..=t.tokens.len() {
+        t.earlier.push(if end < MATCH { NONE } else {
+            std.mem.replace(mut t.latest[t.place(t.tokens[end - MATCH..end])], end.to_u32())
+        })
+    }
+}
+
+/// Where `latest` has runs with the hash of `run`. The number of places is a power of two.
+fn Text.place(t: Text, run: [u32]) -> u64 { hash_of(run) & (t.latest.len() - 1) }
+
+fn Text.pop(mut t: Text) {
+    let end = t.tokens.len()
+    if end >= MATCH { t.latest[t.place(t.tokens[end - MATCH..end])] = t.earlier[end - 1] }
+    let _ = t.tokens.try_pop()
+    let _ = t.earlier.try_pop()
+}
+
+/// How many tokens `a` and `b` share at their ends.
+fn shared_at_end(a: [u32], b: [u32]) -> u64 {
+    let most = std.num.min(a.len(), b.len())
+    let n: u64 = 0
+    while n < most && a[a.len() - 1 - n] == b[b.len() - 1 - n] { n += 1 }
+    n
+}
+
+/// The tokens that followed the text and `drafts` where their end occurred before, at most
+/// `EXTENSION`, or `LONG_EXTENSION` in a long copy: of the latest occurrences, the one that
+/// shares most tokens with them. Empty without an occurrence.
+pub fn Text.after(t: Text, drafts: [u32]) -> [u32] {
+    let length = t.tokens.len()
+    let kept = std.num.min(length, SHARED.saturating_sub(drafts.len()))
+    let end: Vec<u32> = Vec.with_capacity(SHARED)
+    for token in t.tokens[length - kept..] { end.push(token) }
+    for token in drafts[drafts.len().saturating_sub(SHARED)..] { end.push(token) }
+    if end.len() < MATCH { return t.tokens[..0] }
+    let (most, best, seen): (u64, u64, u64) = (0, 0, 0)
+    let occurrence = t.latest[t.place(end[end.len() - MATCH..])].to_u64()
+    while occurrence > 0 && seen < OCCURRENCES {
+        let n = shared_at_end(t.tokens[..occurrence], end)
+        // Nothing follows the end of the text yet.
+        if n >= MATCH && occurrence < length {
+            seen += 1
+            // Among equals the latest, which comes first.
+            if n > most {
+                most = n
+                best = occurrence
+            }
+        }
+        occurrence = t.earlier[occurrence - 1].to_u64()
+    }
+    if seen == 0 { return t.tokens[..0] }
+    let extension = if most == SHARED { LONG_EXTENSION } else { EXTENSION }
+    t.tokens[best..std.num.min(length, best + extension)]
+}

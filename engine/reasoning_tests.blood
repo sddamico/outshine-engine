@@ -1,0 +1,57 @@
+namespace outshine.reasoning
+
+/// Whether the recent tokens inside passages that occur three times are a quarter.
+priv fn mostly_repeated(tokens: [u32]) -> bool {
+    let last = tokens.len() - PASSAGE
+    let repeated: Vec<bool> = Vec.filled(tokens.len(), false)
+    for start in tokens.len() - WINDOW..=last {
+        let passage = tokens[start..start + PASSAGE]
+        let copies: u64 = 0
+        for at in 0..=last { if tokens[at] == passage[0] && tokens[at..at + PASSAGE] == passage { copies += 1 } }
+        if copies >= 3 { for i in start..start + PASSAGE { repeated[i] = true } }
+    }
+    repeated.filter({ r => r }).len() >= WINDOW / 4
+}
+
+/// Passages of different lengths, each repeated a few times among new tokens.
+test "a loop is a quarter of repeated passages" {
+    verify.property(seed: 1, trials: 24) { mut tape =>
+        let next: u32 = 0
+        let tokens: Vec<u32> = []
+        for _ in 0..tape.uint_span(6, 11) {
+            let length = tape.uint_span(1, 199).to_u32()
+            for _ in 0..tape.uint_span(1, 4) { for i in 0..length { tokens.push(next + i) } }
+            next += length
+            for _ in 0..tape.pick(300) {
+                tokens.push(next)
+                next += 1
+            }
+        }
+        repeats(tokens) == (tokens.len() >= WINDOW && mostly_repeated(tokens))
+    }
+}
+
+/// What the guard forces next.
+priv fn control(p: outshine.prompt.Prompt, mut guard: ReasoningGuard) -> str {
+    let ids: Vec<u32> = []
+    while guard.next_control() is .Some(id) { ids.push(id) }
+    p.decode(ids)
+}
+
+test "repeated reasoning yields to a tool or answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let guard = ReasoningGuard.new(p)
+        for (header, loops) in [(" to=user", true), ("assistant to=Edit", true), ("assistant to=self", false)] {
+            for id in p.encode("$header<|message|>") { guard.observe(id) }
+            for i in 0..4096 { guard.observe(if loops { 123 } else { i.to_u32() + 100 }) }
+            guard.observe(p.token("<|eom|>")?)
+            assert control(p, mut guard) == ""
+        }
+        for id in p.encode(" to=self<|message|>") { guard.observe(id) }
+        for i in 0..2048 { guard.observe(50 + i.to_u32() % 111) }
+        assert control(p, mut guard) == "<|eom|><|start|>assistant"
+        for id in p.encode(" to=self<|message|>") { guard.observe(id) }
+        assert control(p, mut guard) == "<|eom|><|start|>assistant to=user<|message|>"
+    }
+}

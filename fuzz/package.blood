@@ -1,0 +1,10 @@
+Package {
+    name: "fuzz"
+    entry: "fuzz.main"
+    deps: [Dep {
+        name: "outshine", allow_ffi: true
+        caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    }]
+    // `tools/fuzz.sh` adds libFuzzer.
+    ffi: Ffi { symbols: ["fuzz_*"], common: Link { c_sources: ["harness.c"] } }
+}

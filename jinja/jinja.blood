@@ -1,0 +1,136 @@
+namespace jinja
+
+/// A template of a chat model, ready to render. It doesn't change, and threads can share it.
+///
+/// The language is the part of Jinja that such templates use, with the results that Rust's
+/// `minijinja` gives without `trim_blocks` and `lstrip_blocks`. [[Template.parse]] refuses
+/// everything else with the line it is on:
+///
+/// - statements: `if`, `for`, `set` (a name, or a field of a `namespace(..)`), and `macro`
+///   outside of other statements
+/// - operators: `and or not == != in + ~ is`, inline `if`, indexes and slices
+/// - filters: `default join length list lower replace trim`, and `sort` and `unique` with
+///   `case_sensitive=true`
+/// - tests: `boolean defined iterable mapping none sameas string`
+/// - methods: `get` and `items`. Others fail only when they are called, as templates ask for
+///   them first (`date.strftime is defined`), and so do unknown functions
+///
+/// All other filters and functions come from the caller, as a layer of [[Host]].
+///
+/// ```blood
+/// provide { Chat(tokens) } {
+///     let template = jinja.Template.parse(source)?
+///     let context = jinja.Context.new()
+///     context.set("tools", tools)
+///     context.set_list("messages", move messages)
+///     template.render(context)?
+/// }
+/// ```
+pub struct Template {
+    priv exprs: Vec<Expr>
+    /// The line that an error in each of `exprs` names.
+    priv lines: Vec<u32>
+    priv stmts: Vec<Stmt>
+    /// Statements of each body: places in `stmts`.
+    priv bodies: Vec<u32>
+    /// Arguments of calls and items of lists: places in `exprs`.
+    priv args: Vec<u32>
+    priv fields: Vec<Field>
+    priv targets: Vec<Slot>
+    priv fresh: Vec<Fresh>
+    priv macros: Vec<Macro>
+    /// Texts and names of the source, each of them once.
+    priv texts: Vec<str>
+    /// Items of the lists and mappings that are the same in every rendering.
+    priv items: Vec<Val>
+    priv inputs: Vec<Input>
+    priv slots: u32
+    priv body: Run
+}
+
+/// The filters and functions that a caller adds to the language.
+///
+/// `x | name` and `name(x)` ask the same of it, so its functions take one argument. The layer
+/// must know the same names while a template is parsed and while it renders. It can borrow what it
+/// needs, so threads don't share one: each calls a function that provides its own.
+///
+/// ```blood
+/// layer Chat(tokens: view Set<str>): jinja.Host {
+///     fn knows(name: str) -> bool { name == "tojson" || name == "raise_exception" }
+///     fn apply(name: str, given: jinja.Given) -> Option<str> fails { jinja.Refused } { .. }
+/// }
+/// ```
+pub service Host {
+    /// Whether templates can use `name`.
+    fn knows(name: str) -> bool
+    /// The text that `name` makes of `given`. `.None` is the text that `given` has anyway: it
+    /// isn't copied then.
+    fn apply(name: str, given: Given) -> Option<str> fails { Refused }
+}
+
+/// What a filter or function of a [[Host]] gets.
+@derive(Copy)
+pub enum Given {
+    /// A name or field that isn't there.
+    Undefined
+    Text(view str)
+    /// Anything else, with `null` for `none`.
+    Json(view std.json.Value)
+}
+
+/// Why a [[Host]] ends the rendering.
+pub struct Refused { pub reason: str }
+
+/// Why a template can't be parsed or rendered.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub detail: str
+    pub line: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Syntax
+    CannotUnpack
+    InvalidOperation
+    UndefinedValue
+    UnknownFunction
+    UnknownMethod
+}
+
+/// The message that `minijinja` has for `e` in a template called `name`.
+pub fn Error.text(e: Error, name: str) -> str {
+    let kind = match e.kind {
+        .Syntax => "syntax error"
+        .CannotUnpack => "cannot unpack"
+        .InvalidOperation => "invalid operation"
+        .UndefinedValue => "undefined value"
+        .UnknownFunction => "unknown function"
+        .UnknownMethod => "unknown method"
+    }
+    let detail = if e.detail.is_empty() { "" } else { ": ${e.detail}" }
+    "$kind$detail (in $name:${e.line})"
+}
+
+/// What a template can read, by name. It borrows the values.
+pub struct Context { priv given: Vec<Binding> }
+
+priv struct Binding {
+    name: str
+    value: Option<view std.json.Value>
+    /// The items, if it isn't one value.
+    items: Vec<view std.json.Value>
+}
+
+pub fn Context.new() -> Context { Context { given: [] } }
+
+/// Objects in `value` should have each key once: a template sees the last one.
+pub fn Context.set(mut c: Context, name: str, value: view std.json.Value) {
+    c.given.push(Binding { name: name.clone(), value: .Some(value), items: [] })
+}
+
+/// A list of values that aren't neighbors, such as messages from several places.
+pub fn Context.set_list(mut c: Context, name: str, move items: Vec<view std.json.Value>) {
+    c.given.push(Binding { name: name.clone(), value: .None, items })
+}

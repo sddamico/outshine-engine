@@ -1,0 +1,55 @@
+namespace bpe
+
+/// Tokens that are found in a text before anything else.
+struct Added {
+    texts: Vec<str>
+    /// Their numbers, sorted by text.
+    order: Vec<u32>
+    /// What all of them start with.
+    opening: str
+}
+
+fn Added.from_texts(move texts: Vec<str>) -> Added {
+    let order: Vec<u32> = Vec.from_fn(texts.len(), { i => i.to_u32() })
+    order.sort_by { a, b => std.bytes.cmp(texts[a], texts[b]) }
+    let opening: str = ""
+    if !order.is_empty() {
+        let first: view str = texts[order[0]]
+        let same = std.bytes.common_prefix_len(first, texts[order[order.len() - 1]])
+        opening = first[..first.floor_char_boundary(same)].clone()
+    }
+    Added { texts, order, opening }
+}
+
+/// The number of the longest token that `text` has at `at`.
+fn Added.longest(a: Added, text: [u8], at: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    // Those that have the first `same` bytes of the text.
+    let low: u64 = 0
+    let high = a.order.len()
+    let same: u64 = 0
+    while low < high {
+        let first = a.order[low].to_u64()
+        if a.texts[first].len() == same {
+            found = .Some(first)
+            low += 1
+        }
+        if at + same >= text.len() { break }
+        let next = text[at + same]
+        low = a.first_from(low, high, same, next.to_u32())
+        high = a.first_from(low, high, same, next.to_u32() + 1)
+        same += 1
+    }
+    found
+}
+
+/// The first of `order[low..high]` whose byte `at` is `least` or more.
+priv fn Added.first_from(a: Added, low: u64, high: u64, at: u64, least: u32) -> u64 {
+    let from = low
+    let to = high
+    while from < to {
+        let middle = (from + to) / 2
+        if a.texts[a.order[middle]].byte(at) < least { from = middle + 1 } else { to = middle }
+    }
+    from
+}

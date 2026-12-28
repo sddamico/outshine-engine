@@ -1,0 +1,217 @@
+namespace jinja
+
+/// Filters as the caller of a chat template has them.
+layer ChatHost: Host {
+    fn knows(name: str) -> bool {
+        name == "tojson" || name == "string" || name == "break_control_tokens" || name == "raise_exception"
+    }
+    fn apply(name: str, given: Given) -> Option<str> fails { Refused } {
+        match given {
+            .Undefined => if name == "tojson" { .Some("null") } else { .None }
+            .Text(text) => {
+                if name == "raise_exception" { fail Refused { reason: text.to_owned() } }
+                if name == "tojson" { return .Some(std.json.encode(text.to_owned())) }
+                if name == "string" { return .None }
+                let broken = text.to_owned()
+                for token in ["<|eot|>", "<|eom|>", "<|start|>", "<|patch|>"] {
+                    broken = std.text.replace(broken, token, "< ${token[1..token.len()]}")
+                }
+                .Some(broken)
+            }
+            .Json(value) => if name == "tojson" { .Some(python_json(value)) } else { .None }
+        }
+    }
+}
+
+/// `value` with a space after each comma and colon.
+fn python_json(value: std.json.Value) -> str {
+    let out = ""
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(if i == 0 { "" } else { ", " })
+                out.push(python_json(items[i]))
+            }
+            "[$out]"
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.push(if i == 0 { "" } else { ", " })
+                out.push(std.json.encode(keys[i].clone()))
+                out.push(": ")
+                out.push(python_json(values[i]))
+            }
+            "{$out}"
+        }
+        _ => std.json.encode(value.clone())
+    }
+}
+
+/// `t` for an object, whose fields are the names of the context.
+fn rendered(t: Template, object: std.json.Value) -> str needs { Host } fails { Error } {
+    let context = Context.new()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value: view std.json.Value = values[i]
+            context.set(keys[i], value)
+        }
+    }
+    t.render(context)?
+}
+
+fn text_or_message(result: Result<str, Error>) -> str {
+    match result {
+        .Ok(text) => text.clone()
+        .Err(e) => e.text("chat")
+    }
+}
+
+fn outcome(source: str, context: str) -> str fails { std.json.Bad } {
+    let object = std.json.Value.parse(context)?
+    provide { ChatHost } {
+        match try Template.parse(source) {
+            .Ok(template) => text_or_message(try rendered(template, object))
+            .Err(e) => e.text("chat")
+        }
+    }
+}
+
+/// `minijinja` 2.24.0 made the results of this table and the next one.
+test "a template means what it means in minijinja" {
+    let rows: Vec<(str, str, str)> = [
+        ("a  \n{%- if true -%}   \n  b {# c #}\n{% endif %}\n {#- x -#}  z\n{{ 'q' }}", "{}", "ab \nz\nq"),
+        ("{{ \"it's\" }} {{ 'a\\\\b\\'\\n' }}{{ -1 }}{{ [1, 'a', none, true, u] }}{{ {'k': 'v'} }}", "{}", "it's a\\b'\n-1[1, \"a\", None, True, undefined]{\"k\": \"v\"}"),
+        ("{{ x }} {{ y }} {{ z }} {{ w }} {{ n }} {{ [x, y] }}", "{\"x\": 1.0, \"y\": 1e21, \"z\": 18446744073709551615, \"w\": -1.5e-7, \"n\": null}", "1.0 1000000000000000000000.0 18446744073709551615 -0.00000015 None [1.0, 1e21]"),
+        ("{{ x }}", "{\"x\": {\"a\\n\": [\"\\\"\\\\\", {}, []]}}", "{\"a\\n\": [\"\\\"\\\\\", {}, []]}"),
+        ("{% set a = 'o' %}{% for x in [1, 2] %}[{{ a }}]{% if x == 1 %}{% set a = 'i' %}{% endif %}[{{ a }}]{% endfor %}{{ a }}", "{}", "[o][i][o][o]o"),
+        ("{% macro m(x, y='d') %}{{ x }}{{ y }}{{ g }}{% set g = 3 %}{{ g }}{% for i in [1, 2] %}{{ x }}{% set x = 7 %}{{ x }}{% endfor %}{{ x }}{% endmacro %}{% set g = 1 %}{% for g in [5] %}{{ m(1) }}|{{ m(y=2, x=u) }}|{{ m(1, u) }}{% endfor %}{{ g }}", "{}", "1d1317171|21377|1d13171711"),
+        ("{% macro a(x) %}<{{ x }}>{% endmacro %}{% macro b(x) %}{% for i in x %}{{ a(i) ~ a(a(i)) }}{% endfor %}{% endmacro %}{% set t = b(['p', 'q']) ~ '!' %}{{ t }}{{ t | length }}{{ t[1:-1] }}{{ t == b(['p', 'q']) + '!' }}", "{}", "<p><<p>><q><<q>>!17p><<p>><q><<q>>True"),
+        ("{% for i in [1, 2] %}{% for j in 'ab' %}{{ loop.index }}{% endfor %}{{ loop.index }}{{ loop.index0 }}{{ loop.first }}{{ loop.last }}{{ loop.length }};{% endfor %}", "{}", "1210TrueFalse2;1221FalseTrue2;"),
+        ("{% for k, v in x.items() %}{{ k }}={{ v }}{{ loop.last }},{% endfor %}{{ x.items() }}{% for k in x %}{{ k }}{% endfor %}{{ x | length }}{{ x | list }}", "{\"x\": {\"k\": 1, \"items\": \"m\"}}", "k=1False,items=mTrue,[[\"k\", 1], [\"items\", \"m\"]]kitems2[\"k\", \"items\"]"),
+        ("{% set a = [1] %}{% set b = a + [2] %}{% set c = a + [3] %}{% set d = b + c %}{{ [a, b, c, d, [] + a, x[1:] + x] }}", "{\"x\": [7, 8]}", "[[1], [1, 2], [1, 3], [1, 2, 1, 3], [1], [8, 7, 8]]"),
+        ("{% set ns = namespace(a=1, l=[]) %}{% for i in [1, 2, 3] %}{% set ns.a = ns.a + i %}{% set ns.l = ns.l + [i] %}{% set ns.b = i %}{% endfor %}{{ ns.a }}{{ ns.b }}{{ ns.c is defined }}{{ ns.l }}{{ ns['a'] }}{{ 'l' in ns }}", "{}", "73False[1, 2, 3]7True"),
+        ("{{ x.a }}{{ x['b'] }}{{ x[0] is defined }}{{ y[-1] }}{{ y[2] is defined }}{{ y[-3] is defined }}{{ y['a'] is defined }}{{ 'héy'[1] }}{{ 'héy'[-2] }}{{ 'abc'[3] is defined }}{{ none.a is defined }}{{ y[t] }}", "{\"x\": {\"a\": 1, \"b\": 2}, \"y\": [1, 2], \"t\": 1.0}", "12False2FalseFalseFalseééFalseFalse2"),
+        ("{{ 'héllo'[1:] }}{{ 'héllo'[:-3] }}{{ 'héllo'[-4:2] }}{{ 'ab'[5:] }}{{ 'ab'[2:1] }}{{ y[1:] }}{{ y[1:][0] }}{{ y[-2:][:1] }}{{ y[2:1] }}{{ u[1:] }}{{ (y[:-1] | list) }}", "{\"y\": [1, 2, 3]}", "éllohéé[2, 3]2[2][][][1, 2]"),
+        ("{{ 'a' in 'cat' }}{{ 1 in 'a1' }}{{ 1 in [true] }}{{ 'k' in x }}{{ 'v' in x }}{{ 'a' in u }}{{ [1] in [[1]] }}{{ 'b' not in ['a'] }}", "{\"x\": {\"k\": \"v\"}}", "TrueTrueTrueTrueFalseFalseTrueTrue"),
+        ("{{ 1 == x }}{{ true == 1 }}{{ '1' == 1 }}{{ none == u }}{{ y == [1, 2] }}{{ z == {'b': 2, 'a': 1} }}{{ z == {'b': 2, 'c': 1} }}{{ 'a' != 'b' }}", "{\"x\": 1.0, \"y\": [1, 2.0], \"z\": {\"a\": 1, \"b\": 2}}", "TrueTrueFalseFalseTrueTrueFalseTrue"),
+        ("{{ [] or 'e' }}{{ 'a' and 'b' }}{{ 0 or none }}{{ not [] }}{{ 'x' if u }}{{ 1 if u else 2 if 0 else 3 }}{{ not 1 == 2 }}{{ x and 1 }}", "{\"x\": 0.0}", "ebNoneTrue3True0.0"),
+        ("{{ u is defined }}{{ none is defined }}{{ none is none }}{{ u is none }}{{ 'a' is string }}{{ x is mapping }}{{ [] is mapping }}{{ u is iterable }}{{ 'a' is iterable }}{{ 1 is iterable }}{{ false is boolean }}{{ 0 is boolean }}{{ x is not mapping }}", "{\"x\": {}}", "FalseTrueTrueFalseTrueTrueFalseTrueTrueFalseTrueFalseFalse"),
+        ("{{ false is sameas false }}{{ 0 is sameas false }}{{ x is sameas x }}{{ x is sameas y }}{{ 'a' is sameas 'a' }}{{ 1 is sameas z }}", "{\"x\": [1], \"y\": [1], \"z\": 1.0}", "TrueFalseTrueFalseTrueFalse"),
+        ("{{ u | default('q') }}{{ '' | default('q') }}{{ '' | default('q', true) }}{{ none | default('q') }}", "{}", "qqNone"),
+        ("{{ x | trim }}|{{ 5 | trim }}|{{ ' a' ~ 'b ' | trim }}|{{ '  ' | trim }}|{{ 'ÀB' | lower }}{{ 'aXbXX' | replace('X', '--') }}{{ 15 | replace(5, none) }}", "{\"x\": \"\\u0085\\u00a0 a\\u3000\\u2028\"}", "a|5| ab||àba--b----1None"),
+        ("{{ ['b', 'A', 'a', 'b'] | unique(case_sensitive=true) | sort(case_sensitive=true) | join(',') }}{{ ['a', none, u, 1] | join('-') }}{{ 'abc' | join('-') }}{{ 'é日' | length }}{{ [] | join(',') }}", "{}", "A,a,ba-None--1a-b-c2"),
+        ("{{ x.get('a') }}{{ x.get('b') }}{{ x.get('b', 3) }}{{ x.get('get') }}{{ {'a': 1}.get('a') }}{{ {'a': 1}.items() }}", "{\"x\": {\"a\": 1, \"get\": 2}}", "1None321[[\"a\", 1]]"),
+        ("{{ x | tojson }}{{ u | tojson }}{{ [1, 'a', none, {'b': true}] | tojson }}{{ 'a' ~ 'b' | tojson }}", "{\"x\": [{\"a\": null}, \"\\\"\"]}", "[{\"a\": null}, \"\\\"\"]null[1, \"a\", null, {\"b\": true}]a\"b\""),
+        ("{{ f('a') if f is defined else 'no f' }}{{ x.f('a') if x.f is defined else 'no x.f' }}", "{\"x\": {}}", "no fno x.f"),
+    ]
+    for (source, context, want) in rows { std.test.assert_eq(source, outcome(source, context)?, want) }
+}
+
+test "an error says what and where as minijinja does" {
+    let rows: Vec<(str, str, str)> = [
+        ("a\n{{ x.a.b }}", "{\"x\": {}}", "undefined value (in chat:2)"),
+        ("{{\n none\n .foo\n .bar }}", "{}", "undefined value (in chat:2)"),
+        ("{{ u['a'] is defined }}", "{}", "undefined value (in chat:1)"),
+        ("{{ 'a'\n  + 1 }}", "{}", "invalid operation: tried to use + operator on unsupported types string and number (in chat:2)"),
+        ("{% macro m(x) %}\n{{ x.y.z }}\n{% endmacro %}\n\n{{ m({}) }}", "{}", "undefined value (in chat:2)"),
+        ("{% for a in x %}{% endfor %}", "{\"x\": 1}", "invalid operation: number is not iterable (in chat:1)"),
+        ("\n{% for a,\n  b in x %}{% endfor %}", "{\"x\": [\"ab\"]}", "cannot unpack: value is not iterable (in chat:2)"),
+        ("{% for a, b in x %}{% endfor %}", "{\"x\": [[\"a\", \"b\", \"c\"]]}", "cannot unpack: sequence of wrong length (expected 2, got 3) (in chat:1)"),
+        ("{% set x = 1 %}\n{% set x.a = 1 %}", "{}", "invalid operation: can only assign to namespaces, not number (in chat:2)"),
+        ("{{ foo('a') }}", "{}", "unknown function: foo is unknown (in chat:1)"),
+        ("{{ foo('a') }}", "{\"foo\": 1}", "invalid operation: value of type number is not callable (in chat:1)"),
+        ("{{ x.strftime('a') }}", "{\"x\": {\"strftime\": \"a\"}}", "invalid operation: value of type string is not callable (in chat:1)"),
+        ("{{ x.strftime('a') }}", "{\"x\": []}", "unknown method: sequence has no method named strftime (in chat:1)"),
+        ("{{ x.get('a') }}", "{\"x\": \"s\"}", "unknown method: string has no method named get (in chat:1)"),
+        ("{{ x.items() }}", "{}", "unknown method: undefined has no method named items (in chat:1)"),
+        ("{{ 1 in 5 }}", "{}", "invalid operation: cannot perform a containment check on this value (in chat:1)"),
+        ("{{ x[1:] }}", "{\"x\": {\"a\": 1}}", "invalid operation: value of type map cannot be sliced (in chat:1)"),
+        ("{{ 5 | length }}", "{}", "invalid operation: cannot calculate length of value of type number (in chat:1)"),
+        ("{{ 5 | join('-') }}", "{}", "invalid operation: cannot join value of type number (in chat:1)"),
+        ("{{ 5 | list }}", "{}", "invalid operation: cannot convert value to list (in chat:1)"),
+        ("{{ raise_exception('no\\nway ' ~ x) }}", "{\"x\": [1.5]}", "invalid operation: no\nway [1.5] (in chat:1)"),
+    ]
+    for (source, context, want) in rows { std.test.assert_eq(source, outcome(source, context)?, want) }
+}
+
+test "what the language doesn't have is refused with its line" {
+    let rows: Vec<(str, str)> = [
+        ("{% block a %}", "syntax error: unexpected `block`, expected `set`, `if`, `for` or `macro` (in chat:1)"),
+        ("\n{{ x | nofilter }}", "syntax error: unknown filter `nofilter` (in chat:2)"),
+        ("{{ x is\n notest }}", "syntax error: unknown test `notest` (in chat:2)"),
+        ("{{ 'abc }}", "syntax error: unexpected end of a string (in chat:1)"),
+        ("{{ 'a\\qb' }}", "syntax error: unknown escape in a string (in chat:1)"),
+        ("a {# b", "syntax error: unexpected end of a comment (in chat:1)"),
+        ("{% if x %}\n", "syntax error: unexpected `end of the template`, expected `endif` (in chat:1)"),
+        ("{% if x %}{% else %}{% elif y %}{% endif %}", "syntax error: unexpected `elif`, expected `set`, `if`, `for` or `macro` (in chat:1)"),
+        ("{% endif %}", "syntax error: unexpected `endif`, expected `set`, `if`, `for` or `macro` (in chat:1)"),
+        ("{{ x", "syntax error: unexpected end of the template, expected `}}` (in chat:1)"),
+        ("{{ }}", "syntax error: unexpected `}}`, expected a value (in chat:1)"),
+        ("{{ x ? }}", "syntax error: unexpected character (in chat:1)"),
+        ("{{ 1 < 2 }}", "syntax error: unexpected `<`, expected the end of the tag (in chat:1)"),
+        ("{{ 1 * 2 }}", "syntax error: unexpected `*`, expected the end of the tag (in chat:1)"),
+        ("{{ 1.5 }}", "syntax error: unexpected `5`, expected a name (in chat:1)"),
+        ("{{ 1 == 1 == 1 }}", "syntax error: unexpected `==`, expected only one comparison (in chat:1)"),
+        ("{{ x[::2] }}", "syntax error: unexpected `:`, expected a value (in chat:1)"),
+        ("{{ (1, 2) }}", "syntax error: unexpected `,`, expected `)` (in chat:1)"),
+        ("{{ {'a': x} }}", "syntax error: a mapping must have constant texts as keys, and constant values (in chat:1)"),
+        ("{{ if }}", "syntax error: unexpected `if`, expected a name (in chat:1)"),
+        ("{% set x %}a{% endset %}", "syntax error: unexpected `%}`, expected `=` (in chat:1)"),
+        ("{% for x in y if x %}{% endfor %}", "syntax error: unexpected `if`, expected the end of the tag (in chat:1)"),
+        ("{{ loop.cycle }}{% for x in y %}{{ loop.cycle }}{% endfor %}", "syntax error: unexpected `cycle`, expected a field of `loop` (in chat:1)"),
+        ("{% if x %}{% macro m() %}{% endmacro %}{% endif %}", "syntax error: unexpected `macro`, expected it outside of other statements (in chat:1)"),
+        ("{{ m() }}\n{% macro m() %}{% endmacro %}", "syntax error: the macro `m` is called before it (in chat:2)"),
+        ("{% macro m() %}{% endmacro %}{{ m }}", "syntax error: the macro `m` isn't called (in chat:1)"),
+        ("{% macro m(a) %}{% endmacro %}{{ m(1, 2) }}", "syntax error: `m` doesn't take these arguments (in chat:1)"),
+        ("{% macro m(a) %}{% endmacro %}{{ m(b=2) }}", "syntax error: `m` doesn't take these arguments (in chat:1)"),
+        ("{% macro m(a=x) %}{% endmacro %}", "syntax error: the default of a parameter must be a constant (in chat:1)"),
+        ("{{ x | sort }}", "syntax error: `sort` needs `case_sensitive=true` (in chat:1)"),
+        ("{{ x | default }}", "syntax error: `default` doesn't take these arguments (in chat:1)"),
+        ("{{ x.get() }}", "syntax error: `get` doesn't take these arguments (in chat:1)"),
+        ("{{ raise_exception() }}", "syntax error: `raise_exception` doesn't take these arguments (in chat:1)"),
+    ]
+    for (source, want) in rows { std.test.assert_eq(source, outcome(source, "{}")?, want) }
+}
+
+/// Characters of one to four bytes.
+fn any_chars(mut t: std.Tape) -> Vec<str> {
+    let chars: Vec<str> = []
+    for _ in 0..t.pick(9) { chars.push(["a", "é", "日", "🙂"][t.pick(4)].clone()) }
+    chars
+}
+
+/// Where `index` is in `count` items, or the nearest end.
+fn place(index: i64, count: u64) -> u64 {
+    let end = count.to_i64()
+    std.num.clamp(if index < 0 { index + end } else { index }, 0, end).to_u64()
+}
+
+fn between(chars: Vec<str>, from: i64, to: i64) -> Vec<str> {
+    let first = place(from, chars.len())
+    chars.slice(first, std.num.max(first, place(to, chars.len())))
+}
+
+test "slices and indexes count characters and items from either end" {
+    verify.property(seed: 7, trials: 400) { mut t =>
+        let chars = any_chars(mut t)
+        let (a, b) = (t.pick(22).to_i64() - 11, t.pick(22).to_i64() - 11)
+        let text = std.text.join(chars, "")
+        let context = "{\"x\":${std.json.encode(text)},\"y\":${std.json.encode(chars)}}"
+        let part = std.text.join(between(chars, a, b), "")
+        let rest = between(between(chars, a, std.i64.MAX), 0, b)
+        let one = if a < chars.len().to_i64() && a + chars.len().to_i64() >= 0 { chars[place(a, chars.len())].clone() } else { "" }
+        let source = "{{ x[$a:$b] }}|{{ x[$a:][:$b] }}|{{ x[$a] }}|{{ y[$a:$b] | join('') }}|{{ y[$a:][:$b] | join('') }}|{{ y[$a] }}"
+        let all = "$part|${std.text.join(rest, "")}|$one"
+        (try outcome(source, context)).ok() == .Some("$all|$all")
+    }
+}
+
+test "a number in full is the same number" {
+    verify.property(seed: 11, trials: 1000) { mut t =>
+        let x = std.num.parse_f64("${t.pick(1000000)}.${t.pick(1000)}e${t.pick(600).to_i64() - 300}") ?? 0.0
+        let short = ""
+        std.text.push_f64_shortest(mut short, x)
+        let full = in_full(short)
+        !full.contains("e") && full.contains(".") && (std.num.parse_f64(full) ?? -1.0) == x
+    }
+}

@@ -1,0 +1,153 @@
+namespace bpe
+
+/// The one pattern that `Tokenizer` can split text with. `word_end` matches it.
+const PATTERN: str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`
+const HEAD: u8 = 1
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`
+const TAIL: u8 = 2
+/// `[^\r\n\p{L}\p{N}]`
+const LEAD: u8 = 4
+/// `[^\s\p{L}\p{N}]`
+const SIGN: u8 = 8
+/// `\p{N}`
+const DIGIT: u8 = 16
+/// `\s`
+const SPACE: u8 = 32
+/// `[\r\n]`
+const BREAK: u8 = 64
+
+/// The sets above that each class of tools/classes.py is in.
+const SETS: [u8; 8] = [
+    LEAD | SIGN,
+    HEAD,
+    TAIL,
+    HEAD | TAIL,
+    HEAD | TAIL | LEAD | SIGN,
+    DIGIT,
+    SPACE | LEAD,
+    SPACE | BREAK,
+]
+
+/// The sets that each code point is in. A text touches only the parts that its scripts take.
+priv fn sets() -> Vec<u8> {
+    let sets: Vec<u8> = Vec.with_capacity(0x110000)
+    for i in 0..RUNS.len() {
+        let end: u64 = if i + 1 < RUNS.len() { (RUNS[i + 1] >> 3).to_u64() } else { 0x110000 }
+        sets.resize_u8(end, SETS[RUNS[i] & 7])
+    }
+    sets
+}
+
+@derive(Copy)
+priv struct Char {
+    sets: u8
+    /// Where the next one starts.
+    end: u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn char_at(sets: [u8], text: [u8], at: u64) -> Char {
+    let b = text[at].to_u32()
+    if b < 0x80 { return Char { sets: sets[b], end: at + 1 } }
+    let c = text[at + 1].to_u32() & 0x3f
+    if b < 0xe0 { return Char { sets: sets[(b & 0x1f) << 6 | c], end: at + 2 } }
+    let d = c << 6 | (text[at + 2].to_u32() & 0x3f)
+    if b < 0xf0 { return Char { sets: sets[(b & 0xf) << 12 | d], end: at + 3 } }
+    let e = d << 6 | (text[at + 3].to_u32() & 0x3f)
+    Char { sets: sets[(b & 7) << 18 | e], end: at + 4 }
+}
+
+/// Where the run of characters in `set` ends that starts at `at`.
+@inline(always)
+priv fn run_end(sets: [u8], text: [u8], at: u64, to: u64, set: u8) -> u64 {
+    let end = at
+    while end < to {
+        let char = char_at(sets, text, end)
+        if char.sets & set == 0 { break }
+        end = char.end
+    }
+    end
+}
+
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)?`, for which a long s is one too.
+@inline
+priv fn contraction_end(text: [u8], at: u64, to: u64) -> u64 {
+    if at + 1 >= to || text[at] != '\'' { return at }
+    let a = text[at + 1]
+    let small = a | 0x20
+    if small == 's' || small == 't' || small == 'm' || small == 'd' { return at + 2 }
+    if at + 2 >= to { return at }
+    let b = text[at + 2]
+    let then = b | 0x20
+    let two = (small == 'r' || small == 'v') && then == 'e' || small == 'l' && then == 'l'
+    if two || a == 0xc5 && b == 0xbf { at + 3 } else { at }
+}
+
+/// Where a match of the first two alternatives ends that takes no `LEAD`, and whose letters
+/// start at `at`. `at` itself if there are none.
+@inline
+priv fn letters_end(sets: [u8], text: [u8], at: u64, to: u64, lead_is_mark: bool) -> u64 {
+    // The first alternative needs a last letter in `TAIL`. Where none follows the run of
+    // `HEAD`, it gives back what it took up to the last one that is in both.
+    let both: u64 = at
+    let end = at
+    while end < to {
+        let char = char_at(sets, text, end)
+        if char.sets & HEAD == 0 {
+            if char.sets & TAIL != 0 { return run_end(sets, text, char.end, to, TAIL) }
+            break
+        }
+        end = char.end
+        if char.sets & TAIL != 0 { both = end }
+    }
+    // A mark in front would do for the first alternative, before the second gets its turn.
+    if both > at || lead_is_mark { both } else { end }
+}
+
+/// Where the match of `PATTERN` ends that starts at `at` in `text[..to]`, as the regex engine
+/// finds it: the first alternative that matches, not the longest.
+@inline
+priv fn word_end(sets: [u8], text: [u8], at: u64, to: u64) -> u64 {
+    let first = char_at(sets, text, at)
+    let is_letter = first.sets & (HEAD | TAIL) != 0
+    if first.sets & LEAD == 0 {
+        if is_letter { return contraction_end(text, letters_end(sets, text, at, to, false), to) }
+    } else {
+        let end = letters_end(sets, text, first.end, to, is_letter)
+        if end > first.end || is_letter { return contraction_end(text, end, to) }
+    }
+    if first.sets & DIGIT != 0 {
+        let end = first.end
+        for _ in 0..2 {
+            if end == to { break }
+            let char = char_at(sets, text, end)
+            if char.sets & DIGIT == 0 { break }
+            end = char.end
+        }
+        return end
+    }
+    let signs = if text[at] == ' ' { first.end } else { at }
+    let end = run_end(sets, text, signs, to, SIGN)
+    if end > signs {
+        while end < to && (text[end] == '\n' || text[end] == '\r' || text[end] == '/') { end += 1 }
+        return end
+    }
+    space_end(sets, text, at, to)
+}
+
+/// `\s*[\r\n]+|\s+(?!\S)|\s+`
+priv fn space_end(sets: [u8], text: [u8], at: u64, to: u64) -> u64 {
+    let line: u64 = at
+    let last = at
+    let end = at
+    while end < to {
+        let char = char_at(sets, text, end)
+        if char.sets & SPACE == 0 { break }
+        last = end
+        end = char.end
+        if char.sets & BREAK != 0 { line = end }
+    }
+    if line > at { line } else if end == to || last == at { end } else { last }
+}

@@ -1,0 +1,690 @@
+/// Muse Glimmer 1.5 `DFlash2` drafter.
+///
+/// The drafter fills in a block of `block_size` rows (the anchor token followed by mask tokens) in
+/// one bidirectional pass through five decoder layers. Its attention reads a sliding ring of
+/// context K/V projected from the target's hidden features, and each layer wraps attention and MLP
+/// in a grouped dynamic convolution along the block. The target head proposes the top candidates
+/// of every row, and a low-rank selector scores each candidate after each possible predecessor.
+/// The draft is the tree of that lattice's likeliest paths.
+///
+/// Semantics follow vLLM `qwen3_dflash2.py` / `dflash2/speculator.py` and llama.cpp
+/// `models/dflash2.cpp`: block tokens embed through the target's raw token table (without the
+/// target's embedding norm), and context rows go through `fc` and `hidden_norm` straight into each
+/// layer's K/V projection.
+namespace outshine.draft
+
+@derive(std.Json)
+struct Config {
+    hidden_size: u64
+    intermediate_size: u64
+    num_hidden_layers: u64
+    num_attention_heads: u64
+    num_key_value_heads: u64
+    head_dim: u64
+    rms_norm_eps: f32
+    rope_parameters: RopeConfig
+    vocab_size: u64
+    sliding_window: u64
+    is_causal: bool
+    layer_types: Vec<str>
+    dflash_config: DFlashConfig
+}
+
+@derive(Copy, std.Json)
+struct RopeConfig { rope_theta: f32 }
+
+@derive(std.Json)
+struct DFlashConfig {
+    block_size: u64
+    mask_token_id: u32
+    target_layer_ids: Vec<u64>
+    conv_kernel_size: u64
+    conv_group_size: u64
+    selector_rank: u64
+    selector_top_k: u64
+}
+
+/// Code widths of the copies that stand in for the drafter's matrices. On recorded replies 4 bits
+/// everywhere draft as far as the originals, and 3 bits in the MLP lose 0.6% of the accepted
+/// drafts for a quarter less to read.
+const HEAD_BITS: i32 = 1
+
+const MLP_BITS: i32 = 3
+
+const PROJECTION_BITS: i32 = 4
+
+/// Draft blocks that one pass fills in. The low-bit products of two take little longer than those
+/// of one.
+const PASS_BLOCKS: u64 = 2
+
+/// Blocks that wait for the host at most.
+const LANES: u64 = outshine.model.VERIFY_ROWS / outshine.gpu.TREE_ROWS
+
+/// Only the shapes that the kernels are written for, and that fit the target.
+fn Config.check(c: Config, target: outshine.model.TextConfig) fails { outshine.Error } {
+    let d = c.dflash_config
+    let taps: Vec<u64> = Vec.from_fn(outshine.model.TAPS, { tap => outshine.model.tap_layer(tap) })
+    outshine.ensure(
+        c.hidden_size == 6656 && c.hidden_size == target.hidden_size
+            && d.target_layer_ids == taps && c.vocab_size == target.vocab_size
+            && c.num_hidden_layers == 5 && c.num_attention_heads == 32
+            && c.num_key_value_heads == 8 && c.sliding_window == 2048 && d.conv_group_size == 16
+            && d.conv_kernel_size == 2 && d.selector_rank == 256 && c.head_dim == 128
+            && !c.is_causal && c.layer_types.len() == c.num_hidden_layers
+            && c.layer_types.all({ t => t == "sliding_attention" })
+            && d.block_size == outshine.speculative.BLOCK && d.selector_top_k == 16,
+    ) { "unsupported DFlash2 drafter configuration" }?
+    outshine.ensure(d.mask_token_id.to_u64() < target.vocab_size) {
+        "mask token outside the target vocabulary"
+    }?
+}
+
+fn Config.heads(c: Config) -> outshine.gpu.Heads {
+    outshine.gpu.Heads { queries: c.num_attention_heads, keys: c.num_key_value_heads, dim: c.head_dim }
+}
+
+fn Config.convolution(c: Config) -> outshine.gpu.Convolution {
+    let d = c.dflash_config
+    outshine.gpu.Convolution { width: c.hidden_size, taps: d.conv_kernel_size, group: d.conv_group_size }
+}
+
+/// Rows of the matrix that projects the deltas of a convolution.
+fn Config.deltas(c: Config) -> u64 {
+    2 * c.dflash_config.conv_kernel_size * (c.hidden_size / c.dflash_config.conv_group_size)
+}
+
+/// Grouped dynamic convolution. `projection` yields the deltas of its rows to `base`.
+@derive(Copy)
+struct Conv {
+    base: outshine.gpu.Buffer
+    projection: outshine.lowbit.Lowbit
+}
+
+@derive(Copy)
+struct Layer {
+    input_norm: outshine.gpu.Buffer
+    post_attn_norm: outshine.gpu.Buffer
+    attn_conv: Conv
+    mlp_conv: Conv
+    q: outshine.lowbit.Lowbit
+    k: outshine.lowbit.Lowbit
+    v: outshine.lowbit.Lowbit
+    o: outshine.lowbit.Lowbit
+    context_k: outshine.model.Matrix
+    context_v: outshine.model.Matrix
+    q_norm: outshine.gpu.Buffer
+    k_norm: outshine.gpu.Buffer
+    gate: outshine.lowbit.Lowbit
+    up: outshine.lowbit.Lowbit
+    down: outshine.lowbit.Lowbit
+}
+
+/// Activations of a pass over up to `PASS_BLOCKS` draft blocks.
+@derive(Copy)
+struct Block {
+    tokens: outshine.gpu.Buffer
+    x: outshine.gpu.Buffer
+    normalized: outshine.gpu.Buffer
+    convolved: outshine.gpu.Buffer
+    deltas: outshine.gpu.Buffer
+    q: outshine.gpu.Buffer
+    k: outshine.gpu.Buffer
+    v: outshine.gpu.Buffer
+    attn: outshine.gpu.Buffer
+    attn_workspace: outshine.gpu.Buffer
+    projected: outshine.gpu.Buffer
+    gate: outshine.gpu.Buffer
+    up: outshine.gpu.Buffer
+    product: outshine.gpu.Buffer
+    operands: outshine.gpu.Buffer
+    screen_scores: outshine.gpu.Buffer
+    screen_workspace: outshine.gpu.Buffer
+    /// The best tokens after each row but the first, and their scores.
+    top_ids: outshine.gpu.Buffer
+    top_scores: outshine.gpu.Buffer
+    /// The selector's hidden state `[rows, rank]`.
+    selector_hidden: outshine.gpu.Buffer
+    /// What the host reads of each of `LANES` blocks: the candidates `[BLOCK, top_k]`, their scores
+    /// and what each adds after every candidate of the step before, `[BLOCK, top_k, top_k]`.
+    lattices: outshine.gpu.Buffer
+}
+
+/// Keys and values of one layer.
+@derive(Copy)
+struct Kv {
+    keys: outshine.gpu.Buffer
+    values: outshine.gpu.Buffer
+}
+
+/// Activations of the context rows that a verify pass kept.
+struct ContextRows {
+    hidden: outshine.gpu.Buffer
+    kv: Vec<Kv>
+}
+
+pub linear struct Draft {
+    priv memory: outshine.gpu.Memory
+    priv config: Config
+    priv fc: outshine.model.Matrix
+    priv hidden_norm: outshine.gpu.Buffer
+    priv norm: outshine.gpu.Buffer
+    priv selector_projection: outshine.model.Matrix
+    /// The target head's low-bit copy, when memory allowed one.
+    priv head_screen: Option<outshine.lowbit.Lowbit>
+    priv selector: outshine.gpu.Selector
+    priv layers: Vec<Layer>
+    priv block: Block
+    priv rows: ContextRows
+    priv capacity: u64
+    priv vocab: u64
+}
+
+/// The last emitted token of a conversation, whose drafts it needs.
+pub struct Anchor {
+    pub context: Context
+    /// Right after the observed context.
+    pub position: u64
+    pub token: u32
+    pub noise: outshine.sampling.Noise
+}
+
+/// What the drafter knows of one conversation: the K/V of the target's features, in a ring for
+/// each layer. The drafter owns their memory.
+pub struct Context {
+    priv kv: Vec<Kv>
+    priv capacity: u64
+    priv width: u64
+    /// Positions `first..observed` hold target context.
+    priv first: u64
+    priv observed: u64
+}
+
+/// Oldest position in the context of a sequence that continues at `position`.
+pub fn Context.oldest(c: Context, position: u64) -> u64 {
+    if position > c.observed { return position }
+    let oldest = std.num.max(c.first, c.observed.saturating_sub(c.capacity))
+    std.num.min(oldest, position)
+}
+
+pub fn Context.ring_kv(c: Context) -> Vec<outshine.model.Rows> {
+    let rows: Vec<outshine.model.Rows> = Vec.with_capacity(2 * c.kv.len())
+    for kv in c.kv {
+        rows.push(outshine.model.Rows { buffer: kv.keys, slots: c.capacity, width: c.width })
+        rows.push(outshine.model.Rows { buffer: kv.values, slots: c.capacity, width: c.width })
+    }
+    rows
+}
+
+/// The model continues at `position`. What it reads from there may never reach the drafter, whose
+/// later rows belong to another continuation.
+pub fn Context.rewind(mut c: Context, position: u64) {
+    if position < c.observed {
+        c.first = c.oldest(position)
+        c.observed = position
+    }
+}
+
+/// Takes over what `other` knows of the first `tokens` tokens.
+pub fn Context.copy_from(mut c: Context, gpu: outshine.gpu.Gpu, other: Context, tokens: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let (to, from) = (c.ring_kv(), other.ring_kv())
+    for i in 0..to.len() { gpu.transfer(from[i].buffer, 0, to[i].buffer, 0, from[i].slots * from[i].width)? }
+    c.first = other.first
+    c.observed = other.observed
+    c.rewind(tokens)
+}
+
+pub fn Context.resume_from(mut c: Context, position: u64, first: u64) {
+    c.observed = position
+    c.first = std.num.min(first, position)
+}
+
+/// Loads tensors of the drafter's checkpoint.
+struct Loader { ck: outshine.checkpoint.Checkpoint }
+
+fn Loader.vector(mut l: Loader, mut memory: outshine.gpu.Memory, name: str, shape: [u64], storage: outshine.gpu.Storage = .Device)
+    -> outshine.gpu.Buffer needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    let info = l.ck.info(name)?
+    outshine.ensure(info.dtype == .Bf16 && info.shape == shape) {
+        "draft tensor $name must be BF16 ${shape.to_vec()}, found ${info.dtype} ${info.shape}"
+    }?
+    l.ck.upload(mut memory, name, storage)?
+}
+
+fn Loader.matrix(
+    mut l: Loader,
+    gpu: outshine.gpu.Gpu,
+    mut memory: outshine.gpu.Memory,
+    name: str,
+    format: outshine.model.Format,
+    rows: u64,
+    cols: u64,
+) -> outshine.model.Matrix needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
+    let m = outshine.model.Matrix.load(mut l.ck, gpu, mut memory, name)?
+    outshine.ensure(m.format == format && m.input_scale.is_none() && m.rows == rows && m.cols == cols) {
+        "draft matrix $name has an unexpected format or shape ${m.rows}x${m.cols}"
+    }?
+    m
+}
+
+/// A low-bit copy of a matrix, without the matrix.
+fn Loader.copy_of(
+    mut l: Loader,
+    gpu: outshine.gpu.Gpu,
+    mut memory: outshine.gpu.Memory,
+    name: str,
+    format: outshine.model.Format,
+    bits: i32,
+    rows: u64,
+    cols: u64,
+) -> outshine.lowbit.Lowbit needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
+    let original = outshine.gpu.Memory.new()
+    defer outshine.gpu.Memory.close(move original)
+    let m = l.matrix(gpu, mut original, name, format, rows, cols)?
+    outshine.lowbit.Lowbit.fit(mut memory, m, bits)?
+}
+
+fn Loader.conv(mut l: Loader, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory, c: Config, name: str) -> Conv
+    needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    let shape: Vec<u64> = [2, c.dflash_config.conv_kernel_size, c.hidden_size]
+    Conv {
+        base: l.vector(mut memory, "$name.base_kernel", shape)?,
+        projection: l.copy_of(
+            gpu, mut memory, "$name.kernel_projection", .Bf16, PROJECTION_BITS, c.deltas(), c.hidden_size,
+        )?,
+    }
+}
+
+fn Loader.layer(mut l: Loader, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory, c: Config, i: u64) -> Layer
+    needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim)
+    let (hidden, inter) = (c.hidden_size, c.intermediate_size)
+    let base = "layers.$i"
+    let context_k = l.matrix(gpu, mut memory, "$base.self_attn.k_proj", .Nvfp4, kvh * dim, hidden)?
+    let context_v = l.matrix(gpu, mut memory, "$base.self_attn.v_proj", .Nvfp4, kvh * dim, hidden)?
+    Layer {
+        input_norm: l.vector(mut memory, "$base.input_layernorm.weight", [hidden])?,
+        post_attn_norm: l.vector(mut memory, "$base.post_attention_layernorm.weight", [hidden])?,
+        attn_conv: l.conv(gpu, mut memory, c, "$base.attention_conv")?,
+        mlp_conv: l.conv(gpu, mut memory, c, "$base.mlp_conv")?,
+        q: l.copy_of(gpu, mut memory, "$base.self_attn.q_proj", .Nvfp4, PROJECTION_BITS, qh * dim, hidden)?,
+        k: outshine.lowbit.Lowbit.fit(mut memory, context_k, PROJECTION_BITS)?,
+        v: outshine.lowbit.Lowbit.fit(mut memory, context_v, PROJECTION_BITS)?,
+        o: l.copy_of(gpu, mut memory, "$base.self_attn.o_proj", .Nvfp4, PROJECTION_BITS, hidden, qh * dim)?,
+        context_k: context_k.with_swizzled_scales(gpu, mut memory)?,
+        context_v: context_v.with_swizzled_scales(gpu, mut memory)?,
+        q_norm: l.vector(mut memory, "$base.self_attn.q_norm.weight", [dim])?,
+        k_norm: l.vector(mut memory, "$base.self_attn.k_norm.weight", [dim])?,
+        gate: l.copy_of(gpu, mut memory, "$base.mlp.gate_proj", .Nvfp4, MLP_BITS, inter, hidden)?,
+        up: l.copy_of(gpu, mut memory, "$base.mlp.up_proj", .Nvfp4, MLP_BITS, inter, hidden)?,
+        down: l.copy_of(gpu, mut memory, "$base.mlp.down_proj", .Nvfp4, MLP_BITS, hidden, inter)?,
+    }
+}
+
+/// `head_rows` is what the target's head has.
+fn Block.new(c: Config, mut memory: outshine.gpu.Memory, head_rows: u64) -> Block
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let heads = c.heads()
+    let (hidden, inter) = (c.hidden_size, c.intermediate_size)
+    let rows = PASS_BLOCKS * outshine.speculative.BLOCK
+    let (top_k, rank) = (c.dflash_config.selector_top_k, c.dflash_config.selector_rank)
+    let workspace = outshine.gpu.draft_attention_workspace(heads, c.sliding_window, outshine.speculative.BLOCK)?
+    Block {
+        tokens: memory.alloc(rows * 4)?,
+        x: memory.zeros(rows * hidden)?,
+        normalized: memory.zeros(rows * hidden)?,
+        convolved: memory.zeros(rows * hidden)?,
+        deltas: memory.zeros(rows * c.deltas())?,
+        q: memory.zeros(rows * heads.queries * heads.dim)?,
+        k: memory.zeros(rows * heads.keys * heads.dim)?,
+        v: memory.zeros(rows * heads.keys * heads.dim)?,
+        attn: memory.zeros(rows * heads.queries * heads.dim)?,
+        attn_workspace: memory.alloc(workspace)?,
+        projected: memory.zeros(rows * hidden)?,
+        gate: memory.zeros(rows * inter)?,
+        up: memory.zeros(rows * inter)?,
+        product: memory.zeros(rows * inter)?,
+        operands: memory.alloc(outshine.lowbit.Lowbit.operand_bytes(rows, inter)?)?,
+        screen_scores: memory.alloc(rows * head_rows * 4)?,
+        screen_workspace: memory.alloc(outshine.gpu.screen_topk_workspace(rows)?)?,
+        top_ids: memory.alloc(rows * top_k * 4)?,
+        top_scores: memory.alloc(rows * top_k * 4)?,
+        selector_hidden: memory.zeros(rows * rank)?,
+        lattices: memory.alloc(LANES * lattice_words(top_k) * 4)?,
+    }
+}
+
+/// Words that a block takes in `Block.lattices`.
+fn lattice_words(top_k: u64) -> u64 { outshine.speculative.BLOCK * top_k * (2 + top_k) }
+
+pub fn Draft.load(root: str, model: outshine.model.Model) -> Draft
+    needs { outshine.gpu.Work, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
+{
+    let c = outshine.checkpoint.json<Config>(std.path.join(root, "config.json"))?
+    c.check(model.config)?
+    let (head, embed) = (model.head, model.embed)
+    outshine.ensure(
+        head.format == .Nvfp4 && head.input_scale.is_none() && head.cols == c.hidden_size
+            && embed.format == .Nvfp4 && embed.input_scale.is_none(),
+    ) { "DFlash2 needs the target's W4A16 token embedding and output head" }?
+    let l = Loader { ck: outshine.checkpoint.Checkpoint.open(root)? }
+    let memory = outshine.gpu.Memory.new()
+    errdefer outshine.gpu.Memory.close(move memory)
+    let (hidden, rank) = (c.hidden_size, c.dflash_config.selector_rank)
+    let fc = l.matrix(model.gpu, mut memory, "fc", .Nvfp4, hidden, outshine.model.TAPS * hidden)?
+    let codebook: Vec<u64> = [c.vocab_size, rank]
+    let storage = model.gpu.lookup_storage
+    let selector = outshine.gpu.Selector {
+        predecessor: l.vector(mut memory, "candidate_selector.predecessor_codebook", codebook, storage)?,
+        successor: l.vector(mut memory, "candidate_selector.successor_codebook", codebook, storage)?,
+        vocab: c.vocab_size,
+        rank,
+    }
+    let layers: Vec<Layer> = Vec.with_capacity(c.num_hidden_layers)
+    let kv: Vec<Kv> = Vec.with_capacity(c.num_hidden_layers)
+    let size = outshine.speculative.BLOCK * c.num_key_value_heads * c.head_dim
+    for i in 0..c.num_hidden_layers {
+        layers.push(l.layer(model.gpu, mut memory, c, i)?)
+        kv.push(Kv { keys: memory.zeros(size)?, values: memory.zeros(size)? })
+    }
+    let rows = ContextRows { hidden: memory.zeros(outshine.speculative.BLOCK * hidden)?, kv }
+    let block = Block.new(c, mut memory, head.rows)?
+    let swizzled = fc.with_swizzled_scales(model.gpu, mut memory)?
+    let hidden_norm = l.vector(mut memory, "hidden_norm.weight", [hidden])?
+    let norm = l.vector(mut memory, "norm.weight", [hidden])?
+    let projection = l.matrix(model.gpu, mut memory, "candidate_selector.hidden_projection", .Bf16, rank, hidden)?
+    model.gpu.sync()?
+    std.Log.info("DFlash2 drafter loaded", [
+        .Uint("layers", layers.len()), .Uint("block", outshine.speculative.BLOCK),
+        .Uint("top_k", c.dflash_config.selector_top_k),
+    ])
+    Draft {
+        memory,
+        capacity: std.num.max(model.ring_slots, c.sliding_window),
+        vocab: std.num.min(c.vocab_size, head.rows),
+        config: c,
+        fc: swizzled,
+        hidden_norm,
+        norm,
+        selector_projection: projection,
+        head_screen: .None,
+        selector,
+        layers,
+        block,
+        rows,
+    }
+}
+
+pub fn Draft.close(move d: Draft) needs { outshine.gpu.Kernels } {
+    let Draft { memory, .. } = d
+    outshine.gpu.Memory.close(move memory)
+}
+
+/// Fits the low-bit copy of the target's head that `propose` lists its candidates from, if media
+/// keep their room. Everything else that stays on the GPU, but for the target's own copy, must be
+/// loaded by now. Returns whether there is a copy.
+pub fn Draft.screen_head(mut d: Draft, model: outshine.model.Model) -> bool
+    needs { outshine.gpu.Work } fails { outshine.Error }
+{
+    if d.head_screen.is_none() {
+        d.head_screen = outshine.lowbit.fit_head(model.gpu, mut d.memory, model.head, HEAD_BITS)?
+    }
+    d.head_screen.is_some()
+}
+
+/// Empty GPU memory for a conversation, which the drafter keeps until it is closed.
+pub fn Draft.add_context(mut d: Draft) -> Context needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    let width = d.config.num_key_value_heads * d.config.head_dim
+    let kv: Vec<Kv> = Vec.with_capacity(d.layers.len())
+    for _ in 0..d.layers.len() {
+        kv.push(Kv { keys: d.memory.zeros(d.capacity * width)?, values: d.memory.zeros(d.capacity * width)? })
+    }
+    Context { kv, capacity: d.capacity, width, first: 0, observed: 0 }
+}
+
+/// Projects `rows` rows of the target features of the model's last pass, from row `first_row` on,
+/// into every layer's context K/V. They are the last tokens of a sequence of `position`. Earlier
+/// positions the drafter never saw stay out of its context.
+pub fn Draft.observe(
+    d: Draft,
+    mut context: Context,
+    model: outshine.model.Model,
+    position: u64,
+    first_row: u64,
+    rows: u64,
+) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    if rows == 0 { return }
+    outshine.ensure(rows <= position) { "observed rows precede the sequence" }?
+    let start = position - rows
+    let (features, available) = model.draft_features()?
+    outshine.ensure(first_row + rows <= available) { "observed rows exceed the target features" }?
+    let g = model.gpu
+    let hidden = d.config.hidden_size
+    let width = d.fc.cols
+    if rows > outshine.speculative.BLOCK {
+        let idle = model.idle()?
+        let own = Kv { keys: idle.k, values: idle.v }
+        g.quant4_terms(features, first_row, idle.terms, rows, width)?
+        outshine.model.multiply_terms(g, [outshine.model.Product { matrix: d.fc, out: idle.hidden }], idle.terms, rows)?
+        d.normalize_features(g, idle.hidden, rows)?
+        g.quant4_terms(idle.hidden, 0, idle.terms, rows, hidden)?
+        for i in 0..d.layers.len() {
+            let products = [
+                outshine.model.Product { matrix: d.layers[i].context_k, out: own.keys },
+                outshine.model.Product { matrix: d.layers[i].context_v, out: own.values },
+            ]
+            outshine.model.multiply_terms(g, products, idle.terms, rows)?
+            d.store(g, context, i, own, start, rows)?
+        }
+    } else {
+        let own = d.rows
+        let from = features.elements(first_row * width, rows * width)?
+        g.gemm4(d.fc.product(own.hidden)?, from, hidden, rows, width)?
+        d.normalize_features(g, own.hidden, rows)?
+        let products: Vec<outshine.gpu.Product> = Vec.with_capacity(2 * d.layers.len())
+        for i in 0..d.layers.len() {
+            products.push(d.layers[i].context_k.product(own.kv[i].keys)?)
+            products.push(d.layers[i].context_v.product(own.kv[i].values)?)
+        }
+        g.draft_kv(products, own.hidden, rows, hidden)?
+        for i in 0..d.layers.len() { d.store(g, context, i, own.kv[i], start, rows)? }
+    }
+    context.first = context.oldest(start)
+    context.observed = start + rows
+}
+
+fn Draft.normalize_features(d: Draft, gpu: outshine.gpu.Gpu, x: outshine.gpu.Buffer, rows: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    gpu.norm(x, .Some(d.hidden_norm), x, rows, d.config.hidden_size, d.config.rms_norm_eps)?
+}
+
+/// Appends `rows` rows of layer `i` from position `start` on to the rings of `context`.
+fn Draft.store(d: Draft, gpu: outshine.gpu.Gpu, context: Context, i: u64, kv: Kv, start: u64, rows: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let c = d.config
+    let (heads, dim) = (c.num_key_value_heads, c.head_dim)
+    gpu.norm(kv.keys, .Some(d.layers[i].k_norm), kv.keys, rows * heads, dim, c.rms_norm_eps)?
+    gpu.rope_rows(kv.keys, 0, rows, heads, dim, start, c.rope_parameters.rope_theta)?
+    let ring = context.kv[i]
+    gpu.cache_rows(kv.keys, kv.values, ring.keys, ring.values, start, rows, d.capacity, heads * dim)?
+}
+
+/// Observes a chunk of a prompt of `end` tokens unless its rows leave the drafter's window before
+/// the prompt ends.
+pub fn Draft.observe_prompt(
+    d: Draft,
+    mut context: Context,
+    model: outshine.model.Model,
+    position: u64,
+    rows: u64,
+    end: u64,
+) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    if position + 2 * d.config.sliding_window <= end { return }
+    d.observe(mut context, model, position, 0, rows)?
+}
+
+/// Drafts a tree of continuations of each anchor. The trees fit the context limit and lean to the
+/// tokens that the noise of the samplers' next draws favors.
+pub fn Draft.propose(d: Draft, model: outshine.model.Model, anchors: [Anchor]) -> Vec<outshine.speculative.Tree>
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    outshine.ensure(anchors.len() <= LANES) { "too many draft trees" }?
+    let first: u64 = 0
+    while first < anchors.len() {
+        let next = std.num.min(first + PASS_BLOCKS, anchors.len())
+        d.fill_blocks(model, anchors[first..next], first)?
+        first = next
+    }
+    let block = outshine.speculative.BLOCK
+    let top_k = d.config.dflash_config.selector_top_k
+    let size = lattice_words(top_k)
+    let read = d.block.lattices.read(anchors.len() * size * 4)?
+    let trees: Vec<outshine.speculative.Tree> = Vec.with_capacity(anchors.len())
+    for i in 0..anchors.len() {
+        let anchor = anchors[i]
+        // The tree fills its part of a verify pass, which must fit the context.
+        let pass = std.num.min(outshine.gpu.TREE_ROWS, model.max_context.saturating_sub(anchor.position))
+        let steps = std.num.min(block - 1, pass.saturating_sub(1))
+        if steps == 0 {
+            trees.push(outshine.speculative.Tree.new(anchor.token))
+            continue
+        }
+        let lattice = Lattice { words: read[i * size * 4..(i + 1) * size * 4], block, steps, top_k }
+        trees.push(lattice.grow(anchor.token, pass, { step, token => anchor.noise.of(step, token) }))
+    }
+    trees
+}
+
+/// One pass over the blocks of up to `PASS_BLOCKS` anchors, whose lattices go to `lattices` from
+/// number `first` on.
+fn Draft.fill_blocks(d: Draft, model: outshine.model.Model, anchors: [Anchor], first: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let c = d.config
+    let ids: std.bytes.Bytes = .new()
+    for a in anchors {
+        outshine.ensure(a.position == a.context.observed) {
+            "draft context ends at ${a.context.observed} but the model is at ${a.position}"
+        }?
+        ids.push_u32_le(a.token)
+        for _ in 1..outshine.speculative.BLOCK { ids.push_u32_le(c.dflash_config.mask_token_id) }
+    }
+    let g = model.gpu
+    let b = d.block
+    let rows = anchors.len() * outshine.speculative.BLOCK
+    let (hidden, inter, eps) = (c.hidden_size, c.intermediate_size, c.rms_norm_eps)
+    let heads = c.heads()
+    b.tokens.write(ids)?
+    g.embed_rows(model.embed.weight, model.embed.scales()?, model.embed.global, b.x, b.tokens, rows, hidden)?
+    for i in 0..d.layers.len() {
+        let l = d.layers[i]
+        g.norm(b.x, .Some(l.input_norm), b.normalized, rows, hidden, eps)?
+        d.conv_in(g, l.attn_conv, b.normalized, rows)?
+        multiply([(l.q, b.q), (l.k, b.k), (l.v, b.v)], b.convolved, b.operands, rows)?
+        g.norm(b.q, .Some(l.q_norm), b.q, rows * heads.queries, heads.dim, eps)?
+        g.norm(b.k, .Some(l.k_norm), b.k, rows * heads.keys, heads.dim, eps)?
+        for block in 0..anchors.len() { d.attend(g, block * outshine.speculative.BLOCK, anchors[block], i)? }
+        multiply([(l.o, b.projected)], b.attn, b.operands, rows)?
+        d.conv_out(g, l.attn_conv, b.projected, rows)?
+        g.norm(b.x, .Some(l.post_attn_norm), b.normalized, rows, hidden, eps)?
+        d.conv_in(g, l.mlp_conv, b.normalized, rows)?
+        multiply([(l.gate, b.gate), (l.up, b.up)], b.convolved, b.operands, rows)?
+        g.element(b.gate, .Some(b.up), b.product, rows * inter, .SwiGlu)?
+        multiply([(l.down, b.projected)], b.product, b.operands, rows)?
+        d.conv_out(g, l.mlp_conv, b.projected, rows)?
+    }
+    g.norm(b.x, .Some(d.norm), b.normalized, rows, hidden, eps)?
+    d.select(model, anchors, first)?
+}
+
+/// Attention of the block of `anchor`, whose rows start at `row`, in layer `i`.
+fn Draft.attend(d: Draft, gpu: outshine.gpu.Gpu, row: u64, anchor: Anchor, i: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let c = d.config
+    let b = d.block
+    let heads = c.heads()
+    let (rows, theta, pos) = (outshine.speculative.BLOCK, c.rope_parameters.rope_theta, anchor.position)
+    gpu.rope_rows(b.q, row, rows, heads.queries, heads.dim, pos, theta)?
+    gpu.rope_rows(b.k, row, rows, heads.keys, heads.dim, pos, theta)?
+    let (queries, keys) = (heads.queries * heads.dim, heads.keys * heads.dim)
+    let of_block = outshine.gpu.AttentionRows {
+        q: b.q.elements(row * queries, rows * queries)?,
+        k: b.k.elements(row * keys, rows * keys)?,
+        v: b.v.elements(row * keys, rows * keys)?,
+        gate: b.gate,
+        out: b.attn.elements(row * queries, rows * queries)?,
+    }
+    let ring = anchor.context.kv[i]
+    gpu.draft_attention(
+        of_block, ring.keys, ring.values, b.attn_workspace, pos, rows, d.capacity, c.sliding_window,
+        anchor.context.first, heads,
+    )?
+}
+
+/// Lists the candidates for every row and scores each after each of the step before.
+fn Draft.select(d: Draft, model: outshine.model.Model, anchors: [Anchor], first: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let g = model.gpu
+    let b = d.block
+    let hidden = d.config.hidden_size
+    let block = outshine.speculative.BLOCK
+    let rows = anchors.len() * block
+    let (top_k, rank) = (d.config.dflash_config.selector_top_k, d.selector.rank)
+    g.matmul16(d.selector_projection.weight, b.normalized, b.selector_hidden, rank, rows, hidden)?
+    // A block's first row is the anchor; the others predict the drafted tokens. The rows from the
+    // first block's second on are listed in one go.
+    let drafted = b.normalized.elements(hidden, (rows - 1) * hidden)?
+    let head = outshine.lowbit.screened(model.head, d.head_screen, d.vocab)?
+    g.screen_topk(head, drafted, rows - 1, top_k, b.screen_scores, b.screen_workspace, b.top_scores, b.top_ids)?
+    // Counted in elements of two bytes, as buffers are. An id and a score take two each.
+    let (listed, steps) = (block * top_k * 2, block - 1)
+    for i in 0..anchors.len() {
+        let row = i * block
+        let lattice = (first + i) * lattice_words(top_k) * 2
+        let (from, len) = (row * top_k * 2, steps * top_k * 2)
+        g.transfer(b.top_ids, from, b.lattices, lattice, len)?
+        g.transfer(b.top_scores, from, b.lattices, lattice + listed, len)?
+        let states = b.selector_hidden.elements((row + 1) * rank, steps * rank)?
+        let candidates = b.top_ids.elements(from, len)?
+        let transitions = b.lattices.elements(lattice + 2 * listed, len * top_k)?
+        g.transitions(d.selector, states, candidates, top_k, steps, anchors[i].token, transitions)?
+    }
+}
+
+/// Products of `n` BF16 rows at `x` with copies of one width and code size.
+fn multiply(
+    copies: [(outshine.lowbit.Lowbit, outshine.gpu.Buffer)],
+    x: outshine.gpu.Buffer,
+    operands: outshine.gpu.Buffer,
+    n: u64,
+) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+    let products: Vec<outshine.lowbit.Product> = Vec.with_capacity(copies.len())
+    for (copy, out) in copies { products.push(outshine.lowbit.Product { copy, out }) }
+    outshine.lowbit.multiply(products, x, operands, n)?
+}
+
+/// Projects the convolution's deltas from `x` and convolves it into `block.convolved`; the deltas
+/// stay in `block.deltas` for `conv_out`.
+fn Draft.conv_in(d: Draft, gpu: outshine.gpu.Gpu, conv: Conv, x: outshine.gpu.Buffer, rows: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let b = d.block
+    multiply([(conv.projection, b.deltas)], x, b.operands, rows)?
+    gpu.convolve(x, b.deltas, conv.base, b.convolved, rows, d.config.convolution(), .In)?
+}
+
+fn Draft.conv_out(d: Draft, gpu: outshine.gpu.Gpu, conv: Conv, x: outshine.gpu.Buffer, rows: u64)
+    needs { outshine.gpu.Kernels } fails { outshine.Error }
+{
+    let b = d.block
+    gpu.convolve(x, b.deltas, conv.base, b.x, rows, d.config.convolution(), .Out)?
+}

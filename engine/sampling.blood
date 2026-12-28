@@ -1,0 +1,267 @@
+/// Target sampling shared by ordinary decode and `DFlash2` verification.
+namespace outshine.sampling
+
+/// The likeliest next tokens after a row of the target, best first. Those whose logit exceeds
+/// `limit` are the best of the vocabulary; no other token's does.
+@derive(Eq)
+pub struct Ranked {
+    pub top: Vec<outshine.gpu.Candidate>
+    pub limit: f32
+}
+
+/// `top` are the best of the vocabulary.
+pub fn Ranked.exact(move top: Vec<outshine.gpu.Candidate>) -> Ranked {
+    Ranked { top, limit: std.f32.NEG_INFINITY }
+}
+
+/// Draws by the Gumbel-max rule: the token of the nucleus whose logit plus noise is largest,
+/// which takes each token with its probability. The noise depends only on the seed, the number of
+/// the draw and the token, so a drafter can read it before the target has any logits.
+pub struct Sampler {
+    pub guard: Option<outshine.reasoning.ReasoningGuard>
+    priv noise: Noise
+    priv top_p: f32
+    priv top_k: u64
+}
+
+/// What draws add to logits from the next one on. There is none at temperature 0, which is greedy.
+@derive(Copy)
+pub struct Noise {
+    priv temperature: f32
+    priv seed: u64
+    priv drawn: u64
+}
+
+@inline
+@overflow(wrap)
+fn mix(z: u64) -> u64 {
+    let a = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
+
+/// `SplitMix64` hash of the three keys of a token's noise.
+@overflow(wrap)
+pub fn noise_bits(seed: u64, draw: u64, token: u32) -> u64 {
+    mix(mix(seed + draw * 0x9e37_79b9_7f4a_7c15) ^ token.to_u64())
+}
+
+/// Standard Gumbel noise.
+fn gumbel(seed: u64, draw: u64, token: u32) -> f32 {
+    let uniform = ((noise_bits(seed, draw, token) >> 11).to_f64() + 0.5) / 9007199254740992.0
+    (-std.f64.ln(-std.f64.ln(uniform))).to_f32()
+}
+
+/// The token with the largest logit, and of several the one with the largest id.
+pub fn likeliest(logits: [f32]) -> u32 fails { outshine.Error } {
+    outshine.ensure(!logits.is_empty()) { "no logits" }?
+    let best: u64 = 0
+    for id in 1..logits.len() {
+        if logits[id] >= logits[best] { best = id }
+    }
+    best.to_u32()
+}
+
+pub fn Sampler.new(temperature: f32, top_p: f32, top_k: u64, seed: u64) -> Sampler {
+    Sampler { guard: .None, noise: Noise { temperature, seed, drawn: 0 }, top_p, top_k }
+}
+
+/// What the draw `ahead` draws from now adds to the logit of `token` before it takes the largest
+/// of the nucleus. Zero when greedy.
+pub fn Noise.of(n: Noise, ahead: u64, token: u32) -> f32 {
+    if n.temperature == 0.0 { return 0.0 }
+    n.temperature * gumbel(n.seed, n.drawn + ahead, token)
+}
+
+pub fn Sampler.noise(s: Sampler) -> Noise { s.noise }
+
+pub fn Sampler.greedy(s: Sampler) -> bool { s.noise.temperature == 0.0 }
+
+pub fn Sampler.can_verify(s: Sampler) -> bool { s.greedy() || s.top_k <= outshine.gpu.TOP }
+
+/// By falling logit. The stable order of the CUDA top-k where BF16 logits tie.
+fn better(a: outshine.gpu.Candidate, b: outshine.gpu.Candidate) -> bool {
+    a.logit > b.logit || (a.logit == b.logit && a.id < b.id)
+}
+
+/// Logits that `best_of` looks at together, as few of them are among the best.
+const GLANCE: u64 = 64
+
+/// The `k` best tokens, best first.
+fn best_of(logits: [f32], k: u64) -> Vec<outshine.gpu.Candidate> {
+    // A heap whose first candidate is the worst.
+    let heap: Vec<outshine.gpu.Candidate> = Vec.with_capacity(k)
+    for id in 0..k {
+        heap.push(outshine.gpu.Candidate { logit: logits[id], id: id.to_u32() })
+        let i = id
+        while i > 0 && better(heap[(i - 1) / 2], heap[i]) {
+            heap.swap(i, (i - 1) / 2)
+            i = (i - 1) / 2
+        }
+    }
+    let first = k
+    while first < logits.len() {
+        let next = std.num.min(first + GLANCE, logits.len())
+        // Of equals the lower id is better, so later ones have to exceed the worst. Without a way
+        // out of the loop it runs on vectors.
+        let worst = heap[0].logit
+        let is_better: u32 = 0
+        for logit in logits[first..next] { is_better |= if logit > worst { 1 } else { 0 } }
+        if is_better != 0 {
+            for id in first..next {
+                if logits[id] > heap[0].logit {
+                    heap[0] = outshine.gpu.Candidate { logit: logits[id], id: id.to_u32() }
+                    sink(mut heap)
+                }
+            }
+        }
+        first = next
+    }
+    heap.sort_unstable_by { a, b => if better(a, b) { Ordering.Less } else { Ordering.Greater } }
+    heap
+}
+
+/// Moves the first candidate down to where no worse one follows it.
+fn sink(mut heap: Vec<outshine.gpu.Candidate>) {
+    let i: u64 = 0
+    loop {
+        let worst = i
+        for child in 2 * i + 1..std.num.min(2 * i + 3, heap.len()) {
+            if better(heap[worst], heap[child]) { worst = child }
+        }
+        if worst == i { return }
+        heap.swap(i, worst)
+        i = worst
+    }
+}
+
+pub fn Sampler.sample(mut s: Sampler, logits: [f32]) -> u32 needs { std.Log } fails { outshine.Error } {
+    outshine.ensure(!logits.is_empty() && all_finite(logits)) { "invalid logits" }?
+    if s.greedy() { return likeliest(logits)? }
+    outshine.ensure(s.top_k > 0 && s.noise.temperature > 0.0 && s.top_p > 0.0 && s.top_p <= 1.0) {
+        "invalid sampling settings"
+    }?
+    let ranked = best_of(logits, std.num.min(s.top_k, logits.len()))
+    s.draw({ sampler => settled(sampler.settle(ranked, std.f32.NEG_INFINITY))? })?
+}
+
+/// Takes the token that `settle` finds. A control token of the guard takes a draw too, so that
+/// draw `n` always decides token `n`.
+fn Sampler.draw(mut s: Sampler, settle: Sampler -> u32 fails E) -> u32 needs { std.Log } fails E {
+    let control: Option<u32> = .None
+    if s.guard is .Some(_) { control = s.guard_control() }
+    let token = match control {
+        .Some(id) => id
+        .None => {
+            let id = settle(s)?
+            s.observe(id)
+            id
+        }
+    }
+    s.noise.drawn += 1
+    token
+}
+
+fn Sampler.guard_control(mut s: Sampler) -> Option<u32> {
+    let .Some(guard) = std.mem.replace(mut s.guard, .None) else { return .None }
+    let control = guard.next_control()
+    s.guard = .Some(move guard)
+    control
+}
+
+fn Sampler.observe(mut s: Sampler, token: u32) needs { std.Log } {
+    let .Some(guard) = std.mem.replace(mut s.guard, .None) else { return }
+    guard.observe(token)
+    s.guard = .Some(move guard)
+}
+
+/// The token that the next draw takes from candidates ranked by falling logit: the one of the
+/// nucleus with the largest noisy logit, or the likeliest when greedy. `None` if it depends on
+/// the logits of tokens at or below `limit`, in whose place others may belong.
+fn Sampler.settle(s: Sampler, ranked: [outshine.gpu.Candidate], limit: f32) -> Option<u32> {
+    if ranked.is_empty() { return .None }
+    let top = ranked[0].logit
+    let known: u64 = 0
+    while known < ranked.len() && ranked[known].logit > limit { known += 1 }
+    if s.greedy() {
+        // Ties go to the largest id, as in `sample`.
+        let tied: u64 = 0
+        while tied < known && ranked[tied].logit == top { tied += 1 }
+        return if tied == 0 { .None } else { .Some(ranked[tied - 1].id) }
+    }
+    let least: f32 = 0.0
+    for c in ranked[..known] { least += s.weight(c.logit - top) }
+    let unsure = ranked.len() - known
+    let most = least + unsure.to_f32() * s.weight(limit - top)
+    let shortest = s.nucleus(ranked[..known], least)
+    let longest = s.nucleus(ranked[..known], most)
+    if unsure > 0 && longest == known { return .None }
+    let token = s.noisiest(ranked[..shortest])
+    if shortest == longest || token == s.noisiest(ranked[..longest]) { token } else { .None }
+}
+
+/// How much likelier a token is than another whose logit is `more` smaller.
+@inline
+fn Sampler.weight(s: Sampler, more: f32) -> f32 { std.f32.exp(more / s.noise.temperature) }
+
+/// Candidates up to the one that reaches top-p of `sum`.
+fn Sampler.nucleus(s: Sampler, sure: [outshine.gpu.Candidate], sum: f32) -> u64 {
+    let before: f32 = 0.0
+    let n: u64 = 0
+    while n < sure.len() && before / sum < s.top_p {
+        before += s.weight(sure[n].logit - sure[0].logit)
+        n += 1
+    }
+    n
+}
+
+fn Sampler.noisiest(s: Sampler, nucleus: [outshine.gpu.Candidate]) -> Option<u32> {
+    let best: Option<u32> = .None
+    let largest = std.f32.NEG_INFINITY
+    for c in nucleus {
+        let noisy = c.logit + s.noise.of(0, c.id)
+        if noisy >= largest {
+            best = .Some(c.id)
+            largest = noisy
+        }
+    }
+    best
+}
+
+/// Walks the tree by this sampler's draws from the target's rows. Each walked row is drawn once,
+/// in output order; other rows consume no draws. `ranked` ranks tokens after a row, `exact` the
+/// whole vocabulary where that leaves the draw open.
+pub fn Sampler.walk(
+    mut s: Sampler,
+    tree: outshine.speculative.Tree,
+    ranked: u64 -> Ranked fails E,
+    exact: u64 -> Ranked fails E,
+) -> outshine.speculative.Walk needs { std.Log } fails { E, outshine.Error } {
+    outshine.ensure(s.can_verify()) { "invalid verification settings" }?
+    tree.walk({ row => s.draw({ sampler => sampler.settle_row(row, ranked, exact)? })? })?
+}
+
+fn Sampler.settle_row(
+    s: Sampler,
+    row: u64,
+    ranked: u64 -> Ranked fails E,
+    exact: u64 -> Ranked fails E,
+) -> u32 fails { E, outshine.Error } {
+    let most = if s.greedy() { outshine.gpu.TOP } else { s.top_k }
+    let likely = ranked(row)?
+    if s.settle(likely.top[..most], likely.limit) is .Some(token) { return token }
+    let all = exact(row)?
+    settled(s.settle(all.top[..most], all.limit))?
+}
+
+pub fn all_finite(xs: [f32]) -> bool {
+    // The bits of a magnitude grow with it. Without a way out of the loop it runs on vectors.
+    let largest: u32 = 0
+    for x in xs { largest = std.num.max(largest, x.to_bits() & 0x7fff_ffff) }
+    std.f32.from_bits(largest).is_finite()
+}
+
+fn settled(token: Option<u32>) -> u32 fails { outshine.Error } {
+    let .Some(id) = token else { fail .Failed("empty sampling distribution") }
+    id
+}

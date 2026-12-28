@@ -1,0 +1,237 @@
+/// Reads the frames of a video with `ffprobe` and `ffmpeg`, which leave them as files in a private
+/// directory.
+namespace outshine.video
+
+/// Frames a video gives at most, and for each second.
+const MAX_FRAMES: u64 = 600
+
+const FRAMES_PER_SECOND: f64 = 2.0
+
+/// Pairs of frames in memory that wait for the encoder, 10 MiB each at most.
+const READ_AHEAD: u64 = 2
+
+/// In seconds, for each program that reads a video, as other videos can wait for it.
+const TIME_LIMIT: u64 = 30
+
+/// Only this user can open it.
+const PRIVATE: u32 = 0o700
+
+/// A video and the frames of it that the encoder takes, as files in a directory of its own.
+linear struct Clip {
+    dir: str
+    frames: u64
+}
+
+fn Clip.new(temporary: str, bytes: [u8]) -> Clip
+    needs { outshine.Ids, std.Log, std.sys.Fs } fails { outshine.Error }
+{
+    let dir = std.path.join(temporary, "outshine-${outshine.Ids.next()}")
+    std.sys.Fs.create_dir_mode(dir, PRIVATE) catch { e => fail .Failed("cannot store the video: $e") }
+    let clip = Clip { dir, frames: 0 }
+    errdefer clip.close()
+    try {
+        let input = std.sys.Fs.open(clip.input(), .Truncate)?
+        defer std.sys.Fs.close_quiet(move input)
+        std.sys.Fs.write_all(input, bytes)?
+    } catch { e => fail .Failed("cannot store the video: $e") }
+    clip
+}
+
+fn Clip.close(move c: Clip) needs { std.Log, std.sys.Fs } {
+    let Clip { dir, .. } = c
+    std.sys.Fs.remove_tree(dir) catch { e =>
+        std.Log.warn("a video stays on disk", [.Str("error", e.kind.message()), .Str("dir", dir)])
+    }
+}
+
+fn Clip.input(c: Clip) -> str { std.path.join(c.dir, "input.mp4") }
+
+fn Clip.frame(c: Clip, i: u64) -> outshine.vision.Picture
+    needs { std.sys.Fs } fails { outshine.Error }
+{
+    let name = "frame-"
+    // ffmpeg counts from one.
+    std.text.push_u64_pad_start(mut name, i + 1, 4, std.text.Char('0'))
+    let png = std.sys.Fs.read(std.path.join(c.dir, "$name.png")) catch { e => fail .Invalid("a frame is missing: $e") }
+    outshine.vision.decode(png)?
+}
+
+/// Pair `i` of the frames. The last frame pairs with itself if it is on its own.
+fn Clip.pair(c: Clip, i: u64) -> outshine.vision.Patches needs { std.sys.Fs } fails { outshine.Error } {
+    let second = std.num.min(2 * i + 1, c.frames - 1)
+    outshine.vision.Patches.of(c.frame(2 * i)?, c.frame(second)?)?
+}
+
+/// Reads the pairs of frames of a video ahead of the encoder.
+pub linear struct Reader {
+    priv clip: Clip
+    priv pairs: std.sync.Sink<std.Result<outshine.vision.Frames, outshine.Error>>
+}
+
+/// Reads until all pairs are taken or nobody takes them any more, then removes the files.
+pub fn Reader.run(move r: Reader) needs { std.Log, std.sys.Fs } {
+    defer r.close()
+    for i in 0..outshine.gpu.parts(r.clip.frames, 2) {
+        let pair = try { outshine.vision.Frames.Pair(r.clip.pair(i)?) }
+        // The request is gone.
+        if r.pairs.send(move pair) is .Err(_) { return }
+    }
+}
+
+pub fn Reader.close(move r: Reader) needs { std.Log, std.sys.Fs } {
+    let Reader { clip, pairs } = r
+    pairs.release()
+    clip.close()
+}
+
+@derive(Copy)
+struct Stream {
+    frames: u64
+    fps: f64
+    height: u32
+    width: u32
+}
+
+/// Extracts the frames that the encoder takes, below the directory `temporary`. `Reader.run` has
+/// to read them while it runs.
+pub fn open(temporary: str, bytes: [u8], max_tokens: u64) -> (outshine.media.Decoded, Reader)
+    needs { outshine.Ids, std.Log, std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let media = outshine.media.Media.Video
+    let clip = Clip.new(temporary, bytes)?
+    errdefer clip.close()
+    let stream = clip.probe()?
+    let chosen = sample(stream.frames, stream.fps)
+    let (height, width) = outshine.vision.smart_resize(stream.height, stream.width, media)?
+    let tokens = media.tokens(height, width)
+    let pairs = outshine.gpu.parts(chosen.len(), 2)
+    outshine.ensure(pairs * tokens <= max_tokens) {
+        "video embeddings exceed context budget"
+    }?
+    extract(clip, chosen, height, width)?
+    clip.frames = chosen.len()
+    let replacement = "<|vid_start|>"
+    for i in 0..pairs {
+        if i > 0 { replacement.push("<|vid_frame_separator|>") }
+        replacement.push("Time: ${seconds(chosen[2 * i], stream.fps)}s")
+        for _ in 0..tokens { replacement.push(media.token()) }
+    }
+    replacement.push("<|vid_end|>")
+    let channel = std.sync.Channel.new<std.Result<outshine.vision.Frames, outshine.Error>>(READ_AHEAD)
+    let reader = Reader { clip, pairs: channel.sink() }
+    (outshine.media.Decoded.video(replacement, pairs * tokens, move channel), reader)
+}
+
+/// The time of a frame, to a tenth.
+fn seconds(frame: u64, fps: f64) -> str { std.text.fmt_f64_fixed_ties_even(frame.to_f64() / fps, 1) }
+
+@derive(std.Json)
+struct Probed { streams: Vec<ProbedStream> }
+
+@derive(std.Json)
+struct ProbedStream {
+    nb_read_frames: Option<str>
+    avg_frame_rate: Option<str>
+    height: Option<u64>
+    width: Option<u64>
+}
+
+fn Clip.probe(c: Clip) -> Stream needs { std.sys.Fs, std.sys.Process } fails { outshine.Error } {
+    let json = run(c.dir, "ffprobe", [
+        "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "v:0", "-count_frames",
+        "-show_entries", "stream=nb_read_frames,avg_frame_rate,width,height", "-of", "json", c.input(),
+    ])?
+    stream(json)?
+}
+
+/// What `ffprobe` found out about the first video stream.
+fn stream(json: str) -> Stream fails { outshine.Error } {
+    let probed = std.json.decode<Probed>(json) catch { bad => fail .Invalid(bad.format()) }
+    outshine.ensure(!probed.streams.is_empty()) { "the file has no video" }?
+    let found = probed.streams[0]
+    let rate = known(found.avg_frame_rate, "avg_frame_rate")?.split("/")
+    outshine.ensure(rate.len() == 2) { "invalid video frame rate" }?
+    let fps = try { std.num.parse_f64(rate[0])? / std.num.parse_f64(rate[1])? } catch {
+        _ => fail .Invalid("invalid video frame rate")
+    }
+    let count = known(found.nb_read_frames, "nb_read_frames")?
+    let frames = std.num.parse_u64(count) catch { _ => fail .Invalid("invalid number of video frames") }
+    let stream = Stream { frames, fps, height: side(found.height, "height")?, width: side(found.width, "width")? }
+    outshine.ensure(stream.frames > 0 && stream.fps.is_finite() && stream.fps > 0.0) {
+        "video has no usable frames"
+    }?
+    stream
+}
+
+fn known<T>(move found: Option<T>, key: str) -> T fails { outshine.Error } {
+    let .Some(value) = found else { fail .Invalid("the video has no $key") }
+    value
+}
+
+fn side(value: Option<u64>, key: str) -> u32 fails { outshine.Error } {
+    let pixels = known(value, key)?
+    outshine.ensure(pixels <= std.u32.MAX.to_u64()) { "the video's $key is too large" }?
+    pixels.to_u32()
+}
+
+/// The frames to encode, spread evenly over all of them. An even number, unless there is
+/// only one. Ported from Transformers' `video_processing_muse_glimmer.py` (Apache-2.0).
+fn sample(frames: u64, fps: f64) -> Vec<u64> {
+    let wanted = (frames.to_f64() * FRAMES_PER_SECOND / fps).to_u64()
+    let even = std.num.min(std.num.min(wanted, MAX_FRAMES), frames) / 2 * 2
+    let count = std.num.min(std.num.max(even, 2), frames)
+    let steps = std.num.max(count.saturating_sub(1), 1)
+    Vec.from_fn(count, { i => i * (frames - 1) / steps })
+}
+
+/// Writes the chosen frames as images of the given size.
+fn extract(clip: Clip, frames: [u64], height: u32, width: u32)
+    needs { std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let _ = run(clip.dir, "ffmpeg", [
+        "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-i", clip.input(), "-vf",
+        "select=${any_of(frames)},scale=$width:$height:flags=lanczos", "-fps_mode", "passthrough",
+        "-frames:v", "${frames.len()}", std.path.join(clip.dir, "frame-%04d.png"),
+    ])?
+}
+
+/// What a program that reads a video writes to its output. That goes to files in `dir`, as
+/// `std.sys.run_bytes`, which collects it, doesn't end the program with the scope.
+fn run(dir: str, program: str, move args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { outshine.Error }
+{
+    let (output, errors) = (std.path.join(dir, "output"), std.path.join(dir, "errors"))
+    let command = std.sys.Command { args, timeout_ns: TIME_LIMIT * 1_000_000_000, ..std.sys.command(program) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: output.clone() },
+        stderr: .File { path: errors.clone() },
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    try {
+        let exit = std.sys.IoChild.wait(std.sys.spawn_io(command, options)?)?
+        if exit is .Code { code: 0 } { return std.sys.decode_utf8_lossy(std.sys.Fs.read(output)?) }
+        let said = std.sys.decode_utf8_lossy(std.sys.Fs.read(errors)?)
+        fail outshine.Error.Invalid("$program cannot read the video: $said")
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            fail .Invalid("the video takes $program more than $TIME_LIMIT seconds")
+        }
+        std.sys.IoError { path, kind } => {
+            fail .Failed("cannot run $program, which videos need: ${std.sys.IoError { path, kind }}")
+        }
+        e => fail e
+    }
+}
+
+/// An ffmpeg expression that holds for these frames. It nests, as ffmpeg takes no sum of
+/// hundreds of terms.
+fn any_of(frames: [u64]) -> str {
+    match frames.len() {
+        0 => "0"
+        1 => "eq(n\\,${frames[0]})"
+        n => "(${any_of(frames[..n / 2])}+${any_of(frames[n / 2..])})"
+    }
+}

@@ -1,0 +1,658 @@
+namespace outshine.gpu
+
+/// Memory that the kernels can address, on the GPU or the host.
+@derive(Copy, Eq, Show)
+@repr(transparent)
+pub struct Address { priv raw: u64 }
+
+/// A W4A16 matrix and where its product goes.
+@repr(C)
+@derive(Copy)
+pub struct Projection {
+    pub weight: Address
+    pub scales: Address
+    pub out: Address
+    pub global: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct PackedMlp {
+    pub weight: Address
+    pub packed_scales: Address
+    pub scale_bases: Address
+    pub swizzled_scales: Address
+    pub out: Address
+    pub alpha: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct NibbleMlp {
+    pub weight: Address
+    pub body: Address
+    pub side: Address
+    pub swizzled_scales: Address
+    pub out: Address
+    pub alpha: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct LowbitTerm {
+    pub records: Address
+    pub out: Address
+    pub rows: i32
+}
+
+/// A head and the copy that lists its rows, or none to list them by the head.
+@repr(C)
+@derive(Copy)
+pub struct ScreenedHead {
+    pub copy: Address
+    pub bits: i32
+    pub weight: Address
+    pub scales: Address
+    pub global: f32
+    pub rows: i32
+    pub vocab: i32
+}
+
+/// The rows of a conversation in a pass that several share.
+@repr(C)
+@derive(Copy)
+pub struct Lane {
+    priv kc: Address
+    priv vc: Address
+    priv codes: Address
+    priv tree: Address
+    priv pos: i32
+    priv rows: i32
+    priv capacity: i32
+    priv window: i32
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Candidate {
+    pub logit: f32
+    pub id: u32
+}
+
+/// A field of a kernel's struct that has no operand. A parameter without one is an `Option`, as
+/// null traps there.
+pub const NOWHERE: Address = Address { raw: 0 }
+
+/// The CUDA kernels in `kernels/`. Those that return an `i32` report failures with it,
+/// which `check` turns into an `Error`.
+pub shareable extern service Kernels {
+    fn project_attention(x: Address, @ptr p: [Projection]) -> i32 = "gl_project_attention";
+    fn pack_scales5(
+        src: Address,
+        packed: Address,
+        bases: Address,
+        rows: i32,
+        k: i32,
+    ) -> i32 = "gl_pack_scales5";
+    fn matmul4_packed(
+        @ptr p: [PackedMlp],
+        x: Address,
+        xs: Address,
+        m: i32,
+        k: i32,
+    ) -> i32 = "gl_matmul4_packed";
+    fn mlp_down_rows(
+        w: Address,
+        ws: Address,
+        packed: Option<Address>,
+        bases: Option<Address>,
+        x: Address,
+        xs: Address,
+        out: Address,
+        n: i32,
+        alpha: f32,
+    ) -> i32 = "gl_mlp_down_rows";
+    fn mlp_gate_up_packed(
+        @ptr p: [PackedMlp],
+        x: Address,
+        xs: Address,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> i32 = "gl_mlp_gate_up_packed";
+    fn matmul16_bias(
+        ctx: Address,
+        w: Address,
+        x: Address,
+        bias: Address,
+        out: Address,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> i32 = "gl_matmul16_bias";
+    fn vision_rope(
+        x: Address,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        grid_w: i32,
+        theta: f32,
+    ) -> i32 = "gl_vision_rope";
+    fn vision_attention(
+        ctx: Address,
+        q: Address,
+        k: Address,
+        v: Address,
+        out: Address,
+        scores: Address,
+        prob: Address,
+        rows: i32,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        grid_w: i32,
+        window: i32,
+    ) -> i32 = "gl_vision_attention";
+    fn error() -> std.ffi.CStr = "gl_error";
+    fn init(mut ctx: Option<Address>) -> i32 = "gl_init";
+    fn destroy(ctx: Address) = "gl_destroy";
+    fn alloc(mut ptr: Option<Address>, bytes: u64) -> i32 = "gl_alloc";
+    fn free(ptr: Address) = "gl_free";
+    fn alloc_mapped(mut ptr: Option<Address>, bytes: u64) -> i32 = "gl_alloc_mapped";
+    fn free_mapped(ptr: Address) = "gl_free_mapped";
+    fn alloc_pinned(mut ptr: Option<Address>, bytes: u64) -> i32 = "gl_alloc_pinned";
+    fn free_pinned(ptr: Address) = "gl_free_pinned";
+    fn upload(dst: Address, @ptr src: [u8], bytes: u64) -> i32 = "gl_upload";
+    fn download(@ptr mut dst: [u8], src: Address, bytes: u64) -> i32 = "gl_download";
+    fn sync() -> i32 = "gl_sync";
+    fn swizzle(src: Address, dst: Address, rows: i32, blocks: i32) -> i32 = "gl_swizzle";
+    fn embed(
+        w: Address,
+        scales: Address,
+        global: f32,
+        out: Address,
+        token: i32,
+        width: i32,
+    ) -> i32 = "gl_embed";
+    fn decode_output(
+        x: Address,
+        @ptr projection: [Projection],
+        up: Address,
+        gate: Address,
+    ) -> i32 = "gl_decode_output";
+    fn gemv4(
+        w: Address,
+        scales: Address,
+        global: f32,
+        x: Address,
+        out: Address,
+        rows: i32,
+        width: i32,
+    ) -> i32 = "gl_gemv4";
+    fn quant4_tiled(
+        x: Address,
+        up: Option<Address>,
+        packed: Address,
+        scales: Address,
+        rows: i32,
+        width: i32,
+        global: f32,
+    ) -> i32 = "gl_quant4_tiled";
+    fn quant4_terms(
+        x: Address,
+        packed: Address,
+        scales: Address,
+        inverse: Address,
+        rows: i32,
+        width: i32,
+    ) -> i32 = "gl_quant4_terms";
+    fn multiply_terms(
+        ctx: Address,
+        @ptr w: [Address],
+        @ptr ws: [Address],
+        @ptr alpha: [f32],
+        @ptr rows: [i32],
+        @ptr out: [Address],
+        parts: i32,
+        x: Address,
+        xs: Address,
+        inverse: Address,
+        n: i32,
+        k: i32,
+    ) -> i32 = "gl_multiply_terms";
+    fn quant4(
+        x: Address,
+        packed: Address,
+        scales: Address,
+        rows: i32,
+        width: i32,
+        global: f32,
+        up: Option<Address>,
+        tiled_down: Option<Address>,
+    ) -> i32 = "gl_quant4";
+    fn prefill_gate_up(
+        ctx: Address,
+        @ptr w: [Address],
+        @ptr ws: [Address],
+        @ptr alpha: [f32],
+        x: Address,
+        xs: Address,
+        codes: Address,
+        scales: Address,
+        global: f32,
+        rows: i32,
+        tokens: i32,
+        columns: i32,
+    ) -> i32 = "gl_prefill_gate_up";
+    fn prefill_down(
+        ctx: Address,
+        w: Address,
+        ws: Address,
+        alpha: f32,
+        x: Address,
+        xs: Address,
+        out: Address,
+        rows: i32,
+        tokens: i32,
+        columns: i32,
+    ) -> i32 = "gl_prefill_down";
+    fn matmul4(
+        ctx: Address,
+        w: Address,
+        ws: Address,
+        x: Address,
+        xs: Address,
+        out: Address,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+    ) -> i32 = "gl_matmul4";
+    fn residual_norm(
+        x: Address,
+        w: Address,
+        residual: Address,
+        rows: i32,
+        eps: f32,
+        next_w: Address,
+        next: Address,
+        next_eps: f32,
+        up: Option<Address>,
+        before_attention: bool,
+    ) -> i32 = "gl_residual_norm";
+    fn post_norm(
+        x: Address,
+        w: Address,
+        residual: Address,
+        rows: i32,
+        eps: f32,
+    ) -> i32 = "gl_post_norm";
+    fn norm(
+        x: Address,
+        w: Option<Address>,
+        bias: Option<Address>,
+        out: Address,
+        rows: i32,
+        width: i32,
+        eps: f32,
+        mode: i32,
+    ) -> i32 = "gl_norm";
+    fn element(
+        a: Address,
+        b: Option<Address>,
+        out: Address,
+        count: i32,
+        mode: i32,
+        scale: f32,
+    ) -> i32 = "gl_element";
+    fn prepare_tree_qk(
+        q: Address,
+        k: Address,
+        v: Address,
+        kc: Address,
+        vc: Address,
+        rows: i32,
+        qh: i32,
+        kvh: i32,
+        pos: i32,
+        capacity: i32,
+        eps: f32,
+        theta: f32,
+        multiplier: f32,
+        tree: Option<Address>,
+    ) -> i32 = "gl_prepare_tree_qk";
+    fn attention_workspace(qheads: i32) -> u64 = "gl_attention_workspace";
+    fn decode_attention(
+        q: Address,
+        k: Address,
+        v: Address,
+        kc: Address,
+        vc: Address,
+        out: Address,
+        workspace: Address,
+        gate: Address,
+        pos: i32,
+        capacity: i32,
+        window: i32,
+        qheads: i32,
+        kvheads: i32,
+        dim: i32,
+        eps: f32,
+        theta: f32,
+        multiplier: f32,
+    ) -> i32 = "gl_decode_attention";
+    fn dequant(
+        w: Address,
+        scales: Address,
+        out: Address,
+        count: u64,
+        mode: i32,
+        global: f32,
+    ) -> i32 = "gl_dequant";
+    fn copy(dst: Address, src: Address, bytes: u64) -> i32 = "gl_copy";
+    fn open_aside() -> i32 = "gl_open_aside";
+    fn copy_aside(dst: Address, src: Address, bytes: u64) -> i32 = "gl_copy_aside";
+    fn wait_aside() -> i32 = "gl_wait_aside";
+    fn embed_rows(
+        w: Address,
+        scales: Address,
+        global: f32,
+        out: Address,
+        tokens: Address,
+        rows: i32,
+        width: i32,
+    ) -> i32 = "gl_embed_rows";
+    fn rope_rows(
+        x: Address,
+        rows: i32,
+        heads: i32,
+        dim: i32,
+        pos: i32,
+        theta: f32,
+        multiplier: f32,
+    ) -> i32 = "gl_rope_rows";
+    fn cache_rows(
+        k: Address,
+        v: Address,
+        kc: Address,
+        vc: Address,
+        pos: i32,
+        rows: i32,
+        capacity: i32,
+        width: i32,
+    ) -> i32 = "gl_cache_rows";
+    fn tree_attention(
+        q: Address,
+        k: Address,
+        v: Address,
+        kc: Address,
+        vc: Address,
+        out: Address,
+        pos: i32,
+        rows: i32,
+        capacity: i32,
+        window: i32,
+        qheads: i32,
+        kvheads: i32,
+        dim: i32,
+        ctx: Address,
+        gate: Address,
+        tree: Option<Address>,
+        codes: Address,
+    ) -> i32 = "gl_tree_attention";
+    fn encode_history(
+        k: Address,
+        v: Address,
+        kc: Address,
+        vc: Address,
+        pos: i32,
+        rows: i32,
+        capacity: i32,
+        window: i32,
+        ctx: Address,
+        codes: Address,
+    ) -> i32 = "gl_encode_history";
+    fn lane_attention(
+        ctx: Address,
+        q: Address,
+        k: Address,
+        v: Address,
+        gate: Address,
+        out: Address,
+        @ptr lanes: [Lane],
+        count: i32,
+        eps: f32,
+        theta: f32,
+        multiplier: f32,
+    ) -> i32 = "gl_lane_attention";
+    fn history_codes(codes: Address, positions: i32) -> u64 = "gl_history_codes";
+    fn keep_rows(
+        @ptr buffers: [Address],
+        @ptr slots: [i32],
+        count: i32,
+        pos: i32,
+        width: i32,
+        @ptr kept: [u8],
+        rows: i32,
+    ) -> i32 = "gl_keep_rows";
+    fn argmax(
+        ctx: Address,
+        logits: Address,
+        id: Address,
+        width: i32,
+        slot: i32,
+    ) -> i32 = "gl_argmax";
+    fn wait_argmax(ctx: Address, slot: i32, mut id: u32) -> i32 = "gl_wait_argmax";
+    fn top64(
+        ctx: Address,
+        logits: Address,
+        vocab: i32,
+        rows: i32,
+        @ptr mut host: [Candidate],
+    ) -> i32 = "gl_top64";
+    fn head_rows(
+        w: Address,
+        scales: Address,
+        global: f32,
+        x: Address,
+        logits: Address,
+        rows: i32,
+        width: i32,
+        n: i32,
+    ) -> i32 = "gl_head_rows";
+    fn copy_strided(
+        dst: Address,
+        dst_pitch: u64,
+        src: Address,
+        src_pitch: u64,
+        bytes: u64,
+        rows: u64,
+    ) -> i32 = "gl_copy_strided";
+    fn matmul16(
+        ctx: Address,
+        w: Address,
+        x: Address,
+        out: Address,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> i32 = "gl_matmul16";
+    fn project_attention_rows(
+        x: Address,
+        @ptr p: [Projection],
+        n: i32,
+    ) -> i32 = "gl_project_attention_rows";
+    fn gemm4_rows(
+        @ptr p: [Projection],
+        x: Address,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> i32 = "gl_gemm4_rows";
+    fn free_bytes(mut available: u64) -> i32 = "gl_free_bytes";
+    fn tiled_down(
+        @ptr p: [PackedMlp],
+        x: Address,
+        xs: Address,
+        next_q: Option<Address>,
+    ) -> i32 = "gl_tiled_down";
+    fn tile_down(w: Address, out: Address) -> i32 = "gl_tile_down";
+    fn pack_down_radix15(
+        w: Address,
+        out: Address,
+        invalid: Address,
+    ) -> i32 = "gl_pack_down_radix15";
+    fn swiglu_radix15(
+        gate: Address,
+        up: Address,
+        packed: Address,
+        scales: Address,
+        global: f32,
+        down: Address,
+    ) -> i32 = "gl_swiglu_radix15";
+    fn down_radix15(
+        @ptr p: [PackedMlp],
+        x: Address,
+        xs: Address,
+        next_q: Option<Address>,
+    ) -> i32 = "gl_down_radix15";
+    fn pack_radix15(w: Address, out: Address, invalid: Address) -> i32 = "gl_pack_radix15";
+    fn mlp_gate_up_radix15(
+        @ptr p: [NibbleMlp],
+        x: Address,
+        xs: Address,
+    ) -> i32 = "gl_mlp_gate_up_radix15";
+    fn pack_nibble_scales(
+        swizzled: Address,
+        body: Address,
+        side: Address,
+        rows: i32,
+    ) -> i32 = "gl_pack_nibble_scales";
+    fn mlp_gate_up_nibble(
+        @ptr p: [NibbleMlp],
+        x: Address,
+        xs: Address,
+        rows: i32,
+    ) -> i32 = "gl_mlp_gate_up_nibble";
+    fn pack_head_scales(
+        raw: Address,
+        words: Address,
+        counts: Address,
+        rows: i32,
+        mut exceptions: u32,
+    ) -> i32 = "gl_pack_head_scales";
+    fn fill_head_exceptions(
+        raw: Address,
+        words: Address,
+        offsets: Address,
+        table: Address,
+        rows: i32,
+    ) -> i32 = "gl_fill_head_exceptions";
+    fn head_f4e(
+        w: Address,
+        words: Address,
+        table: Address,
+        global: f32,
+        x: Address,
+        out: Address,
+        rows: i32,
+    ) -> i32 = "gl_head_f4e";
+    fn dr_lowbit_bytes(bits: i32, rows: i32, k: i32) -> u64 = "dr_lowbit_bytes";
+    fn dr_lowbit_fit(
+        bits: i32,
+        w: Address,
+        scales: Option<Address>,
+        global: f32,
+        records: Address,
+        rows: i32,
+        k: i32,
+    ) -> i32 = "dr_lowbit_fit";
+    fn dr_lowbit_operand_bytes(columns: i32, k: i32) -> u64 = "dr_lowbit_operand_bytes";
+    fn dr_lowbit_multiply(
+        bits: i32,
+        @ptr terms: [LowbitTerm],
+        count: i32,
+        x: Address,
+        operands: Address,
+        columns: i32,
+        k: i32,
+    ) -> i32 = "dr_lowbit_multiply";
+    fn dr_kv(@ptr p: [Projection], count: i32, x: Address, n: i32) -> i32 = "dr_kv";
+    fn dr_gemm4(
+        w: Address,
+        scales: Address,
+        global: f32,
+        x: Address,
+        out: Address,
+        m: i32,
+        n: i32,
+        k: i32,
+        float_out: i32,
+    ) -> i32 = "dr_gemm4";
+    fn dr_conv(
+        x: Address,
+        coeff: Address,
+        base: Address,
+        out: Address,
+        rows: i32,
+        side: i32,
+    ) -> i32 = "dr_conv";
+    fn dr_attention_workspace(
+        kvheads: i32,
+        window: i32,
+        rows: i32,
+    ) -> u64 = "dr_attention_workspace";
+    fn dr_attention(
+        q: Address,
+        k: Address,
+        v: Address,
+        kc: Address,
+        vc: Address,
+        out: Address,
+        workspace: Address,
+        pos: i32,
+        rows: i32,
+        capacity: i32,
+        window: i32,
+        first: i32,
+        qheads: i32,
+        kvheads: i32,
+        dim: i32,
+    ) -> i32 = "dr_attention";
+    fn dr_transitions(
+        predecessor: Address,
+        successor: Address,
+        vocab: i32,
+        rank: i32,
+        hidden: Address,
+        candidates: Address,
+        top_k: i32,
+        steps: i32,
+        anchor: i32,
+        transitions: Address,
+    ) -> i32 = "dr_transitions";
+    fn dr_screen_workspace(columns: i32) -> u64 = "dr_screen_workspace";
+    fn dr_screen_topk(
+        @ptr head: [ScreenedHead],
+        x: Address,
+        columns: i32,
+        top_k: i32,
+        scores: Address,
+        workspace: Address,
+        values: Address,
+        indices: Address,
+    ) -> i32 = "dr_screen_topk";
+    fn screen_workspace(columns: i32) -> u64 = "gl_screen_workspace";
+    fn screen_top64(
+        @ptr head: [ScreenedHead],
+        x: Address,
+        columns: i32,
+        error: f32,
+        scores: Address,
+        workspace: Address,
+        @ptr mut host: [u32],
+    ) -> i32 = "gl_screen_top64";
+    // Host memory that the kernels hold the address of. Two names, as C has one type for each.
+    fn peek(@ptr mut dst: [u8], src: Address, bytes: u64) -> Address = "memcpy";
+    fn poke(dst: Address, @ptr src: [u8], bytes: u64) -> Address = "memmove";
+}
