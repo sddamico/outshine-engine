@@ -593,7 +593,7 @@ pub fn Translator.chunk(mut t: Translator, event: outshine.messages.Event) -> Op
 
 priv fn Translator.delta(mut t: Translator, delta: outshine.messages.Delta) -> Option<std.json.Value> {
     let part = match delta {
-        .ThinkingDelta { thinking } => thought(thinking)
+        .ThinkingDelta { thinking, .. } => thought(thinking)
         .TextDelta { text } => t.signed("text", .Str(text.clone()))
         .SignatureDelta { signature } => {
             t.sign(signature)

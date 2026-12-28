@@ -496,6 +496,8 @@ pub struct Generation {
     /// What the reply says to the user, unless that is up to the model.
     pub format: Option<outshine.grammar.Grammar> = .None
     pub reasoning: Reasoning
+    /// Whether a stream tells how much the model has thought so far.
+    pub counts_reasoning: bool = false
 }
 
 /// The calls that a reply can and has to make.
@@ -1392,7 +1394,12 @@ pub enum Event {
 @std.Json(tag: "type", rename_all: "snake_case")
 pub enum Delta {
     TextDelta { text: str }
-    ThinkingDelta { thinking: str }
+    ThinkingDelta {
+        thinking: str
+        /// How many tokens the model thought since the last of these.
+        @std.Json(omit_empty)
+        estimated_tokens: Option<u64> = .None
+    }
     SignatureDelta { signature: str }
     InputJsonDelta { partial_json: str }
 }
@@ -1495,10 +1502,22 @@ pub struct Output {
     /// when it ends.
     priv written: str = ""
     priv is_open: bool = false
+    /// Tokens of reasoning that the client has not heard of, if it wants to.
+    priv uncounted: Option<u64> = .None
 }
 
-pub fn Output.new(stream: bool, reasoning: Reasoning, calls: Calls) -> Output {
-    Output { stream, reasoning, must_call: calls.required, at_most_one_call: calls.at_most_one }
+/// The client hears of hidden reasoning each time it has grown by this many tokens.
+const COUNTED_AT_ONCE: u64 = 32
+
+pub fn Output.new(generation: Generation) -> Output {
+    let Generation { stream, reasoning, calls, counts_reasoning, .. } = generation
+    Output {
+        stream
+        reasoning
+        must_call: calls.required
+        at_most_one_call: calls.at_most_one
+        uncounted: if stream && counts_reasoning { .Some(0) } else { .None }
+    }
 }
 
 /// Takes the next token of the reply. Returns whether the reply ends with it.
@@ -1519,7 +1538,10 @@ pub fn Output.feed(
     let end = interrupts || turn_ends || p.ends_message(id)
     if move o.recipient.take() is .Some(recipient) {
         let drops = recipient == "self" && o.reasoning == .Dropped
-        if !end && !drops { o.body.push_bytes(p.bytes(id)) }
+        if !end && !drops {
+            o.body.push_bytes(p.bytes(id))
+            if recipient == "self" && o.uncounted is .Some(tokens) { o.uncounted = .Some(tokens + 1) }
+        }
         o.read(recipient, end, tools, stops, emit)?
         if o.stop.is_some() || end {
             // The client never gets dropped reasoning or text after a stop.
@@ -1567,7 +1589,10 @@ priv fn Output.read(
     emit: (Event) -> () fails E,
 ) needs { outshine.Ids } fails { outshine.Error, E } {
     match recipient {
-        "self" => if end || (o.stream && o.reasoning == .Shown) { o.flush_reasoning(end, emit)? }
+        "self" => {
+            let is_counted = o.uncounted is .Some(tokens) && tokens >= COUNTED_AT_ONCE
+            if end || is_counted || (o.stream && o.reasoning == .Shown) { o.flush_reasoning(end, emit)? }
+        }
         "user" | "commentary" => if end || o.stream || !stops.is_empty() { o.flush_text(stops, end, emit)? }
         tool => if end { o.call(tool, tools, emit)? }
     }
@@ -1634,8 +1659,11 @@ priv fn Output.flush_reasoning(mut o: Output, end: bool, emit: (Event) -> () fai
     let is_shown = o.reasoning == .Shown
     let new = std.mem.take(mut o.pending)
     o.written.push(new)
-    if is_shown && !new.is_empty() {
-        emit(.ContentBlockDelta { index, delta: .ThinkingDelta { thinking: new } })?
+    let estimated_tokens: Option<u64> = if o.uncounted is .Some(0) { .None } else { o.uncounted }
+    if is_shown && !new.is_empty() || estimated_tokens.is_some() {
+        let thinking = if is_shown { new } else { "" }
+        emit(.ContentBlockDelta { index, delta: .ThinkingDelta { thinking, estimated_tokens } })?
+        if estimated_tokens.is_some() { o.uncounted = .Some(0) }
     }
     if end {
         let thinking = std.mem.take(mut o.written)

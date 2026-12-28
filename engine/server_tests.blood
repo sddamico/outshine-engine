@@ -62,15 +62,34 @@ fn received(script: Script, serve: (mut Peer, Request, Answers) -> Result<(), Lo
     read_all(client)?
 }
 
-/// Whether the body of a request with these headers counts as JSON.
-fn says_json(headers: str) -> bool needs { Connected } fails { std.sys.IoError, std.Malformed, Lost } {
+/// The request that the server reads from these headers.
+fn sent(headers: str) -> Option<Request> needs { Connected } fails { std.sys.IoError, std.Malformed, Lost } {
     let (client, peer) = pair()?
     defer std.sys.Net.close_quiet(move client)
     defer peer.close()
     std.sys.Net.send(client, std.bytes.of_str("POST / HTTP/1.1\r\nHost: a\r\n${headers}Content-Length: 2\r\n\r\n{}"))?
-    let .Some(request) = peer.request(.Open)? else { return false }
+    peer.request(.Open)?
+}
+
+/// Whether the body of a request with these headers counts as JSON.
+fn says_json(headers: str) -> bool needs { Connected } fails { std.sys.IoError, std.Malformed, Lost } {
+    let .Some(request) = sent(headers)? else { return false }
     assert request.body.view_of() == b"{}"
     request.is_json
+}
+
+test "a client can ask for several features in beta" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
+        for (headers, asks) in [
+            ("anthropic-beta: effort-2025-11-24, $COUNTS_REASONING\r\n", true)
+            ("Anthropic-Beta: $COUNTS_REASONING,effort-2025-11-24\r\n", true)
+            ("anthropic-beta: effort-2025-11-24\r\n", false)
+            ("", false)
+        ] {
+            let .Some(request) = sent(headers)? else { fail std.NotFound {} }
+            assert request.has_beta(COUNTS_REASONING) == asks
+        }
+    }
 }
 
 fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }

@@ -393,7 +393,7 @@ pub fn Translator.data(mut t: Translator, event: outshine.messages.Event) -> Vec
         }
         .ContentBlockDelta { delta, .. } => match delta {
             .TextDelta { text } => [t.chunk([("content", .Str(text.clone()))])]
-            .ThinkingDelta { thinking } => [t.chunk([("reasoning_content", .Str(thinking.clone()))])]
+            .ThinkingDelta { thinking, .. } => [t.chunk([("reasoning_content", .Str(thinking.clone()))])]
             .InputJsonDelta { partial_json } => {
                 [t.call_chunk([("function", outshine.json.object([("arguments", .Str(partial_json.clone()))]))])]
             }

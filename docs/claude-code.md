@@ -16,11 +16,11 @@ What works when Claude Code 2.1.358 runs on Outshine. "Recorded" features are in
 | WebFetch | Works. Claude Code fetches the page, and the small model reads it | Live |
 | Auto mode, commands in plan mode | Needs `CLAUDE_CODE_AUTO_MODE_SERVER=0`. Claude Code then has the model judge each risky call. Otherwise it waits for a verdict from the server, gets none and denies the call | Recorded, live |
 | WebSearch | Needs a proxy. The search is a request of its own, whose only tool is `web_search_20250305`. The engine refuses it, and a proxy can answer it from a search engine | Recorded, live through a proxy |
-| Count of thinking tokens while the model thinks | Missing. The API sends it as `estimated_tokens` in `thinking_delta` | |
+| Count of thinking tokens while the model thinks | Works | Live |
 | Fast mode, Remote Control, Artifacts | Claude Code turns them off for servers other than Anthropic's | |
 | Cloud sessions, `/schedule`, voice | Run at Anthropic | |
 
-`tools/outshine-code claude` sets the models of all tiers but `fable`.
+`tools/outshine-code claude` has these settings, except `ENABLE_TOOL_SEARCH`.
 
 ## After an update of Claude Code
 

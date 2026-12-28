@@ -41,7 +41,7 @@ fn Turn.new(
     Turn {
         id: "msg_${outshine.Ids.next()}",
         client,
-        output: outshine.messages.Output.new(request.stream, request.reasoning, request.calls),
+        output: outshine.messages.Output.new(request),
         request,
         prompt,
         features,

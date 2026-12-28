@@ -45,6 +45,20 @@ priv struct Replied {
     events: Vec<Event>
 }
 
+priv fn generation(stream: bool, reasoning: Reasoning, calls: Calls) -> Generation {
+    Generation {
+        stream
+        max_tokens: .None
+        temperature: 1.0
+        top_p: 1.0
+        top_k: 0
+        stop_sequences: []
+        tools: []
+        calls: calls.clone()
+        reasoning
+    }
+}
+
 /// The reply that has the tokens `ids`.
 priv fn replied(
     p: outshine.prompt.Prompt,
@@ -52,7 +66,7 @@ priv fn replied(
     stops: [str],
     stream: bool,
 ) -> Replied needs { outshine.Ids } fails { outshine.Error } {
-    let output = Output.new(stream, .Dropped, .{})
+    let output = Output.new(generation(stream, .Dropped, .{}))
     let events: Vec<Event> = []
     for id in ids {
         let is_over = output.feed(id, p, [], stops) { event => events.push(event.clone()) }?
@@ -134,7 +148,7 @@ test "a reply that may call once ends with its first call" {
         ids.append_move(p.encode("<|start|>assistant$call"))
         let ls = tool("ls", "{\"type\":\"object\"}")?
         for (at_most_one, taken) in [(true, first.len()), (false, ids.len())] {
-            let output = Output.new(true, .Dropped, .{ at_most_one })
+            let output = Output.new(generation(true, .Dropped, .{ at_most_one }))
             for id in ids {
                 let is_over = output.feed(id, p, [ls.clone()], []) { _ => {} }?
                 if is_over { break }
@@ -152,7 +166,7 @@ test "a reply that has to call ends when it turns to something else than a call"
         for other in ["user", "self", "commentary"] {
             let ids = p.encode(" to=commentary<|message|>One moment.<|eom|><|start|>assistant$call<|start|>assistant$call")
             let calls = Calls { allowed: ["ls"], required: true }
-            let output = Output.new(true, .Shown, calls)
+            let output = Output.new(generation(true, .Shown, calls))
             for id in ids { assert !output.feed(id, p, [ls.clone()], []) { _ => {} }? }
             let is_over = false
             for id in p.encode("<|start|>assistant to=$other<|message|>") {
@@ -162,6 +176,35 @@ test "a reply that has to call ends when it turns to something else than a call"
             assert is_over
             output.finish { _ => {} }
             assert output.blocks.len() == 3
+        }
+    }
+}
+
+test "a client that wants to know hears of all tokens of reasoning while the model thinks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, outshine.Ids.Test } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let thought = std.text.join(["Step $i is done." for i in 0..60], " ")
+        let tokens = p.encode(thought).len()
+        let ids = p.encode(" to=self<|message|>$thought<|eom|><|start|>assistant to=user<|message|>Done.<|eot|>")
+        for (reasoning, counts) in [(Reasoning.Shown, true), (.Shown, false), (.Signed, true), (.Signed, false), (.Dropped, true)] {
+            let asked = generation(true, reasoning, .{})
+            asked.counts_reasoning = counts
+            let output = Output.new(asked)
+            let shown = ""
+            let counted: Vec<u64> = []
+            for id in ids {
+                output.feed(id, p, [], []) { event =>
+                    if event is .ContentBlockDelta { delta: .ThinkingDelta { thinking, estimated_tokens }, .. } {
+                        shown.push(thinking)
+                        if estimated_tokens is .Some(more) { counted.push(more) }
+                    }
+                }?
+            }
+            assert shown == if reasoning == .Shown { thought } else { "" }
+            let total: u64 = 0
+            for more in counted { total += more }
+            assert total == if counts && reasoning != .Dropped { tokens } else { 0 }
+            assert (counted.len() > 1) == (total > 0)
         }
     }
 }

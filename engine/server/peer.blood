@@ -20,6 +20,8 @@ struct Request {
     body: std.bytes.Bytes
     /// Whether the client says that the body is JSON.
     is_json: bool
+    /// `anthropic-beta` as it was sent.
+    betas: str = ""
     /// Not with HTTP/1.0, where only the end of the connection ends a reply in parts.
     keep_alive: bool
     /// The 1 of HTTP/1.1.
@@ -78,6 +80,7 @@ fn Peer.request(mut p: Peer, access: Access) -> Option<Request>
         query: http.query_text(p.received, head)
         body: .new()
         is_json: names_json(http.request_header(wire, p.received, "content-type") ?? "")
+        betas: http.request_header(wire, p.received, "anthropic-beta") ?? ""
         keep_alive: head.keep_alive && head.minor > 0
         minor: head.minor
     }

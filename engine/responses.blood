@@ -597,7 +597,7 @@ priv fn Translator.delta(mut t: Translator, delta: outshine.messages.Delta) -> V
                 ("delta", .Str(text.clone()))
             ]))
         }
-        .ThinkingDelta { thinking } => {
+        .ThinkingDelta { thinking, .. } => {
             if t.text.is_empty() {
                 events.push(t.item_event("response.reasoning_summary_part.added", [
                     ("summary_index", outshine.json.count(0))

@@ -206,7 +206,7 @@ fn Blocks.receive(mut c: Blocks, event: outshine.messages.Event) fails { outshin
             outshine.ensure(c.is_open && index + 1 == c.blocks.len()) { "$event in no block" }?
             let block: outshine.messages.Block = match (c.blocks[index], delta) {
                 (.Text { text }, .TextDelta { text: more }) => .Text { text: "$text$more" }
-                (.Thinking { thinking, signature }, .ThinkingDelta { thinking: more }) => {
+                (.Thinking { thinking, signature }, .ThinkingDelta { thinking: more, .. }) => {
                     .Thinking { thinking: "$thinking$more", signature: signature.clone() }
                 }
                 (.Thinking { thinking, signature }, .SignatureDelta { signature: more }) => {
@@ -249,7 +249,7 @@ fn receive(
     ids: [u32],
     generation: outshine.messages.Generation,
 ) -> Received needs { outshine.Ids } {
-    let output = outshine.messages.Output.new(generation.stream, generation.reasoning, generation.calls)
+    let output = outshine.messages.Output.new(generation)
     let events: Vec<outshine.messages.Event> = []
     let failure: Option<str> = .None
     for id in ids {
@@ -285,6 +285,7 @@ pub fn reply(
     let (_, generation) = session.next_prompt(p)?
     generation.stop_sequences = stops.clone()
     generation.calls = calls.clone()
+    generation.counts_reasoning = api == .Messages
     let received = receive(p, ids, generation)
     generation.stream = false
     let at_once = receive(p, ids, generation)

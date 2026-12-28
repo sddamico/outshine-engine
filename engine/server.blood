@@ -482,6 +482,9 @@ fn message_of(event: outshine.messages.Event) -> Option<str> {
     }
 }
 
+/// With this Anthropic's API tells how much the model has thought so far.
+const COUNTS_REASONING: str = "thinking-token-count-2026-05-13"
+
 fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: bool)
     needs { Connected } fails { Lost }
 {
@@ -490,6 +493,7 @@ fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: bool
         .Ok(parsed) => parsed
         .Err(error) => return peer.refuse(request, .Messages, invalid(error))?
     }
+    prepared.generation.counts_reasoning = request.has_beta(COUNTS_REASONING)
     let stream = prepared.generation.stream && !count_only
     let answers = match app.enqueue(mut peer, move prepared, move reading, count_only)? {
         .Ok(answers) => move answers
@@ -503,6 +507,9 @@ fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: bool
     peer.drop(move answers)
     sent?
 }
+
+/// Whether the client asks for this feature in beta.
+fn Request.has_beta(r: Request, name: str) -> bool { r.betas.split(",").any { beta => beta.trim() == name } }
 
 /// Takes the body, whose memory can go before the reply is done. Websites can have a browser send
 /// any body here, but not one that says it is JSON.
