@@ -1,14 +1,19 @@
 # Comparison with other engines
 
-Scripts and raw data behind the first table of [results.md](../results.md), measured on
-December 22 and 23, 2026.
+Scripts and raw data behind the comparisons in [results.md](../results.md), measured on
+December 22 and 23, 2026, and with llama.cpp on December 28.
 
 | Engine | Commit | Weights | Speculation |
 | --- | --- | --- | --- |
-| Outshine | `1185016` | Meta's NVFP4 | DFlash2, copies |
+| Outshine | `1185016`, and `d02b4c6` against llama.cpp | Meta's NVFP4 | DFlash2, copies |
 | [Loopy](https://github.com/itsthecsguy/loopy) | `a0be70d` | Meta's INT4 GGUF | DFlash2, lookup; its RTX 5090 preset |
 | Infernix | `7cfd7cfae` | Meta's NVFP4, converted | DFlash2, n-grams |
 | [mengine](https://github.com/satellitedown/mengine) | `6cc0510` | Meta's NVFP4 | DFlash2, lookup |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | `a4e65a860` with a patch | Unsloth's NVFP4 GGUF | DFlash2 |
+
+The patch is [#35154](https://github.com/ggml-org/llama.cpp/pull/35154), which gives the sliding
+layers their own types of keys and values. The merge of both is `f405ec246` in the names of the
+data. It was built with `q4_1-q4_1` added to `GGML_CUDA_FA_QUANTS`.
 
 ## Running it
 
@@ -28,6 +33,7 @@ serve/outshine.sh python3 turns.py mine
 INFERNIX=~/infernix serve/infernix.sh python3 turns.py infernix
 MENGINE=~/mengine serve/mengine.sh python3 turns.py mengine
 LOOPY=~/loopy GGUF=~/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf serve/loopy.sh 77824 python3 loopy.py loopy turns 77824
+LLAMA=~/llama.cpp/build/bin/llama-server serve/llama.sh python3 turns.py llama
 python3 compare.py infernix mine
 ```
 

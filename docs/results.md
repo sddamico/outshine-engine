@@ -2,6 +2,32 @@
 
 Validated on December 19–28, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Blood 0.0.23. Sections that name a commit up to `075adfe` measured the engine when it was written in Rust, with the same kernels. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
 
+## Against llama.cpp at `d02b4c6`
+
+Both servers had the RTX 5090 to themselves on December 28, 2026, with NVFP4 weights and
+DFlash2. The turns are 160 from recorded Claude Code sessions, answered greedily with up to 300
+tokens. [comparison](comparison/README.md) has the settings, scripts and raw data.
+
+| Measurement | llama.cpp | Outshine |
+| --- | ---: | ---: |
+| 160 coding turns | 229 tok/s | **565 tok/s** |
+| of them, 81 with a context of 3K to 32K tokens | 272 tok/s | **656 tok/s** |
+| of them, 79 with 32K to 76K | 205 tok/s | **510 tok/s** |
+| New prompt of 4K tokens | 697 ms | **232 ms** |
+| New prompt of 32K | 5.07 s | **1.94 s** |
+| Turn of 390 tokens after 4K | 212 ms | **32.0 ms** |
+| Turn of 390 tokens after 32K | 293 ms | **36.2 ms** |
+
+Turn by turn, Outshine is 3.07 times as fast (95% 2.90–3.27). An earlier run of only the 79 long
+turns gave 199 and 512 tok/s, 5.11 and 1.93 s for the new prompt, and 287 and 36.0 ms for the turn
+after it.
+
+- llama.cpp kept the keys and values of the global layers in Q4_1 and those of the sliding ones in
+  FP16. Outshine keeps its history in INT8
+- Each engine wrote its own replies, so their texts and lengths differ
+- The build of Outshine from December 23 in the comparison with Loopy, Infernix and mengine made
+  580 tok/s. Turn by turn this one is 1.01 times as fast (95% 0.97–1.04)
+
 ## Replies with a JSON schema
 
 Four prompts (a list of 12 people, a code review, a table of 60 rows, a date with a pattern), three times each at low effort, on December 28, 2026. "Without" has the schema in the prompt only.
