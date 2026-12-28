@@ -17,7 +17,8 @@ ROOT = pathlib.Path(__file__).parents[2]
 label = sys.argv[1]
 lengths = [int(n) for n in (sys.argv[2] if len(sys.argv) > 2 else "4096,32768,131072").split(",")]
 tokenizer = Tokenizer.from_file(str(ROOT / "models/Muse-Glimmer-1.5-30B-NVFP4/tokenizer.json"))
-code = "\n".join(p.read_text() for p in sorted((ROOT / "src").rglob("*.rs"))).replace("<|", "< |")
+sources = sorted((ROOT / "engine").glob("*.blood"))
+code = "\n".join(p.read_text() for p in sources).replace("<|", "< |")
 ids = tokenizer.encode(code, add_special_tokens=False).ids
 ids *= 400_000 // len(ids) + 1
 body = {"model": model(), "max_tokens": 1, "temperature": 0, "output_config": {"effort": "low"}}
