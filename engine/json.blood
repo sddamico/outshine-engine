@@ -50,7 +50,7 @@ const SHORT: u64 = 64 << 10
 
 /// Reads the same as `read`. Threads share the items of the list in `field` unless the body is
 /// shorter than `short`, and `put` adds them to what the rest of the body makes.
-pub fn read_long<T: std.Json, I: std.Json + std.Portable>(
+pub fn read_long<T: std.Json + std.Storable, I: std.Json + std.Portable + std.Storable>(
     body: [u8],
     field: str,
     short: u64 = SHORT,
@@ -66,9 +66,10 @@ pub fn read_long<T: std.Json, I: std.Json + std.Portable>(
 
 /// What `body` makes without the items of the list in `field`, and these. None if there is nothing
 /// to share.
-priv fn read_apart<T: std.Json, I: std.Json + std.Portable>(body: [u8], field: str) -> Option<(T, Vec<I>)>
-    needs { std.tasks.Tasks } fails { std.json.Bad }
-{
+priv fn read_apart<T: std.Json + std.Storable, I: std.Json + std.Portable + std.Storable>(
+    body: [u8],
+    field: str,
+) -> Option<(T, Vec<I>)> needs { std.tasks.Tasks } fails { std.json.Bad } {
     let (places, end) = places(body, field)?
     if places.len() < 2 { return .None }
     let read = std.tasks.par_map_dynamic(places, 1) { place =>

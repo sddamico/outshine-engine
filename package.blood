@@ -1,0 +1,3 @@
+// The program that this repository builds. `fuzz` depends on its package, and only a program that the
+// root names gets `std.sys.Host` then.
+Package { name: "workspace", entry: "outshine.main" }

@@ -125,8 +125,7 @@ fn Clip.probe(c: Clip) -> Stream needs { std.sys.Fs, std.sys.Process } fails { o
 /// What `ffprobe` found out about the first video stream.
 fn stream(json: str) -> Stream fails { outshine.Error } {
     let probed = std.json.decode<Probed>(json) catch { bad => fail .Invalid(bad.format()) }
-    outshine.ensure(!probed.streams.is_empty()) { "the file has no video" }?
-    let found = probed.streams[0]
+    let .Some(found) = probed.streams.try_remove(0) else { fail .Invalid("the file has no video") }
     let rate = known(found.avg_frame_rate, "avg_frame_rate")?.split("/")
     outshine.ensure(rate.len() == 2) { "invalid video frame rate" }?
     let fps = try { std.num.parse_f64(rate[0])? / std.num.parse_f64(rate[1])? } catch {

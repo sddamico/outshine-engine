@@ -188,7 +188,7 @@ fn CacheFile.read(f: CacheFile, checksums: [u32], pages: [outshine.gpu.Buffer])
     let read = std.tasks.par_map_dynamic(numbers(0, checksums.len()), 1, { i =>
         try read_page(file, i, checksums[i], { at, part => try pages[i].poke(at, part) })
     })
-    for page in read { page.clone()? }
+    for page in move read { (move page)? }
 }
 
 /// Has `keep` take page `page` part by part, with the offset in it. `checksum` is the one in the index.

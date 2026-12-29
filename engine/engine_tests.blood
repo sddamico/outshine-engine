@@ -949,7 +949,7 @@ test "an opening from the host goes on with the pages of a slot" {
 
 /// Starts a long reply and runs it until it has its first token.
 fn Engine.start_reply(mut e: Engine) -> Caller needs { Lab } fails { outshine.Error } {
-    let caller = e.submit(Question { max_tokens: 4000, ..questions("Review code.")?[0] })?
+    let caller = e.submit(Question { max_tokens: 4000, ..questions("Review code.")?[0].clone() })?
     while !e.any_replies() { e.step() }
     caller
 }

@@ -207,7 +207,7 @@ pub fn Checkpoint.upload(
     let copied = std.tasks.par_map_dynamic(shares, 1, { from =>
         try copy(file, start, buffer, from, std.num.min(from + SHARE, length))
     })
-    for share in copied { share.clone() catch { e => fail e.during("cannot read $name") } }
+    for share in move copied { if move share is .Err(e) { fail e.during("cannot read $name") } }
     buffer
 }
 
