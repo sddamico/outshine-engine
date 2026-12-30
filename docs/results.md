@@ -23,6 +23,16 @@ the next step begins when the last one has its reply, so the server has no pause
 - The first copy of a conversation takes all of it. Without a pause since its prompt was read, the
   first of these turns took 3.87 instead of 2.55 s for all eight
 
+Later that day, one verify pass began to carry eight conversations instead of four. Recorded coding
+turns at temperature 1, on a server with eight slots, two runs of 25 seconds for each number:
+
+| Conversations at a time | Four in a pass | Eight in a pass |
+| --- | ---: | ---: |
+| 4 | 1,456 tok/s | 1,466 tok/s |
+| 5 | 1,163 tok/s | **1,587 tok/s** |
+| 6 | 1,272 tok/s | **1,722 tok/s** |
+| 8 | 1,406 tok/s | **1,849 tok/s** |
+
 ## Against Basalt at `fca545f`
 
 Both servers had the RTX 5090 to themselves on December 30, 2026, with Meta's NVFP4 weights, DFlash2

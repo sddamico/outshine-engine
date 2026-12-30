@@ -13,6 +13,9 @@ pub const BLOCK: u64 = 16
 /// Rows of a block with the longest copy.
 pub const LONGEST: u64 = BLOCK + outshine.copy.LONG_EXTENSION
 
+/// Conversations that one verify pass can carry, with a block of rows each.
+pub const LANES: u64 = outshine.model.VERIFY_ROWS / BLOCK
+
 /// Drafted continuations of an anchor, in verification order: row 0 is the anchor and every later
 /// row follows its parent, which precedes it.
 @derive(Eq, Show)

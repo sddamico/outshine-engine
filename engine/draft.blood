@@ -57,9 +57,6 @@ const PROJECTION_BITS: i32 = 4
 /// of one.
 const PASS_BLOCKS: u64 = 2
 
-/// Blocks that wait for the host at most.
-const LANES: u64 = outshine.model.VERIFY_ROWS / outshine.gpu.TREE_ROWS
-
 /// Only the shapes that the kernels are written for, and that fit the target.
 fn Config.check(c: Config, target: outshine.model.TextConfig) fails { outshine.Error } {
     let d = c.dflash_config
@@ -144,7 +141,7 @@ struct Block {
     top_scores: outshine.gpu.Buffer
     /// The selector's hidden state `[rows, rank]`.
     selector_hidden: outshine.gpu.Buffer
-    /// What the host reads of each of `LANES` blocks: the candidates `[BLOCK, top_k]`, their scores
+    /// What the host reads of each lane's block: the candidates `[BLOCK, top_k]`, their scores
     /// and what each adds after every candidate of the step before, `[BLOCK, top_k, top_k]`.
     lattices: outshine.gpu.Buffer
 }
@@ -355,7 +352,7 @@ fn Block.new(c: Config, mut memory: outshine.gpu.Memory, head_rows: u64) -> Bloc
         top_ids: memory.alloc(rows * top_k * 4)?,
         top_scores: memory.alloc(rows * top_k * 4)?,
         selector_hidden: memory.zeros(rows * rank)?,
-        lattices: memory.alloc(LANES * lattice_words(top_k) * 4)?,
+        lattices: memory.alloc(outshine.speculative.LANES * lattice_words(top_k) * 4)?,
     }
 }
 
@@ -535,7 +532,7 @@ pub fn Draft.observe_prompt(
 pub fn Draft.propose(d: Draft, model: outshine.model.Model, anchors: [Anchor]) -> Vec<outshine.speculative.Tree>
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
-    outshine.ensure(anchors.len() <= LANES) { "too many draft trees" }?
+    outshine.ensure(anchors.len() <= outshine.speculative.LANES) { "too many draft trees" }?
     let first: u64 = 0
     while first < anchors.len() {
         let next = std.num.min(first + PASS_BLOCKS, anchors.len())

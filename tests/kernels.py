@@ -1094,7 +1094,16 @@ class AttentionLane(C.Structure):
 # sums. Their histories take different numbers of splits, but for two neighbours.
 tree = tree_rows(parents)
 lanes, caches = [], []
-for pos, n in ((700, 19), (40_000, 32), (5000, 13), (5010, 24)):
+for pos, n in (
+    (700, 19),
+    (40_000, 32),
+    (5000, 13),
+    (5010, 24),
+    (90, 17),
+    (9000, 16),
+    (12_000, 1),
+    (300, 23),
+):
     capacity = pos + n
     kept, tiles = history_codes(capacity)
     kc = torch.randn(capacity, kvh, dim, device=device, dtype=dtype)

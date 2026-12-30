@@ -131,7 +131,7 @@ all of them can hold together, by default the context limit. Each one can fill t
 while the others leave room.
 
 - With DFlash2, replies share their passes: the drafter fills in two blocks at a time and the
-  target verifies the drafts of up to four in one pass of 128 rows. Without it, or with `top_k` over
+  target verifies the drafts of up to eight in one pass of 128 rows. Without it, or with `top_k` over
   64, replies take turns of 16 tokens
 - Images, videos and PDFs are decoded before their request reaches the engine, four requests at a
   time. The engine then encodes them for about 50 ms between two rounds of the replies.

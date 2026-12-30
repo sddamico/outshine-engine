@@ -66,13 +66,16 @@ struct ChunkAttention {
   ChunkTree tree;
 };
 // Conversations that share a launch. Their rows follow each other in the pass.
-constexpr int CA_LANES = 4;
+constexpr int CA_LANES = 8;
 struct ChunkLanes {
   ChunkAttention lane[CA_LANES];
   int first[CA_LANES]; // row, tile or block of each lane, as the kernel counts
                        // them
   __device__ __forceinline__ int of(int i) const {
-    return (i >= first[1]) + (i >= first[2]) + (i >= first[3]);
+    int lane = 0;
+    for (int j = 1; j < CA_LANES; j++)
+      lane += i >= first[j];
+    return lane;
   }
 };
 

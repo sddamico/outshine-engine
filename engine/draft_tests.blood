@@ -144,7 +144,9 @@ test "conversations draft together as alone" {
         let ids = outshine.model.source()?
         let anchors: Vec<Anchor> = []
         // Unlike lengths, so that a block read at another's position would show.
-        for (first, tokens) in [(0u64, 700u64), (900, 350), (1500, 90)] {
+        for (first, tokens) in [
+            (0u64, 700u64), (900, 350), (1500, 90), (2000, 500), (2600, 40), (3000, 260), (3400, 820), (300, 130),
+        ] {
             let sequence = p.bench.m.add_sequence(mut p.bench.all)?
             let context = p.draft.add_context()?
             let ids = ids.slice(first, first + tokens)
@@ -155,10 +157,10 @@ test "conversations draft together as alone" {
         for anchor in anchors { alone.push(p.draft.propose(p.bench.m, [anchor.clone()])?[0].clone()) }
         for tree in mut alone { tree.truncate(outshine.speculative.BLOCK) }
         assert alone[0] != alone[1] && alone[1] != alone[2]
-        let orders: Vec<Vec<u64>> = [[0, 1, 2], [2, 0, 1], [1, 2, 0]]
+        let orders: Vec<Vec<u64>> = [[0, 1, 2], [2, 0, 1], [7, 2, 5, 0, 3, 6, 1, 4]]
         for order in orders {
             let together = p.draft.propose(p.bench.m, order.map({ i => anchors[i].clone() }))?
-            for at in 0..3 { assert together[at] == alone[order[at]] }
+            for at in 0..order.len() { assert together[at] == alone[order[at]] }
         }
     }
 }

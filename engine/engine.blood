@@ -185,9 +185,6 @@ pub const QUEUE: u64 = 32
 /// leave.
 const REPLY_ROOM: u64 = 32 << 10
 
-/// Replies that one verify pass can carry with a full draft tree each.
-const LANES: u64 = outshine.model.VERIFY_ROWS / (2 * outshine.speculative.BLOCK)
-
 /// Tokens a reply without drafts gets while others wait for the GPU.
 const BURST: u64 = 16
 
@@ -1158,7 +1155,8 @@ fn Engine.begin_reply(mut e: Engine, seat: u64, token: u32) needs { Services } {
     e.go_on(seat, went)
 }
 
-/// One verify pass for every four speculative replies, and a few tokens for each of the others.
+/// One verify pass for as many speculative replies as it can carry at a time, and a few tokens for
+/// each of the others.
 fn Engine.reply(mut e: Engine) needs { Services } {
     let drafted: Vec<u64> = []
     let plain: Vec<u64> = []
@@ -1169,7 +1167,7 @@ fn Engine.reply(mut e: Engine) needs { Services } {
     }
     let first: u64 = 0
     while first < drafted.len() {
-        let next = std.num.min(first + LANES, drafted.len())
+        let next = std.num.min(first + outshine.speculative.LANES, drafted.len())
         e.round(drafted[first..next])
         first = next
     }

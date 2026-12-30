@@ -732,18 +732,21 @@ fn hang_up_all(move callers: Vec<Caller>) { callers.drain_with { move c => c.han
 @timeout(ms: 600000)
 test "conversations side by side keep to their own text" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
-        let e = engine_for(4, 2 * CONTEXT, 0)?
+        let e = engine_for(8, 4 * CONTEXT, 0)?
         defer e.close()
         let callers: Vec<Caller> = Vec.new_linear()
         defer hang_up_all(move callers)
         // The shortest prompt is read first and gets the longest reply, so that all of them run
         // together.
-        let parts: Vec<(u64, u64, u64)> = [(10, 100, 200), (100, 330, 130), (160, 905, 90), (210, 1210, 60)]
+        let parts: Vec<(u64, u64, u64)> = [
+            (5, 100, 120), (15, 330, 112), (25, 905, 104), (35, 1210, 96)
+            (45, 1500, 88), (55, 1750, 80), (65, 2000, 72), (75, 2300, 64)
+        ]
         let codes: Vec<str> = []
         for i in 0..parts.len() {
             let (before, skip, lines) = parts[i]
-            let (context, text) = (source(400 * i, before)?, source(skip, lines)?)
-            let task = "Repeat this code exactly, with nothing before or after it:"
+            let (context, text) = (source(300 * i, before)?, source(skip, lines)?)
+            let task = "Repeat this code exactly, twice in a row, with nothing before, between or after:"
             callers.push_linear(e.submit(Question {
                 system: "Copy code."
                 text: "$context\n\n$task\n$text"
@@ -758,7 +761,7 @@ test "conversations side by side keep to their own text" {
             for seat in e.seats { if seat.replies() { replies += 1 } }
             most = std.num.max(most, replies)
         }
-        assert most == 4
+        assert most == codes.len()
         for i in 0..codes.len() {
             let copy = ""
             for b in callers[i].reply()?.content { if b is .Text { text, .. } { copy = text.clone() } }
