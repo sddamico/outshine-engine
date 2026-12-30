@@ -466,7 +466,9 @@ fn HostCache.copy_ahead(
     true
 }
 
-/// Keeps `transcript`, all that the sequence of `slot` holds, in place of its own earlier states.
+/// Keeps `transcript`, all that the sequence of `slot` holds, in place of its own earlier states but
+/// one: the newest of up to `asked` tokens, where its last request went on, as clients edit or drop
+/// what came after.
 ///
 /// Only what a prompt pass at `next` overwrites in the slot is copied before that pass. The rest is
 /// copied next to it.
@@ -477,10 +479,11 @@ pub fn HostCache.save(
     slot: u64,
     move transcript: outshine.prompt.Transcript,
     shared: bool,
+    asked: u64,
     next: u64,
 ) needs { outshine.gpu.Work } {
     try {
-        let .Some(started) = c.start_save(mut model, slots, slot, move transcript, shared, next)? else { return }
+        let .Some(started) = c.start_save(mut model, slots, slot, move transcript, shared, asked, next)? else { return }
         c.finish_save(mut model.gpu, slots, slot, move started)?
     } catch { error => std.Log.warn("conversation not saved to host memory", [.Str("error", error.text())]) }
 }
@@ -494,6 +497,7 @@ fn HostCache.start_save(
     slot: u64,
     move transcript: outshine.prompt.Transcript,
     shared: bool,
+    asked: u64,
     next: u64,
 ) -> Option<Move> needs { outshine.gpu.Work } fails { outshine.Error } {
     let tokens = transcript.ids.len()
@@ -522,9 +526,13 @@ fn HostCache.start_save(
     let pages = c.shared_pages(transcript, coded)
     let shared_count = pages.len()
     c.shelf.hold(pages)
-    for i in 0..common.len() {
-        let at = common.len() - 1 - i
-        if common[at] == c.conversations[at].position() && !c.conversations[at].shared { c.release(at) }
+    let earlier: Vec<u64> = numbers(0, common.len()).filter { i => common[i] == c.conversations[i].position() }
+    let kept: Option<u64> = if asked < tokens { c.asked_from(earlier, asked, window) } else { .None }
+    for i in 0..earlier.len() {
+        let at = earlier[earlier.len() - 1 - i]
+        // The new copy can also step back a little.
+        let is_covered = (c.conversations[at].position() + 1).saturating_sub(window) >= first
+        if (is_covered || kept != .Some(at)) && !c.conversations[at].shared { c.release(at) }
     }
     let taken = c.take(count - shared_count + of_rings) catch {
         error => {
@@ -575,6 +583,20 @@ fn HostCache.start_save(
         codes,
         next: after,
     })
+}
+
+/// The longest of the conversations `among` with up to `asked` tokens that can go on.
+fn HostCache.asked_from(c: HostCache, among: [u64], asked: u64, window: u64) -> Option<u64> {
+    let longest: Option<u64> = .None
+    let most: u64 = 0
+    for i in among {
+        let tokens = c.conversations[i].position()
+        if tokens > most && tokens <= asked && c.conversations[i].can_resume(tokens, window) {
+            longest = .Some(i)
+            most = tokens
+        }
+    }
+    longest
 }
 
 /// Copies the rest next to the pass that follows.

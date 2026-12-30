@@ -1,6 +1,6 @@
 """Lets random clients loose on one server, for faults that only show after a while.
 
-Seven clients grow, continue, edit and take over conversations, send pictures and damaged
+Eleven clients grow, continue, edit and take over conversations, send pictures and damaged
 requests, and hang up. The server restarts every 15 minutes. Each document they send has a
 code word of its own, so a reply with a code word that its conversation does not hold is a
 leak from another one, whatever the model does.
@@ -39,7 +39,7 @@ SETTINGS = {
     # Small, so that conversations are dropped from it.
     "OUTSHINE_HOST_CACHE_MIB": "6144",
 }
-CLIENTS = 7
+CLIENTS = 11
 PATIENCE = 900
 """Seconds that a request may take."""
 RESTART_AFTER = 900

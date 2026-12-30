@@ -922,6 +922,32 @@ test "a fork and its original hold their beginning together" {
     }
 }
 
+/// Eight conversations have the shortest rings, and no pause lets the engine back them up.
+@tag("gpu")
+@timeout(ms: 600000)
+test "a long last message can be replaced on a busy server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
+        let e = engine_for(8, CONTEXT, HOST_CACHE)?
+        defer e.close()
+        let answered = e.align(mut Question { system: "Review code.", text: source(0, 400)? })?
+        let tokens = answered.ids.len() - 1
+        answered.truncate(tokens)
+        let _ = e.read_all(answered)?
+        let asked = answered.clone()
+        for id in 1000u32..5000 { asked.ids.push(id) }
+        let seat = e.read_all(asked)?.seat
+        assert !e.slots.sequences.items[seat].can_resume(tokens)
+        let edited = branch(asked, tokens, 9000)
+        let warm = e.read_all(edited)?
+        assert warm.reused == tokens
+        e.forget()?
+        e.replace_host_cache(0)
+        let cold = e.read_all(edited)?
+        assert cold.reused == 0
+        assert warm.logits == cold.logits
+    }
+}
+
 /// The rings of the slot have moved on, and those on the host have no use for a second copy of the
 /// pages.
 @tag("gpu")

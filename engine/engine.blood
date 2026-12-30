@@ -85,6 +85,8 @@ linear struct Seat {
     turn: Option<Turn>
     /// Tokens it holds pages for while the request runs.
     reserved: u64
+    /// Tokens of the last request that were already computed.
+    asked: u64
     /// Where the reply to the last request starts.
     reply: u64
     /// Media of the last request, which the next one usually repeats.
@@ -96,7 +98,7 @@ linear struct Seat {
 }
 
 fn Seat.new() -> Seat {
-    Seat { turn: .None, reserved: 0, reply: 0, features: .none(), text: .new(), used: 0 }
+    Seat { turn: .None, reserved: 0, asked: 0, reply: 0, features: .none(), text: .new(), used: 0 }
 }
 
 fn Seat.close(move s: Seat) {
@@ -367,7 +369,7 @@ fn Engine.open_cache(mut e: Engine) needs { Services } {
 /// Writes the cache file for the next run, with the conversations on the GPU.
 fn Engine.store_cache(mut e: Engine) needs { Services } {
     let .Some(file) = std.mem.replace(mut e.cache_file, .None) else { return }
-    for i in 0..e.seats.len_linear() { if e.is_worth_saving(i) { e.save(i) } }
+    e.back_up()
     match try e.host_cache.store(e.model.gpu, mut file, e.tool_calls) {
         .Ok(_) => {}
         .Err(error) => std.Log.warn("cache file not written", [.Str("error", error.text())])
@@ -379,7 +381,7 @@ fn Engine.store_cache(mut e: Engine) needs { Services } {
 fn Engine.save(mut e: Engine, seat: u64) needs { outshine.gpu.Work } {
     let live = e.slots.items[seat].live.clone()
     let end = live.ids.len()
-    e.host_cache.save(mut e.model, e.slots, seat, move live, false, end)
+    e.host_cache.save(mut e.model, e.slots, seat, move live, false, e.seats[seat].asked, end)
 }
 
 /// Runs requests until no more can come. Fails once the GPU accepts no more work.
@@ -477,12 +479,7 @@ fn Engine.back_up_part(mut e: Engine, seat: u64) -> bool needs { outshine.gpu.Wo
 }
 
 fn Engine.back_up(mut e: Engine) needs { outshine.gpu.Work } {
-    for i in 0..e.seats.len_linear() {
-        // A long reply pushes the window of its question out of the rings. If the client then
-        // drops the reply, only an earlier copy leads back.
-        let question = e.seats[i].reply.saturating_sub(WORTH_SAVING)
-        if e.is_worth_saving(i) && e.slots.sequences.items[i].can_resume(question) { e.save(i) }
-    }
+    for i in 0..e.seats.len_linear() { if e.is_worth_saving(i) { e.save(i) } }
 }
 
 fn Engine.is_worth_saving(e: Engine, seat: u64) -> bool { e.slots.items[seat].live.ids.len() >= WORTH_SAVING }
@@ -977,7 +974,7 @@ fn Engine.start(mut e: Engine, seat: u64, origin: Origin, move turn: Turn)
     if in_place < e.slots.position(seat) { e.model.gpu.wait_aside()? }
     if !e.goes_on(seat, prompt) {
         let live = e.slots.items[seat].live.clone()
-        e.host_cache.save(mut e.model, e.slots, seat, move live, false, in_place)
+        e.host_cache.save(mut e.model, e.slots, seat, move live, false, e.seats[seat].asked, in_place)
     }
     let (reused, source) = match origin {
         .Slot { tokens } => {
@@ -998,6 +995,14 @@ fn Engine.start(mut e: Engine, seat: u64, origin: Origin, move turn: Turn)
         }
     }
     outshine.ensure(e.make_room(seat, reserved)?) { "no room for the conversation" }?
+    // The next passes push the window of these tokens out of the rings, and an edit of what the
+    // client adds to them leads back here.
+    if e.stored(prompt) + WORTH_SAVING <= reused {
+        let start = prompt.clone()
+        start.truncate(reused)
+        e.host_cache.save(mut e.model, e.slots, seat, move start, false, reused, reused)
+    }
+    e.seats[seat].asked = reused
     std.Log.info("prompt cache", [
         .Uint("seat", seat),
         .Uint("prompt_tokens", tokens),
@@ -1122,7 +1127,7 @@ fn Engine.read_part(mut e: Engine, seat: u64, mut turn: Turn, most: u64) -> Opti
     if end == turn.opening {
         let opening = turn.prompt.clone()
         opening.truncate(end)
-        e.host_cache.save(mut e.model, e.slots, seat, move opening, true, end)
+        e.host_cache.save(mut e.model, e.slots, seat, move opening, true, end, end)
     }
     if end < tokens {
         // Pinning would delay the answer after the last pass.

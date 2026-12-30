@@ -107,8 +107,10 @@ fn Rig.run(mut r: Rig, t: outshine.prompt.Transcript) -> (Vec<f32>, outshine.spe
 /// Goes back without telling the drafter.
 fn Rig.go_to(mut r: Rig, position: u64) { r.slots.sequences.items[0].position = position }
 
-fn Rig.keep(mut r: Rig, mut cache: HostCache, t: outshine.prompt.Transcript, shared: bool = false) needs { Lab } {
-    cache.save(mut r.model, r.slots, 0, t.clone(), shared, 0)
+fn Rig.keep(mut r: Rig, mut cache: HostCache, t: outshine.prompt.Transcript, shared: bool = false, asked: u64 = 0)
+    needs { Lab }
+{
+    cache.save(mut r.model, r.slots, 0, t.clone(), shared, asked, 0)
 }
 
 fn Rig.find(r: Rig, cache: HostCache, t: outshine.prompt.Transcript) -> Option<(u64, u64)> {
@@ -209,7 +211,7 @@ test "a copy that outlasts a pass holds the next one back" {
         defer outshine.gpu.Memory.close(move memory)
         let kept = r.text(0, 2 * BATCH + 1)?
         let (logits, _) = r.run(kept)?
-        let .Some(started) = cache.start_save(mut r.model, r.slots, 0, kept.clone(), false, 0)? else {
+        let .Some(started) = cache.start_save(mut r.model, r.slots, 0, kept.clone(), false, 0, 0)? else {
             fail outshine.Error.Failed("nothing to save")
         }
         // 8 GiB take the time of several passes, and the save queues up behind. Few copies, as a
@@ -374,6 +376,44 @@ test "the host cache shares beginnings and drops the oldest" {
             assert tokens == next.ids.len() - 1
         }
         if r.find(cache, grown) is .Some((_, tokens)) { assert tokens <= opening.ids.len() }
+    }
+}
+
+/// `t` and so many more tokens from `first` on.
+fn longer(t: outshine.prompt.Transcript, first: u32, tokens: u32) -> outshine.prompt.Transcript {
+    let longer = t.clone()
+    for id in first..first + tokens { longer.ids.push(id) }
+    longer
+}
+
+@tag("gpu")
+@timeout(ms: 600000)
+test "a conversation can go back to before its last request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
+        let r = Rig.load(1024)?
+        defer r.close()
+        let cache = HostCache.new(HOST)
+        defer cache.close()
+        let first = r.text(0, 6000)?
+        let second = longer(first, 1000, 3000)
+        let third = longer(second, 5000, 3000)
+        let last = longer(third, 9000, 100)
+        let asked: u64 = 0
+        for (t, back) in [(first, 0u64), (second, 6000), (third.clone(), 9000)] {
+            let _ = r.run(t)?
+            r.keep(mut cache, t, false, asked)
+            asked = t.ids.len()
+            if back == 0 { continue }
+            let edited = t.clone()
+            edited.truncate(back)
+            assert r.find(cache, longer(edited, 20000, 500)) is .Some((_, tokens)) && tokens == back
+            assert cache.len() == 2
+        }
+        // One copy reaches back over a short request.
+        let _ = r.run(last)?
+        r.keep(mut cache, last, false, asked)
+        assert cache.len() == 1
+        assert r.find(cache, longer(third, 20000, 500)) is .Some((_, tokens)) && tokens == asked
     }
 }
 

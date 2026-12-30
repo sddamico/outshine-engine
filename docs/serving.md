@@ -150,7 +150,8 @@ while the others leave room.
   and reply that the new prompt replaces. If the running ones fill the
   shared context, the request waits. A reply that finds no room ends with `max_tokens`
 - Three or more slots share the sliding layers' memory of two. With four, these layers keep
-  8,192 tokens each instead of 16,384, and a client can edit less far back without the host cache
+  8,192 tokens each instead of 16,384, and with eight 4,096. A client that goes back further
+  than they reach needs the copy in the host cache
 - The size of a pass changes how it rounds, for prompts as for replies, so the same request
   and seed can give a different text beside other conversations than alone
 
@@ -176,10 +177,12 @@ replies the model generated.
   turns
 - Between requests the server copies its keys and values to pinned host memory, from where
   they return after another conversation has taken its place. It copies about 100 MiB at a
-  time and then looks for a request, and copies the last tokens after 200 ms without one. After a
-  reply of more than about 13,000 tokens the copy from before the question stays,
-  in case the client drops the reply. Conversations share the pages of a common
-  beginning. The system prompt and tools are also kept on their own for
+  time and then looks for a request, and copies the last tokens after 200 ms without one.
+  Conversations share the pages of a common beginning
+- A request that adds to a conversation leaves a copy of where it started, so a client can
+  replace its last message or drop the reply, however long they are. The next request
+  replaces that copy, which takes 234 MiB
+- The system prompt and tools are also kept on their own for
   new sessions and subagents. `OUTSHINE_HOST_CACHE_MIB` sets the limit (default
   8192, 0 turns it off), and it drops to what the host can pin if that is less.
   100K tokens take about 0.8 GiB

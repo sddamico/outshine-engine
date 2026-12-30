@@ -2,6 +2,27 @@
 
 Validated on December 19–28, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Blood 0.0.23. Sections that name a commit up to `075adfe` measured the engine when it was written in Rust, with the same kernels. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
 
+## Eight conversations at a time
+
+Measured on December 30, 2026 with eight conversations of 115K tokens each, 1,048,576 tokens of shared
+context and a host cache of 32 GiB. "Before" is `fca545f`. All eight clients send at once, and
+the next step begins when the last one has its reply, so the server has no pause to back up in.
+
+| Step | 4 slots, before | 8 slots, before | 8 slots |
+| --- | ---: | ---: | ---: |
+| Next turns, up to 300 tokens each | 5.34 s | 2.79 s | **2.63 s** |
+| Turns that add 3,000 tokens | 7.33 s | 3.12 s | **3.08 s** |
+| The same with those 3,000 tokens replaced | 7.10 s | 71.6 s | **0.96 s** |
+| GPU memory left | 2,717 MiB | 2,405 MiB | 2,405 MiB |
+| Least left while the largest image is read | 791 MiB | 771 MiB | 767 MiB |
+
+- With eight slots a sliding layer keeps 4,096 tokens, enough to go back by 2,048. An edit of anything
+  longer had all 921,816 tokens read again
+- Now a request leaves a copy of where it started in host memory. An agent that sends
+  its next request at once waits up to 2 ms longer for it, of 27 to 243 ms
+- The first copy of a conversation takes all of it. Without a pause since its prompt was read, the
+  first of these turns took 3.87 instead of 2.55 s for all eight
+
 ## Against llama.cpp at `d02b4c6`
 
 Both servers had the RTX 5090 to themselves on December 28, 2026, with NVFP4 weights and

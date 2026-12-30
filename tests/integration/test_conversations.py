@@ -41,7 +41,7 @@ def test_a_follow_up_reads_only_what_is_new(server: Server) -> None:
 
 
 def test_a_conversation_returns_after_others_took_its_place(server: Server) -> None:
-    documents = [notes(f"displaced-{i}", 6000) for i in range(6)]
+    documents = [notes(f"displaced-{i}", 6000) for i in range(10)]
     bodies = [question(f"{d}\nReply with only the first word of line 1.") for d in documents]
     first = server.ask(bodies[0])
     for body in bodies[1:]:

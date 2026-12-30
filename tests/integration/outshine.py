@@ -29,7 +29,7 @@ COLD = 256
 """Prompts that share no text still begin with up to this many equal tokens."""
 THINKING = {"type": "adaptive", "display": "summarized"}
 SETTINGS = {
-    "OUTSHINE_CONVERSATIONS": "4",
+    "OUTSHINE_CONVERSATIONS": "8",
     "OUTSHINE_SHARED_CONTEXT": str(3 * CONTEXT),
     "OUTSHINE_HOST_CACHE_MIB": "8192",
     "OUTSHINE_REASONING_GUARD": "1",
@@ -43,7 +43,7 @@ class Refusal(NamedTuple):
 
 
 class Server:
-    """The engine with every feature on, set up like for four coding agents."""
+    """The engine with every feature on, set up like for eight coding agents."""
 
     def __init__(
         self, directory: Path, context: int = CONTEXT, settings: dict[str, str] | None = None
