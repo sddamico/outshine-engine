@@ -1,9 +1,10 @@
-"""parallel.py <label> [seconds]: generation speed of one to four conversations at a time.
+"""parallel.py <label> [seconds] [most]: generation speed of several conversations at a time.
 
-Four recorded turns of different sessions and lengths are answered over and over at temperature 1,
-alone, in twos, in threes and all together, for `seconds` (40) each. Every combination of a number
-gets the same time, and a reply counts with the share of its tokens that falls in it. Then the first
-three go on while a prompt of 64K tokens arrives that nobody has read.
+Recorded turns of different sessions and lengths are answered over and over at temperature 1, for
+`seconds` (40) each: one, two, three and four at a time, and all eight sessions if `most` (4) is 8.
+Every combination of a number gets the same time, and a reply counts with the share of its tokens
+that falls in it. Then the first three go on while a prompt of 64K tokens arrives that nobody has
+read.
 """
 
 import json
@@ -18,11 +19,13 @@ from client import DATA, URL, Json, ask, input_tokens, model, save
 
 label = sys.argv[1]
 seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 40
+most = int(sys.argv[3]) if len(sys.argv) > 3 else 4
 GROUPS = {
     1: [[0], [1], [2], [3]],
     2: [[0, 1], [2, 3]],
     3: [[0, 1, 2], [1, 2, 3]],
     4: [[0, 1, 2, 3]],
+    8: [[0, 1, 2, 3, 4, 5, 6, 7]],
 }
 served = model()
 with lzma.open(DATA.parent / "turns.jsonl.xz", "rt") as lines:
@@ -47,9 +50,8 @@ def pick(session: str, share: float) -> Json:
     }
 
 
-bodies = [
-    pick(session, share) for session, share in zip(sessions, (0.9, 0.2, 0.6, 0.4), strict=False)
-]
+shares = (0.9, 0.2, 0.6, 0.4, 0.8, 0.3, 0.7, 0.5)[:most]
+bodies = [pick(session, share) for session, share in zip(sessions, shares, strict=False)]
 
 
 def answer(body: Json, replies: list[Reply], until: float) -> None:
@@ -111,6 +113,8 @@ contexts = [input_tokens(ask(body, max_tokens=1)[0]) for body in bodies]
 rows: list[Json] = [{"contexts": contexts}]
 print(f"{label}: contexts {contexts}")
 for n, groups in GROUPS.items():
+    if n > most:
+        break
     rates = [run(group, seconds / len(groups)) for group in groups]
     total = sum(map(sum, rates)) / len(groups)
     rows.append({"together": n, "rates": rates, "total": total})

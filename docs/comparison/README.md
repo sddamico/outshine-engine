@@ -1,15 +1,16 @@
 # Comparison with other engines
 
 Scripts and raw data behind the comparisons in [results.md](../results.md), measured on
-December 22 and 23, 2026, and with llama.cpp on December 28.
+December 22 and 23, 2026, with llama.cpp on December 28 and with Basalt on December 30.
 
 | Engine | Commit | Weights | Speculation |
 | --- | --- | --- | --- |
-| Outshine | `1185016`, and `d02b4c6` against llama.cpp | Meta's NVFP4 | DFlash2, copies |
+| Outshine | `1185016`, `d02b4c6` against llama.cpp and `fca545f` against Basalt | Meta's NVFP4 | DFlash2, copies |
 | [Loopy](https://github.com/itsthecsguy/loopy) | `a0be70d` | Meta's INT4 GGUF | DFlash2, lookup; its RTX 5090 preset |
 | Infernix | `7cfd7cfae` | Meta's NVFP4, converted | DFlash2, n-grams |
 | [mengine](https://github.com/satellitedown/mengine) | `6cc0510` | Meta's NVFP4 | DFlash2, lookup |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | `a4e65a860` with a patch | Unsloth's NVFP4 GGUF | DFlash2 |
+| [Basalt](https://github.com/jesdga95/basalt) | `0ef033aee` | Meta's NVFP4, converted | DFlash2, copies |
 
 The patch is [#35154](https://github.com/ggml-org/llama.cpp/pull/35154), which gives the sliding
 layers their own types of keys and values. The merge of both is `f405ec246` in the names of the
@@ -34,6 +35,7 @@ INFERNIX=~/infernix serve/infernix.sh python3 turns.py infernix
 MENGINE=~/mengine serve/mengine.sh python3 turns.py mengine
 LOOPY=~/loopy GGUF=~/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf serve/loopy.sh 77824 python3 loopy.py loopy turns 77824
 LLAMA=~/llama.cpp/build/bin/llama-server serve/llama.sh python3 turns.py llama
+BASALT=~/basalt serve/basalt.sh 1 python3 turns.py basalt
 python3 compare.py infernix mine
 ```
 
@@ -42,7 +44,7 @@ python3 compare.py infernix mine
 | `turns.py` | Generation on 160 turns of eight recorded Claude Code sessions, prompts of 3K to 76K tokens |
 | `suite.py` | Generation on Loopy's 120 prompts from MT-Bench, CanItEdit and CNN/DailyMail |
 | `prompts.py` | Time to the first token, for new prompts and for turns that add 390 tokens |
-| `parallel.py` | Generation for one to four conversations at a time, and a new prompt beside three replies |
+| `parallel.py` | Generation for up to eight conversations at a time, and a new prompt beside three replies |
 | `loopy.py` | The first two for Loopy, whose Messages route has no tools for Glimmer |
 | `compare.py` | The speed ratio of two engines over the same turns |
 

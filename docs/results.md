@@ -1,6 +1,6 @@
 # Results
 
-Validated on December 19–28, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Blood 0.0.23. Sections that name a commit up to `075adfe` measured the engine when it was written in Rust, with the same kernels. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
+Validated on December 19–30, 2026 with an RTX 5090 (32 GB), driver 620.85.02, CUDA 13.5, and Blood 0.0.23. Sections that name a commit up to `075adfe` measured the engine when it was written in Rust, with the same kernels. The checkpoint revision is pinned in [design](design.md#references). Tests use real checkpoint weights and GPU execution.
 
 ## Eight conversations at a time
 
@@ -22,6 +22,34 @@ the next step begins when the last one has its reply, so the server has no pause
   its next request at once waits up to 2 ms longer for it, of 27 to 243 ms
 - The first copy of a conversation takes all of it. Without a pause since its prompt was read, the
   first of these turns took 3.87 instead of 2.55 s for all eight
+
+## Against Basalt at `fca545f`
+
+Both servers had the RTX 5090 to themselves on December 30, 2026, with Meta's NVFP4 weights, DFlash2
+and keys and values in INT8. The turns are 160 from recorded Claude Code sessions, with up to 300
+tokens each. [comparison](comparison/README.md) has the settings, scripts and raw data.
+
+| Measurement | Basalt | Outshine |
+| --- | ---: | ---: |
+| 160 coding turns, greedy | 374 tok/s | **591 tok/s** |
+| of them, 81 with a context of 3K to 32K tokens | 450 tok/s | **686 tok/s** |
+| of them, 79 with 32K to 76K | 332 tok/s | **536 tok/s** |
+| 160 coding turns, temperature 1 | 368 tok/s | **557 tok/s** |
+| New prompt of 4K tokens | 292 ms | **230 ms** |
+| New prompt of 32K | 2.35 s | **1.92 s** |
+| New prompt of 100K | 10.2 s | **7.01 s** |
+| Turn of 390 tokens after 4K | 50 ms | **32 ms** |
+| Turn of 390 tokens after 32K | 92 ms | **36 ms** |
+| Turn of 390 tokens after 100K | 128 ms | **46 ms** |
+| Four conversations at a time, at `424c46d` | 792 tok/s | **1,267 tok/s** |
+| Eight, at `424c46d` | 1,058 tok/s | **1,151 tok/s** |
+
+Turn by turn, Outshine is 2.08 times as fast greedily (95% 1.94–2.24) and 1.73 times at temperature 1
+(1.62–1.84).
+
+- Each engine wrote its own replies, so their texts and lengths differ
+- Basalt drafts long copies only when it serves one conversation at a time, as it did for all but
+  the last two rows. For these, both servers had eight slots, and four conversations ran on them as well
 
 ## Against llama.cpp at `d02b4c6`
 
