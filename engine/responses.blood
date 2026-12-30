@@ -405,7 +405,6 @@ pub struct Translator {
     /// The items that are complete.
     priv output: Vec<std.json.Value> = []
     priv usage: std.json.Value = .Null
-    priv input_tokens: u64 = 0
     /// Namespace and name of each function in one, by its qualified name.
     priv namespaces: std.BTreeMap<str, (str, str)>
     /// The item that is being generated, and its text or arguments.
@@ -522,7 +521,6 @@ pub fn Translator.events(
 ) -> Vec<std.json.Value> needs { outshine.Ids } {
     match event {
         .MessageStart { message } => {
-            t.input_tokens = message.usage.input_tokens
             t.usage = outshine.json.object([
                 ("input_tokens", outshine.json.count(message.usage.input_tokens))
                 ("output_tokens", outshine.json.count(message.usage.output_tokens))
@@ -533,10 +531,12 @@ pub fn Translator.events(
         .ContentBlockDelta { delta, .. } => t.delta(delta)
         .ContentBlockStop { .. } => t.close_item()
         .MessageDelta { delta, usage } => {
+            let cached = outshine.json.count(usage.cache_read_input_tokens)
             t.usage = outshine.json.object([
-                ("input_tokens", outshine.json.count(t.input_tokens))
+                ("input_tokens", outshine.json.count(usage.prompt_tokens()))
+                ("input_tokens_details", outshine.json.object([("cached_tokens", cached)]))
                 ("output_tokens", outshine.json.count(usage.output_tokens))
-                ("total_tokens", outshine.json.count(t.input_tokens + usage.output_tokens))
+                ("total_tokens", outshine.json.count(usage.prompt_tokens() + usage.output_tokens))
             ])
             t.status = if delta.stop_reason == .MaxTokens { .Incomplete } else { .Completed }
             []

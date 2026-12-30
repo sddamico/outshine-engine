@@ -41,9 +41,13 @@ def test_a_stream_ends_with_the_whole_response(server: Server) -> None:
     streamed = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
     assert streamed.strip() == done[-1]["content"][0]["text"].strip() == "streaming works"
 
+    since = server.mark()
     whole = server.ask(body, RESPONSES)
     assert whole["output"][-1]["content"] == done[-1]["content"]
-    assert whole["usage"] == response["usage"]
+    [measured] = server.completed(since)
+    assert whole["usage"] == response["usage"] | {
+        "input_tokens_details": {"cached_tokens": measured["reused_prompt_tokens"]}
+    }
 
 
 def test_a_tool_call_and_its_result(server: Server) -> None:

@@ -17,6 +17,11 @@ priv fn prepared(contents: str) -> outshine.messages.Prepared needs { std.tasks.
         """)?
 }
 
+/// The usage of a reply of 7 tokens to a prompt of 10, of which 6 were cached.
+const USAGE: str = """
+    {"promptTokenCount":10,"cachedContentTokenCount":6,"candidatesTokenCount":7,"totalTokenCount":17}
+    """
+
 /// The Messages events of a turn that thinks, answers and calls a tool.
 priv fn turn() -> Vec<outshine.messages.Event> fails { std.json.Bad } {
     let usage = outshine.messages.Usage { input_tokens: 10, output_tokens: 0 }
@@ -33,7 +38,7 @@ priv fn turn() -> Vec<outshine.messages.Event> fails { std.json.Bad } {
         {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"ls","input":{}}}
         {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"n\\":1}"}}
         {"type":"content_block_stop","index":2}
-        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}
+        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":4,"cache_read_input_tokens":6,"output_tokens":7}}
         {"type":"message_stop"}
         """
     for line in rest.lines() {
@@ -101,7 +106,7 @@ test "reasoning without text or calls keeps its signature" {
         let last = chunks[chunks.len() - 1]
         assert outshine.json.at(part(last), "thoughtSignature").is_str()
         assert outshine.json.at(last, "candidates.0.finishReason") == .Str("STOP")
-        assert outshine.json.at(last, "usageMetadata.totalTokenCount") == outshine.json.count(17)
+        assert outshine.json.at(last, "usageMetadata") == json(USAGE)?
     }
 }
 
@@ -116,7 +121,7 @@ test "a reply in one piece has its text whole" {
         ]
         stop_reason: .MaxTokens
         stop_sequence: .None
-        usage: outshine.messages.Usage { input_tokens: 10, output_tokens: 7 }
+        usage: outshine.messages.Usage { input_tokens: 4, cache_read_input_tokens: 6, output_tokens: 7 }
     } }) ?? .Null
     assert reply == json("""
         {"candidates":[{"index":0,"content":{"role":"model","parts":[
@@ -125,7 +130,7 @@ test "a reply in one piece has its text whole" {
             {"functionCall":{"id":"toolu_1","name":"ls","args":{"n":1}}},
             {"text":"","thoughtSignature":"Yg=="}]},"finishReason":"MAX_TOKENS"}],
          "modelVersion":"${outshine.messages.MODEL}","responseId":"msg_1",
-         "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":7,"totalTokenCount":17}}
+         "usageMetadata":$USAGE}
         """)?
 }
 
@@ -133,7 +138,7 @@ test "a cut off reply and an error say so" {
     let chunks = chunks([
         .MessageDelta {
             delta: outshine.messages.Ending { stop_reason: .MaxTokens }
-            usage: outshine.messages.Written { output_tokens: 1 }
+            usage: outshine.messages.Usage { input_tokens: 1, output_tokens: 1 }
         }
         .Error { error: outshine.messages.Failure { type: .ApiError, message: "out of memory" } }
     ])

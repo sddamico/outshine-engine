@@ -103,7 +103,11 @@ class StubEngine(http.server.BaseHTTPRequestHandler):
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": "max_tokens"},
-                "usage": {"output_tokens": body["max_tokens"]},
+                "usage": {
+                    "input_tokens": len(ids) - reuse,
+                    "cache_read_input_tokens": reuse,
+                    "output_tokens": body["max_tokens"],
+                },
             }
         )
         send({"type": "message_stop"})

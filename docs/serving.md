@@ -202,6 +202,19 @@ replies the model generated.
   header to every system prompt. The server restores the call the model wrote
   and drops the header
 
+Every reply says how many tokens of its prompt came from the cache:
+
+| API | Cached tokens | Tokens of the prompt |
+|---|---|---|
+| Messages | `cache_read_input_tokens` | that and `input_tokens` together, as with Claude |
+| Responses | `input_tokens_details.cached_tokens` | `input_tokens` |
+| Chat Completions | `prompt_tokens_details.cached_tokens` | `prompt_tokens` |
+| Gemini | `cachedContentTokenCount` | `promptTokenCount` |
+
+A stream has these counts at its end. The `message_start` of the Messages API comes before the
+server looks for the prompt in the cache, so it counts the whole prompt as `input_tokens`. No API
+counts what is written to the cache, as that costs a client nothing.
+
 The `prompt cache` log line reports what each request reused. Run with
 `OUTSHINE_LOG=debug` to see where a prompt departs from the
 last conversation.

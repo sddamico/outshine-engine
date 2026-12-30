@@ -36,9 +36,10 @@ def replay(server: Server, bodies: list[Json]) -> list[Json]:
             {k: v for k, v in block.items() if k not in ("id", "signature")}
             for block in reply["content"]
         ]
-        replies.append(
-            {"content": blocks, "stop_reason": reply["stop_reason"], "usage": reply["usage"]}
-        )
+        used = reply["usage"]
+        # How much was cached depends on how far the copy to the host got between two requests.
+        used["input_tokens"] += used.pop("cache_read_input_tokens")
+        replies.append({"content": blocks, "stop_reason": reply["stop_reason"], "usage": used})
     return replies
 
 

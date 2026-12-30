@@ -48,8 +48,31 @@ def test_a_reply_ends_and_counts_its_tokens(server: Server) -> None:
     assert (reply["type"], reply["role"], reply["model"]) == ("message", "assistant", MODEL)
     assert (reply["stop_reason"], reply["stop_sequence"]) == ("end_turn", None)
     [measured] = server.completed(since)
-    assert reply["usage"]["input_tokens"] == counted["input_tokens"] == measured["input_tokens"]
-    assert reply["usage"]["output_tokens"] == measured["output_tokens"]
+    assert reply["usage"] == usage(measured)
+    assert counted["input_tokens"] == measured["input_tokens"]
+
+
+def test_a_repeated_prompt_counts_as_cached(server: Server) -> None:
+    body = question(SUM)
+    server.ask(body)
+    since = server.mark()
+    whole = server.ask(body)
+    events = server.events(body)
+    first, second = server.completed(since, 2)
+    assert whole["usage"] == usage(first)
+    assert events[-2]["usage"] == usage(second)
+    # All but the last token, whose output starts the reply.
+    assert whole["usage"]["input_tokens"] == events[-2]["usage"]["input_tokens"] == 1
+
+
+def usage(measured: Json) -> Json:
+    """Return what a reply says of the tokens that the server logged."""
+    cached = measured["reused_prompt_tokens"]
+    return {
+        "input_tokens": measured["input_tokens"] - cached,
+        "cache_read_input_tokens": cached,
+        "output_tokens": measured["output_tokens"],
+    }
 
 
 def test_a_stream_carries_the_same_reply(server: Server) -> None:
@@ -132,7 +155,8 @@ def test_a_prompt_is_read_to_its_beginning(server: Server, fillers: int) -> None
     ask = "What is the access word? Reply with only the word."
     reply = server.ask(question(prompt + ask, max_tokens=1000))
     assert text(reply).strip(".") == code
-    assert reply["usage"]["input_tokens"] > fillers
+    used = reply["usage"]
+    assert used["input_tokens"] + used["cache_read_input_tokens"] > fillers
 
 
 def test_a_tool_call_and_its_result(server: Server) -> None:

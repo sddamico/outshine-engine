@@ -193,13 +193,20 @@ def summarize_events(events: list[tuple[float, Json]]) -> tuple[Json, str]:
         "public_intertoken_median_s": statistics.median(gaps) if gaps else None,
         "public_intertoken_p90_s": quantile(gaps, 0.9),
         "public_decode_window_s": deltas[-1] - deltas[0] if len(deltas) > 1 else None,
-        "input_tokens": usage.get("input_tokens"),
+        "input_tokens": prompt_tokens(usage),
         "output_tokens": usage.get("output_tokens"),
         "stop_reason": stop_reason,
         "public_sha256": hashlib.sha256(public.encode()).hexdigest(),
         "public_chars": len(public),
         "errors": errors,
     }, public
+
+
+def prompt_tokens(usage: Json) -> int | None:
+    """Return the tokens of the whole prompt, which `usage` splits by whether they were cached."""
+    if "input_tokens" not in usage:
+        return None
+    return usage["input_tokens"] + usage.get("cache_read_input_tokens", 0)
 
 
 def quantile(values: list[float], q: float) -> float | None:

@@ -146,10 +146,16 @@ fn Turn.finish(mut t: Turn, end: outshine.speculative.End, mut calls: outshine.m
         .EndTurn
     }
     let stop_sequence = t.output.stop.clone()
-    let (input_tokens, output_tokens) = (t.prompt.ids.len(), t.output_tokens())
+    let prompt_tokens = t.prompt.ids.len()
+    let output_tokens = t.output_tokens()
+    let usage = outshine.messages.Usage {
+        input_tokens: prompt_tokens - t.reused,
+        cache_read_input_tokens: t.reused,
+        output_tokens,
+    }
     t.emit(.MessageDelta {
         delta: outshine.messages.Ending { stop_reason, stop_sequence: stop_sequence.clone() },
-        usage: outshine.messages.Written { output_tokens },
+        usage,
     })?
     t.emit(.MessageStop)?
     if !t.request.stream {
@@ -158,13 +164,13 @@ fn Turn.finish(mut t: Turn, end: outshine.speculative.End, mut calls: outshine.m
             content: t.output.blocks.clone(),
             stop_reason,
             stop_sequence,
-            usage: outshine.messages.Usage { input_tokens, output_tokens },
+            usage,
         } })?
     }
     let now = std.sys.Clock.now()
     std.Log.info("request completed", [
         .Bool("speculative", t.speculative),
-        .Uint("input_tokens", input_tokens),
+        .Uint("input_tokens", prompt_tokens),
         .Uint("output_tokens", output_tokens),
         .Float("waited_seconds", seconds(t.received, t.started)),
         .Float("prefill_seconds", seconds(t.started, t.replied)),

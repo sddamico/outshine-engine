@@ -56,11 +56,15 @@ def test_a_stream_adds_up_to_the_whole_reply(server: Server) -> None:
     streamed = added_up(chunks)
     assert streamed["content"].strip() == "streaming works"
 
+    since = server.mark()
     whole = server.ask(body, COMPLETIONS)
     [choice] = whole["choices"]
     assert choice["finish_reason"] == "stop"
     assert choice["message"] == streamed | {"refusal": None}
-    assert whole["usage"] == chunks[-1]["usage"]
+    [measured] = server.completed(since)
+    assert whole["usage"] == chunks[-1]["usage"] | {
+        "prompt_tokens_details": {"cached_tokens": measured["reused_prompt_tokens"]}
+    }
 
 
 def test_a_stream_ends_with_done(server: Server) -> None:

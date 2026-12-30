@@ -1380,7 +1380,7 @@ pub enum Event {
     ContentBlockStart { index: u64, content_block: Block }
     ContentBlockDelta { index: u64, delta: Delta }
     ContentBlockStop { index: u64 }
-    MessageDelta { delta: Ending, usage: Written }
+    MessageDelta { delta: Ending, usage: Usage }
     MessageStop
     Ping
     Error { error: Failure }
@@ -1410,9 +1410,14 @@ pub enum StopReason { EndTurn, MaxTokens, StopSequence, ToolUse }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct Usage {
+    /// Tokens of the prompt that are not in the cache, or all of them as long as that is not known.
     pub input_tokens: u64
+    pub cache_read_input_tokens: u64 = 0
     pub output_tokens: u64
 }
+
+/// The tokens of the whole prompt.
+pub fn Usage.prompt_tokens(u: Usage) -> u64 { u.input_tokens + u.cache_read_input_tokens }
 
 /// A message before its content.
 @derive(Eq, Show, std.Json)
@@ -1443,11 +1448,6 @@ pub struct Reply {
 pub struct Ending {
     pub stop_reason: StopReason
     pub stop_sequence: Option<str> = .None
-}
-
-@derive(Copy, Eq, Show, std.Json)
-pub struct Written {
-    pub output_tokens: u64
 }
 
 @derive(Copy, Eq, Show, std.Json)

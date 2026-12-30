@@ -162,7 +162,9 @@ with log.open("w") as out:
                 assert answer.strip().lower().splitlines() == counting_answer(), "unexpected count"
                 continue
             if options.engine:
-                assert result["usage"] == {"input_tokens": len(ids), "output_tokens": 64}
+                usage = result["usage"]
+                assert usage["input_tokens"] + usage["cache_read_input_tokens"] == len(ids)
+                assert usage["output_tokens"] == 64
             else:
                 assert result["timings"]["predicted_n"] == 64
                 rates.append(result["timings"]["predicted_per_second"])

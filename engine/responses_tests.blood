@@ -37,7 +37,7 @@ priv fn turn() -> Vec<outshine.messages.Event> fails { std.json.Bad } {
         {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"agents.spawn","input":{}}}
         {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"n\\":1}"}}
         {"type":"content_block_stop","index":2}
-        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}
+        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":4,"cache_read_input_tokens":6,"output_tokens":7}}
         {"type":"message_stop"}
         """
     for line in rest.lines() {
@@ -80,7 +80,9 @@ test "the stream is complete and names the namespace" {
         assert outshine.json.at(done[2], "item.arguments") == .Str("{\"n\":1}")
         let last = events[events.len() - 1]
         assert outshine.json.text(last, "type") == .Some("response.completed")
-        assert outshine.json.at(last, "response.usage.total_tokens") == outshine.json.count(17)
+        assert outshine.json.at(last, "response.usage") == json("""
+            {"input_tokens":10,"input_tokens_details":{"cached_tokens":6},"output_tokens":7,"total_tokens":17}
+            """)?
         assert outshine.json.at(last, "response.output").len() == 3
     }
 }
@@ -89,7 +91,7 @@ test "a cut off reply is incomplete and an error fails" {
     provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
         let (_, translator) = translated(request(.Str("Go"))?)?
         let ending = outshine.messages.Ending { stop_reason: .MaxTokens }
-        let _ = translator.events(.MessageDelta { delta: ending, usage: outshine.messages.Written { output_tokens: 1 } })
+        let _ = translator.events(.MessageDelta { delta: ending, usage: outshine.messages.Usage { input_tokens: 1, output_tokens: 1 } })
         let events = translator.events(.MessageStop)
         assert outshine.json.text(events[0], "type") == .Some("response.incomplete")
         assert outshine.json.at(events[0], "response.incomplete_details.reason") == .Str("max_output_tokens")

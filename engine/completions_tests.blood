@@ -169,6 +169,11 @@ test "what is wrong with a request is named" {
     }
 }
 
+/// The usage of a reply of 7 tokens to a prompt of 10, of which 6 were cached.
+const USAGE: str = """
+    {"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":6},"completion_tokens":7,"total_tokens":17}
+    """
+
 /// The Messages events of a turn that thinks, answers and calls two tools.
 priv fn turn() -> Vec<outshine.messages.Event> fails { std.json.Bad } {
     let usage = outshine.messages.Usage { input_tokens: 10, output_tokens: 0 }
@@ -188,7 +193,7 @@ priv fn turn() -> Vec<outshine.messages.Event> fails { std.json.Bad } {
         {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"b","name":"pwd","input":{}}}
         {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{}"}}
         {"type":"content_block_stop","index":3}
-        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}
+        {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":4,"cache_read_input_tokens":6,"output_tokens":7}}
         {"type":"message_stop"}
         """
     for line in rest.lines() {
@@ -211,7 +216,7 @@ test "a stream has the chunks that clients add up" {
         }
         let last = chunks.pop()?
         assert outshine.json.at(last, "choices") == json("[]")?
-        assert outshine.json.at(last, "usage") == json("{\"prompt_tokens\":10,\"completion_tokens\":7,\"total_tokens\":17}")?
+        assert outshine.json.at(last, "usage") == json(USAGE)?
 
         let choices = [outshine.json.at(chunk, "choices.0") for chunk in chunks]
         assert outshine.json.list([outshine.json.at(choice, "delta") for choice in choices]) == json("""
@@ -235,7 +240,7 @@ priv fn reply(
     move content: Vec<outshine.messages.Block>,
     stop_reason: outshine.messages.StopReason,
 ) -> std.json.Value needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
-    let usage = outshine.messages.Usage { input_tokens: 10, output_tokens: 7 }
+    let usage = outshine.messages.Usage { input_tokens: 4, cache_read_input_tokens: 6, output_tokens: 7 }
     let reply = outshine.messages.Reply { id: "msg_1", content, stop_reason, stop_sequence: .None, usage }
     prepared(ASK)?.1.completion(reply)
 }
@@ -253,7 +258,7 @@ test "a whole reply is a chat completion" {
                 "tool_calls":[{"id":"a","type":"function","function":{"name":"ls","arguments":"{\\"n\\":1}"}}]},
               "logprobs":null,"finish_reason":"tool_calls"}]
             """)?
-        assert outshine.json.at(calls, "usage.total_tokens") == outshine.json.count(17)
+        assert outshine.json.at(calls, "usage") == json(USAGE)?
 
         // Clients expect text where there are no calls.
         let cut = reply([], .MaxTokens)?

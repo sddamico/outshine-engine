@@ -322,7 +322,6 @@ pub struct Translator {
     priv created: u64
     /// Whether the client asked for the usage at the end of the stream.
     priv includes_usage: bool
-    priv input_tokens: u64 = 0
     /// Calls that the stream has begun.
     priv calls: u64 = 0
 }
@@ -377,16 +376,13 @@ pub fn Translator.completion(t: Translator, reply: outshine.messages.Reply) -> s
         ("logprobs", .Null)
         ("finish_reason", .Str(finish_reason(reply.stop_reason)))
     ])
-    t.object("chat.completion", [choice], .Some(usage(reply.usage.input_tokens, reply.usage.output_tokens)))
+    t.object("chat.completion", [choice], .Some(usage(reply.usage)))
 }
 
 /// The data of the events that a streaming client gets for `event`.
 pub fn Translator.data(mut t: Translator, event: outshine.messages.Event) -> Vec<str> {
     match event {
-        .MessageStart { message } => {
-            t.input_tokens = message.usage.input_tokens
-            [t.chunk([("role", .Str("assistant")), ("content", .Str(""))])]
-        }
+        .MessageStart { .. } => [t.chunk([("role", .Str("assistant")), ("content", .Str(""))])]
         .ContentBlockStart { content_block: .ToolUse { id, name, .. }, .. } => {
             t.calls += 1
             [t.call_chunk(call(id, name, ""))]
@@ -400,11 +396,10 @@ pub fn Translator.data(mut t: Translator, event: outshine.messages.Event) -> Vec
             // The client gets the reasoning itself.
             .SignatureDelta { .. } => []
         }
-        .MessageDelta { delta, usage: written } => {
+        .MessageDelta { delta, usage: used } => {
             let ended = [t.choice_chunk([], .Str(finish_reason(delta.stop_reason)))]
             if t.includes_usage {
-                let usage = usage(t.input_tokens, written.output_tokens)
-                ended.push(t.object("chat.completion.chunk", [], .Some(usage)).encode())
+                ended.push(t.object("chat.completion.chunk", [], .Some(usage(used))).encode())
             }
             ended
         }
@@ -454,11 +449,13 @@ priv fn finish_reason(reason: outshine.messages.StopReason) -> str {
     }
 }
 
-priv fn usage(input_tokens: u64, output_tokens: u64) -> std.json.Value {
+priv fn usage(u: outshine.messages.Usage) -> std.json.Value {
+    let cached = outshine.json.count(u.cache_read_input_tokens)
     outshine.json.object([
-        ("prompt_tokens", outshine.json.count(input_tokens))
-        ("completion_tokens", outshine.json.count(output_tokens))
-        ("total_tokens", outshine.json.count(input_tokens + output_tokens))
+        ("prompt_tokens", outshine.json.count(u.prompt_tokens()))
+        ("prompt_tokens_details", outshine.json.object([("cached_tokens", cached)]))
+        ("completion_tokens", outshine.json.count(u.output_tokens))
+        ("total_tokens", outshine.json.count(u.prompt_tokens() + u.output_tokens))
     ])
 }
 

@@ -30,7 +30,7 @@
 
 - **Follow-up**: a request whose body repeats an earlier one up to that one's last reply. The server reads only the rest of it
 - **Settled messages**: the messages of a request before its last reply, or before an earlier one if images, videos or PDFs follow that. A follow-up repeats them, so their part of the prompt is kept
-- **Prefix reuse**: skipping prefill for leading prompt tokens that match a conversation still held on the GPU or in the host cache
+- **Prefix reuse**: skipping prefill for leading prompt tokens that match a conversation still held on the GPU or in the host cache. The APIs count them as cached tokens
 - **Cold request**: a benchmark request whose prompt shares only the chat template header with the previous request
 - **Warm request**: a benchmark request that repeats a primed document, so most of its prompt is reused
 - **Public TTFT**: time from sending a request to its first streamed public text; it includes prefill and any private reasoning

@@ -43,6 +43,7 @@ def test_a_stream_says_how_it_ended(server: Server) -> None:
     [measured] = server.completed(since)
     assert chunks[-1]["usageMetadata"] == {
         "promptTokenCount": measured["input_tokens"],
+        "cachedContentTokenCount": measured["reused_prompt_tokens"],
         "candidatesTokenCount": measured["output_tokens"],
         "totalTokenCount": measured["input_tokens"] + measured["output_tokens"],
     }

@@ -529,7 +529,7 @@ fn stream(content: [outshine.messages.Event]) -> Vec<outshine.messages.Event> {
     for event in content { events.push(event.clone()) }
     events.push(.MessageDelta {
         delta: outshine.messages.Ending { stop_reason: .EndTurn }
-        usage: outshine.messages.Written { output_tokens: 1 }
+        usage: outshine.messages.Usage { input_tokens: 1, output_tokens: 1 }
     })
     events.push(.MessageStop)
     events

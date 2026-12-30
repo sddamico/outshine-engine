@@ -541,7 +541,6 @@ pub fn Request.translate(move r: Request, model: str, stream: bool = true) -> ou
 /// Turns the events of a Messages stream into the chunks of a Gemini stream.
 pub struct Translator {
     priv id: std.json.Value = .Null
-    priv input_tokens: u64 = 0
     /// Of the reasoning before the next part, encoded as the client's bytes have to be.
     priv signature: Option<str> = .None
     /// The call that is being generated.
@@ -560,7 +559,6 @@ pub fn Translator.chunk(mut t: Translator, event: outshine.messages.Event) -> Op
     match event {
         .MessageStart { message } => {
             t.id = .Str(message.id.clone())
-            t.input_tokens = message.usage.input_tokens
             .None
         }
         .ContentBlockStart { content_block: .ToolUse { id, name, .. }, .. } => {
@@ -582,7 +580,7 @@ pub fn Translator.chunk(mut t: Translator, event: outshine.messages.Event) -> Op
         }
         .MessageDelta { delta, usage } => {
             let part = t.signed("text", .Str(""))
-            .Some(t.reply([part], .Some((delta.stop_reason, usage.output_tokens))))
+            .Some(t.reply([part], .Some((delta.stop_reason, usage))))
         }
         // Google's client takes a comment for a broken chunk.
         .Ping => .Some(outshine.json.object([]))
@@ -620,7 +618,7 @@ pub fn whole(event: outshine.messages.Event) -> Option<std.json.Value> {
 }
 
 priv fn content(message: outshine.messages.Reply) -> std.json.Value {
-    let t = Translator { id: .Str(message.id.clone()), input_tokens: message.usage.input_tokens }
+    let t = Translator { id: .Str(message.id.clone()) }
     let parts: Vec<std.json.Value> = []
     for block in message.content {
         match block {
@@ -636,7 +634,7 @@ priv fn content(message: outshine.messages.Reply) -> std.json.Value {
         }
     }
     if t.signature.is_some() { parts.push(t.signed("text", .Str(""))) }
-    t.reply(parts, .Some((message.stop_reason, message.usage.output_tokens)))
+    t.reply(parts, .Some((message.stop_reason, message.usage)))
 }
 
 priv fn thought(text: str) -> std.json.Value {
@@ -659,21 +657,22 @@ priv fn Translator.signed(mut t: Translator, field: str, move value: std.json.Va
     outshine.json.object(fields)
 }
 
-/// A chunk with `parts`, whose reply ends if `end` has the reason and its length.
+/// A chunk with `parts`, whose reply ends if `end` has the reason and the tokens it took.
 priv fn Translator.reply(
     t: Translator,
     move parts: Vec<std.json.Value>,
-    end: Option<(outshine.messages.StopReason, u64)>,
+    end: Option<(outshine.messages.StopReason, outshine.messages.Usage)>,
 ) -> std.json.Value {
     let content = outshine.json.object([("role", .Str("model")), ("parts", outshine.json.list(parts))])
     let candidate: Vec<(str, std.json.Value)> = [("index", outshine.json.count(0)), ("content", content)]
     let usage: std.json.Value = .Null
-    if end is .Some((reason, output_tokens)) {
+    if end is .Some((reason, used)) {
         candidate.push(("finishReason", .Str(if reason == .MaxTokens { "MAX_TOKENS" } else { "STOP" })))
         usage = outshine.json.object([
-            ("promptTokenCount", outshine.json.count(t.input_tokens))
-            ("candidatesTokenCount", outshine.json.count(output_tokens))
-            ("totalTokenCount", outshine.json.count(t.input_tokens + output_tokens))
+            ("promptTokenCount", outshine.json.count(used.prompt_tokens()))
+            ("cachedContentTokenCount", outshine.json.count(used.cache_read_input_tokens))
+            ("candidatesTokenCount", outshine.json.count(used.output_tokens))
+            ("totalTokenCount", outshine.json.count(used.prompt_tokens() + used.output_tokens))
         ])
     }
     let chunk: Vec<(str, std.json.Value)> = [
