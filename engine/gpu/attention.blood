@@ -269,24 +269,6 @@ pub fn Gpu.keep_rows(g: Gpu, rings: [RowRing], pos: u64, width: u64, kept: [u64]
     check(Kernels.keep_rows(buffers, slots, count, first, int(width)?, rows, int(kept.len())?))?
 }
 
-/// Has the GPU find the likeliest token and write it to `id`.
-pub fn Gpu.queue_argmax(g: Gpu, logits: Buffer, id: Buffer, width: u64, step: u64)
-    needs { Kernels } fails { outshine.Error }
-{
-    logits.fits(width)?
-    outshine.ensure(id.bytes >= 4) { "token buffer too small" }?
-    check(Kernels.argmax(g.ctx, logits.p(), id.p(), int(width)?, int(step % 2)?))?
-}
-
-pub fn Gpu.wait_argmax(g: Gpu, step: u64, width: u64) -> u32
-    needs { Kernels } fails { outshine.Error }
-{
-    let token: u32 = 0
-    check(Kernels.wait_argmax(g.ctx, int(step % 2)?, mut token))?
-    if token.to_u64() >= width { fail .Failed("invalid greedy token") }
-    token
-}
-
 /// Tokens that `top64` ranks for each row.
 pub const TOP: u64 = 64
 

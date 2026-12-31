@@ -120,12 +120,6 @@ fn Embeddings.write(e: Embeddings, x: outshine.gpu.Buffer, hidden: u64)
     for i in 0..e.rows.len() { x.write_at(e.rows[i] * bytes, values[i * bytes..(i + 1) * bytes])? }
 }
 
-@derive(Copy)
-enum StepToken {
-    Known(u32)
-    Selected
-}
-
 /// What a batched pass computes for one conversation.
 struct Part {
     sequence: u64
@@ -239,14 +233,14 @@ pub fn Model.pass_rows(m: Model) -> u64 { if m.chunk is .Some(c) { c.rows } else
 pub fn Model.step(mut m: Model, mut all: Sequences, sequence: u64, token: u32)
     needs { outshine.gpu.Work } fails { outshine.Error }
 {
-    m.forward_token(mut all, sequence, .Known(token), Embeddings.none())?
+    m.forward_token(mut all, sequence, token, Embeddings.none())?
 }
 
 fn Model.forward_token(
     mut m: Model,
     mut all: Sequences,
     sequence: u64,
-    token: StepToken,
+    token: u32,
     media: Embeddings,
 ) needs { outshine.gpu.Work } fails { outshine.Error } {
     let a = m.a
@@ -258,13 +252,8 @@ fn Model.forward_token(
     m.gpu.begin_pass()?
     if media.rows.is_empty() {
         let (weight, scales, global) = (m.embed.weight, m.embed.scales()?, m.embed.global)
-        match token {
-            .Known(id) => {
-                outshine.ensure(id.to_u64() < m.config.vocab_size) { "token out of range" }?
-                m.gpu.embed(weight, scales, global, a.x, id.to_u64(), hidden)?
-            }
-            .Selected => m.gpu.embed_rows(weight, scales, global, a.x, a.greedy_id, 1, hidden)?
-        }
+        outshine.ensure(token.to_u64() < m.config.vocab_size) { "token out of range" }?
+        m.gpu.embed(weight, scales, global, a.x, token.to_u64(), hidden)?
         m.gpu.norm(a.x, .None, a.x, 1, hidden, eps)?
     } else {
         media.write(a.x, hidden)?
@@ -357,33 +346,6 @@ pub fn Model.draw(m: Model, mut sampler: outshine.sampling.Sampler) -> u32
     )?.next
 }
 
-fn Model.queue_greedy(mut m: Model, mut all: Sequences, sequence: u64, token: StepToken, step: u64)
-    needs { outshine.gpu.Work } fails { outshine.Error }
-{
-    m.forward_token(mut all, sequence, token, Embeddings.none())?
-    m.project_logits()?
-    m.gpu.queue_argmax(m.a.logits, m.a.greedy_id, m.config.vocab_size, step)?
-}
-
-/// Passes `first` and the likeliest tokens after it to `feed`, `limit` in all, until that returns
-/// true. The next embedding is queued from the id on the GPU before the CPU waits for the current
-/// one, so the last token can already be in the caches, which its position tells.
-pub fn Model.greedy_tokens(
-    mut m: Model,
-    mut all: Sequences,
-    sequence: u64,
-    first: u32,
-    limit: u64,
-    feed: u32 -> bool fails E,
-) needs { outshine.gpu.Work } fails { E, outshine.Error } {
-    if limit == 0 || feed(first)? { return }
-    for step in 1..limit {
-        if step == 1 { m.queue_greedy(mut all, sequence, .Known(first), step)? }
-        if step + 1 < limit { m.queue_greedy(mut all, sequence, .Selected, step + 1)? }
-        if feed(m.gpu.wait_argmax(step, m.config.vocab_size)?)? { return }
-    }
-}
-
 /// Processes prompt tokens from the current position and returns the logits after the last one.
 /// `observe` gets the row count of each pass once it is queued. `draft_features` holds the taps of
 /// a batched pass until the next.
@@ -413,7 +375,7 @@ pub fn Model.read(mut m: Model, mut all: Sequences, sequence: u64, ids: [u32], m
     needs { outshine.gpu.Work } fails { outshine.Error }
 {
     if m.chunk.is_none() && ids.len() == 1 {
-        m.forward_token(mut all, sequence, .Known(ids[0]), media)?
+        m.forward_token(mut all, sequence, ids[0], media)?
         return
     }
     m.forward(mut all, [Part { sequence, ids: ids.to_vec(), tree: .None }], media, next)?

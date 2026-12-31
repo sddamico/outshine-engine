@@ -129,8 +129,8 @@ test "a tool choice can name functions and their namespace" {
             {"type":"function","name":"exec"},{"type":"function","namespace":"agents","name":"wait"},{"type":"web_search"}
             """
         let cases: Vec<(str, outshine.messages.Calls)> = [
-            ("\"tool_choice\":null,\"parallel_tool_calls\":true", .{})
-            ("\"tool_choice\":\"auto\",\"parallel_tool_calls\":false", .{ at_most_one: true })
+            ("\"tool_choice\":null,\"parallel_tool_calls\":true", .{ allowed: all.clone() })
+            ("\"tool_choice\":\"auto\",\"parallel_tool_calls\":false", .{ allowed: all.clone(), at_most_one: true })
             ("\"tool_choice\":\"none\"", .{})
             ("\"tool_choice\":\"required\"", .{ allowed: all, required: true })
             ("\"tool_choice\":{\"type\":\"function\",\"name\":\"exec\"}", .{ allowed: ["exec"], required: true, at_most_one: true })

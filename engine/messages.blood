@@ -505,7 +505,7 @@ pub struct Generation {
 /// The calls that a reply can and has to make.
 @derive(Eq, Show)
 pub struct Calls {
-    /// The only tools that it can call. Empty if it is free to call any or none.
+    /// The only tools that it can call.
     pub allowed: Vec<str> = []
     /// Whether it has to call one of them.
     pub required: bool = false
@@ -515,15 +515,15 @@ pub struct Calls {
     pub strict: Vec<(str, outshine.grammar.Grammar)> = []
 }
 
-/// What the choice asks of a reply that can call `tools`, and whose answer can have a format.
-priv fn ToolChoice.calls(move c: ToolChoice, tools: [Tool], has_format: bool) -> Calls fails { outshine.Error } {
+/// What the choice asks of a reply that can call `tools`.
+priv fn ToolChoice.calls(move c: ToolChoice, tools: [Tool]) -> Calls fails { outshine.Error } {
     let calls = match move c {
         .None => return Calls {}
         .Auto { names, disable_parallel_tool_use } => {
-            Calls { allowed: names, at_most_one: disable_parallel_tool_use }
+            Calls { allowed: names_or_all(names, tools), at_most_one: disable_parallel_tool_use }
         }
         .Any { names, disable_parallel_tool_use } => {
-            let allowed = if names.is_empty() { [tool.name.clone() for tool in tools] } else { names }
+            let allowed = names_or_all(names, tools)
             outshine.ensure(!allowed.is_empty()) { "tool_choice requires a tool, but the request has none" }?
             Calls { allowed, required: true, at_most_one: disable_parallel_tool_use }
         }
@@ -539,11 +539,11 @@ priv fn ToolChoice.calls(move c: ToolChoice, tools: [Tool], has_format: bool) ->
         let grammar = outshine.schema.compile_call(tool.input_schema.value) catch { e => fail e.during("tool ${tool.name}") }
         calls.strict.push((tool.name.clone(), grammar))
     }
-    // Who holds the reply to a schema has to know every message that it can have.
-    if calls.allowed.is_empty() && (has_format || !calls.strict.is_empty()) {
-        calls.allowed = [tool.name.clone() for tool in tools]
-    }
     calls
+}
+
+priv fn names_or_all(move names: Vec<str>, tools: [Tool]) -> Vec<str> {
+    if names.is_empty() { [tool.name.clone() for tool in tools] } else { names }
 }
 
 pub fn validate_temperature(t: f32) -> f32 fails { outshine.Error } {
@@ -1195,7 +1195,7 @@ pub fn Request.prepare(
             top_k: r.top_k ?? 64
             seed: r.seed
             stop_sequences: r.stop_sequences
-            calls: r.tool_choice.calls(tools.available, grammar.is_some())?
+            calls: r.tool_choice.calls(tools.available)?
             format: grammar
             tools: if shows_tools { tools.available } else { [] }
             reasoning

@@ -65,10 +65,9 @@ Explicit options win. Set `OUTSHINE_DEFAULT_TEMPERATURE=0` on the server for
 greedy decoding. The client asks for high reasoning effort unless `OUTSHINE_EFFORT`
 names another.
 
-For sampled turns, and for greedy ones whose tool choice is forced or limited
-to some tools, the launcher enables a guard against repeated private
-reasoning. Every 512 tokens it checks the last 2,048 private tokens. If
-at least a quarter belong to 16-token sequences seen at least three times
+For sampled turns, and for greedy ones that have to call a tool, the launcher
+enables a guard against repeated private reasoning. Every 512 tokens it checks
+the last 2,048 private tokens. If at least a quarter belong to 16-token sequences seen at least three times
 in the last 8,192, it closes the private message. The model can still choose
 a tool. A second attempt to reason goes directly to the answer. Control
 tokens count against the output budget. Set `OUTSHINE_REASONING_GUARD=0`
@@ -305,7 +304,7 @@ Video is an explicit Glimmer extension, because the Anthropic Messages schema ha
 
 Videos are sampled uniformly at a target of 2 frames/second, at most 600 frames, grouped in pairs, and encoded with timestamps. The server rejects videos whose media embeddings exceed the configured context. An image takes up to 4,096 tokens of 28 × 28 pixels. A pair of frames takes up to 256 of 56 × 56 pixels, as Glimmer 1.5 averages every 2 × 2 patches of a video. Inputs are bounded by the 64 MiB HTTP body limit and the context budget. An image can have 67 megapixels, and one that is cut off is refused. `ffprobe` and `ffmpeg` get 30 seconds each for a video. An image that a conversation still holds is not encoded again when the client sends it with the next turn.
 
-`tool_choice` takes `auto`, `any`, `tool` and `none`, and `disable_parallel_tool_use` ends a reply after its first call. Unlike Claude's, a reply that has to call a tool can reason once before that, and write one text if it can choose among several tools. It calls none if `max_tokens` runs out first, and ends after its calls. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools.
+`tool_choice` takes `auto`, `any`, `tool` and `none`, and `disable_parallel_tool_use` ends a reply after its first call. Unlike Claude's, a reply that has to call a tool can reason once before that, and write one text if it can choose among several tools. It calls none if `max_tokens` runs out first, and ends after its calls. Tool calls produce `tool_use` content and `stop_reason: tool_use`. The server emits argument deltas after parsing the complete tool message. The client executes tools. A reply never calls a tool that the request lacks, even if the prompt talks about one: the draw of whom a message is for leaves out all others.
 
 The adapter preserves in-conversation `system` and `developer` turns, wherever they are. A `tool_addition` in one, or in the top-level system prompt, makes a deferred tool of the request available, or defines a new one or another version of one. The model reads the definition there, so the prompt before it stays in the cache. Only the first tool of a conversation that starts without any goes to its beginning. A ToolSearch result can reference a deferred schema from the current request. A tool result can contain text blocks, base64 images and documents.
 

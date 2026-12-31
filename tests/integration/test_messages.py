@@ -192,6 +192,15 @@ def test_no_tool_is_called_when_none_may_be(server: Server) -> None:
     assert server.ask(body)["stop_reason"] != "tool_use"
 
 
+def test_a_reply_calls_no_tool_that_the_request_lacks(server: Server) -> None:
+    """The model often tries to call this one all the same."""
+    ask = "You have a shell tool named bash. Use it to list the files in /app."
+    for tools in ({}, {"tools": [LOOKUP]}):
+        for seed in range(8):
+            body = question(ask, temperature=1, seed=seed, **tools)
+            assert "bash" not in [name for name, _ in calls(server.ask(body))]
+
+
 def calls(reply: Json) -> list[tuple[str, Json]]:
     return [(b["name"], b["input"]) for b in reply["content"] if b["type"] == "tool_use"]
 

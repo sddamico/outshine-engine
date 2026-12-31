@@ -11,34 +11,6 @@ fn Model.hidden_state(m: Model) -> Vec<u8> needs { Lab } fails { outshine.Error 
 
 @tag("gpu")
 @timeout(ms: 600000)
-test "queued greedy tokens match synchronous logits across stops" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
-        let b = Bench.load(256, 1)?
-        defer b.close()
-        let expected: Vec<u32> = [12345]
-        let states: Vec<Vec<u8>> = []
-        for i in 0..12 {
-            b.m.step(mut b.all, 0, expected[i])?
-            expected.push(outshine.sampling.likeliest(b.m.step_logits()?)?)
-            states.push(b.m.hidden_state()?)
-        }
-        for (limit, take) in [(1u64, 1u64), (2, 2), (13, 4), (13, 1), (13, 13)] {
-            b.all.items[0].position = 0
-            let actual: Vec<u32> = []
-            b.m.greedy_tokens(mut b.all, 0, expected[0], limit, { token =>
-                actual.push(token)
-                actual.len() == take
-            })?
-            assert actual == expected.slice(0, take)
-            let committed = if take == 1 { 0 } else { std.num.min(take, limit - 1) }
-            assert b.all.items[0].position == committed
-            if committed != 0 { assert b.m.hidden_state()? == states[committed - 1] }
-        }
-    }
-}
-
-@tag("gpu")
-@timeout(ms: 600000)
 test "compressed head scales reproduce the raw logits" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
         let b = Bench.load(256, 1)?

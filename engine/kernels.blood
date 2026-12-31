@@ -435,14 +435,6 @@ pub shareable extern service Kernels {
         @ptr kept: [u8],
         rows: i32,
     ) -> i32 = "gl_keep_rows";
-    fn argmax(
-        ctx: Address,
-        logits: Address,
-        id: Address,
-        width: i32,
-        slot: i32,
-    ) -> i32 = "gl_argmax";
-    fn wait_argmax(ctx: Address, slot: i32, mut id: u32) -> i32 = "gl_wait_argmax";
     fn top64(
         ctx: Address,
         logits: Address,

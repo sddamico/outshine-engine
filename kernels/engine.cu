@@ -86,8 +86,6 @@ struct Context {
   size_t workspace_bytes = 32 << 20;
   void *chunk_workspace; // of chunk_attention
   int sms;
-  int *host_ids;
-  cudaEvent_t ready[2];
 };
 
 extern "C" const char *gl_error() { return error_text; }
@@ -105,9 +103,6 @@ extern "C" int gl_init(Context **result) {
   BL(cublasCreate(&c->blas));
   CU(cudaMalloc(&c->workspace, c->workspace_bytes));
   CU(cudaMalloc(&c->chunk_workspace, CA_CODES + CA_PARTIAL));
-  CU(cudaHostAlloc(&c->host_ids, 2 * sizeof(int), cudaHostAllocMapped));
-  for (auto &event : c->ready)
-    CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
   *result = c;
   return 0;
 }
@@ -116,9 +111,6 @@ extern "C" void gl_destroy(Context *c) {
     (void)cudaDeviceSynchronize();
     (void)cudaFree(c->workspace);
     (void)cudaFree(c->chunk_workspace);
-    for (auto *event : c->ready)
-      (void)cudaEventDestroy(event);
-    (void)cudaFreeHost(c->host_ids);
     (void)cublasDestroy(c->blas);
     (void)cublasLtDestroy(c->lt);
     delete c;
@@ -2733,64 +2725,6 @@ extern "C" int gl_keep_rows(void *const *buffers, const int *slots, int count,
   return 0;
 }
 
-// Greedy id per logits row. Softcapping is monotonic, so the maximum raw
-// logit is the maximum capped one. Ties go to the highest id, as in the
-// host-side greedy sampler.
-template <bool Partition>
-__global__ void argmax_rows(const bf16 *logits, int *ids, int width,
-                            const int *candidates = nullptr,
-                            int *host_id = nullptr) {
-  __shared__ float best_v[32];
-  __shared__ int best_i[32];
-  const bf16 *x = logits + size_t(blockIdx.y) * width;
-  float v = -INFINITY;
-  int i = -1;
-  int start = Partition ? blockIdx.x * blockDim.x : 0;
-  int step = Partition ? gridDim.x * blockDim.x : blockDim.x;
-  int count = Partition ? width : blockDim.x;
-  for (int j = start + threadIdx.x; j < count; j += step) {
-    int token = Partition ? j : candidates[blockIdx.y * blockDim.x + j];
-    if (token < 0)
-      continue;
-    auto c = float(x[token]);
-    if (c >= v) {
-      v = c;
-      i = token;
-    }
-  }
-  for (int delta = 16; delta; delta /= 2) {
-    float ov = __shfl_down_sync(0xffffffff, v, delta);
-    int oi = __shfl_down_sync(0xffffffff, i, delta);
-    if (ov > v || (ov == v && oi > i)) {
-      v = ov;
-      i = oi;
-    }
-  }
-  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  if (lane == 0) {
-    best_v[warp] = v;
-    best_i[warp] = i;
-  }
-  __syncthreads();
-  if (warp == 0) {
-    v = lane < blockDim.x / 32 ? best_v[lane] : -INFINITY;
-    i = lane < blockDim.x / 32 ? best_i[lane] : -1;
-    for (int delta = 16; delta; delta /= 2) {
-      float ov = __shfl_down_sync(0xffffffff, v, delta);
-      int oi = __shfl_down_sync(0xffffffff, i, delta);
-      if (ov > v || (ov == v && oi > i)) {
-        v = ov;
-        i = oi;
-      }
-    }
-    if (lane == 0) {
-      ids[blockIdx.y * gridDim.x + blockIdx.x] = i;
-      if (!Partition && host_id)
-        *host_id = i;
-    }
-  }
-}
-
 extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
                                size_t src_pitch, size_t bytes, size_t rows) {
   CU(cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, bytes, rows,
@@ -2798,23 +2732,6 @@ extern "C" int gl_copy_strided(void *dst, size_t dst_pitch, const void *src,
   return 0;
 }
 
-extern "C" int gl_argmax(Context *ctx, const void *logits, void *ids, int width,
-                         int slot) {
-  constexpr int partitions = 256;
-  int *winners = (int *)ctx->workspace;
-  argmax_rows<true><<<partitions, 256>>>((const bf16 *)logits, winners, width);
-  CU(cudaGetLastError());
-  argmax_rows<false><<<1, partitions>>>((const bf16 *)logits, (int *)ids, width,
-                                        winners, ctx->host_ids + slot);
-  CU(cudaGetLastError());
-  CU(cudaEventRecord(ctx->ready[slot]));
-  return 0;
-}
-extern "C" int gl_wait_argmax(Context *ctx, int slot, int *id) {
-  CU(cudaEventSynchronize(ctx->ready[slot]));
-  *id = ctx->host_ids[slot];
-  return 0;
-}
 #include "w4a16_gemm.cuh"
 #include "draft.cuh"
 #include "verify.cuh"

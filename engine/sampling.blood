@@ -79,9 +79,6 @@ pub fn Sampler.noise(s: Sampler) -> Noise { s.noise }
 
 pub fn Sampler.greedy(s: Sampler) -> bool { s.noise.temperature == 0.0 }
 
-/// Whether every draw takes the likeliest token.
-pub fn Sampler.is_argmax(s: Sampler) -> bool { s.greedy() && s.reasoning_guard.is_none() && s.reply_guard.is_none() }
-
 pub fn Sampler.can_verify(s: Sampler) -> bool { s.greedy() || s.top_k <= outshine.gpu.TOP }
 
 /// By falling logit. The stable order of the CUDA top-k where BF16 logits tie.
@@ -190,7 +187,11 @@ fn Sampler.draw(
                 match choices.len() {
                     0 => guard.corrected(settled(settle(s)?)?)
                     1 => choices[0]
-                    _ => s.choose(score(choices)?)?
+                    _ => {
+                        // With the same noise, a token that wins among all wins among the choices too.
+                        let free = settled(settle(s)?)?
+                        if choices.contains(free) { free } else { s.choose(score(choices)?)? }
+                    }
                 }
             } else {
                 settled(settle(s)?)?

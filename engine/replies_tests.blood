@@ -74,7 +74,7 @@ fn keeps_to(calls: outshine.messages.Calls, reply: str) -> bool {
 
 const NAMES: [str; 6] = ["get", "get_weather", "get.weather", "mcp__fff__grep", "9a", "self_test"]
 
-test "a reply calls a required tool or runs out of tokens whatever the logits are" {
+test "a reply calls only its tools, and one that is due unless the tokens run out, whatever the logits are" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
         // What headers, calls and the ends of messages are made of, and some words.
@@ -83,8 +83,8 @@ test "a reply calls a required tool or runs out of tokens whatever the logits ar
         verify.property(seed: 1, trials: 400) { mut tape =>
             let allowed: Vec<str> = []
             for name in NAMES { if tape.pick(3) == 0 { allowed.push(name.clone()) } }
-            tape.assume(!allowed.is_empty())
-            let calls = outshine.messages.Calls { allowed, required: tape.pick(3) > 0 }
+            let required = !allowed.is_empty() && tape.pick(3) > 0
+            let calls = outshine.messages.Calls { allowed, required }
             let sampler = guarded(p, calls, if tape.pick(2) == 0 { 0.0 } else { 1.0 })
             let limit = tape.uint_span(1, 160)
             let picks: Vec<u32> = []

@@ -468,8 +468,9 @@ test "the copy of the head ranks as the head above its limits" {
             for row in 0..COPIED {
                 let listed = scores.row(row, b.m.config)?
                 for c in exact[row].top {
-                    // The two sum in different orders, which may round to neighbours.
-                    let step = std.f32.abs(c.logit) / 128.0
+                    // The two sum in different orders, which may round to neighbours. Near zero the
+                    // terms cancel out, and what is left of their own rounding is larger than that.
+                    let step = std.num.max(std.f32.abs(c.logit), 0.01) / 128.0
                     if c.logit <= listed.limit + step { continue }
                     let nearest = std.f32.INFINITY
                     for l in listed.top { if l.id == c.id { nearest = std.f32.abs(l.logit - c.logit) } }

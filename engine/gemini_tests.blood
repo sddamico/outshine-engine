@@ -151,9 +151,9 @@ test "a calling mode names the calls that a reply can and has to make" {
         let none = outshine.schema.compile_call(outshine.json.empty_schema())?
         let strict: Vec<(str, outshine.grammar.Grammar)> = [("a", none.clone()), ("b", none)]
         let cases: Vec<(str, outshine.messages.Calls)> = [
-            ("{}", .{})
-            ("{\"mode\":\"MODE_UNSPECIFIED\"}", .{})
-            ("{\"mode\":\"AUTO\"}", .{})
+            ("{}", .{ allowed: ["a", "b"] })
+            ("{\"mode\":\"MODE_UNSPECIFIED\"}", .{ allowed: ["a", "b"] })
+            ("{\"mode\":\"AUTO\"}", .{ allowed: ["a", "b"] })
             ("{\"mode\":\"NONE\"}", .{})
             ("{\"mode\":\"VALIDATED\"}", .{ allowed: ["a", "b"], strict: strict.clone() })
             ("{\"mode\":\"VALIDATED\",\"allowedFunctionNames\":[\"b\"]}", .{ allowed: ["b"], strict })

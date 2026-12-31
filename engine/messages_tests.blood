@@ -373,9 +373,9 @@ test "a tool choice names the calls that a reply can and has to make" {
         let user = "[{\"role\":\"user\",\"content\":\"Hi\"}]"
         let tools = "\"tools\":[{\"name\":\"a\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"b\",\"input_schema\":{\"type\":\"object\"}}],"
         let cases: Vec<(str, Calls)> = [
-            ("{\"type\":\"auto\"}", Calls {})
+            ("{\"type\":\"auto\"}", Calls { allowed: ["a", "b"] })
             ("{\"type\":\"none\"}", Calls {})
-            ("{\"type\":\"auto\",\"disable_parallel_tool_use\":true}", Calls { at_most_one: true })
+            ("{\"type\":\"auto\",\"disable_parallel_tool_use\":true}", Calls { allowed: ["a", "b"], at_most_one: true })
             ("{\"type\":\"any\"}", Calls { allowed: ["a", "b"], required: true })
             ("{\"type\":\"tool\",\"name\":\"b\",\"disable_parallel_tool_use\":true}", Calls { allowed: ["b"], required: true, at_most_one: true })
         ]

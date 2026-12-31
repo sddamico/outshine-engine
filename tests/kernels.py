@@ -807,22 +807,6 @@ for i, t in enumerate(tokens.tolist()):
     call("gl_embed", ptr(weights), ptr(scales), C.c_float(0.5), ptr(single), t, width)
     assert torch.equal(single, embedded[i]), "embed_rows differs from embed"
 
-ids = torch.empty(1, dtype=torch.int32, device=device)
-for width in (103, 202752):
-    scores = torch.full((width,), -float("inf"), device=device, dtype=dtype)
-    for maximum in (-float("inf"), -0.5, 1.0):
-        scores[7] = scores[width - 3] = maximum
-        expected = width - 1 - scores.flip(0).argmax().item()
-        call("gl_argmax", ctx, ptr(scores), ptr(ids), width, 0)
-        scores[5] = 2
-        call("gl_argmax", ctx, ptr(scores), ptr(ids), width, 1)
-        first, second = C.c_int(), C.c_int()
-        call("gl_wait_argmax", ctx, 0, C.byref(first))
-        call("gl_wait_argmax", ctx, 1, C.byref(second))
-        assert first.value == expected
-        assert second.value == ids[0].item() == 5
-        scores[5] = -float("inf")
-
 
 def eight_bits(x: Tensor) -> Tensor:
     # BF16 values often fall halfway between two codes, so the scale has to round

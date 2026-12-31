@@ -39,6 +39,14 @@ fn source(skip: u64, lines: u64) -> str needs { std.sys.Fs } fails { outshine.Er
     std.text.join(all.slice(std.num.min(skip, all.len()), std.num.min(skip + lines, all.len())), "\n")
 }
 
+/// Lines of it from the first definition on that starts after line `skip`. A model that has to copy
+/// the end of one can take that for all there is.
+fn definitions(skip: u64, lines: u64) -> str needs { std.sys.Fs } fails { outshine.Error } {
+    let rest = source(skip, std.u32.MAX.to_u64())?.lines()
+    let .Some(end) = rest.view_of().find_index({ line => line == "}" }) else { fail .Failed("no definition ends") }
+    std.text.join(rest.slice(end + 1, std.num.min(end + 1 + lines, rest.len())), "\n")
+}
+
 fn block(text: str) -> std.json.Value { outshine.json.object([("type", .Str("text")), ("text", .Str(text.clone()))]) }
 
 fn message(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
@@ -745,14 +753,14 @@ test "conversations side by side keep to their own text" {
         let codes: Vec<str> = []
         for i in 0..parts.len() {
             let (before, skip, lines) = parts[i]
-            let (context, text) = (source(300 * i, before)?, source(skip, lines)?)
+            let (context, text) = (source(300 * i, before)?, definitions(skip, lines)?)
             let task = "Repeat this code exactly, twice in a row, with nothing before, between or after:"
             callers.push_linear(e.submit(Question {
                 system: "Copy code."
                 text: "$context\n\n$task\n$text"
                 max_tokens: 6000
             })?)
-            codes.push("$context\n$text")
+            codes.push("$context\n$task\n$text")
         }
         let most: u64 = 0
         while !e.is_idle() {

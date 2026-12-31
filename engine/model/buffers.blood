@@ -11,7 +11,6 @@ struct Activations {
     up: outshine.gpu.Buffer
     mlp_gate: outshine.gpu.Buffer
     logits: outshine.gpu.Buffer
-    greedy_id: outshine.gpu.Buffer
     scratch: Scratch
 }
 
@@ -42,7 +41,6 @@ fn Activations.new(c: TextConfig, mut memory: outshine.gpu.Memory) -> Activation
         up: memory.zeros(inter)?,
         mlp_gate: memory.zeros(inter)?,
         logits: memory.zeros(c.vocab_size)?,
-        greedy_id: memory.alloc(4)?,
         scratch: Scratch { packed: memory.alloc(inter / 2)?, scales: memory.alloc(128 * (inter / 16))? },
     }
 }

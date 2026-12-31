@@ -81,7 +81,7 @@ test "options reach the engine" {
 
 test "a choice of tools becomes the calls that the reply has to make" {
     let pick = "{\"type\":\"function\",\"function\":{\"name\":\"pwd\"}}"
-    let free = outshine.messages.Calls { at_most_one: true }
+    let free = outshine.messages.Calls { allowed: ["ls", "pwd"], at_most_one: true }
     let all = outshine.messages.Calls { allowed: ["ls", "pwd"], required: true, at_most_one: true }
     let one = outshine.messages.Calls { allowed: ["pwd"], required: true, at_most_one: true }
     let cases = [

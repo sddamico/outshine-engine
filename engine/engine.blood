@@ -593,10 +593,8 @@ fn Engine.sampler(mut e: Engine, request: outshine.messages.Generation) -> outsh
         (.None, .None) => outshine.Ids.random()
     }
     let sampler = outshine.sampling.Sampler.new(request.temperature, request.top_p, request.top_k, seed)
-    if !request.calls.allowed.is_empty() || request.format.is_some() {
-        sampler.reply_guard = .Some(outshine.replies.ReplyGuard.new(e.prompt, request.calls, request.format))
-    }
-    if e.reasoning_guard && !sampler.is_argmax() {
+    sampler.reply_guard = .Some(outshine.replies.ReplyGuard.new(e.prompt, request.calls, request.format))
+    if e.reasoning_guard && (!sampler.greedy() || request.calls.required) {
         sampler.reasoning_guard = .Some(outshine.reasoning.ReasoningGuard.new(e.prompt))
     }
     sampler
@@ -1277,20 +1275,6 @@ fn burst(
     }
     let tokens = std.num.min(BURST, remaining)
     let went: Result<Option<outshine.speculative.End>, outshine.Error> = .Ok(.None)
-    if turn.sampler.is_argmax() {
-        // The first token is the anchor again.
-        let is_anchor = true
-        model.greedy_tokens(mut all, sequence, anchor, tokens + 1, { token =>
-            if is_anchor {
-                is_anchor = false
-                false
-            } else {
-                went = try turn.emit_token(prompt, token)
-                !(went is .Ok(.None))
-            }
-        })?
-        return went
-    }
     let token = anchor
     for _ in 0..tokens {
         model.step(mut all, sequence, token)?
