@@ -58,6 +58,18 @@ python3 llm_decode_bench.py --host localhost --port 8000 --model muse-glimmer-1.
   --standalone-prefill --prefill-contexts 4096,8192,16384,32768 --display-mode plain --no-resume
 ```
 
+Its rows from 64K on had `--contexts 65536,131072,262144 --concurrency 1,2,4 --max-tokens 4096` and the
+same lengths as `--prefill-contexts`.
+
+The [scores of the answers](../results.md#answers-at-734e362) are from [lmx](https://www.localmaxxing.com/benchmarks)
+0.1.80. For Terminal-Bench, with `N` from 1 to 10 and four of them at a time:
+
+```sh
+lmx eval terminal run terminal-bench-2-1 --shard N --base-url http://localhost:8000 \
+  --model meta-models/Muse-Glimmer-1.5-30B --served-model muse-glimmer-1.5-30b \
+  --thinking-level high --max-turns 100 --run-dir run-N
+```
+
 [THIRD_PARTY.md](../../THIRD_PARTY.md) has the licenses of the projects that the recorded turns quote.
 `turns.jsonl.xz` holds the requests of the recorded turns, `turns-rendered.jsonl.xz` the same as
 the text the model reads. Two agent tasks, `termenv` and `sqlfmt`, were each solved four times.
@@ -71,7 +83,8 @@ Infernix ran with a chat template that differs from Meta's only in leaving code 
 `seconds` until the client had the reply, and `first`, the seconds of the request for one token
 before it. A `-2` or `-3` marks another run. `loopy-a0be70d-2` and `-3` of the suite alternated
 with the two of `outshine-1185016`. `edits` are the suite's edits and summaries with up to 4,096 tokens. `parallel` holds the tokens a second of each
-conversation, and `matrix` the report of llm-inference-bench as it wrote it. `prompts` and
+conversation, `matrix` the reports of llm-inference-bench as it wrote them, and `localmaxxing`
+which problems each run of a benchmark solved. `prompts` and
 `no-drafter` hold lists for each prompt length: seconds, prompt tokens and cached tokens, or
 tokens a second and tokens.
 

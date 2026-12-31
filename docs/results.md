@@ -56,11 +56,19 @@ all requests together:
 | 4K | 257 | 457 | 761 | 1,118 |
 | 16K | 265 | 567 | 745 | 1,083 |
 | 32K | 236 | 472 | 703 | 1,024 |
+| 64K | 253 | 469 | 720 | – |
+| 128K | 244 | 452 | 647 | – |
+| 256K | 235 | 390 | 617 | – |
 
-The first token comes after 27 to 32 ms on average with one request, and after 113 to 149 ms with eight.
-A new prompt is read at 19,049 tok/s with 4K tokens, 18,684 with 8K, 18,399 with 16K and 17,436 with 32K.
+The rows from 64K on are [a second run](https://www.localmaxxing.com/en/inference-benchmarks/cmyb38wtj00j1qv01b5jklf3s)
+with replies of up to 4,096 tokens. With 128K tokens or more, eight requests and their
+replies exceed the 1,048,576 tokens that all conversations share, so it has no more than four.
 
-This is [on LocalMaxxing](https://www.localmaxxing.com/en/inference-benchmarks/cmyb0bm530171pj01c0cvmfuv),
+The first token comes after 27 to 38 ms on average with one request, and after 113 to 149 ms with eight.
+A new prompt is read at 19,049 tok/s with 4K tokens, 18,684 with 8K, 18,399 with 16K, 17,436
+with 32K, 16,032 with 64K and 13,630 with 128K. The tool reported no speed for 256K.
+
+The rows up to 32K are [on LocalMaxxing](https://www.localmaxxing.com/en/inference-benchmarks/cmyb0bm530171pj01c0cvmfuv),
 next to the [run of GENESIS](https://www.localmaxxing.com/en/inference-benchmarks/cmy6phwi70027m601emc9x0dq)
 0.30.0-gold with the same version and settings of the tool. That was on another machine with an RTX 5090,
 and its effort and temperature are not published. Its numbers:
@@ -81,6 +89,32 @@ GENESIS reads new prompts at 16,860, 16,333, 15,318 and 13,739 tok/s.
 - Each cell ran once and each engine wrote its own text, so differences of 5 to 10% can be chance
 - The speed of each request in the raw data averages over replies of any length. A short second one
   makes it 764 tok/s with one request at 32K
+
+## Answers at `734e362`
+
+Scores of the answers on December 30 and 31, 2026, from [lmx](https://www.localmaxxing.com/benchmarks) 0.1.80,
+which also ranks them among those that others submitted for any model. Places are those of the day of
+submission:
+
+| Benchmark | Solved | Place |
+| --- | ---: | ---: |
+| MBPP+ | 323 of 378 | 1st of 44 |
+| HumanEval+ | 154 of 164 | 5th of 58, with another |
+| CRUD-Bench | 37 of 40 | 5th of 16, with another |
+| Terminal-Bench 2.1 | 73 of 89 | 1st of 31 |
+
+- MBPP+ and HumanEval+ ran once with each of four settings, and the best of them was submitted: extra high
+  effort at temperature 1. High and extra high effort at temperature 0 and 1 solved 473 to 477 of all 542, so
+  the choice hardly matters. An answer has up to 32,768 tokens, and each problem one attempt
+- CRUD-Bench ran with high effort at temperature 0, and with extra high at 1. Both solved the same 37
+- Terminal-Bench ran with high effort at temperature 0 and lmx's own agent, first with its default of 50 turns,
+  which solved 66, then with 100. Of the nine tasks that only the second run solved, three took more than 50
+  turns. The rest, and two that only the first solved, show how much two runs differ
+- In both runs of Terminal-Bench, `qemu-alpine-ssh` and `qemu-startup` count as failures without a test,
+  because Debian's mirror no longer had the `curl` that the verifier installs. So does `build-pmars` in the
+  second: the model called a tool that the request did not declare, and the server answered with an error.
+  Since then the reply guard rules that out
+- These scores are the model's more than the engine's. They show that the engine does not spoil its answers
 
 ## Against Basalt at `fca545f`
 
