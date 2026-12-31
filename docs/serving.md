@@ -130,7 +130,7 @@ a time. At least 32 more wait for their turn. `OUTSHINE_SHARED_CONTEXT` is how m
 all of them can hold together, by default the context limit. Each one can fill the limit
 while the others leave room.
 
-- With DFlash2, replies share their passes: the drafter fills in two blocks at a time and the
+- With DFlash2, replies share their passes: the drafter fills in four blocks at a time and the
   target verifies the drafts of up to eight in one pass of 128 rows. Without it, or with `top_k` over
   64, replies take turns of 16 tokens
 - Images, videos and PDFs are decoded before their request reaches the engine, four requests at a

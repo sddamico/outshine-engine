@@ -2006,6 +2006,10 @@ for bits, k, heights, n in [
     (4, 4096, [6656], 16),
     (3, 19968, [6656], 32),
     (4, 6656, [4096, 1024, 1024], 25),
+    (4, 6656, [1664], 48),
+    (3, 19968, [6656], 41),
+    (3, 6656, [4080, 48], 64),
+    (4, 6656, [4096, 1024, 1024], 57),
 ]:
     x = torch.randn(n, k, device=device, dtype=dtype)
     copies = []
@@ -2095,11 +2099,11 @@ torch.testing.assert_close(values, exact.values, atol=0.0005, rtol=0.0001)
 assert torch.equal(ids.long(), exact.indices), "full head candidates"
 
 # For the target's draws it also bounds the logits of the rows it did not list.
-# Two of the passes take more rows than one product.
+# One of the passes takes more rows than one product.
 copy, fitted = fit_lowbit(3, dense, packed, scales, 0.125)
 head = screened_head(copy, 3)
-scores = torch.empty(32, rows, device=device)
-for n in (1, 16, 17, 32, 64):
+scores = torch.empty(64, rows, device=device)
+for n in (1, 16, 17, 32, 48, 64, 128):
     x = (
         torch.randn(n, k, device=device, dtype=dtype)
         * torch.logspace(-1, 1, n, device=device, dtype=dtype)[:, None]

@@ -53,9 +53,9 @@ const MLP_BITS: i32 = 3
 
 const PROJECTION_BITS: i32 = 4
 
-/// Draft blocks that one pass fills in. The low-bit products of two take little longer than those
-/// of one.
-const PASS_BLOCKS: u64 = 2
+/// Draft blocks that one pass fills in, all the rows that a low-bit product takes for one reading
+/// of the weights.
+const PASS_BLOCKS: u64 = 4
 
 /// Only the shapes that the kernels are written for, and that fit the target.
 fn Config.check(c: Config, target: outshine.model.TextConfig) fails { outshine.Error } {

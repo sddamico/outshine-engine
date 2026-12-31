@@ -33,6 +33,16 @@ turns at temperature 1, on a server with eight slots, two runs of 25 seconds for
 | 6 | 1,272 tok/s | **1,722 tok/s** |
 | 8 | 1,406 tok/s | **1,849 tok/s** |
 
+Then the drafter did the same: it fills in the drafts of four conversations in one pass instead of
+two. Measured the same way:
+
+| Conversations at a time | Two in a draft pass | Four in a draft pass |
+| --- | ---: | ---: |
+| 3 | 1,325 tok/s | **1,408 tok/s** |
+| 4 | 1,479 tok/s | **1,543 tok/s** |
+| 6 | 1,704 tok/s | **1,788 tok/s** |
+| 8 | 1,842 tok/s | **1,987 tok/s** |
+
 ## Against Basalt at `fca545f`
 
 Both servers had the RTX 5090 to themselves on December 30, 2026, with Meta's NVFP4 weights, DFlash2

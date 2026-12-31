@@ -233,7 +233,7 @@ fn Model.rank(m: Model, logits: outshine.gpu.Buffer, n: u64) -> Vec<outshine.sam
 }
 
 /// Rows of the pass that the kernel takes at a time.
-const SCREENED_ROWS: u64 = 32
+const SCREENED_ROWS: u64 = 64
 
 /// Ranks tokens after the first `n` rows of the last pass by the head's copy.
 fn Model.screened(m: Model, screen: Screen, n: u64) -> Scores

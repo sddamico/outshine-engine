@@ -314,15 +314,31 @@ static void launch_lowbit_runs(const LowbitTerm *terms, int count,
   kernel<<<list.first[LB_TERMS], LB_WARPS * 32>>>(list, (const uint4 *)operands,
                                                   k, columns);
 }
-// Blocks of two runs read the operands half as often, but leave SMs idle when
-// there are few rows. 17 to 32 columns share one reading of the records.
+// Blocks of more runs read the operands less often, but leave SMs idle when
+// there are few rows. Up to LB_MOST columns share one reading of the records.
+constexpr int LB_MOST = 4 * LB_COLUMNS;
+template <int Bits, int Sets, typename Out>
+static void launch_lowbit_sets(const LowbitTerm *terms, int count, int rows,
+                               const void *operands, int columns, int k) {
+  constexpr int most = std::is_same_v<Out, float> ? 4 : 3; // a head has more
+  if (rows < 4096)
+    launch_lowbit_runs<Bits, Sets, 2, 1, Out>(terms, count, operands, columns,
+                                              k);
+  else
+    launch_lowbit_runs<Bits, Sets, most, 1, Out>(terms, count, operands,
+                                                 columns, k);
+}
 template <int Bits, typename Out>
 static void launch_lowbit_rows(const LowbitTerm *terms, int count,
                                const void *operands, int columns, int k) {
   int rows = 0;
   for (int i = 0; i < count; i++)
     rows += terms[i].rows;
-  if (columns > LB_COLUMNS)
+  if (columns > 3 * LB_COLUMNS)
+    launch_lowbit_sets<Bits, 4, Out>(terms, count, rows, operands, columns, k);
+  else if (columns > 2 * LB_COLUMNS)
+    launch_lowbit_sets<Bits, 3, Out>(terms, count, rows, operands, columns, k);
+  else if (columns > LB_COLUMNS)
     launch_lowbit_runs<Bits, 2, 2, 2, Out>(terms, count, operands, columns, k);
   else if (rows < 4096)
     launch_lowbit_runs<Bits, 1, 1, 4, Out>(terms, count, operands, columns, k);
@@ -369,13 +385,12 @@ static void launch_lowbit_encode(const void *x, void *operands, int columns,
 extern "C" size_t dr_lowbit_operand_bytes(int columns, int k) {
   return lowbit_operand_bytes(columns, k);
 }
-// BF16 products of up to 32 columns, `columns` x `k` at `x`, with up to three
-// copies of the same width.
+// BF16 products of up to LB_MOST columns, `columns` x `k` at `x`, with up to
+// three copies of the same width.
 extern "C" int dr_lowbit_multiply(int bits, const LowbitTerm *terms, int count,
                                   const void *x, void *operands, int columns,
                                   int k) {
-  if (count < 1 || count > LB_TERMS || columns < 1 ||
-      columns > 2 * LB_COLUMNS) {
+  if (count < 1 || count > LB_TERMS || columns < 1 || columns > LB_MOST) {
     snprintf(error_text, sizeof(error_text),
              "unsupported low-bit product of %d columns with %d copies",
              columns, count);

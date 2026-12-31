@@ -8,7 +8,7 @@
 // quarter of the head's bytes, a 3-bit one three quarters.
 constexpr int SC_K = 6656, SC_RUN = 64, SC_LISTS = 64, SC_DEPTH = 16,
               SC_PICKS = SC_LISTS * SC_DEPTH, SC_RANKED = 128,
-              SC_COLUMNS = 32; // of one product
+              SC_COLUMNS = LB_MOST; // of one product
 
 struct ScreenedHead {
   const uint8_t *copy; // null to list by the head itself
