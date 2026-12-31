@@ -3,6 +3,7 @@
 import json
 import re
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -196,9 +197,13 @@ def test_a_reply_calls_no_tool_that_the_request_lacks(server: Server) -> None:
     """The model often tries to call this one all the same."""
     ask = "You have a shell tool named bash. Use it to list the files in /app."
     for tools in ({}, {"tools": [LOOKUP]}):
-        for seed in range(8):
-            body = question(ask, temperature=1, seed=seed, **tools)
-            assert "bash" not in [name for name, _ in calls(server.ask(body))]
+        bodies = [
+            question(ask, temperature=1, seed=seed, max_tokens=3000, **tools) for seed in range(16)
+        ]
+        with ThreadPoolExecutor(8) as pool:
+            for reply in pool.map(server.ask, bodies):
+                assert "bash" not in [name for name, _ in calls(reply)]
+                assert reply["stop_reason"] != "max_tokens"
 
 
 def calls(reply: Json) -> list[tuple[str, Json]]:

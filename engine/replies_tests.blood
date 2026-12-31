@@ -145,6 +145,31 @@ test "a reply keeps to its schemas whatever the logits are" {
     }
 }
 
+test "without tools a reply comments at most once and ends with its answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let p = outshine.prompt.Prompt.load(outshine.prompt.root())?
+        let sampler = guarded(p, .{}, 0.0)
+        let text = ""
+        while !text.ends_with("<|eot|>") && text.len() < 1000 {
+            // It asks for a tool, whose header starts as that of a comment does, and never ends the
+            // turn itself.
+            let wanted = if text.ends_with(" to=") {
+                "bash"
+            } else if text.ends_with("<|message|>") {
+                "Yes"
+            } else {
+                "<|eom|>"
+            }
+            let id = draw(mut sampler, sure(p.encode(wanted)[0]), { id =>
+                let name = p.decode([id])
+                if name == "=" { 2.0 } else if name.contains("user") { 1.0 } else { 0.0 }
+            })?
+            text.push(p.decode([id]))
+        }
+        assert text == " to=commentary<|message|>Yes<|eom|><|start|>assistant to=user<|message|>Yes<|eot|>"
+    }
+}
+
 test "the model's own probabilities choose among the required tools" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let p = outshine.prompt.Prompt.load(outshine.prompt.root())?

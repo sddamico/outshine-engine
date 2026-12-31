@@ -18,12 +18,16 @@ pub struct ReplyGuard {
     priv starts: Vec<Start>
     /// The tokens of the open message until they are one of `starts`.
     priv written: Option<Vec<u32>>
+    /// Whether the reply can call a tool.
+    priv has_tools: bool
     /// Whether the reply still has to call a tool.
     priv is_due: bool
     /// Whether the model can reason before that call.
     priv can_reason: bool
-    /// Whether it can comment before that call.
+    /// Whether it can comment before that call, or without tools at all.
     priv can_comment: bool
+    /// Whether the open message is for the user.
+    priv is_answer: bool = false
     /// Whether what it says to the user has a schema, which a comment would not keep to.
     priv has_format: bool
     /// The open message if it has a schema.
@@ -82,9 +86,10 @@ pub fn ReplyGuard.new(
     ReplyGuard {
         starts
         written: .Some([prompt.cuts[0], prompt.assistant])
+        has_tools: !calls.allowed.is_empty()
         is_due: calls.required
         can_reason: true
-        can_comment: calls.allowed.len() > 1
+        can_comment: calls.allowed.len() != 1
         has_format: format.is_some()
         bound: .None
         vocabulary: if has_schemas { prompt.tokenizer.spellings() } else { .new() }
@@ -96,11 +101,12 @@ pub fn ReplyGuard.new(
 }
 
 /// The model reasons and comments at most once before the call that is due, as it could put that
-/// off forever.
+/// off forever. Without tools it comments at most once, as a call that it tries to make becomes a
+/// comment, after which it can try again.
 priv fn ReplyGuard.permits(g: ReplyGuard, to: Recipient) -> bool {
     match to {
         .Itself => !g.is_due || g.can_reason
-        .Commentary => !g.has_format && (!g.is_due || g.can_comment)
+        .Commentary => !g.has_format && (g.can_comment || g.has_tools && !g.is_due)
         .User => !g.is_due
         .Tool => true
     }
@@ -120,11 +126,13 @@ pub fn ReplyGuard.choices(g: ReplyGuard) -> Vec<u32> {
 }
 
 /// What takes the place of `token` where the model is free. A message ends before the next one
-/// starts, and the turn goes on as long as a call is due.
+/// starts, and the turn goes on as long as a call is due. Without tools it ends with the answer. The
+/// model can otherwise repeat that forever, as it does if the prompt speaks of a tool that it lacks.
 pub fn ReplyGuard.corrected(g: ReplyGuard, token: u32) -> u32 {
     let starts_another = token == g.message_start || token == g.body_start
     let ends_turn = token == g.turn_ends[0] || token == g.turn_ends[1]
-    if starts_another || g.is_due && ends_turn { g.message_end } else { token }
+    let next = if starts_another || g.is_due && ends_turn { g.message_end } else { token }
+    if next == g.message_end && g.is_answer && !g.has_tools { g.turn_ends[0] } else { next }
 }
 
 /// Whether a schema decides what comes next.
@@ -176,7 +184,10 @@ pub fn ReplyGuard.observe(mut g: ReplyGuard, token: u32) {
         }
     }
     let .Some(written) = g.written.take() else {
-        if token == g.message_end { g.written = .Some([]) }
+        if token == g.message_end {
+            g.written = .Some([])
+            g.is_answer = false
+        }
         return
     }
     written.push(token)
@@ -188,7 +199,7 @@ pub fn ReplyGuard.observe(mut g: ReplyGuard, token: u32) {
     match g.starts[at].to {
         .Itself => { g.can_reason = false }
         .Commentary => { g.can_comment = false }
-        .User => {}
+        .User => { g.is_answer = true }
         .Tool => { g.is_due = false }
     }
 }
