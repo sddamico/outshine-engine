@@ -48,6 +48,16 @@ python3 compare.py infernix mine
 | `loopy.py` | The first two for Loopy, whose Messages route has no tools for Glimmer |
 | `compare.py` | The speed ratio of two engines over the same turns |
 
+The [grid of context lengths and requests](../results.md#context-lengths-and-requests-at-734e362) comes from
+`llm_decode_bench.py` of [llm-inference-bench](https://github.com/local-inference-lab/llm-inference-bench) 0.7.7,
+unmodified:
+
+```sh
+python3 llm_decode_bench.py --host localhost --port 8000 --model muse-glimmer-1.5-30b \
+  --contexts 0,4096,16384,32768 --concurrency 1,2,4,8 --duration 30 --max-tokens 8192 \
+  --standalone-prefill --prefill-contexts 4096,8192,16384,32768 --display-mode plain --no-resume
+```
+
 [THIRD_PARTY.md](../../THIRD_PARTY.md) has the licenses of the projects that the recorded turns quote.
 `turns.jsonl.xz` holds the requests of the recorded turns, `turns-rendered.jsonl.xz` the same as
 the text the model reads. Two agent tasks, `termenv` and `sqlfmt`, were each solved four times.
@@ -61,7 +71,7 @@ Infernix ran with a chat template that differs from Meta's only in leaving code 
 `seconds` until the client had the reply, and `first`, the seconds of the request for one token
 before it. A `-2` or `-3` marks another run. `loopy-a0be70d-2` and `-3` of the suite alternated
 with the two of `outshine-1185016`. `edits` are the suite's edits and summaries with up to 4,096 tokens. `parallel` holds the tokens a second of each
-conversation. `prompts` and
+conversation, and `matrix` the report of llm-inference-bench as it wrote it. `prompts` and
 `no-drafter` hold lists for each prompt length: seconds, prompt tokens and cached tokens, or
 tokens a second and tokens.
 

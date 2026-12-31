@@ -43,6 +43,45 @@ two. Measured the same way:
 | 6 | 1,704 tok/s | **1,788 tok/s** |
 | 8 | 1,842 tok/s | **1,987 tok/s** |
 
+## Context lengths and requests at `734e362`
+
+[llm-inference-bench](https://github.com/local-inference-lab/llm-inference-bench) 0.7.7 on December 30,
+2026, against the server set up for daily use: eight slots, high effort and temperature 1. All requests
+of a cell send the same prompt, which is in the cache, and generate for 30 seconds. Tokens a second of
+all requests together:
+
+| Context | 1 request | 2 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 251 | 459 | 699 | 1,066 |
+| 4K | 257 | 457 | 761 | 1,118 |
+| 16K | 265 | 567 | 745 | 1,083 |
+| 32K | 236 | 472 | 703 | 1,024 |
+
+The first token comes after 27 to 32 ms on average with one request, and after 113 to 149 ms with eight.
+A new prompt is read at 19,049 tok/s with 4K tokens, 18,684 with 8K, 18,399 with 16K and 17,436 with 32K.
+
+This is [on LocalMaxxing](https://www.localmaxxing.com/en/inference-benchmarks/cmyb0bm530171pj01c0cvmfuv),
+next to the [run of GENESIS](https://www.localmaxxing.com/en/inference-benchmarks/cmy6phwi70027m601emc9x0dq)
+0.30.0-gold with the same version and settings of the tool. That was on another machine with an RTX 5090,
+and its effort and temperature are not published. Its numbers:
+
+| Context | 1 request | 2 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Empty | 284 | 371 | 637 | 1,185 |
+| 4K | 223 | 387 | 643 | 299, or about 1,127 |
+| 16K | 207 | 384 | 563 | stopped, as the text repeated |
+| 32K | 442, or about 247 | 339 | 454 | 438, or about 759 |
+
+GENESIS reads new prompts at 16,860, 16,333, 15,318 and 13,739 tok/s.
+
+- The second number of three cells is the published speed of each request times their count, which is
+  within 5% of the total in all other cells. In these three a reply ended within the 30 seconds. If a server
+  doesn't send `continuous_usage_stats`, the tool then takes the length of that reply for all that
+  was generated. That this happened here is a guess from the numbers
+- Each cell ran once and each engine wrote its own text, so differences of 5 to 10% can be chance
+- The speed of each request in the raw data averages over replies of any length. A short second one
+  makes it 764 tok/s with one request at 32K
+
 ## Against Basalt at `fca545f`
 
 Both servers had the RTX 5090 to themselves on December 30, 2026, with Meta's NVFP4 weights, DFlash2
