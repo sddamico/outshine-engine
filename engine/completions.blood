@@ -35,7 +35,11 @@ pub struct Request {
 }
 
 @derive(Copy, std.Json)
-priv struct StreamOptions { include_usage: Option<bool> }
+priv struct StreamOptions {
+    include_usage: Option<bool>
+    /// Not OpenAI's: vLLM's name for the usage so far in every chunk.
+    continuous_usage_stats: Option<bool>
+}
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
@@ -313,7 +317,8 @@ pub fn Request.translate(
         thinking: .Some(outshine.messages.Thinking { type: .Adaptive, display: .Some(.Summarized) })
         output_config: .Some(outshine.messages.OutputConfig { effort, format })
     }
-    (request, Translator.new(includes_usage))
+    let is_continuous = r.stream_options is .Some(options) && options.continuous_usage_stats == .Some(true)
+    (request, Translator.new(includes_usage, includes_usage && is_continuous))
 }
 
 /// Turns a reply of the Messages API, or the events of its stream, into those of this API.
@@ -322,15 +327,20 @@ pub struct Translator {
     priv created: u64
     /// Whether the client asked for the usage at the end of the stream.
     priv includes_usage: bool
+    /// Whether every chunk has the usage so far.
+    pub counts_tokens: bool
+    priv prompt_tokens: u64 = 0
+    priv output_tokens: u64 = 0
     /// Calls that the stream has begun.
     priv calls: u64 = 0
 }
 
-priv fn Translator.new(includes_usage: bool) -> Translator needs { outshine.Ids, std.sys.Clock } {
+priv fn Translator.new(includes_usage: bool, counts_tokens: bool) -> Translator needs { outshine.Ids, std.sys.Clock } {
     Translator {
         id: "chatcmpl-${outshine.Ids.next()}"
         created: (std.time.wall_ns() / 1000000000).to_u64()
         includes_usage
+        counts_tokens
     }
 }
 
@@ -382,7 +392,14 @@ pub fn Translator.completion(t: Translator, reply: outshine.messages.Reply) -> s
 /// The data of the events that a streaming client gets for `event`.
 pub fn Translator.data(mut t: Translator, event: outshine.messages.Event) -> Vec<str> {
     match event {
-        .MessageStart { .. } => [t.chunk([("role", .Str("assistant")), ("content", .Str(""))])]
+        .MessageStart { message } => {
+            t.prompt_tokens = message.usage.prompt_tokens()
+            [t.chunk([("role", .Str("assistant")), ("content", .Str(""))])]
+        }
+        .Progress { output_tokens } => {
+            t.output_tokens = output_tokens
+            []
+        }
         .ContentBlockStart { content_block: .ToolUse { id, name, .. }, .. } => {
             t.calls += 1
             [t.call_chunk(call(id, name, ""))]
@@ -424,7 +441,14 @@ priv fn Translator.choice_chunk(
         ("delta", outshine.json.object(delta))
         ("finish_reason", finish_reason)
     ])
-    t.object("chat.completion.chunk", [choice], if t.includes_usage { .Some(.Null) } else { .None }).encode()
+    let usage: Option<std.json.Value> = if t.counts_tokens {
+        .Some(outshine.json.object(tokens(t.prompt_tokens, t.output_tokens)))
+    } else if t.includes_usage {
+        .Some(.Null)
+    } else {
+        .None
+    }
+    t.object("chat.completion.chunk", [choice], usage).encode()
 }
 
 /// A chunk that adds `fields` to the latest call.
@@ -451,12 +475,17 @@ priv fn finish_reason(reason: outshine.messages.StopReason) -> str {
 
 priv fn usage(u: outshine.messages.Usage) -> std.json.Value {
     let cached = outshine.json.count(u.cache_read_input_tokens)
-    outshine.json.object([
-        ("prompt_tokens", outshine.json.count(u.prompt_tokens()))
-        ("prompt_tokens_details", outshine.json.object([("cached_tokens", cached)]))
-        ("completion_tokens", outshine.json.count(u.output_tokens))
-        ("total_tokens", outshine.json.count(u.prompt_tokens() + u.output_tokens))
-    ])
+    let fields = tokens(u.prompt_tokens(), u.output_tokens)
+    fields.push(("prompt_tokens_details", outshine.json.object([("cached_tokens", cached)])))
+    outshine.json.object(fields)
+}
+
+priv fn tokens(prompt: u64, completion: u64) -> Vec<(str, std.json.Value)> {
+    [
+        ("prompt_tokens", outshine.json.count(prompt))
+        ("completion_tokens", outshine.json.count(completion))
+        ("total_tokens", outshine.json.count(prompt + completion))
+    ]
 }
 
 /// An error in the form of OpenAI's APIs. Clients that see the code of a prompt that `is_too_long`

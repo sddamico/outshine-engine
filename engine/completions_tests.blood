@@ -171,7 +171,7 @@ test "what is wrong with a request is named" {
 
 /// The usage of a reply of 7 tokens to a prompt of 10, of which 6 were cached.
 const USAGE: str = """
-    {"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":6},"completion_tokens":7,"total_tokens":17}
+    {"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"prompt_tokens_details":{"cached_tokens":6}}
     """
 
 /// The Messages events of a turn that thinks, answers and calls two tools.
@@ -233,6 +233,34 @@ test "a stream has the chunks that clients add up" {
         let ended = choices.pop()?
         assert outshine.json.text(ended, "finish_reason") == .Some("tool_calls")
         for choice in choices { assert outshine.json.at(choice, "finish_reason") == .Null }
+    }
+}
+
+/// The usage in the chunks of a reply whose first piece has three tokens.
+priv fn usages(
+    options: str,
+) -> std.json.Value needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error, std.json.Bad } {
+    let (_, translator) = prepared("$ASK,\"stream\":true,\"stream_options\":$options")?
+    let start = outshine.messages.Opening { id: "msg_1", usage: .{ input_tokens: 10, output_tokens: 0 } }
+    let events: Vec<outshine.messages.Event> = [
+        .MessageStart { message: start }
+        .Progress { output_tokens: 3 }
+        .ContentBlockDelta { index: 0, delta: .TextDelta { text: "One" } }
+    ]
+    let found: Vec<std.json.Value> = []
+    for event in events {
+        for data in translator.data(event) { found.push(outshine.json.at(json(data)?, "usage").clone()) }
+    }
+    outshine.json.list(found)
+}
+
+test "chunks have the usage so far if the client asks for both" {
+    provide { outshine.Ids.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        assert usages("{\"include_usage\":true,\"continuous_usage_stats\":true}")? == json("""
+            [{"prompt_tokens":10,"completion_tokens":0,"total_tokens":10},
+             {"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}]
+            """)?
+        assert usages("{\"continuous_usage_stats\":true}")? == json("[null,null]")?
     }
 }
 

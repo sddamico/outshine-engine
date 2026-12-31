@@ -67,6 +67,18 @@ def test_a_stream_adds_up_to_the_whole_reply(server: Server) -> None:
     }
 
 
+def test_each_chunk_can_have_the_usage_so_far(server: Server) -> None:
+    options = {"include_usage": True, "continuous_usage_stats": True}
+    body = request("Count from one to thirty in words.", stream_options=options)
+    usages = [chunk["usage"] for chunk in server.events(body, COMPLETIONS)]
+    counts = [usage["completion_tokens"] for usage in usages]
+    assert counts == sorted(counts)
+    assert counts[0] == 0
+    # The last piece of text comes before the token that ends the reply.
+    assert counts[-1] - 1 <= counts[-2] <= counts[-1]
+    assert {usage["prompt_tokens"] for usage in usages} == {usages[-1]["prompt_tokens"]}
+
+
 def test_a_stream_ends_with_done(server: Server) -> None:
     body = {"model": MODEL, "stream": True, **request("Reply with exactly: ok")}
     with server.open(COMPLETIONS, body) as response:

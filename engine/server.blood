@@ -564,6 +564,7 @@ fn name(event: outshine.messages.Event) -> str {
         .MessageStop => "message_stop"
         .Ping => "ping"
         .Error { .. } => "error"
+        .Progress { .. } => "progress"
         .Result { .. } => "result"
         .Count { .. } => "count"
     }
@@ -648,6 +649,7 @@ fn App.translate_completion(app: App, mut request: Request)
         try {
             let (translated, translator) = outshine.completions.Request.parse(body)?.translate()?
             let (prepared, next) = outshine.messages.Request.prepare(move translated, app.options, begun)?
+            prepared.generation.counts_tokens = translator.counts_tokens
             ((prepared, translator), next)
         }
     }?

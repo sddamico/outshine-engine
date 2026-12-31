@@ -498,6 +498,8 @@ pub struct Generation {
     pub reasoning: Reasoning
     /// Whether a stream tells how much the model has thought so far.
     pub counts_reasoning: bool = false
+    /// Whether the client gets the length of the reply with each piece of it.
+    pub counts_tokens: bool = false
 }
 
 /// The calls that a reply can and has to make.
@@ -1384,6 +1386,8 @@ pub enum Event {
     MessageStop
     Ping
     Error { error: Failure }
+    /// The length of the reply so far, for a client that asked for it. What the last token adds follows.
+    Progress { output_tokens: u64 }
     /// The whole reply, for a client that does not stream.
     Result { message: Reply }
     /// The answer to a request that only counts tokens.
@@ -1504,19 +1508,21 @@ pub struct Output {
     priv is_open: bool = false
     /// Tokens of reasoning that the client has not heard of, if it wants to.
     priv uncounted: Option<u64> = .None
+    priv counts_tokens: bool
 }
 
 /// The client hears of hidden reasoning each time it has grown by this many tokens.
 const COUNTED_AT_ONCE: u64 = 32
 
 pub fn Output.new(generation: Generation) -> Output {
-    let Generation { stream, reasoning, calls, counts_reasoning, .. } = generation
+    let Generation { stream, reasoning, calls, counts_reasoning, counts_tokens, .. } = generation
     Output {
         stream
         reasoning
         must_call: calls.required
         at_most_one_call: calls.at_most_one
         uncounted: if stream && counts_reasoning { .Some(0) } else { .None }
+        counts_tokens: stream && counts_tokens
     }
 }
 
@@ -1530,6 +1536,7 @@ pub fn Output.feed(
     emit: (Event) -> () fails E,
 ) -> bool needs { outshine.Ids } fails { outshine.Error, E } {
     o.ids.push(id)
+    if o.counts_tokens { emit(.Progress { output_tokens: o.ids.len() })? }
     let starts = p.starts_message(id)
     let opens = p.opens_body(id)
     let turn_ends = p.ends_turn(id)

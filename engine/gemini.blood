@@ -585,7 +585,7 @@ pub fn Translator.chunk(mut t: Translator, event: outshine.messages.Event) -> Op
         // Google's client takes a comment for a broken chunk.
         .Ping => .Some(outshine.json.object([]))
         .Error { error: failure } => .Some(error(500, failure.message))
-        .ContentBlockStart { .. } | .MessageStop | .Result { .. } | .Count { .. } => .None
+        .ContentBlockStart { .. } | .MessageStop | .Progress { .. } | .Result { .. } | .Count { .. } => .None
     }
 }
 

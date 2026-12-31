@@ -551,7 +551,7 @@ pub fn Translator.events(
             t.status = .Failed(error.message.clone())
             [t.whole("response.failed")]
         }
-        .Result { .. } | .Count { .. } => []
+        .Progress { .. } | .Result { .. } | .Count { .. } => []
     }
 }
 
