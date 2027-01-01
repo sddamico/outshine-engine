@@ -478,7 +478,8 @@ priv fn message_of(event: outshine.messages.Event) -> Option<str> {
     match event {
         .Result { message } => .Some(std.json.encode(message))
         .Count { message } => .Some(std.json.encode(message))
-        _ => .None
+        .MessageStart | .ContentBlockStart | .ContentBlockDelta | .ContentBlockStop | .MessageDelta
+        | .MessageStop | .Ping | .Error | .Progress => .None
     }
 }
 

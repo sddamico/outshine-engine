@@ -613,7 +613,8 @@ pub fn whole(event: outshine.messages.Event) -> Option<std.json.Value> {
     match event {
         .Result { message } => .Some(content(message))
         .Count { message } => .Some(outshine.json.object([("totalTokens", outshine.json.count(message.input_tokens))]))
-        _ => .None
+        .MessageStart | .ContentBlockStart | .ContentBlockDelta | .ContentBlockStop | .MessageDelta
+        | .MessageStop | .Ping | .Error | .Progress => .None
     }
 }
 
@@ -630,7 +631,7 @@ priv fn content(message: outshine.messages.Reply) -> std.json.Value {
             }
             .Text { text } => parts.push(t.signed("text", .Str(text.clone())))
             .ToolUse { id, name, input } => parts.push(t.called(id, name, input.value.clone()))
-            _ => {}
+            .Image | .Video | .Document | .ToolAddition | .ToolResult | .RedactedThinking => {}
         }
     }
     if t.signature.is_some() { parts.push(t.signed("text", .Str(""))) }

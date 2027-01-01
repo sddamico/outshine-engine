@@ -218,7 +218,7 @@ priv fn arrange(mut places: Vec<Option<u32>>, holders: [u32]) -> Vec<u64> {
     let count: u64 = 0
     for n in holders { if n > 0 { count += 1 } }
     let is_taken = Vec.filled(count, false)
-    for page in 0..holders.len {
+    for page in 0..holders.len() {
         match places[page] {
             .Some(place) if holders[page] > 0 && place.to_u64() < count => { is_taken[place.to_u64()] = true }
             _ => { places[page] = .None }
@@ -227,7 +227,7 @@ priv fn arrange(mut places: Vec<Option<u32>>, holders: [u32]) -> Vec<u64> {
     let new: Vec<u64> = []
     for place in 0..count { if !is_taken[place] { new.push(place) } }
     let next: u64 = 0
-    for page in 0..holders.len {
+    for page in 0..holders.len() {
         if holders[page] > 0 && places[page].is_none() {
             places[page] = .Some(new[next].to_u32())
             next += 1

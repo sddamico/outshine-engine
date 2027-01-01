@@ -231,7 +231,7 @@ priv fn Blocks.receive(mut c: Blocks, event: outshine.messages.Event) fails { ou
                 }
             }
         }
-        _ => {}
+        .MessageStart | .MessageDelta | .MessageStop | .Ping | .Error | .Progress | .Result | .Count => {}
     }
 }
 

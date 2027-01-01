@@ -156,7 +156,7 @@ priv fn ask_host(s: Source, mut st: State, name: str, v: Val, line: u32) -> Val 
             .Undefined => Host.apply(name, .Undefined)?
             .Text(t) => Host.apply(name, .Text(view_of(s, st.texts, t)))?
             .Number(node) | .Array(node) | .Object(node) => Host.apply(name, .Json(s.nodes[node.to_u64()].value))?
-            _ => {
+            .None | .Bool(_) | .Int(_) | .Nodes(_) | .Pairs(_) | .Items(_) | .Map(_) | .Namespace(_) => {
                 let value = json_of(s, mut st, given)
                 Host.apply(name, .Json(value))?
             }
@@ -176,7 +176,7 @@ priv fn json_of(s: Source, mut st: State, v: Val) -> std.json.Value {
             .Str { value: view_of(s, st.texts, t).to_owned() }
         }
         .Number(node) | .Array(node) | .Object(node) => s.nodes[node.to_u64()].value.to_owned()
-        _ => {
+        .Nodes(_) | .Pairs(_) | .Items(_) | .Map(_) | .Namespace(_) => {
             let keys: buf<str> = std.buf.new()
             let items: buf<std.json.Value> = std.buf.new()
             for i in 0..len_of(s, st, v) {

@@ -327,10 +327,7 @@ priv fn Reader.repeated(mut r: Reader, move part: Part) -> Part fails { outshine
     r.at += 1
     // Whether as few or as many as possible are wanted changes no text that matches.
     let _ = r.skip('?')
-    match r.peek() {
-        .Some('*') | .Some('+') | .Some('?') | .Some('{') => fail r.refuse("a repeat of a repeat")
-        _ => {}
-    }
+    if r.peek() is .Some('*') | .Some('+') | .Some('?') | .Some('{') { fail r.refuse("a repeat of a repeat") }
     .Repeat { part, least, most }
 }
 

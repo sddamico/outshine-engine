@@ -197,7 +197,7 @@ pub fn Grammar.can_end(g: Grammar, reading: Reading) -> bool {
             .End => true
             .Word { node, at, length } => g.nodes[node] is .Words(words) && words[at].len() == length
             .Number { node, text } => g.nodes[node] is .Number(range) && range.can_end(text)
-            _ => false
+            .Value(_) | .Opened | .Next | .Written | .Name | .Other | .Colon | .Quoted | .Raw => false
         }
     })
 }
@@ -209,7 +209,7 @@ priv fn Grammar.is_plain(g: Grammar, way: Way) -> bool {
         .Raw { node, part, matched, .. } => {
             part == .None && matched == 0 && g.nodes[node] is .Raw(text) && text.is_free()
         }
-        _ => false
+        .Value(_) | .Opened | .Next | .Written | .Word | .Name | .Other | .Colon | .Number | .End => false
     }
 }
 
@@ -328,7 +328,7 @@ priv fn Grammar.takes_blanks(g: Grammar, open: [Place], spot: Spot) -> bool {
     match spot {
         .Opened | .Next | .Written => true
         .Value(_) => open.last() is .Some(place) && !g.is_call(place.node)
-        _ => false
+        .Word | .Name | .Other | .Colon | .Quoted | .Raw | .Number | .End => false
     }
 }
 
@@ -391,7 +391,7 @@ priv fn Grammar.closes(g: Grammar, open: [Place], b: u8) -> bool {
     match g.nodes[place.node] {
         .List(list) => b == ']' && place.at >= list.least
         .Object(object) => b == '}' && next_required(object.fields, place.at).is_none()
-        _ => false
+        .Words(_) | .Quoted(_) | .Raw(_) | .Number(_) | .Either(_) => false
     }
 }
 
@@ -406,7 +406,7 @@ priv fn Grammar.has_more(g: Grammar, open: [Place]) -> bool {
     match g.nodes[place.node] {
         .List(list) => list.item(place.at).is_some()
         .Object(object) => place.at < object.fields.len() || object.rest.is_some()
-        _ => false
+        .Words(_) | .Quoted(_) | .Raw(_) | .Number(_) | .Either(_) => false
     }
 }
 
@@ -426,7 +426,7 @@ priv fn Grammar.go_on(g: Grammar, move open: Vec<Place>, b: u8, mut next: Vec<Wa
             }
             if place.at < object.fields.len() { add(mut next, at_spot(open, .Name { at: place.at, length: 1 })) }
         }
-        _ => {}
+        .Words(_) | .Quoted(_) | .Raw(_) | .Number(_) | .Either(_) => {}
     }
 }
 

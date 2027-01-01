@@ -283,11 +283,10 @@ pub fn Gpu.start_profile(mut g: Gpu) needs { Kernels, std.sys.Clock } fails { ou
 /// The milliseconds of each operation.
 pub fn Gpu.finish_profile(mut g: Gpu) -> Vec<(str, f64)> {
     let .Some(profile) = std.mem.replace(mut g.profile, .None) else { return [] }
-    let times: Vec<(str, f64)> = []
-    for name in profile.nanoseconds.keys_view() {
-        times.push((name.clone(), (profile.nanoseconds.lookup(name) ?? 0).to_f64() / 1e6))
-    }
-    times
+    [
+        (name.clone(), (profile.nanoseconds.lookup(name) ?? 0).to_f64() / 1e6)
+        for name in profile.nanoseconds.keys_view()
+    ]
 }
 
 pub fn Gpu.mark(mut g: Gpu, name: str) needs { Kernels, std.sys.Clock } fails { outshine.Error } {

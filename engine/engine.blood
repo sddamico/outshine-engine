@@ -66,17 +66,11 @@ pub fn Arrival.close(move a: Arrival) needs { outshine.gpu.Kernels } {
 }
 
 priv fn close_pass(move pass: Option<outshine.vision.Pass>) needs { outshine.gpu.Kernels } {
-    match move pass {
-        .Some(running) => running.close()
-        .None => {}
-    }
+    if move pass is .Some(running) { running.close() }
 }
 
 priv fn close_arrival(move arrival: Option<Arrival>) needs { outshine.gpu.Kernels } {
-    match move arrival {
-        .Some(waiting) => waiting.close()
-        .None => {}
-    }
+    if move arrival is .Some(waiting) { waiting.close() }
 }
 
 /// What the engine does with the slot of the same number.
@@ -103,10 +97,7 @@ pub fn Seat.new() -> Seat {
 
 pub fn Seat.close(move s: Seat) {
     let Seat { turn, features, .. } = s
-    match move turn {
-        .Some(turn) => turn.close()
-        .None => {}
-    }
+    if move turn is .Some(turn) { turn.close() }
     outshine.media.Features.close(move features)
 }
 
@@ -114,10 +105,7 @@ pub fn Seat.take(mut s: Seat) -> Option<Turn> { std.mem.replace(mut s.turn, .Non
 
 /// Puts a request on a seat without one.
 priv fn Seat.put(mut s: Seat, move turn: Turn) {
-    match std.mem.replace(mut s.turn, .Some(move turn)) {
-        .Some(old) => old.close()
-        .None => {}
-    }
+    if std.mem.replace(mut s.turn, .Some(move turn)) is .Some(old) { old.close() }
 }
 
 pub fn Seat.replies(s: Seat) -> bool { if s.turn is .Some(turn) { turn.reply.is_some() } else { false } }
@@ -307,17 +295,11 @@ priv fn load_draft(mut model: outshine.model.Model, checkpoint: Option<str>) -> 
 }
 
 priv fn close_draft(move draft: Option<outshine.draft.Draft>) needs { outshine.gpu.Kernels } {
-    match move draft {
-        .Some(loaded) => loaded.close()
-        .None => {}
-    }
+    if move draft is .Some(loaded) { loaded.close() }
 }
 
 priv fn close_vision(move vision: Option<outshine.vision.Vision>) needs { outshine.gpu.Kernels } {
-    match move vision {
-        .Some(loaded) => loaded.close()
-        .None => {}
-    }
+    if move vision is .Some(loaded) { loaded.close() }
 }
 
 priv fn add_slot(mut slots: outshine.slot.Slots, model: outshine.model.Model, mut draft: Option<outshine.draft.Draft>)
@@ -367,9 +349,8 @@ pub fn Engine.open_cache(mut e: Engine) needs { Services } {
 pub fn Engine.store_cache(mut e: Engine) needs { Services } {
     let .Some(file) = std.mem.replace(mut e.cache_file, .None) else { return }
     e.back_up()
-    match try e.host_cache.store(e.model.gpu, mut file, e.tool_calls) {
-        .Ok(_) => {}
-        .Err(error) => std.Log.warn("cache file not written", [.Str("error", error.text())])
+    if (try e.host_cache.store(e.model.gpu, mut file, e.tool_calls)) is .Err(error) {
+        std.Log.warn("cache file not written", [.Str("error", error.text())])
     }
     e.cache_file = .Some(move file)
 }
@@ -758,10 +739,7 @@ pub fn Engine.step(mut e: Engine) needs { Services } {
 }
 
 pub fn Engine.drop_waiting(mut e: Engine, i: u64) {
-    match e.waiting.try_remove(i) {
-        .Some(turn) => turn.close()
-        .None => {}
-    }
+    if e.waiting.try_remove(i) is .Some(turn) { turn.close() }
 }
 
 /// Starts the waiting requests that find room, in the order they came.
@@ -771,9 +749,8 @@ priv fn Engine.start_waiting(mut e: Engine) needs { Services } {
         match e.place(e.waiting[i].prompt, e.waiting[i].budget) {
             .Seat { seat, origin } => {
                 let .Some(turn) = e.waiting.try_remove(i) else { return }
-                match try e.start(seat, origin, move turn) {
-                    .Ok(_) => {}
-                    .Err(error) => e.fail_seat(seat, error)
+                if (try e.start(seat, origin, move turn)) is .Err(error) {
+                    e.fail_seat(seat, error)
                 }
             }
             .AfterSharedPrompt => { i += 1 }
@@ -1203,10 +1180,7 @@ pub fn Engine.claim(mut e: Engine, seat: u64, tokens: u64) -> bool needs { Servi
 priv fn Engine.round(mut e: Engine, seats: [u64]) needs { Services } {
     let lanes: Vec<outshine.speculative.Lane> = Vec.with_capacity(seats.len())
     for seat in seats {
-        match e.take_lane(seat) {
-            .Some(lane) => lanes.push(move lane)
-            .None => {}
-        }
+        if e.take_lane(seat) is .Some(lane) { lanes.push(move lane) }
     }
     let verified: Result<Vec<outshine.speculative.Verified>, outshine.Error> = match e.draft {
         .Some(draft) => try outshine.speculative.round(mut e.model, mut e.slots.sequences, draft, mut lanes)
@@ -1318,9 +1292,8 @@ pub fn Engine.end(mut e: Engine, seat: u64, ended: Result<outshine.speculative.E
         turn.fail_with(error)
     }
     if turn.speculative { log_drafts(turn.stats(), mut e.totals) }
-    match std.mem.replace(mut turn.reply, .None) {
-        .Some(reply) => { e.seats[seat].text = outshine.speculative.Reply.into_text(move reply) }
-        .None => {}
+    if std.mem.replace(mut turn.reply, .None) is .Some(reply) {
+        e.seats[seat].text = outshine.speculative.Reply.into_text(move reply)
     }
     turn.close()
 }
@@ -1328,9 +1301,8 @@ pub fn Engine.end(mut e: Engine, seat: u64, ended: Result<outshine.speculative.E
 /// Ends the request on `seat` after an error that leaves nothing to rely on there.
 priv fn Engine.fail_seat(mut e: Engine, seat: u64, error: outshine.Error) needs { Services } {
     e.failed = true
-    match try e.slots.clear(mut e.model.gpu, seat) {
-        .Ok(_) => {}
-        .Err(broken) => std.Log.error("slot not cleared", [.Str("error", broken.text()), .Uint("seat", seat)])
+    if (try e.slots.clear(mut e.model.gpu, seat)) is .Err(broken) {
+        std.Log.error("slot not cleared", [.Str("error", broken.text()), .Uint("seat", seat)])
     }
     let .Some(turn) = e.seats[seat].take() else { return }
     turn.fail_with(error)

@@ -19,23 +19,18 @@ priv fn letters_of(bytes: [u8]) -> str {
 
 /// A `tokenizer.json` with a token for each byte, and `merges`, whose results follow in order.
 priv fn file(merges: [(str, str)], added: [str]) -> str {
-    let vocab: Vec<str> = []
-    for byte in 0..256 {
-        let one: [u8; 1] = [byte.to_u8()]
-        vocab.push(letters_of(one))
-    }
+    let vocab = [letters_of([byte.to_u8()]) for byte in 0..256]
     let pairs: Vec<str> = []
     for (left, right) in merges {
         let both = letters_of("$left$right")
         if !vocab.contains(both) { vocab.push(both.clone()) }
         pairs.push("[${std.json.encode(letters_of(left))},${std.json.encode(letters_of(right))}]")
     }
-    let ids: Vec<str> = []
-    for i in 0..vocab.len() { ids.push("${std.json.encode(vocab[i])}:$i") }
-    let tokens: Vec<str> = []
-    for i in 0..added.len() {
-        tokens.push("{\"id\":${vocab.len() + i},\"content\":${std.json.encode(added[i])},\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}")
-    }
+    let ids = ["${std.json.encode(vocab[i])}:$i" for i in 0..vocab.len()]
+    let tokens = [
+        "{\"id\":${vocab.len() + i},\"content\":${std.json.encode(added[i])},\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}"
+        for i in 0..added.len()
+    ]
     let split = PRE_TOKENIZER.replace("%", std.json.encode(PATTERN))
     "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[${std.text.join(tokens, ",")}],\"normalizer\":null,\"pre_tokenizer\":$split,\"post_processor\":null,\"decoder\":$DECODER,\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":null,\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":false,\"ignore_merges\":true,\"vocab\":{${std.text.join(ids, ",")}},\"merges\":[${std.text.join(pairs, ",")}]}}"
 }

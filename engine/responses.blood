@@ -570,7 +570,9 @@ priv fn Translator.open_item(
             }
             OpenItem { id: "fc_$id", kind }
         }
-        _ => OpenItem { id: "msg_$id", kind: .Message }
+        .Text | .Image | .Video | .Document | .ToolAddition | .ToolResult | .RedactedThinking => {
+            OpenItem { id: "msg_$id", kind: .Message }
+        }
     }
     let is_message = item.kind is .Message
     let added = item.value("", false)

@@ -268,12 +268,12 @@ priv fn weight(row: outshine.sampling.Ranked) -> f32 {
 priv fn mean(xs: [f32]) -> f32 {
     let total: f32 = 0.0
     for x in xs { total += x }
-    total / xs.len.to_f32()
+    total / xs.len().to_f32()
 }
 
 /// How far the rows `a` are on average from the rows `b`.
 priv fn mean_apart(a: [outshine.sampling.Ranked], b: [outshine.sampling.Ranked]) -> f32 {
-    mean(Vec.from_fn(std.num.min(a.len, b.len), { i => apart(a[i], b[i]) }))
+    mean(Vec.from_fn(std.num.min(a.len(), b.len()), { i => apart(a[i], b[i]) }))
 }
 
 /// Three branches of different depth under the anchor, 16 rows in all, over consecutive tokens of
@@ -379,7 +379,7 @@ priv fn Bench.rounds(
     trees: [outshine.speculative.Tree],
     kept: [Vec<u64>],
 ) -> Vec<Vec<Round>> needs { Lab } fails { outshine.Error } {
-    let results = Vec.from_fn(trees.len, { _ => [] })
+    let results = Vec.from_fn(trees.len(), { _ => [] })
     let width = b.m.taps()
     for group in groups {
         for at in 0..group.len() {
@@ -498,8 +498,8 @@ priv fn Bench.chained(mut b: Bench, tokens: [u32], rows: u64) -> Vec<outshine.sa
     let start = b.all.items[0].position
     let scored: Vec<outshine.sampling.Ranked> = []
     let at: u64 = 0
-    while at < tokens.len {
-        let end = std.num.min(at + rows, tokens.len)
+    while at < tokens.len() {
+        let end = std.num.min(at + rows, tokens.len())
         scored.append_move(b.candidates(chain(tokens[at..end]))?)
         b.keep(first(end - at))?
         at = end
@@ -540,7 +540,7 @@ priv fn redraw(sampler: outshine.sampling.Sampler, rows: [outshine.sampling.Rank
 
 priv fn differing(a: [u32], b: [u32]) -> u64 {
     let differing: u64 = 0
-    for i in 0..std.num.min(a.len, b.len) { if a[i] != b[i] { differing += 1 } }
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { differing += 1 } }
     differing
 }
 
@@ -552,7 +552,7 @@ pub fn read_with(
     mut context: outshine.draft.Context,
     ids: [u32],
 ) -> Vec<f32> needs { Lab } fails { outshine.Error } {
-    m.prefill(mut all, 0, ids, { m, s, rows => draft.observe_prompt(mut context, m, s.position, rows, ids.len)? })?
+    m.prefill(mut all, 0, ids, { m, s, rows => draft.observe_prompt(mut context, m, s.position, rows, ids.len())? })?
 }
 
 /// A sequence decoded through draft trees must score as the same tokens fed in chain passes: every

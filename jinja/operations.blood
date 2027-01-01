@@ -22,7 +22,7 @@ priv fn len_of(s: Source, st: State, v: Val) -> u32 {
         .Array(node) | .Object(node) => items_of(s, node).len
         .Nodes(run) | .Pairs(run) | .Items(run) | .Map(run) => run.len
         .Namespace(space) => st.namespaces[space.to_u64()].len().to_u32()
-        _ => 0
+        .Undefined | .None | .Bool(_) | .Int(_) | .Text(_) | .Number(_) => 0
     }
 }
 
@@ -39,7 +39,7 @@ priv fn element(s: Source, mut st: State, v: Val, i: u32) -> Val {
             let name = st.namespaces[space.to_u64()][i.to_u64()].name
             .Text(Text { place: .Literal(name), from: 0, to: s.template.texts[name.to_u64()].len().to_u32() })
         }
-        _ => .Undefined
+        .Undefined | .None | .Bool(_) | .Int(_) | .Text(_) | .Number(_) => .Undefined
     }
 }
 
@@ -65,7 +65,7 @@ priv fn iterable(s: Source, mut st: State, v: Val) -> Option<Val> {
             }
             .Some(.Items(add_list(mut st, chars)))
         }
-        _ => .Some(v)
+        .Array(_) | .Object(_) | .Nodes(_) | .Pairs(_) | .Items(_) | .Map(_) | .Namespace(_) => .Some(v)
     }
 }
 
@@ -150,7 +150,8 @@ priv fn slice_of(s: Source, mut st: State, of: Val, from: Val, to: Val, line: u3
         .Nodes(all) => .Nodes(Run { from: all.from + skipped, len })
         .Pairs(all) => .Pairs(Run { from: all.from + skipped, len })
         .Items(all) => .Items(Run { from: all.from + skipped, len })
-        _ => of
+        .Undefined | .None | .Bool(_) | .Int(_) | .Text(_) | .Number(_)
+        | .Object(_) | .Map(_) | .Namespace(_) => of
     }
 }
 
@@ -196,7 +197,8 @@ priv fn number_of(s: Source, v: Val) -> Option<Number> {
             let value: view std.json.Value = s.nodes[node.to_u64()].value
             if value.as_i64() is .Some(i) { .Some(.Whole(i)) } else { .Some(.Real(value.as_f64() ?? 0.0)) }
         }
-        _ => .None
+        .Undefined | .None | .Text(_) | .Array(_) | .Object(_)
+        | .Nodes(_) | .Pairs(_) | .Items(_) | .Map(_) | .Namespace(_) => .None
     }
 }
 
@@ -217,7 +219,7 @@ priv fn truthy(s: Source, st: State, v: Val) -> bool {
             .None => false
         }
         .Text(t) => size(t) > 0
-        _ => len_of(s, st, v) > 0
+        .Array(_) | .Object(_) | .Nodes(_) | .Pairs(_) | .Items(_) | .Map(_) | .Namespace(_) => len_of(s, st, v) > 0
     }
 }
 
@@ -336,7 +338,7 @@ priv fn show(s: Source, mut st: State, v: Val, mut out: str) {
             let t = whole(s, mut st.texts, t)
             push_quoted(mut out, view_of(s, st.texts, t))
         }
-        _ => {
+        .Array(_) | .Object(_) | .Nodes(_) | .Pairs(_) | .Items(_) | .Map(_) | .Namespace(_) => {
             let mapping = is_mapping(v)
             out.push(if mapping { "{" } else { "[" })
             for i in 0..len_of(s, st, v) {

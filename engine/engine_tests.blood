@@ -727,11 +727,10 @@ test "a malformed call keeps the conversation" {
 
 /// Questions about different parts of this repository's source, of different length.
 priv fn questions(system: str) -> Vec<Question> needs { std.sys.Fs } fails { outshine.Error } {
-    let questions: Vec<Question> = []
-    for (skip, lines) in [(100u64, 60u64), (400, 300), (900, 20), (1200, 150)] {
-        questions.push(Question { system: system.clone(), text: "${source(skip, lines)?}\n\nWhat is this code for?" })
-    }
-    questions
+    [
+        Question { system: system.clone(), text: "${source(skip, lines)?}\n\nWhat is this code for?" }
+        for (skip, lines) in [(100u64, 60u64), (400, 300), (900, 20), (1200, 150)]
+    ]
 }
 
 priv fn hang_up_all(move callers: Vec<Caller>) { callers.drain_with { move c => c.hang_up() } }
@@ -1197,10 +1196,7 @@ priv linear struct Chatter {
 }
 
 priv fn Chatter.hang_up(mut c: Chatter) {
-    match std.mem.replace(mut c.caller, .None) {
-        .Some(caller) => caller.hang_up()
-        .None => {}
-    }
+    if std.mem.replace(mut c.caller, .None) is .Some(caller) { caller.hang_up() }
 }
 
 /// Takes the reply if it is complete.
@@ -1230,10 +1226,7 @@ priv fn close_chatters(move chatters: Vec<Chatter>) {
     chatters.drain_with { move c =>
         c.hang_up()
         let Chatter { caller, .. } = c
-        match move caller {
-            .Some(caller) => caller.hang_up()
-            .None => {}
-        }
+        if move caller is .Some(caller) { caller.hang_up() }
     }
 }
 
@@ -1310,10 +1303,7 @@ priv fn Engine.act(mut e: Engine, mut chatters: Vec<Chatter>, act: Act, path: st
             chatters[client].messages.push(q.message())
             let caller = e.submit(q)?
             let old = std.mem.replace(mut chatters[client].caller, .Some(move caller))
-            match move old {
-                .Some(old) => old.hang_up()
-                .None => {}
-            }
+            if move old is .Some(old) { old.hang_up() }
         }
         .Fork { from, to } => {
             // Clients with the same system prompt.
@@ -1355,10 +1345,7 @@ priv fn Engine.play(mut e: Engine, acts: [Act], path: str) needs { Lab } fails {
     // The last run may have failed anywhere.
     while !e.waiting.is_empty_linear() { e.drop_waiting(0) }
     for i in 0..e.seats.len_linear() {
-        match e.seats[i].take() {
-            .Some(turn) => turn.close()
-            .None => {}
-        }
+        if e.seats[i].take() is .Some(turn) { turn.close() }
     }
     e.forget()?
     e.replace_host_cache(HOST_CACHE)
@@ -1412,10 +1399,7 @@ test "whatever clients do every slot holds its conversation" {
         let e = engine_for(8, CONTEXT, HOST_CACHE)?
         defer e.close()
         while e.seats.len_linear() > 3 {
-            match e.seats.try_remove(3) {
-                .Some(seat) => seat.close()
-                .None => {}
-            }
+            if e.seats.try_remove(3) is .Some(seat) { seat.close() }
         }
         let path = folder.join("cache")?
         let trials = std.num.parse_u64(std.sys.Env.var("OUTSHINE_TEST_CASES") ?? "6")?

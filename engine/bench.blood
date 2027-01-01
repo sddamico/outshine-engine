@@ -43,6 +43,11 @@ priv fn milliseconds(started: u64) -> f64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - started).to_f64() / 1e6
 }
 
+/// What `rows` rows took.
+priv fn timed(rows: u64, ms: f64) -> std.json.Value {
+    outshine.json.object([("rows", outshine.json.count(rows)), ("ms", float(ms))])
+}
+
 priv fn float(x: f64) -> std.json.Value { .from_f64(x) }
 
 priv fn median(move samples: Vec<f64>) -> f64 {
@@ -96,7 +101,7 @@ priv fn Loaded.rewind(mut l: Loaded, tokens: u64) { l.all.items[0].position = to
 
 pub fn run(root: str, text: str, chunk: u64, options: Options) needs { Host } fails { outshine.Error } {
     let deepest = deepest(options.depths)?
-    let margin = std.num.max(chunk, SUFFIXES[SUFFIXES.len - 1])
+    let margin = std.num.max(chunk, SUFFIXES[SUFFIXES.len() - 1])
     let ids = tokens(root, text, std.num.max(deepest + margin, options.score + 1))?
     let l = Loaded.new(root, deepest + 2 * margin, chunk)?
     defer l.close()
@@ -158,8 +163,8 @@ priv fn scored(rows: [outshine.model.Score]) -> std.json.Value {
     let total: f64 = 0.0
     for r in rows { total += r.nll }
     outshine.json.object([
-        ("rows", outshine.json.count(rows.len))
-        ("mean_nll", float(total / rows.len.to_f64()))
+        ("rows", outshine.json.count(rows.len()))
+        ("mean_nll", float(total / rows.len().to_f64()))
         ("nll", outshine.json.list(rows.to_vec().map { r => float(r.nll) }))
         ("top1", outshine.json.list(rows.to_vec().map { r => outshine.json.count(r.likeliest) }))
     ])
@@ -228,16 +233,10 @@ priv fn Loaded.rounds_at(
         draft.observe_prompt(mut context, model, s.position, rows, depth)?
     })?
     let next = ids[depth..]
-    let passes: Vec<std.json.Value> = []
-    for rows in PASS_ROWS {
-        let ms = l.verify_time(outshine.speculative.Tree.chain(next[0], next[1..rows]))?
-        passes.push(outshine.json.object([("rows", outshine.json.count(rows)), ("ms", float(ms))]))
-    }
-    let trees: Vec<std.json.Value> = []
-    for rows in TREE_ROWS {
-        let ms = l.verify_time(branching(next, rows))?
-        trees.push(outshine.json.object([("rows", outshine.json.count(rows)), ("ms", float(ms))]))
-    }
+    let passes = [
+        timed(rows, l.verify_time(outshine.speculative.Tree.chain(next[0], next[1..rows]))?) for rows in PASS_ROWS
+    ]
+    let trees = [timed(rows, l.verify_time(branching(next, rows))?) for rows in TREE_ROWS]
     let plain: Vec<f64> = []
     for _ in 0..PASS_SAMPLES {
         let started = std.sys.Clock.now()

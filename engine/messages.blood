@@ -247,10 +247,10 @@ priv fn Message.has_media(m: Message) -> bool {
                 match part {
                     .Image => true
                     .Document { document } => document.has_media()
-                    _ => false
+                    .Text | .ToolReference => false
                 }
             }
-            _ => false
+            .Text | .ToolAddition | .ToolUse | .ToolResult | .Thinking | .RedactedThinking => false
         }
     }
 }
@@ -374,7 +374,7 @@ priv fn Document.has_media(d: Document) -> bool {
     match d.source {
         .Base64 => true
         .Content { content: .Blocks(parts) } => parts.any { part => part is .Image }
-        _ => false
+        .Content | .Text | .Url | .File => false
     }
 }
 

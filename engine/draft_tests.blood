@@ -70,7 +70,7 @@ priv fn Context.take_rows(c: Context, first: u64, end: u64) -> Vec<Vec<f32>>
 /// How far `actual` is from `expected`, as a share of its size.
 priv fn distance(expected: [f32], actual: [f32]) -> f32 {
     let (error, power): (f32, f32) = (0.0, 0.0)
-    for i in 0..expected.len {
+    for i in 0..expected.len() {
         let miss = expected[i] - actual[i]
         error += miss * miss
         power += expected[i] * expected[i]
@@ -79,8 +79,8 @@ priv fn distance(expected: [f32], actual: [f32]) -> f32 {
 }
 
 priv fn assert_close(expected: [Vec<f32>], actual: [Vec<f32>]) {
-    assert expected.len == actual.len
-    for i in 0..expected.len { assert distance(expected[i], actual[i]) < 0.03 }
+    assert expected.len() == actual.len()
+    for i in 0..expected.len() { assert distance(expected[i], actual[i]) < 0.03 }
 }
 
 @tag("gpu")

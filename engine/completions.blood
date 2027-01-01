@@ -370,7 +370,7 @@ pub fn Translator.completion(t: Translator, reply: outshine.messages.Reply) -> s
             .Text { text: more } => text.push(more)
             .Thinking { thinking, .. } => reasoning.push(thinking)
             .ToolUse { id, name, input } => calls.push(outshine.json.object(call(id, name, input.value.encode())))
-            _ => {}
+            .Image | .Video | .Document | .ToolAddition | .ToolResult | .RedactedThinking => {}
         }
     }
     let message: Vec<(str, std.json.Value)> = [
