@@ -1,7 +1,7 @@
 # What the scripts in `tools` run besides the CUDA and LLVM tools of the system.
 [tools]
 "aqua:crate-ci/typos" = "1.53.0"
-"github:anomalyco/blood" = "0.0.26" # as in `workspace.blood`
+"github:anomalyco/blood" = "0.0.30" # as in `workspace.blood`
 "npm:basedpyright" = "1.40.2"
 ruff = "0.17.8"
 shellcheck = "0.12.0"

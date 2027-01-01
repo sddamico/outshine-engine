@@ -13,6 +13,12 @@ Package {
     ffi: Ffi {
         symbols: ["gl_*", "dr_*", "memcpy", "memmove"]
         // `tools/build.sh` compiles the kernels to `lib` and points to CUDA's libraries there.
-        linux: Link { libs: ["outshine_cuda", "cublasLt", "cublas", "cudart", "stdc++", "m"], lib_dirs: ["lib"] }
+        links: [
+            Link {
+                target: "linux"
+                libs: ["outshine_cuda", "cublasLt", "cublas", "cudart", "stdc++", "m"]
+                lib_dirs: ["lib"]
+            }
+        ]
     }
 }

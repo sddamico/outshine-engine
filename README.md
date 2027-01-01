@@ -18,7 +18,7 @@ These are from December 22 and 23, 2026. [Results](docs/results.md) has the rest
 - An RTX 5090 with 32 GB. The kernels are written for its architecture (SM120), and no other card has been tried
 - Linux, and an NVIDIA driver for CUDA 13.5. Measurements ran on driver 620.85.02
 - CUDA 13.5 at `/opt/cuda` or `/usr/local/cuda`, or elsewhere with `CUDA_HOME` set
-- [Blood](https://github.com/anomalyco/blood) 0.0.26, which `mise install` gets, and Clang 16 or later. The language still changes from version to version, so use this one
+- [Blood](https://github.com/anomalyco/blood) 0.0.30, which `mise install` gets, and Clang 16 or later. The language still changes from version to version, so use this one
 - FFmpeg and ffprobe, only for videos, and poppler (`poppler-utils` on Debian and Ubuntu), only for PDFs
 - 19 GB of disk for the two checkpoints, and 24 GiB of free GPU memory, or 25 GiB for large images. Stop other model servers first
 

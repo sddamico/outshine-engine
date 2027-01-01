@@ -6,5 +6,5 @@ Package {
         caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }]
     // `tools/fuzz.sh` adds libFuzzer.
-    ffi: Ffi { symbols: ["fuzz_*"], common: Link { c_sources: ["harness.c"] } }
+    ffi: Ffi { symbols: ["fuzz_*"], links: [Link { c_sources: ["harness.c"] }] }
 }
