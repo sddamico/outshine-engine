@@ -173,7 +173,7 @@ fn report(name: str, ns: u64) needs { std.sys.Stdio } {
 }
 
 /// Runs `run` seven times and reports the median.
-fn time<T>(name: str, run: || -> T fails E) -> T needs { std.sys.Clock, std.sys.Stdio } fails E {
+fn time<T>(name: str, run: () -> T fails E) -> T needs { std.sys.Clock, std.sys.Stdio } fails E {
     let times: Vec<u64> = []
     let started = std.sys.Clock.now()
     let last = run()?

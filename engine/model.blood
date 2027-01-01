@@ -354,7 +354,7 @@ pub fn Model.prefill(
     mut all: Sequences,
     sequence: u64,
     ids: [u32],
-    observe: |Model, Sequence, u64| -> () fails E,
+    observe: (Model, Sequence, u64) -> () fails E,
 ) -> Vec<f32> needs { outshine.gpu.Work } fails { E, outshine.Error } {
     outshine.ensure(!ids.is_empty()) { "empty prompt" }?
     outshine.ensure(all.items[sequence].position + ids.len() <= m.max_context) { "prompt exceeds context" }?

@@ -97,7 +97,7 @@ priv fn Compiler.node(mut c: Compiler, schema: std.json.Value, place: Place) -> 
     outshine.ensure(place.depth <= MOST_DEPTH && c.nodes.len() <= MOST_NODES) { "the schema is too large" }?
     match schema {
         .Bool { value: true } => return c.anything(place)
-        .Object { .. } => {}
+        .Object => {}
         _ => fail place.refuse("has to be an object")
     }
     let keys = keywords(schema, place)?
@@ -379,11 +379,11 @@ priv fn types_of(schema: std.json.Value, place: Place) -> Vec<Type> fails { outs
 priv fn Type.has(t: Type, value: std.json.Value) -> bool {
     match value {
         .Null => t == .Null
-        .Bool { .. } => t == .Bool
+        .Bool => t == .Bool
         .Number { value: number } => t == .Number || t == .Integer && is_whole(number.text)
-        .Str { .. } => t == .String
-        .List { .. } => t == .List
-        .Object { .. } => t == .Object
+        .Str => t == .String
+        .List => t == .List
+        .Object => t == .Object
     }
 }
 
@@ -441,7 +441,7 @@ priv fn Compiler.number(mut c: Compiler, schema: std.json.Value, is_whole: bool,
         let closed = schema.get_view(key)
         let open = schema.get_view(open_key)
         // An older form has a flag here.
-        let is_flag = open is .Some(.Bool { .. })
+        let is_flag = open is .Some(.Bool)
         if closed.is_some() && open.is_some() && !is_flag { fail place.refuse("has both `$key` and `$open_key`, which is not supported") }
         let is_open = if is_flag { open is .Some(.Bool { value: true }) } else { open.is_some() }
         let bound = if is_flag || open.is_none() { closed } else { open }
@@ -473,7 +473,7 @@ priv fn Compiler.text(mut c: Compiler, schema: std.json.Value, place: Place) -> 
         pattern = .Some(text)
     }
     // Beside a pattern a format is only a note, as it is to most validators.
-    if pattern.is_none() && schema.get_view("format") is .Some(value) && value != std.json.Value.Str("enum") {
+    if pattern.is_none() && schema.get_view("format") is .Some(value) && value != .Str("enum") {
         let .Some(known) = format(value.as_str() ?? "") else {
             fail place.refuse("has the format ${value.encode()}, which is not supported")
         }

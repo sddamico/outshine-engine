@@ -677,7 +677,7 @@ pub fn HostCache.store(
     mut file: CacheFile,
     calls: outshine.messages.GeneratedCalls,
 ) needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks, std.Log } fails { outshine.Error } {
-    if c.conversations.is_empty() || file.clock == Option.Some(c.clock) { return }
+    if c.conversations.is_empty() || file.clock == .Some(c.clock) { return }
     gpu.sync()?
     if !file.is_known() { for place in mut c.shelf.places { place = .None } }
     let new = arrange(mut c.shelf.places, c.shelf.holders)

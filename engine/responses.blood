@@ -529,7 +529,7 @@ pub fn Translator.events(
         }
         .ContentBlockStart { content_block, .. } => t.open_item(content_block)
         .ContentBlockDelta { delta, .. } => t.delta(delta)
-        .ContentBlockStop { .. } => t.close_item()
+        .ContentBlockStop => t.close_item()
         .MessageDelta { delta, usage } => {
             let cached = outshine.json.count(usage.cache_read_input_tokens)
             t.usage = outshine.json.object([
@@ -551,7 +551,7 @@ pub fn Translator.events(
             t.status = .Failed(error.message.clone())
             [t.whole("response.failed")]
         }
-        .Progress { .. } | .Result { .. } | .Count { .. } => []
+        .Progress | .Result | .Count => []
     }
 }
 
@@ -561,7 +561,7 @@ priv fn Translator.open_item(
 ) -> Vec<std.json.Value> needs { outshine.Ids } {
     let id = outshine.Ids.next()
     let item = match block {
-        .Thinking { .. } => OpenItem { id: "rs_$id", kind: .Reasoning { signature: .None } }
+        .Thinking => OpenItem { id: "rs_$id", kind: .Reasoning { signature: .None } }
         .ToolUse { id: call_id, name, .. } => {
             let kind: ItemKind = if t.namespaces.get_view(name) is .Some(place) {
                 .Call { call_id: call_id.clone(), name: place.1.clone(), space: .Some(place.0.clone()) }
@@ -639,8 +639,8 @@ priv fn Translator.close_item(mut t: Translator) -> Vec<std.json.Value> {
                 ("part", output_text(text))
             ]))
         }
-        .Call { .. } => events.push(t.item_event("response.function_call_arguments.done", [("arguments", .Str(text))]))
-        .Reasoning { .. } => if !text.is_empty() {
+        .Call => events.push(t.item_event("response.function_call_arguments.done", [("arguments", .Str(text))]))
+        .Reasoning => if !text.is_empty() {
             events.push(t.item_event("response.reasoning_summary_text.done", [
                 ("summary_index", outshine.json.count(0))
                 ("text", .Str(text.clone()))

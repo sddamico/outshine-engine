@@ -432,7 +432,7 @@ test "a GPU that stopped working ends the engine" {
         let .Err(.Failed(reason)) = ended else { assert false; return }
         assert reason.starts_with("the GPU stopped working: ")
         let events = caller.events()
-        assert events[events.len() - 1] is .Error { .. }
+        assert events[events.len() - 1] is .Error
     }
 }
 

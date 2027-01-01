@@ -142,7 +142,7 @@ test "an image becomes one pair of frames" {
     provide { std.sys.Host } {
         let decoded = Decoded.image(std.sys.Fs.read("engine/testdata/photo.jpg")?)?
         defer decoded.close()
-        assert decoded.replacement == [Piece.Markup("<|image_start|><|patch|><|image_end|>")]
+        assert decoded.replacement == [.Markup("<|image_start|><|patch|><|image_end|>")]
         let patches = decoded.pair()?
         assert (patches.rows, patches.columns) == (2, 2)
         assert (try decoded.pairs.recv()).is_err()

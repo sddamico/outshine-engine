@@ -566,13 +566,13 @@ pub fn Translator.chunk(mut t: Translator, event: outshine.messages.Event) -> Op
             .None
         }
         // Reasoning right after other reasoning, whose signature needs a part of its own.
-        .ContentBlockStart { content_block: .Thinking { .. }, .. } => {
+        .ContentBlockStart { content_block: .Thinking, .. } => {
             if t.signature.is_none() { return .None }
             let part = t.signed("text", .Str(""))
             .Some(t.reply([part], .None))
         }
         .ContentBlockDelta { delta, .. } => t.delta(delta)
-        .ContentBlockStop { .. } => {
+        .ContentBlockStop => {
             let .Some(call) = t.call.take() else { return .None }
             let arguments: Option<std.json.Value> = try std.json.Value.parse(call.arguments)
             let part = t.called(call.id, call.name, arguments ?? .Null)
@@ -585,7 +585,7 @@ pub fn Translator.chunk(mut t: Translator, event: outshine.messages.Event) -> Op
         // Google's client takes a comment for a broken chunk.
         .Ping => .Some(outshine.json.object([]))
         .Error { error: failure } => .Some(error(500, failure.message))
-        .ContentBlockStart { .. } | .MessageStop | .Progress { .. } | .Result { .. } | .Count { .. } => .None
+        .ContentBlockStart | .MessageStop | .Progress | .Result | .Count => .None
     }
 }
 

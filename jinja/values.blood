@@ -137,10 +137,10 @@ priv fn value_of(s: Source, node: u32) -> Val {
     match s.nodes[node.to_u64()].value {
         .Null => .None
         .Bool { value } => .Bool(value)
-        .Number { .. } => .Number(node)
+        .Number => .Number(node)
         .Str { value } => .Text(Text { place: .Node(node), from: 0, to: value.len().to_u32() })
-        .List { .. } => .Array(node)
-        .Object { .. } => .Object(node)
+        .List => .Array(node)
+        .Object => .Object(node)
     }
 }
 

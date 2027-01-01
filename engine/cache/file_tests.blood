@@ -84,7 +84,7 @@ test "only an intact file of the same setup opens" {
         let damaged = intact.clone()
         damaged[2 * PAGE - 1] ^= 1
         std.sys.Fs.write(path, damaged)?
-        assert (try file.bytes()) == Result.Err(outshine.Error.Invalid("page 1 is damaged"))
+        assert (try file.bytes()) == .Err(.Invalid("page 1 is damaged"))
     }
 }
 

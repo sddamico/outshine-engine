@@ -109,7 +109,7 @@ fn Fakes.run(mut f: Fakes, prompt: [u32], max_tokens: u64, stop: Option<u32> = .
     let first = f.truth[0]
     let end = reply.emit(first) { t =>
         emitted.push(t)
-        stop == Option.Some(t)
+        stop == .Some(t)
     }
     while end is .None {
         let round = reply.complete(f.propose(reply.anchor()), LONGEST)
@@ -118,7 +118,7 @@ fn Fakes.run(mut f: Fakes, prompt: [u32], max_tokens: u64, stop: Option<u32> = .
         for row in walk.path { f.fed.push(round.tree.tokens[row]) }
         end = reply.advance(round, walk) { t =>
             emitted.push(t)
-            stop == Option.Some(t)
+            stop == .Some(t)
         }
     }
     Decoded { emitted, tokens: reply.tokens, end: end ?? .Done, stats: reply.stats }
@@ -154,7 +154,7 @@ test "a reply is what the target alone would write" {
         let length = max_tokens
         let end: End = .Budget
         for at in 0..max_tokens {
-            if stop == Option.Some(truth[at]) {
+            if stop == .Some(truth[at]) {
                 length = at + 1
                 end = .Done
                 break

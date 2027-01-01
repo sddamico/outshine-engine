@@ -46,7 +46,7 @@ fn milliseconds(started: u64) -> f64 needs { std.sys.Clock } {
 fn float(x: f64) -> std.json.Value { .from_f64(x) }
 
 fn median(move samples: Vec<f64>) -> f64 {
-    samples.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    samples.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     samples[samples.len() / 2]
 }
 

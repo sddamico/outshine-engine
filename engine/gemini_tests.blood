@@ -248,7 +248,7 @@ test "base64 can be in the alphabet for URLs" {
         // What `~~~???` is in both.
         for data in ["fn5+Pz8/", "fn5-Pz8_"] {
             assert returned_file("{\"inlineData\":{\"mimeType\":\"application/pdf\",\"data\":\"$data\"}}")?.media
-                == [(outshine.media.Media.Pdf(outshine.pdf.Pages {}), "fn5+Pz8/")]
+                == [(.Pdf(outshine.pdf.Pages {}), "fn5+Pz8/")]
             assert signature(.Some(data.clone())) == "~~~???"
         }
     }
@@ -312,8 +312,8 @@ test "files are documents" {
         // As Antigravity's CLI reads some pages of a PDF.
         let blob = "\"inlineData\":{\"mimeType\":\"application/pdf\",\"data\":\"YQ==\"}"
         let some = returned_file("{$blob,\"documentMetadata\":{\"contentLayers\":[\"PAGE_IMAGE\"],\"startPage\":2,\"endPage\":3}}")?
-        assert some.media == [(outshine.media.Media.Pdf(outshine.pdf.Pages { first: 2, last: .Some(3) }), "YQ==")]
-        assert returned_file("{$blob}")?.media == [(outshine.media.Media.Pdf(outshine.pdf.Pages {}), "YQ==")]
+        assert some.media == [(.Pdf(outshine.pdf.Pages { first: 2, last: .Some(3) }), "YQ==")]
+        assert returned_file("{$blob}")?.media == [(.Pdf(outshine.pdf.Pages {}), "YQ==")]
         let error = try { returned_file("{$blob,\"documentMetadata\":{\"startPage\":0}}")?; "" } catch { e => e.text() }
         assert error == "the pages of a PDF count from 1, and the last cannot come before the first"
     }

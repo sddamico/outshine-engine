@@ -4,7 +4,7 @@ fn sorted(logits: [f32]) -> Vec<outshine.gpu.Candidate> {
     let all: Vec<outshine.gpu.Candidate> = Vec.from_fn(logits.len()) { id =>
         outshine.gpu.Candidate { logit: logits[id], id: id.to_u32() }
     }
-    all.sort_by { a, b => if better(a, b) { Ordering.Less } else { Ordering.Greater } }
+    all.sort_by { a, b => if better(a, b) { .Less } else { .Greater } }
     all
 }
 

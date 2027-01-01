@@ -123,8 +123,8 @@ test "the private channel is never emitted" {
         let reply = replied(p, ids, [], true)?
         assert reply.output.blocks == [.Text { text: "Hello!" }]
         assert !std.json.encode(reply.events).contains("PRIVATE_SENTINEL")
-        assert reply.events[0] is .ContentBlockStart { .. }
-        assert reply.events[reply.events.len() - 1] is .ContentBlockStop { .. }
+        assert reply.events[0] is .ContentBlockStart
+        assert reply.events[reply.events.len() - 1] is .ContentBlockStop
     }
 }
 
@@ -600,7 +600,7 @@ test "a tool can return a PDF" {
                 {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YQ=="}}]}]}]
             """, "")
         assert rendered(p, body)?.contains("PDF file read: a.pdf<document>\n<|patch|></document>\n")
-        assert prepared(body)?.media == [(outshine.media.Media.Pdf(outshine.pdf.Pages {}), "YQ==")]
+        assert prepared(body)?.media == [(.Pdf(outshine.pdf.Pages {}), "YQ==")]
     }
 }
 

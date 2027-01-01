@@ -140,7 +140,7 @@ fn Turn.finish(mut t: Turn, end: outshine.speculative.End, mut calls: outshine.m
         .StopSequence
     } else if end == .Budget {
         .MaxTokens
-    } else if t.output.blocks.any({ b => b is .ToolUse { .. } }) {
+    } else if t.output.blocks.any({ b => b is .ToolUse }) {
         .ToolUse
     } else {
         .EndTurn

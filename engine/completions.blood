@@ -411,7 +411,7 @@ pub fn Translator.data(mut t: Translator, event: outshine.messages.Event) -> Vec
                 [t.call_chunk([("function", outshine.json.object([("arguments", .Str(partial_json.clone()))]))])]
             }
             // The client gets the reasoning itself.
-            .SignatureDelta { .. } => []
+            .SignatureDelta => []
         }
         .MessageDelta { delta, usage: used } => {
             let ended = [t.choice_chunk([], .Str(finish_reason(delta.stop_reason)))]
@@ -424,7 +424,7 @@ pub fn Translator.data(mut t: Translator, event: outshine.messages.Event) -> Vec
         .Ping => [t.chunk([])]
         .MessageStop => ["[DONE]"]
         .Error { error: failure } => [error(500, failure.message).encode()]
-        .ContentBlockStart { .. } | .ContentBlockStop { .. } | .Result { .. } | .Count { .. } => []
+        .ContentBlockStart | .ContentBlockStop | .Result | .Count => []
     }
 }
 

@@ -241,11 +241,11 @@ priv fn Message.has_media(m: Message) -> bool {
     let .Blocks(blocks) = m.content else { return false }
     blocks.any { block =>
         match block {
-            .Image { .. } | .Video { .. } => true
+            .Image | .Video => true
             .Document { document } => document.has_media()
             .ToolResult { content: .Some(.Blocks(parts)), .. } => parts.any { part =>
                 match part {
-                    .Image { .. } => true
+                    .Image => true
                     .Document { document } => document.has_media()
                     _ => false
                 }
@@ -372,8 +372,8 @@ pub fn Document.of_file(
 
 priv fn Document.has_media(d: Document) -> bool {
     match d.source {
-        .Base64 { .. } => true
-        .Content { content: .Blocks(parts) } => parts.any { part => part is .Image { .. } }
+        .Base64 => true
+        .Content { content: .Blocks(parts) } => parts.any { part => part is .Image }
         _ => false
     }
 }
@@ -845,7 +845,7 @@ priv fn is_within(written: std.json.Value, arguments: std.json.Value) -> bool {
 /// Equal once JavaScript has parsed and printed both, which turns `1.0` into `1`.
 priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
     match (a, b) {
-        (.Number { .. }, .Number { .. }) => a.as_f64() == b.as_f64()
+        (.Number, .Number) => a.as_f64() == b.as_f64()
         (.List { items }, .List { items: others }) => {
             if items.len() != others.len() { return false }
             for i in 0..items.len() {
@@ -908,7 +908,7 @@ priv fn assistant_turn(
     move blocks: Vec<Block>,
     mut calls: std.BTreeMap<str, str>,
 ) -> Vec<Option<std.json.Value>> fails { outshine.Error } {
-    let calls_left = blocks.count { block => block is .ToolUse { .. } }
+    let calls_left = blocks.count { block => block is .ToolUse }
     let turn = Vec.with_capacity<Option<std.json.Value>>(blocks.len())
     for block in move blocks {
         turn.push(match move block {
@@ -938,7 +938,7 @@ priv fn assistant_turn(
                 calls_left -= 1
                 .Some(call(id, name, input.value))
             }
-            .Image { .. } | .Video { .. } | .Document { .. } | .ToolResult { .. } | .ToolAddition { .. } => {
+            .Image | .Video | .Document | .ToolResult | .ToolAddition => {
                 fail .Invalid("assistant messages take text, thinking and tool_use")
             }
         })
@@ -994,7 +994,7 @@ priv fn Conversation.add_blocks(mut c: Conversation, role: Role, move blocks: Ve
                     ("content", content.take() ?? .Str(""))
                 ]))
             }
-            .ToolUse { .. } | .Thinking { .. } | .RedactedThinking => {
+            .ToolUse | .Thinking | .RedactedThinking => {
                 fail .Invalid("tool_use and thinking require assistant role")
             }
         }
@@ -1289,23 +1289,23 @@ priv fn Types.add_name(mut t: Types, name: str) {
 
 priv fn Types.add_kind(mut t: Types, value: std.json.Value) {
     match value {
-        .Str { .. } => { t.string = true }
+        .Str => { t.string = true }
         .Null => { t.null = true }
-        .Bool { .. } => { t.bool = true }
-        .Number { .. } => { t.number = true }
-        .List { .. } => { t.list = true }
-        .Object { .. } => { t.object = true }
+        .Bool => { t.bool = true }
+        .Number => { t.number = true }
+        .List => { t.list = true }
+        .Object => { t.object = true }
     }
 }
 
 priv fn Types.has(t: Types, value: std.json.Value) -> bool {
     t.unnamed || match value {
-        .Str { .. } => t.string
+        .Str => t.string
         .Null => t.null
-        .Bool { .. } => t.bool
-        .Number { .. } => t.number
-        .List { .. } => t.list
-        .Object { .. } => t.object
+        .Bool => t.bool
+        .Number => t.number
+        .List => t.list
+        .Object => t.object
     }
 }
 
@@ -1533,7 +1533,7 @@ pub fn Output.feed(
     p: outshine.prompt.Prompt,
     tools: [Tool],
     stops: [str],
-    emit: (Event) -> () fails E,
+    emit: Event -> () fails E,
 ) -> bool needs { outshine.Ids } fails { outshine.Error, E } {
     o.ids.push(id)
     if o.counts_tokens { emit(.Progress { output_tokens: o.ids.len() })? }
@@ -1576,7 +1576,7 @@ pub fn Output.feed(
     o.stop.is_some() || turn_ends || o.at_most_one_call && o.has_called()
 }
 
-priv fn Output.has_called(o: Output) -> bool { o.blocks.any { block => block is .ToolUse { .. } } }
+priv fn Output.has_called(o: Output) -> bool { o.blocks.any { block => block is .ToolUse } }
 
 /// Whether `name` in a header is whom the model speaks to, instead of a tool.
 priv fn is_recipient(name: str) -> bool {
@@ -1593,7 +1593,7 @@ priv fn Output.read(
     end: bool,
     tools: [Tool],
     stops: [str],
-    emit: (Event) -> () fails E,
+    emit: Event -> () fails E,
 ) needs { outshine.Ids } fails { outshine.Error, E } {
     match recipient {
         "self" => {
@@ -1609,7 +1609,7 @@ priv fn Output.call(
     mut o: Output,
     tool: str,
     tools: [Tool],
-    emit: (Event) -> () fails E,
+    emit: Event -> () fails E,
 ) needs { outshine.Ids } fails { outshine.Error, E } {
     let body = std.text.from_utf8_lossy(o.body)
     let block = tool_block(body, tool, tools, "toolu_${outshine.Ids.next()}")?
@@ -1649,7 +1649,7 @@ priv fn Output.decode_body(mut o: Output, end: bool) {
 priv fn Output.open_block(
     mut o: Output,
     move block: Block,
-    emit: (Event) -> () fails E,
+    emit: Event -> () fails E,
 ) -> u64 fails E {
     if !o.is_open {
         emit(.ContentBlockStart { index: o.blocks.len(), content_block: block.clone() })?
@@ -1659,7 +1659,7 @@ priv fn Output.open_block(
     o.blocks.len() - 1
 }
 
-priv fn Output.flush_reasoning(mut o: Output, end: bool, emit: (Event) -> () fails E) fails E {
+priv fn Output.flush_reasoning(mut o: Output, end: bool, emit: Event -> () fails E) fails E {
     o.decode_body(end)
     if o.pending.is_empty() && !o.is_open { return }
     let index = o.open_block(.Thinking { thinking: "", signature: "" }, emit)?
@@ -1684,7 +1684,7 @@ priv fn Output.flush_text(
     mut o: Output,
     stops: [str],
     end: bool,
-    emit: (Event) -> () fails E,
+    emit: Event -> () fails E,
 ) fails E {
     o.decode_body(end)
     let ready = o.pending.len()
@@ -1718,10 +1718,10 @@ priv fn held_back(text: str, stops: [str]) -> u64 {
     0
 }
 
-priv fn Output.close_block(mut o: Output, emit: (Event) -> () fails E) fails E {
+priv fn Output.close_block(mut o: Output, emit: Event -> () fails E) fails E {
     if !o.is_open { return }
     let index = o.blocks.len() - 1
-    if o.blocks[index] is .Text { .. } {
+    if o.blocks[index] is .Text {
         o.blocks[index] = .Text { text: std.mem.take(mut o.written) }
     }
     emit(.ContentBlockStop { index })?
@@ -1729,7 +1729,7 @@ priv fn Output.close_block(mut o: Output, emit: (Event) -> () fails E) fails E {
 }
 
 /// Ends a reply that no token has to end, as one at its limit.
-pub fn Output.finish(mut o: Output, emit: (Event) -> () fails E) fails E {
+pub fn Output.finish(mut o: Output, emit: Event -> () fails E) fails E {
     match o.recipient {
         .Some("self") => o.flush_reasoning(true, emit)?
         .Some("user" | "commentary") => if o.stop.is_none() { o.flush_text([], true, emit)? }

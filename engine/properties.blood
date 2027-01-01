@@ -212,7 +212,7 @@ fn Blocks.receive(mut c: Blocks, event: outshine.messages.Event) fails { outshin
                 (.Thinking { thinking, signature }, .SignatureDelta { signature: more }) => {
                     .Thinking { thinking: thinking.clone(), signature: "$signature$more" }
                 }
-                (.ToolUse { .. }, .InputJsonDelta { partial_json }) => {
+                (.ToolUse, .InputJsonDelta { partial_json }) => {
                     c.arguments.push(partial_json)
                     return
                 }
@@ -315,7 +315,7 @@ pub fn reply(
         outshine.ensure(streamed == whole) { "a stream says $streamed, else $whole" }?
     }
 
-    let is_call = [block is .ToolUse { .. } for block in client.blocks]
+    let is_call = [block is .ToolUse for block in client.blocks]
     let first = is_call.view_of().find_index({ is => is }) ?? is_call.len()
     let others = is_call.len() - std.num.min(first + 1, is_call.len())
     outshine.ensure(!calls.at_most_one || others == 0) { "$others blocks after the only call" }?
@@ -655,7 +655,7 @@ fn sent_back(name: str, arguments: std.json.Value) -> std.json.Value {
 /// JavaScript and JSON in Go have one number type.
 fn reprinted(value: std.json.Value) -> std.json.Value {
     match value {
-        .Number { .. } => {
+        .Number => {
             let n = value.as_f64() ?? 0.0
             let is_whole = n > -9.0e18 && n < 9.0e18 && n.trunc() == n
             if is_whole { .from_i64(n.to_i64()) } else { .from_f64(n) }
@@ -664,7 +664,7 @@ fn reprinted(value: std.json.Value) -> std.json.Value {
         .Object { keys, values } => {
             outshine.json.object([(keys[i].clone(), reprinted(values[i])) for i in 0..keys.len()])
         }
-        .Null | .Bool { .. } | .Str { .. } => value.clone()
+        .Null | .Bool | .Str => value.clone()
     }
 }
 

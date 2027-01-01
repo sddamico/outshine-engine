@@ -187,7 +187,7 @@ test "files are documents, in messages and in what a function returns" {
             """)?
         let prepared = translated(request(input)?)?.0
         assert outshine.json.text(prepared.messages[0], "content") == .Some("<document>\n<title>a.txt</title>\nHi\n</document>\n")
-        assert prepared.media == [(outshine.media.Media.Pdf(outshine.pdf.Pages {}), "YQ==")]
+        assert prepared.media == [(.Pdf(outshine.pdf.Pages {}), "YQ==")]
     }
 }
 

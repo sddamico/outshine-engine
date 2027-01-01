@@ -556,17 +556,17 @@ fn App.prepare(app: App, mut request: Request, count_only: bool)
 /// The type of an event, which names it in the stream too.
 fn name(event: outshine.messages.Event) -> str {
     match event {
-        .MessageStart { .. } => "message_start"
-        .ContentBlockStart { .. } => "content_block_start"
-        .ContentBlockDelta { .. } => "content_block_delta"
-        .ContentBlockStop { .. } => "content_block_stop"
-        .MessageDelta { .. } => "message_delta"
+        .MessageStart => "message_start"
+        .ContentBlockStart => "content_block_start"
+        .ContentBlockDelta => "content_block_delta"
+        .ContentBlockStop => "content_block_stop"
+        .MessageDelta => "message_delta"
         .MessageStop => "message_stop"
         .Ping => "ping"
-        .Error { .. } => "error"
-        .Progress { .. } => "progress"
-        .Result { .. } => "result"
-        .Count { .. } => "count"
+        .Error => "error"
+        .Progress => "progress"
+        .Result => "result"
+        .Count => "count"
     }
 }
 

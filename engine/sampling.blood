@@ -122,7 +122,7 @@ fn best_of(logits: [f32], k: u64) -> Vec<outshine.gpu.Candidate> {
         }
         first = next
     }
-    heap.sort_unstable_by { a, b => if better(a, b) { Ordering.Less } else { Ordering.Greater } }
+    heap.sort_unstable_by { a, b => if better(a, b) { .Less } else { .Greater } }
     heap
 }
 
@@ -230,7 +230,7 @@ fn Sampler.settle_among(s: Sampler, likely: Ranked, fits: u32 -> bool) -> Option
 
 /// The token that a draw from only `candidates` takes.
 fn Sampler.choose(s: Sampler, move candidates: Vec<outshine.gpu.Candidate>) -> u32 fails { outshine.Error } {
-    candidates.sort_by { a, b => if better(a, b) { Ordering.Less } else { Ordering.Greater } }
+    candidates.sort_by { a, b => if better(a, b) { .Less } else { .Greater } }
     if !s.greedy() { candidates.truncate(s.top_k) }
     settled(s.settle(candidates, std.f32.NEG_INFINITY))?
 }

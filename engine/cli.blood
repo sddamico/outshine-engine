@@ -231,7 +231,7 @@ fn measure(args: Args) needs { Host } fails { outshine.Error } {
     outshine.bench.run(args.checkpoint(), text, prefill_chunk()?, outshine.bench.Options {
         depths: args.numbers(2, "4096,32768")?
         score: args.number(3, 0)?
-        profile: args.text(4) == Option.Some("profile")
+        profile: args.text(4) == .Some("profile")
     })?
 }
 

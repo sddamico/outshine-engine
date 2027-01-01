@@ -170,7 +170,7 @@ pub fn Library.open(l: Library, media: [(Media, str)], max_tokens: u64) -> (Atta
     for (kind, data) in media {
         let hash = hash_of(kind, data)
         if l.shelf.find(hash) is .Some(held) {
-            attachments.waiting.push_linear(Waiting.Encoded(held))
+            attachments.waiting.push_linear(.Encoded(held))
             continue
         }
         let bytes = std.enc.base64_decode_vec(data, .Standard) catch {
@@ -189,7 +189,7 @@ pub fn Library.open(l: Library, media: [(Media, str)], max_tokens: u64) -> (Atta
                 pdf
             }
         }
-        attachments.waiting.push_linear(Waiting.Decoded(hash, decoded))
+        attachments.waiting.push_linear(.Decoded(hash, decoded))
     }
     readers.waiting.close()
     attachments.waiting.reverse()
@@ -435,7 +435,7 @@ fn Attachments.next(mut a: Attachments) -> Option<(u64, Decoded)> {
 }
 
 fn Attachments.wait_for(mut a: Attachments, hash: u64, move decoded: Decoded) {
-    a.waiting.push_linear(Waiting.Decoded(hash, decoded))
+    a.waiting.push_linear(.Decoded(hash, decoded))
 }
 
 /// Encodes the next piece of what `library` does not have by now. `pass` belongs to this
@@ -530,6 +530,6 @@ pub fn Features.replacement(f: Features, i: u64) -> Vec<Piece> {
 pub fn Features.count(f: Features, i: u64) -> u64 { f.items[i].features.with({ m => m.count() }) }
 
 /// Lends the BF16 values of its embedding `n` to `use`.
-pub fn Features.with_embedding(f: Features, i: u64, n: u64, use: |[u8]| -> () from { use }) {
+pub fn Features.with_embedding(f: Features, i: u64, n: u64, use: [u8] -> () from { use }) {
     f.items[i].features.with({ m => use(m.embeddings[n * m.width..(n + 1) * m.width]) })
 }

@@ -40,6 +40,6 @@ pub fn Error.during(e: Error, what: str) -> Error {
 
 /// Fails with `message` as the input's fault unless `ok`.
 @inline
-pub fn ensure(ok: bool, message: || -> str from {}) fails { Error } {
+pub fn ensure(ok: bool, message: () -> str from {}) fails { Error } {
     if !ok { fail .Invalid(message()) }
 }

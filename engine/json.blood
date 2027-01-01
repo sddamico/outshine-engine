@@ -19,7 +19,7 @@ pub fn count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
 pub fn memory(value: std.json.Value) -> u64 {
     let inside: u64 = 0
     match value {
-        .Null | .Bool { .. } | .Number { .. } => {}
+        .Null | .Bool | .Number => {}
         .Str { value: text } => { inside = text.len() }
         .List { items } => for i in 0..items.len() { inside += memory(items.get(i)) }
         .Object { keys, values } => for i in 0..keys.len() { inside += keys.get(i).len() + memory(values.get(i)) }
@@ -253,7 +253,7 @@ impl std.Json for Plain {
 
 priv fn is_plain(value: std.json.Value) -> bool {
     match value {
-        .Null | .Bool { .. } | .Str { .. } => true
+        .Null | .Bool | .Str => true
         .Number { value: number } => is_integer(number.text)
         .List { items } => all_plain(items.view_of())
         .Object { keys, values } => distinct(keys.view_of()) && all_plain(values.view_of())
