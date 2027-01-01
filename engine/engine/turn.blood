@@ -181,7 +181,7 @@ fn Turn.finish(mut t: Turn, end: outshine.speculative.End, mut calls: outshine.m
 }
 
 /// From one time to another, both in nanoseconds.
-fn seconds(from: u64, to: u64) -> f64 { to.saturating_sub(from).to_f64() / 1e9 }
+fn seconds(from: u64, to: u64) -> f64 { std.time.nanos(to.saturating_sub(from)).to_seconds_f64() }
 
 fn Turn.output_tokens(t: Turn) -> u64 { if t.reply is .Some(reply) { reply.tokens } else { 0 } }
 

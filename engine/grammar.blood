@@ -327,7 +327,7 @@ priv fn goes_on(text: [u8], other: [u8], length: u64, b: u8) -> bool {
 priv fn Grammar.takes_blanks(g: Grammar, open: [Place], spot: Spot) -> bool {
     match spot {
         .Opened | .Next | .Written => true
-        .Value(_) => !open.is_empty() && !g.is_call(open[open.len() - 1].node)
+        .Value(_) => open.last() is .Some(place) && !g.is_call(place.node)
         _ => false
     }
 }

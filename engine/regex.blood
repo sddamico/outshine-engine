@@ -464,7 +464,7 @@ priv fn space() -> Vec<Range> {
 
 /// The same characters by rising ranges without overlaps.
 priv fn ordered(move ranges: Vec<Range>) -> Vec<Range> {
-    ranges.sort_by { a, b => std.Ord.cmp(a.first, b.first) }
+    ranges.sort_by_key { range => range.first }
     let all: Vec<Range> = []
     for range in ranges {
         let n = all.len()

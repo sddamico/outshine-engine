@@ -533,7 +533,7 @@ fn App.read<T>(
     std.Log.debug("request read", [
         .Uint("bytes", bytes),
         .Uint("read_bytes", reading.bytes()),
-        .Float("seconds", (std.sys.Clock.now() - start).to_f64() / 1e9),
+        .Float("seconds", std.time.nanos(std.sys.Clock.now() - start).to_seconds_f64()),
     ])
     (made, reading)
 }

@@ -262,6 +262,20 @@ fn ask(start: str, headers: str = "", body: str = "", move access: Access = .Ope
     Got { head: parts.before, body: std.json.Value.parse(parts.after)? }
 }
 
+/// What a server at `address` starts with.
+fn settings(address: str, move key: Option<str>) -> Settings fails { std.Malformed } {
+    Settings {
+        engine: outshine.engine.Settings {
+            root: "", context: 1000, conversations: 1, shared_context: 1000, prefill_chunk: 1536
+            draft_root: .None, seed: .None, memory_mode: .Device, reasoning_guard: false, host_cache: 0
+            cache_file: .None, escapes: .ControlTokens
+        }
+        address: std.sys.SocketAddr.parse_ip(address, 8001)?
+        options: .{}
+        key: key.map({ move key => std.Redacted.new(key) })
+    }
+}
+
 fn keyed(key: str) -> Access { .Keyed(std.Redacted.new(key.clone())) }
 
 test "a website cannot use a server of this machine under its own name" {
@@ -335,6 +349,24 @@ test "only a client with the key is served" {
             assert refused.at("error.type") == .Str("authentication_error")
         }
         assert ask("GET /v1beta/models", "", "", keyed("se&cret"))?.at("error.status") == .Str("UNAUTHENTICATED")
+    }
+}
+
+test "a server that is open to others warns of it" {
+    for (address, key, warnings) in [
+        ("0.0.0.0", Option.None<str>, 1u64)
+        ("10.0.0.7", .None, 1)
+        ("::", .None, 1)
+        ("127.0.0.1", .None, 0)
+        ("::1", .None, 0)
+        ("0.0.0.0", .Some("se&cret"), 0)
+    ] {
+        provide { std.Log.Sim } {
+            log_ready(settings(address, key.clone())?)
+            let logged = std.sim.Log.drain()
+            assert logged.count({ record => record.level == .Warn }) == warnings
+            assert !logged.any({ record => "$record".contains("se&cret") })
+        }
     }
 }
 

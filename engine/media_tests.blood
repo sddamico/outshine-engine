@@ -165,8 +165,9 @@ fn Attachments.take_videos(mut a: Attachments) needs { std.test.Asserts } fails 
         let patches = clip.pair()?
         assert (patches.rows, patches.columns) == (16, 20)
         let values = outshine.vision.floats(patches.pixels)
-        assert (values[0] - lightness(first)).abs() < 0.03
-        assert (values[3 * outshine.vision.PATCH * outshine.vision.PATCH] - lightness(second)).abs() < 0.03
+        std.test.assert_close("first", values[0].to_f64(), lightness(first).to_f64(), 0.03)
+        let next = values[3 * outshine.vision.PATCH * outshine.vision.PATCH]
+        std.test.assert_close("second", next.to_f64(), lightness(second).to_f64(), 0.03)
     }
     assert (try clip.pair()).is_err()
     let .Some((_, still)) = move a.next() else { fail .Failed("no video") }

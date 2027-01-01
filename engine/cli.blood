@@ -217,7 +217,7 @@ fn generate(args: Args) needs { Host } fails { outshine.Error } {
     save("artifacts/generation.txt", std.bytes.of_str(prompt.decode(output))) catch { error => fail broken(error) }
     std.Log.info("generation saved to artifacts/generation.txt", [
         .Uint("tokens", output.len()),
-        .Float("seconds", (std.sys.Clock.now() - start).to_f64() / 1e9),
+        .Float("seconds", std.time.nanos(std.sys.Clock.now() - start).to_seconds_f64()),
     ])
 }
 
