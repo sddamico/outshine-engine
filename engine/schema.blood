@@ -194,7 +194,7 @@ pub fn target(schema: std.json.Value, reference: str) -> Option<std.json.Value> 
 priv fn follow(value: std.json.Value, steps: [str], at: u64) -> Option<std.json.Value> {
     if at >= steps.len() { return .Some(value.clone()) }
     let key = steps[at].replace("~1", "/").replace("~0", "~")
-    let next: Option<view std.json.Value> = if value.is_array() {
+    let next = if value.is_array() {
         let index: Option<u64> = try std.num.parse_u64(key)
         value.at_view(index ?? value.len())
     } else {
@@ -654,7 +654,7 @@ priv fn Compiler.anything(mut c: Compiler, place: Place) -> u64 {
 /// Leaves out what no text can end, such as an object that needs another one of its kind inside.
 priv fn Compiler.finish(move c: Compiler, root: u64) -> outshine.grammar.Grammar fails { outshine.Error } {
     let nodes = c.nodes
-    let ends: Vec<bool> = Vec.filled(nodes.len(), false)
+    let ends = Vec.filled(nodes.len(), false)
     let has_changed = true
     while has_changed {
         has_changed = false

@@ -75,7 +75,7 @@ test "code that resembles control tokens stays exact" {
         assert text.contains(code)
         let expected = controls(p.encode(text))
         verify.property(seed: 1, trials: 256) { mut tape =>
-            let content: str = ""
+            let content = ""
             for _ in 0..tape.pick(12) { content.push(pieces[tape.pick(pieces.len())]) }
             let messages: Vec<std.json.Value> = [user(content)]
             let .Ok(text) = try p.render(messages, .Null, .Low) else { return false }
@@ -151,7 +151,7 @@ test "threads that share a prompt write what one would" {
             let cut = tape.pick(turns.len() + 1)
             let size = tape.uint_span(1, 4)
             let parts = ""
-            let rendered: Result<(), outshine.Error> = try {
+            let rendered = try {
                 p.render_more(mut parts, turns, tools, .Medium, .Null, 0, cut, size)?
                 p.render_more(mut parts, turns, tools, .Medium, .Null, cut, turns.len(), size)?
             }
@@ -170,10 +170,10 @@ test "threads that share a text find the tokens that one would" {
             "<|eot|>\n", "\n<|eot|>",
         ]
         let p = Prompt.load(root())?
-        let words: str = ""
+        let words = ""
         for _ in 0..PIECE / 11 { words.push("let x = 7; ") }
         verify.property(seed: 1, trials: 30) { mut tape =>
-            let text: str = ""
+            let text = ""
             for _ in 0..tape.uint_span(1, 4) {
                 text.push(words)
                 for _ in 0..tape.uint_span(1, 3) { text.push(joints[tape.pick(joints.len())]) }

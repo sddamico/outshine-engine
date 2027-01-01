@@ -87,7 +87,7 @@ pub fn Sequence.advance(mut s: Sequence, rows: u64) {
 pub fn Sequence.ring_kv(s: Sequence, access: outshine.gpu.Access) -> Vec<Rows>
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
-    let rows: Vec<Rows> = Vec.with_capacity(2 * s.caches.len())
+    let rows = Vec.with_capacity(2 * s.caches.len())
     for kv in s.caches {
         let (keys, values) = kv.buffers(access)?
         rows.push(Rows { buffer: keys, slots: kv.ring.slots, width: s.width })

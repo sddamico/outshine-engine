@@ -510,7 +510,7 @@ priv fn Parser.value(mut p: Parser) -> u32 needs { Host } fails { Error } {
 }
 
 priv fn Parser.loop_field(mut p: Parser) -> LoopField fails { Error } {
-    let field: LoopField = match p.tokens[p.at].text {
+    let field = match p.tokens[p.at].text {
         "first" => .First
         "index" => .Index
         "index0" => .Index0

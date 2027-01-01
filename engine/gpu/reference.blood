@@ -22,9 +22,9 @@ pub fn self_test() needs { Kernels, std.Log } fails { outshine.Error } {
     let memory = Memory.new()
     defer Memory.close(move memory)
     let (m, n, k): (u64, u64, u64) = (256, 16, 128)
-    let weights: Vec<u8> = Vec.from_fn(m * k / 2) { i => ((i % 16) | (i / 13 % 16 << 4)).to_u8() }
-    let scales: Vec<u8> = Vec.from_fn(m * k / 16) { i => (0x28 + i % 24).to_u8() }
-    let xs: Vec<f32> = Vec.from_fn(n * k) { i => ((i * 17 % 43).to_f32() - 21.0) / 8.0 }
+    let weights = Vec.from_fn(m * k / 2) { i => ((i % 16) | (i / 13 % 16 << 4)).to_u8() }
+    let scales = Vec.from_fn(m * k / 16) { i => (0x28 + i % 24).to_u8() }
+    let xs = Vec.from_fn(n * k) { i => ((i * 17 % 43).to_f32() - 21.0) / 8.0 }
     let w = memory.upload(weights)?
     let s = memory.upload(scales)?
     let swizzled = g.swizzle(mut memory, s, m, k)?

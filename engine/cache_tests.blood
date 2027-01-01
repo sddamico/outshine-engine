@@ -12,7 +12,7 @@ test "a save first copies the slots that the next pass takes" {
         for tokens in 0..=slots {
             for next in 0..3 * slots {
                 for rows in 0..=slots + 1 {
-                    let is_taken: Vec<bool> = Vec.filled(slots, false)
+                    let is_taken = Vec.filled(slots, false)
                     for t in next..next + rows { is_taken[t % slots] = true }
                     let first: Vec<u64> = []
                     let rest: Vec<u64> = []
@@ -202,7 +202,7 @@ test "history codes follow every write to the KV cache" {
 @timeout(ms: 600000)
 test "a copy that outlasts a pass holds the next one back" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels } {
-        let stall: u64 = 1 << 30
+        let stall = 1 << 30
         let r = Rig.load(BATCH)?
         defer r.close()
         let cache = HostCache.new(HOST)

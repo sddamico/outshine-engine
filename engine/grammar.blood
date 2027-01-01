@@ -524,7 +524,7 @@ priv fn Text.step_quoted(t: Text, move said: Said, part: Part, b: u8) -> Option<
         .None if b < ' ' => .None
         .None | .Bytes => t.step(said, part, b)
         .Backslash => {
-            let c: u32 = match b {
+            let c = match b {
                 '"' | '\\' | '/' => b.to_u32()
                 'b' => 0x08
                 'f' => 0x0c

@@ -15,7 +15,7 @@ priv const SCORED_ROWS: u64 = 64
 priv fn score_rows(c: TextConfig, logits: [f32], width: u64, next: [u32]) -> Vec<Score>
     needs { std.tasks.Tasks } fails { outshine.Error }
 {
-    let rows: Vec<u64> = Vec.from_fn(next.len(), { i => i })
+    let rows = Vec.from_fn(next.len(), { i => i })
     let scores = std.tasks.par_map(rows, { i =>
         score_row(c, logits[i * width..i * width + c.vocab_size], next[i].to_u64())
     })
@@ -61,7 +61,7 @@ pub fn Model.score(mut m: Model, mut all: Sequences, sequence: u64, ids: [u32], 
             m.gpu.copy_strided(chunk.normalized, first * hidden, stride * hidden, gathered, 0, hidden, hidden, n)?
             m.gpu.gemm4_float(head, gathered, width, n, m.head.cols)?
             let values = floats(logits.read(n * width * 4)?)
-            let next: Vec<u32> = Vec.from_fn(n, { i => ids[base + first + i * stride + 1] })
+            let next = Vec.from_fn(n, { i => ids[base + first + i * stride + 1] })
             scores.append_copy(score_rows(m.config, values, width, next)?)
             first += SCORED_ROWS * stride
         }

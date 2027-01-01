@@ -86,7 +86,7 @@ priv fn table() -> Vec<f32> {
 
 test "positions follow the rows and columns of a wide image" {
     let (rows, columns) = (SIDE, 2 * SIDE)
-    let across: Vec<Vec<Neighbour>> = Vec.from_fn(columns, { x => neighbours(x, columns) })
+    let across = Vec.from_fn(columns, { x => neighbours(x, columns) })
     let values: std.bytes.Bytes = .new()
     for y in 0..rows { push_positions(mut values, table(), neighbours(y, rows), across, 2) }
     let resized = floats(values)

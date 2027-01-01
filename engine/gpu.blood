@@ -193,7 +193,7 @@ pub fn Buffer.write_at(b: Buffer, offset: u64, data: [u8]) needs { Kernels } fai
 /// Its first `n` bytes.
 pub fn Buffer.read(b: Buffer, n: u64) -> Vec<u8> needs { Kernels } fails { outshine.Error } {
     let from = b.bytes_at(0, n)?
-    let data: Vec<u8> = Vec.filled(n, 0)
+    let data = Vec.filled(n, 0)
     check(Kernels.download(mut data, from, n))?
     data
 }
@@ -201,7 +201,7 @@ pub fn Buffer.read(b: Buffer, n: u64) -> Vec<u8> needs { Kernels } fails { outsh
 /// Its first `n` BF16 values.
 pub fn Buffer.to_floats(b: Buffer, n: u64) -> Vec<f32> needs { Kernels } fails { outshine.Error } {
     let bytes = b.read(n * 2)?
-    let floats: Vec<f32> = Vec.with_capacity(n)
+    let floats = Vec.with_capacity(n)
     for i in 0..n {
         floats.push(from_bf16(bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)))
     }

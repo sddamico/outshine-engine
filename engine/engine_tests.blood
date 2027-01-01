@@ -172,7 +172,7 @@ priv fn Engine.prompt_for(mut e: Engine, q: Question) -> outshine.prompt.Transcr
     let caller = Caller.new()
     defer caller.hang_up()
     let arrival = Arrival { job: job(q, caller)?, pass: .None }
-    let encoded: Result<(), outshine.Error> = try e.encode_all(mut arrival)
+    let encoded = try e.encode_all(mut arrival)
     if encoded is .Err(error) {
         arrival.close()
         fail error.clone()
@@ -427,7 +427,7 @@ test "a GPU that stopped working ends the engine" {
             .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
         }
         jobs.close()
-        let ended: Result<(), outshine.Error> = try e.run(jobs)
+        let ended = try e.run(jobs)
         jobs.close_drain { move job => job.close() }
         let .Err(.Failed(reason)) = ended else { assert false; return }
         assert reason.starts_with("the GPU stopped working: ")
@@ -742,7 +742,7 @@ test "conversations side by side keep to their own text" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.gpu.Kernels, outshine.Ids.Live } {
         let e = engine_for(8, 4 * CONTEXT, 0)?
         defer e.close()
-        let callers: Vec<Caller> = Vec.new_linear()
+        let callers = Vec.new_linear()
         defer hang_up_all(move callers)
         // The shortest prompt is read first and gets the longest reply, so that all of them run
         // together.
@@ -787,7 +787,7 @@ test "conversations side by side keep to their own text" {
 priv fn Engine.answered(mut e: Engine, questions: [Question]) -> Vec<outshine.prompt.Transcript>
     needs { Lab } fails { outshine.Error }
 {
-    let callers: Vec<Caller> = Vec.new_linear()
+    let callers = Vec.new_linear()
     defer hang_up_all(move callers)
     for q in questions { callers.push_linear(e.submit(q)?) }
     e.finish()
@@ -855,7 +855,7 @@ test "parallel requests read a shared system prompt once" {
         }
         let opening = e.prompt.first_message(prompts[0].ids)
         e.forget()?
-        let callers: Vec<Caller> = Vec.new_linear()
+        let callers = Vec.new_linear()
         defer hang_up_all(move callers)
         for q in questions { callers.push_linear(e.submit(q)?) }
         let reused: Vec<u64> = Vec.filled(4, 0)
@@ -1100,7 +1100,7 @@ test "conversations that need the same pages take turns" {
         // The pages of one full context for two seats.
         let e = engine_for(2, CONTEXT, HOST_CACHE)?
         defer e.close()
-        let callers: Vec<Caller> = Vec.new_linear()
+        let callers = Vec.new_linear()
         defer hang_up_all(move callers)
         let prompts: Vec<outshine.prompt.Transcript> = []
         let long: Vec<Question> = []
@@ -1362,7 +1362,7 @@ priv fn Engine.play(mut e: Engine, acts: [Act], path: str) needs { Lab } fails {
     }
     e.forget()?
     e.replace_host_cache(HOST_CACHE)
-    let chatters: Vec<Chatter> = Vec.new_linear()
+    let chatters = Vec.new_linear()
     defer close_chatters(move chatters)
     for _ in 0..CLIENTS { chatters.push_linear(Chatter { messages: [], caller: .None }) }
     for a in acts { e.act(mut chatters, a, path)? }

@@ -10,9 +10,9 @@ priv struct Added {
 }
 
 pub fn Added.from_texts(move texts: Vec<str>) -> Added {
-    let order: Vec<u32> = Vec.from_fn(texts.len(), { i => i.to_u32() })
+    let order = Vec.from_fn(texts.len(), { i => i.to_u32() })
     order.sort_by { a, b => std.bytes.cmp(texts[a], texts[b]) }
-    let opening: str = ""
+    let opening = ""
     if !order.is_empty() {
         let first: view str = texts[order[0]]
         let same = std.bytes.common_prefix_len(first, texts[order[order.len() - 1]])

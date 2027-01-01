@@ -81,7 +81,7 @@ pub fn Tree.extend(mut t: Tree, drafts: [u32]) {
 
 /// Drafts between the anchor and each row, the row included.
 pub fn Tree.depths(t: Tree) -> Vec<u64> {
-    let depths: Vec<u64> = Vec.filled(t.rows(), 0)
+    let depths = Vec.filled(t.rows(), 0)
     for row in 1..t.rows() { depths[row] = depths[t.parents[row]] + 1 }
     depths
 }

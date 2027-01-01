@@ -325,7 +325,7 @@ priv fn is_integer(number: str) -> bool {
 }
 
 priv fn distinct(keys: [str]) -> bool {
-    let sorted: Vec<u64> = Vec.from_fn(keys.len(), { i => i })
+    let sorted = Vec.from_fn(keys.len(), { i => i })
     sorted.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
     for i in 1..keys.len() { if keys[sorted[i - 1]] == keys[sorted[i]] { return false } }
     true

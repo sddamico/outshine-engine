@@ -3,7 +3,7 @@ namespace outshine.reasoning
 /// Whether the recent tokens inside passages that occur three times are a quarter.
 priv fn mostly_repeated(tokens: [u32]) -> bool {
     let last = tokens.len() - PASSAGE
-    let repeated: Vec<bool> = Vec.filled(tokens.len(), false)
+    let repeated = Vec.filled(tokens.len(), false)
     for start in tokens.len() - WINDOW..=last {
         let passage = tokens[start..start + PASSAGE]
         let copies: u64 = 0

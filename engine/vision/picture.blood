@@ -40,7 +40,7 @@ pub fn decode(bytes: [u8]) -> Picture fails { outshine.Error } {
 /// The colors without the alpha channel, whatever it hides.
 priv fn opaque(source: image.Image) -> Picture {
     let count = source.w.to_u64() * source.h.to_u64()
-    let pixels: Vec<u8> = Vec.with_capacity(3 * count)
+    let pixels = Vec.with_capacity(3 * count)
     for i in 0..count { pixels.push_bytes(source.pixels[4 * i..4 * i + 3]) }
     Picture { height: source.h, width: source.w, pixels }
 }

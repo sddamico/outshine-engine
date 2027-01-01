@@ -27,7 +27,7 @@ priv fn steps(text: str, bytes: u64) -> Vec<Step> {
     let steps: Vec<Step> = []
     let (at, total): (u64, u64) = (0, 0)
     while total < bytes {
-        let result: str = ""
+        let result = ""
         while result.len() < RESULT {
             let line = lines[at % lines.len()]
             at += 1

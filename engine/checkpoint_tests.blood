@@ -11,7 +11,7 @@ test "a tensor has as many bytes as its shape says" {
         let end = start + length
         let header = "{\"w\":{\"dtype\":\"$dtype\",\"shape\":${std.json.encode(shape)},\"data_offsets\":[$start,$end]}}"
         let huge = shape.contains(1u64 << 62)
-        let bytes: u64 = width
+        let bytes = width
         if !huge { for d in shape { bytes *= d } }
         let read = (try tensors(std.bytes.of_str(header), size)).is_ok()
         // Some products overflow before a zero.

@@ -95,7 +95,7 @@ priv const GLANCE: u64 = 64
 /// The `k` best tokens, best first.
 priv fn best_of(logits: [f32], k: u64) -> Vec<outshine.gpu.Candidate> {
     // A heap whose first candidate is the worst.
-    let heap: Vec<outshine.gpu.Candidate> = Vec.with_capacity(k)
+    let heap = Vec.with_capacity(k)
     for id in 0..k {
         heap.push(outshine.gpu.Candidate { logit: logits[id], id: id.to_u32() })
         let i = id

@@ -277,7 +277,7 @@ pub fn Gpu.top64(g: Gpu, logits: Buffer, vocab: u64, rows: u64) -> Vec<Candidate
     needs { Kernels } fails { outshine.Error }
 {
     logits.fits(rows * vocab)?
-    let ranked: Vec<Candidate> = Vec.filled(rows * TOP, Candidate { logit: 0.0, id: 0 })
+    let ranked = Vec.filled(rows * TOP, Candidate { logit: 0.0, id: 0 })
     check(Kernels.top64(g.ctx, logits.p(), int(vocab)?, int(rows)?, mut ranked))?
     for c in ranked {
         if !c.logit.is_finite() || c.id.to_u64() >= vocab { fail .Failed("invalid verification logits") }

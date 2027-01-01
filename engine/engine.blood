@@ -405,7 +405,7 @@ pub fn Engine.has_media(e: Engine) -> bool { e.encoding.is_some() || !e.arriving
 
 /// Requests that have no seat yet.
 priv fn Engine.queued(e: Engine) -> u64 {
-    let encoding: u64 = if e.encoding.is_some() { 1 } else { 0 }
+    let encoding = if e.encoding.is_some() { 1 } else { 0 }
     encoding + e.arriving.len_linear() + e.waiting.len_linear()
 }
 
@@ -543,7 +543,7 @@ priv fn Engine.admit(mut e: Engine, move job: Job) needs { Services } {
         }
         .Ok((prompt, settled)) => {
             let input_tokens = prompt.ids.len()
-            let accepted: Result<(), outshine.Error> = try client.send(.Accepted(settled))
+            let accepted = try client.send(.Accepted(settled))
             if count_only || accepted.is_err() {
                 client.tell(.Event(.Count { message: outshine.messages.Counted { input_tokens } }))
                 outshine.media.Features.close(move features)
@@ -643,7 +643,7 @@ pub fn Engine.encode(mut e: Engine, mut arrival: Arrival) -> bool needs { Servic
             outshine.vision.Vision.load(e.root, e.model.gpu)?
         }
     }
-    let encoded: Result<bool, outshine.Error> = try e.encode_with(mut vision, mut arrival, start)
+    let encoded = try e.encode_with(mut vision, mut arrival, start)
     close_vision(std.mem.replace(mut e.vision, .Some(move vision)))
     encoded?
 }
@@ -891,7 +891,7 @@ priv fn Engine.fits(e: Engine, seat: u64, holder: u64, kept: u64, tokens: u64) -
 {
     let size = e.slots.sequences.pool.size()
     // The pages that others need and `seat` doesn't hold with them.
-    let is_claimed: Vec<bool> = Vec.filled(size, false)
+    let is_claimed = Vec.filled(size, false)
     for i in 0..e.seats.len_linear() {
         if i == seat || e.seats[i].turn.is_none() { continue }
         let pages = e.slots.sequences.items[i].pages()
@@ -1308,7 +1308,7 @@ pub fn Engine.end(mut e: Engine, seat: u64, ended: Result<outshine.speculative.E
         .Ok(end) => try turn.finish(end, mut e.tool_calls)
         .Err(error) => .Err(error.clone())
     }
-    let kept: Result<(), outshine.Error> = try turn.append_reply(e.prompt, mut e.slots.items[seat].live)
+    let kept = try turn.append_reply(e.prompt, mut e.slots.items[seat].live)
     e.slots.settle(seat)
     // A client that hangs up before its prompt is read comes back for the rest.
     e.seats[seat].reply = std.num.min(e.slots.items[seat].live.ids.len(), e.seats[seat].reply)

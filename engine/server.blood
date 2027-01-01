@@ -110,7 +110,7 @@ pub fn App.connection(app: App, move socket: std.os.Fd) needs { Connected } {
     loop {
         match move try peer.request(app.access) {
             .Ok(.Some(request)) => {
-                let answered: Result<(), Lost> = try app.answer(mut peer, mut request)
+                let answered = try app.answer(mut peer, mut request)
                 if answered.is_err() || !request.keep_alive { break }
             }
             .Ok(.None) | .Err(_) => break
@@ -323,7 +323,7 @@ priv fn App.enqueue(
         }
     }
     // The engine encodes the frames of videos while they are read.
-    let heard: Result<Heard, Lost> = scope {
+    let heard = scope {
         let reading = fork { readers.run() }
         let first = try peer.hear(answers, std.u64.MAX - 1)
         reading.cancel()
@@ -358,7 +358,7 @@ priv fn App.open(app: App, prepared: outshine.messages.Prepared)
     if prepared.media.is_empty() { return try app.library.open([], app.context) }
     app.decoders.with_permit(1) {
         // The wait for a permit doesn't end when the server stops.
-        let opened: Result<(outshine.media.Attachments, outshine.media.Readers), outshine.Error> = try {
+        let opened = try {
             outshine.ensure(!std.tasks.scope_cancelled()) { "the server stops" }?
             app.library.open(prepared.media, app.context)?
         }
@@ -375,7 +375,7 @@ pub fn Peer.stream(
     frames: outshine.messages.Event -> Vec<(str, str)>,
 ) needs { Connected } fails { Lost } {
     let chunks = p.begin(request, "text/event-stream")?
-    let sent: Result<(), Lost> = try p.stream_parts(chunks, answers, { event => frames(event) })
+    let sent = try p.stream_parts(chunks, answers, { event => frames(event) })
     p.end(move chunks, sent)?
 }
 
@@ -422,7 +422,7 @@ pub fn Peer.in_one_piece(
         return
     }
     let chunks = p.begin(request, "application/json")?
-    let sent: Result<(), Lost> = try p.late_parts(chunks, answers, mut events, until, { events => reply(events) })
+    let sent = try p.late_parts(chunks, answers, mut events, until, { events => reply(events) })
     p.end(move chunks, sent)?
 }
 
@@ -499,7 +499,7 @@ pub fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: 
         .Ok(answers) => move answers
         .Err(refusal) => return peer.refuse(request, .Messages, refusal)?
     }
-    let sent: Result<(), Lost> = if stream {
+    let sent = if stream {
         try peer.stream(request, answers, { event => [(name(event), std.json.encode(event))] })
     } else {
         try peer.in_one_piece(request, .Messages, answers, { events => outcome(events, { event => message_of(event) }) })
@@ -580,7 +580,7 @@ priv fn App.responses(app: App, mut peer: Peer, mut request: Request) needs { Co
         .Ok(answers) => move answers
         .Err(refusal) => return peer.refuse(request, .Responses, refusal)?
     }
-    let sent: Result<(), Lost> = if stream {
+    let sent = if stream {
         try peer.stream(request, answers, { event =>
             let frames: Vec<(str, str)> = []
             for e in translator.events(event) {
@@ -628,7 +628,7 @@ priv fn App.completions(app: App, mut peer: Peer, mut request: Request) needs { 
         .Ok(answers) => move answers
         .Err(refusal) => return peer.refuse(request, .Completions, refusal)?
     }
-    let sent: Result<(), Lost> = if stream {
+    let sent = if stream {
         try peer.stream(request, answers, { event => [("", data.clone()) for data in translator.data(event)] })
     } else {
         try peer.in_one_piece(request, .Completions, answers, { events =>
@@ -668,7 +668,7 @@ priv fn App.gemini(app: App, mut peer: Peer, mut request: Request, model: str, m
         .Err(refusal) => return peer.refuse(request, .Gemini, refusal)?
     }
     let translator = outshine.gemini.Translator.new()
-    let sent: Result<(), Lost> = if method == .StreamGenerateContent {
+    let sent = if method == .StreamGenerateContent {
         try peer.stream(request, answers, { event =>
             match translator.chunk(event) {
                 .Some(chunk) => [("", chunk.encode())]

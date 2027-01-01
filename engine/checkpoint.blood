@@ -82,7 +82,7 @@ priv fn tensor(key: str, t: std.json.Value) -> TensorInfo fails { outshine.Error
 pub fn tensors(header: [u8], size: u64) -> Map<str, TensorInfo> fails { outshine.Error } {
     let parsed = try { std.json.Value.parse_bytes(header)? } catch { bad => fail .Failed(bad.format()) }
     let .Object { keys, values } = parsed else { fail .Failed("invalid header") }
-    let tensors: Map<str, TensorInfo> = Map.new()
+    let tensors = Map.new()
     for i in 0..keys.len() {
         let key = keys[i]
         if key == "__metadata__" { continue }
@@ -203,7 +203,7 @@ pub fn Checkpoint.upload(
     let buffer = memory.alloc(length, storage)?
     let file = std.sys.Fs.open(path, .Read) catch { e => fail unreadable(name, e.kind) }
     defer std.sys.Fs.close_quiet(move file)
-    let shares: Vec<u64> = Vec.from_fn(outshine.gpu.parts(length, SHARE), { i => i * SHARE })
+    let shares = Vec.from_fn(outshine.gpu.parts(length, SHARE), { i => i * SHARE })
     let copied = std.tasks.par_map_dynamic(shares, 1, { from =>
         try copy(file, start, buffer, from, std.num.min(from + SHARE, length))
     })

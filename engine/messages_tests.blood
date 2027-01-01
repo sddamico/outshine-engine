@@ -301,7 +301,7 @@ test "a parameter has one of the types that its schema names" {
 test "a number reaches the tool to the last digit" {
     let edit = tool("Edit", "{\"properties\":{\"code\":{\"type\":\"number\"}}}")?
     verify.property(seed: 1, trials: 256) { mut tape =>
-        let value: f64 = tape.draw()
+        let value = tape.draw()
         tape.assume(std.f64.is_finite(value))
         let .Ok(found) = try arguments(outshine.properties.edit("", "$value"), "Edit", [edit.clone()]) else { return false }
         outshine.json.at(found, "code").as_f64() == .Some(value)

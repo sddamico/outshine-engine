@@ -32,9 +32,9 @@ priv const SETS: [u8; 8] = [
 
 /// The sets that each code point is in. A text touches only the parts that its scripts take.
 priv fn sets() -> Vec<u8> {
-    let sets: Vec<u8> = Vec.with_capacity(0x110000)
+    let sets = Vec.with_capacity(0x110000)
     for i in 0..RUNS.len() {
-        let end: u64 = if i + 1 < RUNS.len() { (RUNS[i + 1] >> 3).to_u64() } else { 0x110000 }
+        let end = if i + 1 < RUNS.len() { (RUNS[i + 1] >> 3).to_u64() } else { 0x110000 }
         sets.resize_u8(end, SETS[RUNS[i] & 7])
     }
     sets
@@ -91,7 +91,7 @@ priv fn contraction_end(text: [u8], at: u64, to: u64) -> u64 {
 priv fn letters_end(sets: [u8], text: [u8], at: u64, to: u64, lead_is_mark: bool) -> u64 {
     // The first alternative needs a last letter in `TAIL`. Where none follows the run of
     // `HEAD`, it gives back what it took up to the last one that is in both.
-    let both: u64 = at
+    let both = at
     let end = at
     while end < to {
         let char = char_at(sets, text, end)
@@ -139,7 +139,7 @@ priv fn word_end(sets: [u8], text: [u8], at: u64, to: u64) -> u64 {
 
 /// `\s*[\r\n]+|\s+(?!\S)|\s+`
 priv fn space_end(sets: [u8], text: [u8], at: u64, to: u64) -> u64 {
-    let line: u64 = at
+    let line = at
     let last = at
     let end = at
     while end < to {

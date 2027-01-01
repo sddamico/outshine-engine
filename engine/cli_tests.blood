@@ -23,7 +23,7 @@ test "an alias has to be a name that paths and requests can hold" {
     for (alias, is_usable) in [("local", true), ("glimmer-1.5", true), ("", false), ("a b", false), ("a/b", false), ("a:b", false)] {
         let environment = std.sys.EnvMap.empty().set("OUTSHINE_ALIAS", alias)?
         provide { std.sys.Env.Fixed(environment) } {
-            let options: Result<outshine.messages.Options, outshine.Error> = try options()
+            let options = try options()
             assert options.is_ok() == is_usable
         }
     }

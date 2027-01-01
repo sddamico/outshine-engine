@@ -185,7 +185,7 @@ test "videos are read ahead in pairs of frames, and leave nothing behind" {
         defer library.close()
         let (attachments, readers) = library.open([file(.Video, "clip.mp4")?, file(.Video, "still.mp4")?], 100)?
         defer readers.close()
-        let taken: Result<(), outshine.Error> = scope {
+        let taken = scope {
             let reading = fork { readers.run() }
             let taken = try attachments.take_videos()
             attachments.close()
@@ -209,7 +209,7 @@ test "a PDF becomes its text and a picture of each page, and leaves nothing behi
         let second = file(.Pdf(outshine.pdf.Pages { first: 2 }), "pages.pdf")?
         let (attachments, readers) = library.open([whole, second], 1946)?
         defer readers.close()
-        let taken: Result<(), outshine.Error> = scope {
+        let taken = scope {
             let reading = fork { readers.run() }
             let taken = try attachments.take_pages()
             attachments.close()
@@ -303,7 +303,7 @@ test "an image and a video are encoded once" {
         let files = [file(.Image, "photo.jpg")?, file(.Video, "clip.mp4")?]
         let (attachments, readers) = library.open(files, 100)?
         defer readers.close()
-        let encoded: Result<(), outshine.Error> = scope {
+        let encoded = scope {
             let reading = fork { readers.run() }
             let encoded = try attachments.encode_all(library, mut vision, gpu)
             reading.cancel()

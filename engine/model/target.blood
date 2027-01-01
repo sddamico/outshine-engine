@@ -225,7 +225,7 @@ pub fn Model.rank(m: Model, logits: outshine.gpu.Buffer, n: u64) -> Vec<outshine
 {
     let likeliest = m.gpu.top64(logits, m.config.vocab_size, n)?
     for c in mut likeliest { c.logit = m.config.softcap(c.logit) }
-    let rows: Vec<outshine.sampling.Ranked> = Vec.with_capacity(n)
+    let rows = Vec.with_capacity(n)
     for row in 0..n {
         rows.push(outshine.sampling.Ranked.exact(likeliest.slice(row * outshine.gpu.TOP, (row + 1) * outshine.gpu.TOP)))
     }
@@ -302,7 +302,7 @@ pub fn Model.keep(mut m: Model, mut s: Sequence, part: u64, path: [u64]) -> u64
 pub fn Model.score_verified(mut m: Model, mut all: Sequences, sequence: u64, ids: [u32], rows: u64) -> Vec<Score>
     needs { outshine.gpu.Work, std.tasks.Tasks } fails { outshine.Error }
 {
-    let scores: Vec<Score> = Vec.with_capacity(ids.len())
+    let scores = Vec.with_capacity(ids.len())
     let first: u64 = 0
     while first + 1 < ids.len() {
         let next = ids[first + 1..std.num.min(first + 1 + rows, ids.len())]

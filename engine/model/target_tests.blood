@@ -379,7 +379,7 @@ priv fn Bench.rounds(
     trees: [outshine.speculative.Tree],
     kept: [Vec<u64>],
 ) -> Vec<Vec<Round>> needs { Lab } fails { outshine.Error } {
-    let results: Vec<Vec<Round>> = Vec.from_fn(trees.len, { _ => [] })
+    let results = Vec.from_fn(trees.len, { _ => [] })
     let width = b.m.taps()
     for group in groups {
         for at in 0..group.len() {
@@ -387,7 +387,7 @@ priv fn Bench.rounds(
             let _ = b.m.prefill(mut b.all, at, ids[..starts[group[at]]], { _, _, _ => {} })?
         }
         for _ in 0..2 {
-            let parts: Vec<Drafts> = Vec.from_fn(group.len(), { at => Drafts { sequence: at, tree: trees[group[at]].clone() } })
+            let parts = Vec.from_fn(group.len(), { at => Drafts { sequence: at, tree: trees[group[at]].clone() } })
             let rows = b.m.verify_hidden(mut b.all, parts)?
             let ranked = b.m.ranked(0, rows)?
             let taps = b.features()?

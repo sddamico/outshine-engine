@@ -154,7 +154,7 @@ pub fn CacheFile.open(f: CacheFile) -> Index needs { std.sys.Fs } fails { outshi
     // An index of another format can have other fields.
     let key = key_in(text) catch { e => fail damaged(e) }
     outshine.ensure(key == f.key) { "the file belongs to another model or setup" }?
-    let index: Index = std.json.decode_bytes(text) catch { e => fail damaged(e) }
+    let index = std.json.decode_bytes(text) catch { e => fail damaged(e) }
     outshine.ensure(start == index.checksums.len() * PAGE) { "pages are missing" }?
     index
 }

@@ -67,7 +67,7 @@ priv fn python_number(number: std.json.Number) -> str {
 
 /// `repr(value)`, which writes an exponent with its sign and at least two digits.
 priv fn python_float(value: f64) -> str {
-    let text: str = ""
+    let text = ""
     std.text.push_f64_shortest(mut text, value)
     let .Ok(e) = try text.find("e") else { return text }
     let exponent: view str = text[e + 1..]
@@ -545,7 +545,7 @@ pub fn Prompt.encode(p: Prompt, text: str) -> Vec<u32> needs { std.tasks.Tasks }
     let pieces = pieces(text)
     if pieces.len() == 1 { return p.tokenizer.encode(text) }
     let encoded = std.tasks.par_map_dynamic(pieces, 1) { piece => p.tokenizer.encode(piece) }
-    let ids: Vec<u32> = Vec.with_capacity(encoded.fold(0, { n, ids => n + ids.len() }))
+    let ids = Vec.with_capacity(encoded.fold(0, { n, ids => n + ids.len() }))
     for piece in encoded { ids.append_copy(piece) }
     ids
 }

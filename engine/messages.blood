@@ -821,7 +821,7 @@ impl std.Json for GeneratedCalls {
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
         let stored: StoredCalls = std.Json.from_json_at(bytes, mut at, depth)?
-        let calls: GeneratedCalls = std.Default.default()
+        let calls = std.Default.default()
         for id in move stored.order {
             if stored.inputs.remove(id) is .Some(input) { calls.inputs.insert(id, input.clone()) }
         }
@@ -1147,7 +1147,7 @@ pub fn Request.prepare(
     let format = if r.output_config is .Some(config) && config.format.is_some() { config.format.clone() } else { r.output_format }
     let grammar: Option<outshine.grammar.Grammar> = if format is .Some(format) { .Some(format.grammar()?) } else { .None }
     let schema: std.json.Value = if format is .Some(.JsonSchema { schema }) { schema.value.clone() } else { .Null }
-    let system: Vec<Block> = if move r.system is .Some(content) { without_billing(into_blocks(content)) } else { [] }
+    let system = if move r.system is .Some(content) { without_billing(into_blocks(content)) } else { [] }
     let instructions = Instructions { system, tools: r.tools, shows_tools, format, effort }
     let is_begun = begun.is_some()
     let (before, conversation) = match move begun {
@@ -1235,7 +1235,7 @@ priv const REFERENCES: u64 = 16
 
 /// Those of the parameter `name` of a tool.
 priv fn Types.of(input_schema: std.json.Value, name: str) -> Types {
-    let types: Types = std.Default.default()
+    let types = std.Default.default()
     if input_schema.get_view("properties") is .Some(all) && all.get_view(name) is .Some(schema) {
         types.add(schema, input_schema, REFERENCES)
     } else {

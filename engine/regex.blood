@@ -141,7 +141,7 @@ priv fn Regex.leads_on(r: Regex, i: u32, count: u64) -> bool {
 
 /// Leaves out the steps from which no text ends.
 priv fn Regex.drop_dead_ends(mut r: Regex) {
-    let ends: Vec<bool> = Vec.filled(r.steps.len(), false)
+    let ends = Vec.filled(r.steps.len(), false)
     let has_changed = true
     while has_changed {
         has_changed = false

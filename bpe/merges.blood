@@ -27,7 +27,7 @@ priv struct Merges {
 /// `pairs` and what they make, in the order of their ranks. Of a pair that comes twice, the
 /// last one counts.
 pub fn Merges.from_pairs(bytes: [u32; 256], pairs: [u64], move made: Vec<u32>) -> Merges {
-    let slots: Vec<u64> = Vec.filled(slots_for(pairs.len()), NO_SLOT)
+    let slots = Vec.filled(slots_for(pairs.len()), NO_SLOT)
     let mask = slots.len() - 1
     for rank in 0..pairs.len() {
         let pair = pairs[rank]

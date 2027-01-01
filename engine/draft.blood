@@ -60,7 +60,7 @@ priv const PASS_BLOCKS: u64 = 4
 /// Only the shapes that the kernels are written for, and that fit the target.
 priv fn Config.check(c: Config, target: outshine.model.TextConfig) fails { outshine.Error } {
     let d = c.dflash_config
-    let taps: Vec<u64> = Vec.from_fn(outshine.model.TAPS, { tap => outshine.model.tap_layer(tap) })
+    let taps = Vec.from_fn(outshine.model.TAPS, { tap => outshine.model.tap_layer(tap) })
     outshine.ensure(
         c.hidden_size == 6656 && c.hidden_size == target.hidden_size
             && d.target_layer_ids == taps && c.vocab_size == target.vocab_size
@@ -204,7 +204,7 @@ pub fn Context.oldest(c: Context, position: u64) -> u64 {
 }
 
 pub fn Context.ring_kv(c: Context) -> Vec<outshine.model.Rows> {
-    let rows: Vec<outshine.model.Rows> = Vec.with_capacity(2 * c.kv.len())
+    let rows = Vec.with_capacity(2 * c.kv.len())
     for kv in c.kv {
         rows.push(outshine.model.Rows { buffer: kv.keys, slots: c.capacity, width: c.width })
         rows.push(outshine.model.Rows { buffer: kv.values, slots: c.capacity, width: c.width })
@@ -543,7 +543,7 @@ pub fn Draft.propose(d: Draft, model: outshine.model.Model, anchors: [Anchor]) -
     let top_k = d.config.dflash_config.selector_top_k
     let size = lattice_words(top_k)
     let read = d.block.lattices.read(anchors.len() * size * 4)?
-    let trees: Vec<outshine.speculative.Tree> = Vec.with_capacity(anchors.len())
+    let trees = Vec.with_capacity(anchors.len())
     for i in 0..anchors.len() {
         let anchor = anchors[i]
         // The rows of other conversations cost more time than a second half of the tree gains. The

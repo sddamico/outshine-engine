@@ -477,7 +477,7 @@ pub fn Attachments.encode_all(
     gpu: outshine.gpu.Gpu,
 ) needs { outshine.gpu.Work, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error } {
     let pass: Option<outshine.vision.Pass> = .None
-    let encoded: Result<(), outshine.Error> = try { while a.encode(mut pass, library, mut vision, gpu)? {} }
+    let encoded = try { while a.encode(mut pass, library, mut vision, gpu)? {} }
     if move pass is .Some(left) { left.close() }
     encoded?
 }

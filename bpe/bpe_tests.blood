@@ -108,7 +108,7 @@ test "long words merge like short ones" {
             merges.push((left, right))
         }
         let .Ok(t) = try Tokenizer.parse(file(merges, [])) else { return false }
-        let word: str = ""
+        let word = ""
         for _ in 0..tape.pick(FEW) + 1 { word.push(parts[tape.pick(3)]) }
         let few = Merging.new()
         t.merges.start(word, mut few)

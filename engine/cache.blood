@@ -217,7 +217,7 @@ priv fn pinned(count: u64, size: u64) -> (outshine.gpu.Memory, Vec<outshine.gpu.
 priv fn arrange(mut places: Vec<Option<u32>>, holders: [u32]) -> Vec<u64> {
     let count: u64 = 0
     for n in holders { if n > 0 { count += 1 } }
-    let is_taken: Vec<bool> = Vec.filled(count, false)
+    let is_taken = Vec.filled(count, false)
     for page in 0..holders.len {
         match places[page] {
             .Some(place) if holders[page] > 0 && place.to_u64() < count => { is_taken[place.to_u64()] = true }
@@ -509,7 +509,7 @@ pub fn HostCache.start_save(
     let oldest = slots.sequences.items[slot].oldest_ring_token()
     let first = std.num.max(oldest, (tokens + 1).saturating_sub(window + MARGIN))
     let rings = RingRows { rings: slots.rings(slot, .Read)?, tokens: Span { start: first, end: tokens } }
-    let common: Vec<u64> = Vec.from_fn(c.conversations.len(), { i => c.conversations[i].transcript.common(transcript) })
+    let common = Vec.from_fn(c.conversations.len(), { i => c.conversations[i].transcript.common(transcript) })
     for i in 0..common.len() {
         if common[i] == tokens && c.conversations[i].can_resume(tokens, window) {
             c.touch(i)
@@ -526,7 +526,7 @@ pub fn HostCache.start_save(
     let pages = c.shared_pages(transcript, coded)
     let shared_count = pages.len()
     c.shelf.hold(pages)
-    let earlier: Vec<u64> = numbers(0, common.len()).filter { i => common[i] == c.conversations[i].position() }
+    let earlier = numbers(0, common.len()).filter { i => common[i] == c.conversations[i].position() }
     let kept: Option<u64> = if asked < tokens { c.asked_from(earlier, asked, window) } else { .None }
     for i in 0..earlier.len() {
         let at = earlier[earlier.len() - 1 - i]

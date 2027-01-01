@@ -286,7 +286,7 @@ pub fn Vision.start(v: Vision, gpu: outshine.gpu.Gpu, frames: Frames, media: out
     let positions = inputs.zeros(values)?
     // Row by row, as the pages of a buffer for all take longer to allocate than to fill.
     let row: std.bytes.Bytes = .new()
-    let across: Vec<Vec<Neighbour>> = Vec.from_fn(columns, { x => neighbours(x, columns) })
+    let across = Vec.from_fn(columns, { x => neighbours(x, columns) })
     for y in 0..rows {
         row.clear()
         push_positions(mut row, v.positions, neighbours(y, rows), across, width)
@@ -530,7 +530,7 @@ priv struct Neighbour {
 priv fn neighbours(i: u64, patches: u64) -> Vec<Neighbour> {
     let at = (i.to_f32() + 0.5) * SIDE.to_f32() / patches.to_f32() - 0.5
     let low = std.f32.floor(at)
-    let neighbours: Vec<Neighbour> = Vec.with_capacity(2)
+    let neighbours = Vec.with_capacity(2)
     if low >= 0.0 { neighbours.push(Neighbour { entry: low.to_u64(), weight: 1.0 - (at - low) }) }
     if low + 1.0 < SIDE.to_f32() {
         neighbours.push(Neighbour { entry: (low + 1.0).to_u64(), weight: at - low })

@@ -482,7 +482,7 @@ priv fn Session.opencode(
     for event in events {
         for data in translator.data(event) {
             if data == "[DONE]" { continue }
-            let chunk: std.json.Value = outshine.json.read(data)?
+            let chunk = outshine.json.read(data)?
             let delta = outshine.json.at(chunk, "choices.0.delta")
             content.push(outshine.json.text(delta, "content") ?? "")
             reasoning.push(outshine.json.text(delta, "reasoning_content") ?? "")

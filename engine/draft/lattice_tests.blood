@@ -63,7 +63,7 @@ test "the tree holds the likeliest paths whatever their shape" {
         let open = drafts > 0 && drafts < ranked.len()
             && ranked[drafts - 1].probability == ranked[drafts].probability
         let grown = drafted(lattice.grow(0, rows, { s, t => quiet(s, t) }))
-        let expected: Vec<Vec<u32>> = Vec.from_fn(drafts, { i => ranked[i].tokens.clone() })
+        let expected = Vec.from_fn(drafts, { i => ranked[i].tokens.clone() })
         grown.sort()
         expected.sort()
         open || grown == expected

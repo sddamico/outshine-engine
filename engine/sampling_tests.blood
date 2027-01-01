@@ -1,7 +1,7 @@
 namespace outshine.sampling
 
 priv fn sorted(logits: [f32]) -> Vec<outshine.gpu.Candidate> {
-    let all: Vec<outshine.gpu.Candidate> = Vec.from_fn(logits.len()) { id =>
+    let all = Vec.from_fn(logits.len()) { id =>
         outshine.gpu.Candidate { logit: logits[id], id: id.to_u32() }
     }
     all.sort_by { a, b => if better(a, b) { .Less } else { .Greater } }
@@ -155,7 +155,7 @@ test "draws follow the probabilities of the nucleus into its tail" {
 
 test "no two draws share noise within or across requests" {
     // A configured seed gives consecutive requests consecutive seeds.
-    let seen: Set<u64> = Set.new()
+    let seen = Set.new()
     for request in 0..3 {
         for draw in 0..2000 {
             for token in 0..64 {

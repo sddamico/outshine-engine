@@ -196,7 +196,7 @@ test "a reply to HEAD has no body" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
         let (client, peer) = pair()?
         defer std.sys.Net.close_quiet(move client)
-        let sent: Result<(), Lost> = try {
+        let sent = try {
             std.sys.Net.send(client, b"HEAD /health HTTP/1.1\r\nHost: a\r\n\r\n") catch { _ => fail Lost {} }
             let .Some(request) = peer.request(.Open)? else { fail Lost {} }
             peer.reply_json(request, 200, "{}")?
@@ -245,7 +245,7 @@ priv fn ask(start: str, headers: str = "", body: str = "", move access: Access =
     defer app.close()
     let (client, socket) = sockets()?
     defer std.sys.Net.close_quiet(move client)
-    let reply: Result<str, std.sys.IoError> = scope {
+    let reply = scope {
         let asking = fork {
             let common = "Content-Type: application/json\r\nConnection: close\r\n"
             let host = if headers.contains("Host: ") { "" } else { "Host: a\r\n" }
