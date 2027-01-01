@@ -1,17 +1,17 @@
 namespace outshine.ranges
 
-fn bound(text: str) -> Option<Bound> {
+priv fn bound(text: str) -> Option<Bound> {
     if text.is_empty() { return .None }
     let is_open = text.starts_with("<")
     .Some(Bound.parse(if is_open { text[1..] } else { text }, is_open))
 }
 
-fn range(is_whole: bool, least: str, most: str, step: str) -> Option<Range> {
+priv fn range(is_whole: bool, least: str, most: str, step: str) -> Option<Range> {
     Range.new(is_whole, bound(least), bound(most), bound(step))
 }
 
 /// Whether `text` can be written to its end, and then ends.
-fn takes(r: Range, text: str) -> bool {
+priv fn takes(r: Range, text: str) -> bool {
     for n in 1..=text.len() { if !r.goes_on(text[..n]) { return false } }
     r.can_end(text)
 }

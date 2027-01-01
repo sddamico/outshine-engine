@@ -1,21 +1,21 @@
 /// The commands of the program.
 namespace outshine.cli
 
-const CHECKPOINT: str = "models/Muse-Glimmer-1.5-30B-NVFP4"
+priv const CHECKPOINT: str = "models/Muse-Glimmer-1.5-30B-NVFP4"
 
-const USAGE: str = "usage: outshine-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
+priv const USAGE: str = "usage: outshine-engine self-test | inspect [checkpoint] | serve [checkpoint] [port] [context] | bench <checkpoint> <text> [depths] [scored tokens] [profile] | rounds <checkpoint> <text> [depths] | generate [checkpoint] [prompt] | vision <checkpoint> <image> | video <checkpoint> <mp4>"
 
 /// What the commands need.
 pub bundle Host = { outshine.server.Host, outshine.bench.Host, std.sys.Env }
 
 /// The number that the environment variable `name` sets, if any.
-fn setting(name: str) -> Option<u64> needs { std.sys.Env } fails { outshine.Error } {
+priv fn setting(name: str) -> Option<u64> needs { std.sys.Env } fails { outshine.Error } {
     let .Some(value) = std.sys.Env.var(name) else { return .None }
     .Some(std.num.parse_u64(value) catch { _ => fail .Invalid("$name must be a number, not \"$value\"") })
 }
 
 /// One of the values that the environment variable `name` can have, by default the first.
-fn choice(name: str, values: [str]) -> u64 needs { std.sys.Env } fails { outshine.Error } {
+priv fn choice(name: str, values: [str]) -> u64 needs { std.sys.Env } fails { outshine.Error } {
     let value = std.sys.Env.var(name) ?? values[0].clone()
     for i in 0..values.len() { if values[i] == value { return i } }
     fail .Invalid("$name must be ${std.text.join(values.to_vec(), " or ")}")
@@ -23,15 +23,15 @@ fn choice(name: str, values: [str]) -> u64 needs { std.sys.Env } fails { outshin
 
 /// Prompt tokens for each prefill pass. `OUTSHINE_PREFILL_CHUNK=1` reads them one by one, to
 /// compare.
-fn prefill_chunk() -> u64 needs { std.sys.Env } fails { outshine.Error } {
+priv fn prefill_chunk() -> u64 needs { std.sys.Env } fails { outshine.Error } {
     setting("OUTSHINE_PREFILL_CHUNK")? ?? 1536
 }
 
 /// Directory of the `DFlash2` assistant checkpoint. With one, greedy requests and sampled ones with
 /// `top_k` up to 64 decode speculatively.
-fn dflash_dir() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("OUTSHINE_DFLASH_DIR") }
+priv fn dflash_dir() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("OUTSHINE_DFLASH_DIR") }
 
-fn memory_mode() -> outshine.model.MemoryMode needs { std.sys.Env } fails { outshine.Error } {
+priv fn memory_mode() -> outshine.model.MemoryMode needs { std.sys.Env } fails { outshine.Error } {
     match choice("OUTSHINE_LOW_VRAM", ["0", "1", "embeddings"])? {
         0 => .Device
         1 => .LowVram
@@ -39,7 +39,7 @@ fn memory_mode() -> outshine.model.MemoryMode needs { std.sys.Env } fails { outs
     }
 }
 
-fn options() -> outshine.messages.Options needs { std.sys.Env } fails { outshine.Error } {
+priv fn options() -> outshine.messages.Options needs { std.sys.Env } fails { outshine.Error } {
     let alias = std.sys.Env.var("OUTSHINE_ALIAS")
     outshine.ensure(alias is .None || outshine.messages.is_valid_name(alias ?? "")) {
         "OUTSHINE_ALIAS must be a name of letters, digits, `_`, `.` and `-`"
@@ -53,7 +53,7 @@ fn options() -> outshine.messages.Options needs { std.sys.Env } fails { outshine
     outshine.messages.Options { alias, temperature: default_temperature()?, effort }
 }
 
-fn default_temperature() -> f32 needs { std.sys.Env } fails { outshine.Error } {
+priv fn default_temperature() -> f32 needs { std.sys.Env } fails { outshine.Error } {
     let .Some(value) = std.sys.Env.var("OUTSHINE_DEFAULT_TEMPERATURE") else { return 1.0 }
     let number = std.num.parse_f64(value) catch {
         _ => fail .Invalid("OUTSHINE_DEFAULT_TEMPERATURE must be a number, not \"$value\"")
@@ -62,13 +62,13 @@ fn default_temperature() -> f32 needs { std.sys.Env } fails { outshine.Error } {
 }
 
 /// Pinned host memory for conversations displaced from the GPU, in bytes.
-fn host_cache() -> u64 needs { std.sys.Env } fails { outshine.Error } {
+priv fn host_cache() -> u64 needs { std.sys.Env } fails { outshine.Error } {
     let mebibytes = setting("OUTSHINE_HOST_CACHE_MIB")? ?? 8192
     mebibytes.checked_mul(1 << 20) catch { _ => fail .Invalid("OUTSHINE_HOST_CACHE_MIB is too large") }
 }
 
 /// The key that clients have to send, if any.
-fn api_key() -> Option<std.Redacted<str>> needs { std.sys.Env } fails { outshine.Error } {
+priv fn api_key() -> Option<std.Redacted<str>> needs { std.sys.Env } fails { outshine.Error } {
     // One that is no text has to be refused too, or the server would be open.
     let .Some(key) = std.sys.Env.var_strict("OUTSHINE_API_KEY") catch { std.Malformed { .. } => .Some("") } else { return .None }
     let is_sendable = !key.is_empty() && std.bytes.of_str(key).all { byte => byte > ' ' && byte < 127 }
@@ -79,32 +79,32 @@ fn api_key() -> Option<std.Redacted<str>> needs { std.sys.Env } fails { outshine
 }
 
 /// The address to listen on.
-fn address(port: u16) -> std.sys.SocketAddr needs { std.sys.Env } fails { outshine.Error } {
+priv fn address(port: u16) -> std.sys.SocketAddr needs { std.sys.Env } fails { outshine.Error } {
     let host = std.sys.Env.var("OUTSHINE_HOST") ?? "127.0.0.1"
     std.sys.SocketAddr.parse_ip(host, port) catch { _ => fail .Invalid("OUTSHINE_HOST must be an IP address") }
 }
 
 /// Arguments after the name of the command.
-struct Args { all: Vec<str> }
+priv struct Args { pub all: Vec<str> }
 
-fn Args.text(a: Args, i: u64) -> Option<str> { a.all.get_cloned(i) }
+priv fn Args.text(a: Args, i: u64) -> Option<str> { a.all.get_cloned(i) }
 
 /// The first argument of every command.
-fn Args.checkpoint(a: Args) -> str { a.text(0) ?? CHECKPOINT }
+priv fn Args.checkpoint(a: Args) -> str { a.text(0) ?? CHECKPOINT }
 
-fn Args.number(a: Args, i: u64, default: u64) -> u64 fails { outshine.Error } {
+priv fn Args.number(a: Args, i: u64, default: u64) -> u64 fails { outshine.Error } {
     let .Some(text) = a.text(i) else { return default }
     number(text)?
 }
 
-fn Args.numbers(a: Args, i: u64, default: str) -> Vec<u64> fails { outshine.Error } {
+priv fn Args.numbers(a: Args, i: u64, default: str) -> Vec<u64> fails { outshine.Error } {
     let numbers: Vec<u64> = []
     let text = a.text(i) ?? default.clone()
     for part in text.split(",") { numbers.push(number(part)?) }
     numbers
 }
 
-fn number(text: str) -> u64 fails { outshine.Error } {
+priv fn number(text: str) -> u64 fails { outshine.Error } {
     std.num.parse_u64(text) catch { _ => fail .Invalid("invalid number $text") }
 }
 
@@ -129,7 +129,7 @@ pub fn run(args: [str]) needs { Host } fails { outshine.Error } {
 }
 
 /// Saves the embeddings of an image or a video, for `tests/vision_reference.py`.
-fn encode(media: outshine.media.Media, args: Args) needs { Host } fails { outshine.Error } {
+priv fn encode(media: outshine.media.Media, args: Args) needs { Host } fails { outshine.Error } {
     let .Some(path) = args.text(1) else { fail .Invalid("a checkpoint and a file are required") }
     let bytes = std.sys.Fs.read(path) catch { error => fail broken(error) }
     let base64: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
@@ -164,9 +164,9 @@ fn encode(media: outshine.media.Media, args: Args) needs { Host } fails { outshi
     std.Log.info("vision features saved", [.Uint("tokens", features.count(0))])
 }
 
-fn broken(error: std.sys.IoError) -> outshine.Error { .Failed("${error.path}: ${error.kind.message()}") }
+priv fn broken(error: std.sys.IoError) -> outshine.Error { .Failed("${error.path}: ${error.kind.message()}") }
 
-fn serve(args: Args) needs { Host } fails { outshine.Error } {
+priv fn serve(args: Args) needs { Host } fails { outshine.Error } {
     let port = args.number(1, 8001)?
     outshine.ensure(port <= std.u16.MAX.to_u64()) { "invalid port $port" }?
     let context = args.number(2, 8192)?
@@ -193,7 +193,7 @@ fn serve(args: Args) needs { Host } fails { outshine.Error } {
 }
 
 /// Replies to a prompt without the server, to try a checkpoint.
-fn generate(args: Args) needs { Host } fails { outshine.Error } {
+priv fn generate(args: Args) needs { Host } fails { outshine.Error } {
     let prompt = outshine.prompt.Prompt.load(args.checkpoint())?
     let text = args.text(1) ?? "Reply with just the word hello."
     let message = outshine.json.object([("role", .Str("user")), ("content", .Str(text))])
@@ -221,12 +221,12 @@ fn generate(args: Args) needs { Host } fails { outshine.Error } {
     ])
 }
 
-fn save(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn save(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("artifacts")?
     std.sys.Fs.write(path, bytes)?
 }
 
-fn measure(args: Args) needs { Host } fails { outshine.Error } {
+priv fn measure(args: Args) needs { Host } fails { outshine.Error } {
     let .Some(text) = args.text(1) else { fail .Invalid("bench requires a checkpoint and a text") }
     outshine.bench.run(args.checkpoint(), text, prefill_chunk()?, outshine.bench.Options {
         depths: args.numbers(2, "4096,32768")?
@@ -235,7 +235,7 @@ fn measure(args: Args) needs { Host } fails { outshine.Error } {
     })?
 }
 
-fn rounds(args: Args) needs { Host } fails { outshine.Error } {
+priv fn rounds(args: Args) needs { Host } fails { outshine.Error } {
     let .Some(text) = args.text(1) else { fail .Invalid("rounds requires a checkpoint and a text") }
     let .Some(drafter) = dflash_dir() else { fail .Invalid("rounds requires OUTSHINE_DFLASH_DIR") }
     let depths = args.numbers(2, "8192,65536")?

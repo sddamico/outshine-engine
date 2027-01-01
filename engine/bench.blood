@@ -3,27 +3,27 @@
 /// kernels that are fast because they are wrong.
 namespace outshine.bench
 
-const SUFFIXES: [u64; 4] = [16, 64, 400, 1024]
+priv const SUFFIXES: [u64; 4] = [16, 64, 400, 1024]
 
 /// Score one row in this many. A row costs a full vocabulary download.
-const SCORE_STRIDE: u64 = 8
+priv const SCORE_STRIDE: u64 = 8
 
-const PASS_ROWS: [u64; 13] = [1, 4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 96, 128]
+priv const PASS_ROWS: [u64; 13] = [1, 4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 96, 128]
 
 /// Rows of the passes that score the text.
-const SCORED_ROWS: [u64; 3] = [16, 32, 128]
+priv const SCORED_ROWS: [u64; 3] = [16, 32, 128]
 
 /// Rows of the branching trees whose passes are timed.
-const TREE_ROWS: [u64; 4] = [16, 20, 24, 32]
+priv const TREE_ROWS: [u64; 4] = [16, 20, 24, 32]
 
-const PASS_SAMPLES: u64 = 12
+priv const PASS_SAMPLES: u64 = 12
 
-const ROUND_TOKENS: u64 = 300
+priv const ROUND_TOKENS: u64 = 300
 
-const VERIFIED_TOKENS: u64 = 4096
+priv const VERIFIED_TOKENS: u64 = 4096
 
 /// Tokens before the first rounds, which load kernels and are not reported.
-const WARM_UP: u64 = 1024
+priv const WARM_UP: u64 = 1024
 
 /// What the benchmarks need.
 pub bundle Host = { outshine.gpu.Work, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Log }
@@ -35,30 +35,30 @@ pub struct Options {
     pub profile: bool
 }
 
-fn print(report: std.json.Value) needs { std.sys.Stdio } fails { outshine.Error } {
+priv fn print(report: std.json.Value) needs { std.sys.Stdio } fails { outshine.Error } {
     std.sys.Stdio.write_out("${report.encode()}\n") catch { e => fail .Failed(e.kind.message()) }
 }
 
-fn milliseconds(started: u64) -> f64 needs { std.sys.Clock } {
+priv fn milliseconds(started: u64) -> f64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - started).to_f64() / 1e6
 }
 
-fn float(x: f64) -> std.json.Value { .from_f64(x) }
+priv fn float(x: f64) -> std.json.Value { .from_f64(x) }
 
-fn median(move samples: Vec<f64>) -> f64 {
+priv fn median(move samples: Vec<f64>) -> f64 {
     samples.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     samples[samples.len() / 2]
 }
 
 /// The tokens of the text, which has to have at least `least` of them.
-fn tokens(root: str, text: str, least: u64) -> Vec<u32> needs { Host } fails { outshine.Error } {
+priv fn tokens(root: str, text: str, least: u64) -> Vec<u32> needs { Host } fails { outshine.Error } {
     let read = std.sys.Fs.read_text(text) catch { _ => fail .Failed("cannot read $text") }
     let ids = outshine.prompt.Prompt.load(root)?.encode(read)
     outshine.ensure(ids.len() >= least) { "text has ${ids.len()} tokens, of which $least are needed" }?
     ids
 }
 
-fn deepest(depths: [u64]) -> u64 fails { outshine.Error } {
+priv fn deepest(depths: [u64]) -> u64 fails { outshine.Error } {
     let deepest: u64 = 0
     for d in depths { deepest = std.num.max(deepest, d) }
     outshine.ensure(deepest > 0) { "no depths" }?
@@ -66,12 +66,12 @@ fn deepest(depths: [u64]) -> u64 fails { outshine.Error } {
 }
 
 /// A model with one empty sequence.
-linear struct Loaded {
+priv linear struct Loaded {
     model: outshine.model.Model
     all: outshine.model.Sequences
 }
 
-fn Loaded.new(root: str, context: u64, chunk: u64) -> Loaded needs { Host } fails { outshine.Error } {
+priv fn Loaded.new(root: str, context: u64, chunk: u64) -> Loaded needs { Host } fails { outshine.Error } {
     let model = outshine.model.Model.load(root, context, chunk)?
     errdefer outshine.model.Model.close(move model)
     let all = outshine.model.Sequences.new(outshine.gpu.PagePool.new(model.max_context)?)
@@ -80,19 +80,19 @@ fn Loaded.new(root: str, context: u64, chunk: u64) -> Loaded needs { Host } fail
     Loaded { model, all }
 }
 
-fn Loaded.close(move l: Loaded) needs { outshine.gpu.Kernels } {
+priv fn Loaded.close(move l: Loaded) needs { outshine.gpu.Kernels } {
     let Loaded { model, all } = l
     outshine.model.Sequences.close(move all)
     outshine.model.Model.close(move model)
 }
 
-fn Loaded.prefill(mut l: Loaded, ids: [u32]) -> Vec<f32> needs { Host } fails { outshine.Error } {
+priv fn Loaded.prefill(mut l: Loaded, ids: [u32]) -> Vec<f32> needs { Host } fails { outshine.Error } {
     l.model.prefill(mut l.all, 0, ids, { _, _, _ => {} })?
 }
 
 /// Goes back to the first `tokens` tokens. The rings lose rows that later ones displaced, but
 /// timing is unaffected and each segment only needs plausible keys.
-fn Loaded.rewind(mut l: Loaded, tokens: u64) { l.all.items[0].position = tokens }
+priv fn Loaded.rewind(mut l: Loaded, tokens: u64) { l.all.items[0].position = tokens }
 
 pub fn run(root: str, text: str, chunk: u64, options: Options) needs { Host } fails { outshine.Error } {
     let deepest = deepest(options.depths)?
@@ -154,7 +154,7 @@ pub fn run(root: str, text: str, chunk: u64, options: Options) needs { Host } fa
     print(outshine.json.object(report))?
 }
 
-fn scored(rows: [outshine.model.Score]) -> std.json.Value {
+priv fn scored(rows: [outshine.model.Score]) -> std.json.Value {
     let total: f64 = 0.0
     for r in rows { total += r.nll }
     outshine.json.object([
@@ -165,10 +165,10 @@ fn scored(rows: [outshine.model.Score]) -> std.json.Value {
     ])
 }
 
-fn sampler() -> outshine.sampling.Sampler { .new(1.0, 0.95, 64, 0x8ebb_c34a_8823_1d65) }
+priv fn sampler() -> outshine.sampling.Sampler { .new(1.0, 0.95, 64, 0x8ebb_c34a_8823_1d65) }
 
 /// Median time of a verify pass over `tree`, in milliseconds.
-fn Loaded.verify_time(mut l: Loaded, tree: outshine.speculative.Tree) -> f64 needs { Host } fails { outshine.Error } {
+priv fn Loaded.verify_time(mut l: Loaded, tree: outshine.speculative.Tree) -> f64 needs { Host } fails { outshine.Error } {
     let samples: Vec<f64> = []
     for _ in 0..PASS_SAMPLES {
         let started = std.sys.Clock.now()
@@ -182,7 +182,7 @@ fn Loaded.verify_time(mut l: Loaded, tree: outshine.speculative.Tree) -> f64 nee
 }
 
 /// A tree of `rows` rows where two drafts follow each row, as far as the rows go.
-fn branching(ids: [u32], rows: u64) -> outshine.speculative.Tree {
+priv fn branching(ids: [u32], rows: u64) -> outshine.speculative.Tree {
     let tree = outshine.speculative.Tree.new(ids[0])
     for row in 1..rows { let _ = tree.push((row - 1) / 2, ids[row]) }
     tree
@@ -216,7 +216,7 @@ pub fn rounds(root: str, draft_root: str, text: str, chunk: u64, depths: [u64])
     print(outshine.json.object([("rounds", outshine.json.list(report)), ("scores", outshine.json.list(scores))]))?
 }
 
-fn Loaded.rounds_at(
+priv fn Loaded.rounds_at(
     mut l: Loaded,
     draft: outshine.draft.Draft,
     mut context: outshine.draft.Context,

@@ -3,16 +3,16 @@
 namespace outshine.vision
 
 /// Source pixels that count on each side of an output pixel, before scaling.
-const LOBES: f32 = 3.0
+priv const LOBES: f32 = 3.0
 
 /// The source rows that an output row is made of, or columns.
-struct Footprint {
+priv struct Footprint {
     first: u64
     weights: Vec<f32>
 }
 
 /// The footprints that turn `from` rows or columns into `to`.
-fn footprints(from: u32, to: u32) -> Vec<Footprint> {
+priv fn footprints(from: u32, to: u32) -> Vec<Footprint> {
     let ratio = from.to_f32() / to.to_f32()
     let scale = std.num.max(ratio, 1.0)
     let support = LOBES * scale
@@ -36,16 +36,16 @@ fn footprints(from: u32, to: u32) -> Vec<Footprint> {
     footprints
 }
 
-fn lanczos(x: f32) -> f32 { if std.f32.abs(x) < LOBES { sinc(x) * sinc(x / LOBES) } else { 0.0 } }
+priv fn lanczos(x: f32) -> f32 { if std.f32.abs(x) < LOBES { sinc(x) * sinc(x / LOBES) } else { 0.0 } }
 
-fn sinc(t: f32) -> f32 {
+priv fn sinc(t: f32) -> f32 {
     let a = t * std.f32.PI
     if t == 0.0 { 1.0 } else { sin(a) / a }
 }
 
 /// The sine of glibc for |y| < 120, as `std.f32.sin` can differ in the last bit. Ported from Arm's
 /// optimized routines.
-fn sin(y: f32) -> f32 {
+priv fn sin(y: f32) -> f32 {
     // 2^-12
     if std.f32.abs(y) < 0.000244140625 { return y }
     let x = y.to_f64()
@@ -69,7 +69,7 @@ fn sin(y: f32) -> f32 {
 }
 
 /// The picture with sides of the given lengths.
-fn Picture.resized(p: Picture, height: u32, width: u32) -> Picture {
+pub fn Picture.resized(p: Picture, height: u32, width: u32) -> Picture {
     let samples = 3 * p.width.to_u64()
     let columns = footprints(p.width, width)
     let pixels: Vec<u8> = Vec.with_capacity(3 * height.to_u64() * width.to_u64())
@@ -98,12 +98,12 @@ fn Picture.resized(p: Picture, height: u32, width: u32) -> Picture {
     Picture { height, width, pixels }
 }
 
-fn add_scaled(mut row: [f32], samples: [u8], weight: f32) {
+priv fn add_scaled(mut row: [f32], samples: [u8], weight: f32) {
     let n = std.num.min(row.len(), samples.len())
     for i in 0..n { row[i] += samples[i].to_f32() * weight }
 }
 
-fn round(mut bytes: [u8], values: [f32]) {
+priv fn round(mut bytes: [u8], values: [f32]) {
     let n = std.num.min(bytes.len(), values.len())
     for i in 0..n { bytes[i] = std.f32.round(std.num.clamp(values[i], 0.0, 255.0)).to_u8() }
 }

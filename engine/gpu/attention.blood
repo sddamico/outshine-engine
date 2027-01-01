@@ -52,7 +52,7 @@ pub struct AttentionRows {
     pub out: Buffer
 }
 
-fn AttentionRows.fit(a: AttentionRows, rows: u64, heads: Heads) fails { outshine.Error } {
+priv fn AttentionRows.fit(a: AttentionRows, rows: u64, heads: Heads) fails { outshine.Error } {
     a.q.fits(rows * heads.queries * heads.dim)?
     a.gate.fits(rows * heads.queries * heads.dim)?
     a.out.fits(rows * heads.queries * heads.dim)?
@@ -61,7 +61,7 @@ fn AttentionRows.fit(a: AttentionRows, rows: u64, heads: Heads) fails { outshine
 }
 
 /// Keys and values of `cache` as the kernels take them.
-fn KvCache.ring_buffers(c: KvCache, access: Access, heads: Heads) -> (Buffer, Buffer)
+priv fn KvCache.ring_buffers(c: KvCache, access: Access, heads: Heads) -> (Buffer, Buffer)
     needs { Kernels } fails { outshine.Error }
 {
     let (kc, vc) = c.buffers(access)?
@@ -161,7 +161,7 @@ pub fn KvCache.lane(c: KvCache, pos: u64, rows: u64, heads: Heads, tree: Option<
 
 /// Rows of a pass whose partial sums fit the `CA_PARTIAL` bytes of the kernels, `CA_RECORD` for
 /// each head of a row.
-const MOST_LANE_ROWS: u64 = (128 << 20) / (32 * 520)
+priv const MOST_LANE_ROWS: u64 = (128 << 20) / (32 * 520)
 
 /// `prepare_qk` and `prefill_attention` for the rows of several conversations, which follow each
 /// other in the pass, in the launches of one.

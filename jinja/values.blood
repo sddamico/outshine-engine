@@ -45,7 +45,7 @@ priv enum Place {
     Joined(u32)
 }
 
-const EMPTY: Text = Text { place: .Literal(0), from: 0, to: 0 }
+priv const EMPTY: Text = Text { place: .Literal(0), from: 0, to: 0 }
 
 priv fn size(t: Text) -> u32 { t.to - t.from }
 

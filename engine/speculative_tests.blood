@@ -1,14 +1,14 @@
 namespace outshine.speculative
 
-const GARBAGE: u32 = std.u32.MAX
+priv const GARBAGE: u32 = std.u32.MAX
 
-const PROMPT: u64 = 7
+priv const PROMPT: u64 = 7
 
 /// A greedy target whose continuation is `truth`: after a sequence that is a prefix of `truth` it
 /// predicts the token that follows. A drafter proposes the true continuation, corrupted after
 /// `correct[call]` tokens. With `decoys`, a wrong draft precedes every true one. `spare` wrong
 /// drafts follow the chain of the others.
-struct Fakes {
+priv struct Fakes {
     truth: Vec<u32>
     /// Tokens fed to the target after the prompt.
     fed: Vec<u32>
@@ -22,7 +22,7 @@ struct Fakes {
     anchors: Vec<u64>
 }
 
-fn Fakes.new(truth: Vec<u32>, correct: Vec<u64>, decoys: bool, spare: u64 = 0) -> Fakes {
+priv fn Fakes.new(truth: Vec<u32>, correct: Vec<u64>, decoys: bool, spare: u64 = 0) -> Fakes {
     Fakes {
         truth: truth.clone(),
         fed: [],
@@ -36,9 +36,9 @@ fn Fakes.new(truth: Vec<u32>, correct: Vec<u64>, decoys: bool, spare: u64 = 0) -
     }
 }
 
-fn Fakes.position(f: Fakes) -> u64 { PROMPT + f.fed.len() }
+priv fn Fakes.position(f: Fakes) -> u64 { PROMPT + f.fed.len() }
 
-fn Fakes.propose(mut f: Fakes, token: u32) -> Tree {
+priv fn Fakes.propose(mut f: Fakes, token: u32) -> Tree {
     f.anchors.push(f.position())
     let good = f.correct.get_cloned(f.calls) ?? 15
     f.calls += 1
@@ -59,7 +59,7 @@ fn Fakes.propose(mut f: Fakes, token: u32) -> Tree {
 }
 
 /// Tokens from the anchor to `row`.
-fn tokens_to(tree: Tree, row: u64) -> Vec<u32> {
+priv fn tokens_to(tree: Tree, row: u64) -> Vec<u32> {
     let tokens: Vec<u32> = [tree.tokens[row]]
     let at = row
     while at != 0 {
@@ -70,7 +70,7 @@ fn tokens_to(tree: Tree, row: u64) -> Vec<u32> {
     tokens
 }
 
-fn Fakes.verify(mut f: Fakes, tree: Tree) -> Walk {
+priv fn Fakes.verify(mut f: Fakes, tree: Tree) -> Walk {
     for row in 0..tree.rows() {
         f.deepest = std.num.max(f.deepest, f.position() + tokens_to(tree, row).len())
     }
@@ -81,7 +81,7 @@ fn Fakes.verify(mut f: Fakes, tree: Tree) -> Walk {
     }
 }
 
-fn Fakes.observes_in_order(f: Fakes) -> bool {
+priv fn Fakes.observes_in_order(f: Fakes) -> bool {
     let next: u64 = 0
     for i in 0..f.observed.len() {
         let (start, rows) = f.observed[i]
@@ -93,7 +93,7 @@ fn Fakes.observes_in_order(f: Fakes) -> bool {
     next == f.position()
 }
 
-struct Decoded {
+priv struct Decoded {
     emitted: Vec<u32>
     tokens: u64
     end: End
@@ -101,7 +101,7 @@ struct Decoded {
 }
 
 /// Decodes the truth as the reply to a request whose text is `prompt`.
-fn Fakes.run(mut f: Fakes, prompt: [u32], max_tokens: u64, stop: Option<u32> = .None) -> Decoded {
+priv fn Fakes.run(mut f: Fakes, prompt: [u32], max_tokens: u64, stop: Option<u32> = .None) -> Decoded {
     let text = outshine.copy.Text.new()
     text.resume(prompt)
     let emitted: Vec<u32> = []
@@ -124,9 +124,9 @@ fn Fakes.run(mut f: Fakes, prompt: [u32], max_tokens: u64, stop: Option<u32> = .
     Decoded { emitted, tokens: reply.tokens, end: end ?? .Done, stats: reply.stats }
 }
 
-fn truth() -> Vec<u32> { Vec.from_fn(100) { i => 100 + i.to_u32() } }
+priv fn truth() -> Vec<u32> { Vec.from_fn(100) { i => 100 + i.to_u32() } }
 
-fn always(good: u64) -> Vec<u64> { Vec.filled(10, good) }
+priv fn always(good: u64) -> Vec<u64> { Vec.filled(10, good) }
 
 test "a walk takes the drafted branch the target draws" {
     let tree = Tree.new(1)
@@ -170,7 +170,7 @@ test "a reply is what the target alone would write" {
 }
 
 /// Each token and that of its parent.
-fn edges(tree: Tree) -> Vec<(u32, u32)> {
+priv fn edges(tree: Tree) -> Vec<(u32, u32)> {
     Vec.from_fn(tree.rows()) { row => (tree.tokens[row], tree.tokens[tree.parents[row]]) }
 }
 

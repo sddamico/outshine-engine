@@ -1,15 +1,15 @@
 namespace outshine.draft
 
-const CHUNK: u64 = 400
+priv const CHUNK: u64 = 400
 
 /// The target and its drafter with one conversation.
-linear struct Pair {
+priv linear struct Pair {
     bench: outshine.model.Bench
     draft: Draft
     context: Context
 }
 
-fn Pair.load() -> Pair needs { outshine.model.Lab } fails { outshine.Error } {
+priv fn Pair.load() -> Pair needs { outshine.model.Lab } fails { outshine.Error } {
     let bench = outshine.model.Bench.load(4096, CHUNK)?
     errdefer outshine.model.Bench.close(move bench)
     let draft = Draft.load("${outshine.model.root()}-assistant", bench.m)?
@@ -18,20 +18,20 @@ fn Pair.load() -> Pair needs { outshine.model.Lab } fails { outshine.Error } {
     Pair { bench, draft, context }
 }
 
-fn Pair.close(move p: Pair) needs { outshine.gpu.Kernels } {
+priv fn Pair.close(move p: Pair) needs { outshine.gpu.Kernels } {
     let Pair { bench, draft, .. } = p
     Draft.close(move draft)
     outshine.model.Bench.close(move bench)
 }
 
-fn Pair.position(p: Pair) -> u64 { p.bench.all.items[0].position }
+priv fn Pair.position(p: Pair) -> u64 { p.bench.all.items[0].position }
 
-fn Pair.read(mut p: Pair, ids: [u32]) needs { outshine.model.Lab } fails { outshine.Error } {
+priv fn Pair.read(mut p: Pair, ids: [u32]) needs { outshine.model.Lab } fails { outshine.Error } {
     let _ = read(mut p.bench.m, mut p.bench.all, 0, p.draft, mut p.context, ids)?
 }
 
 /// Reads `ids` with the drafter looking on at every row.
-fn read(
+priv fn read(
     mut m: outshine.model.Model,
     mut all: outshine.model.Sequences,
     sequence: u64,
@@ -43,19 +43,19 @@ fn read(
 }
 
 /// Verifies `tokens` as a chain, of which the target keeps the first `kept`.
-fn Pair.round(mut p: Pair, tokens: [u32], kept: u64) needs { outshine.model.Lab } fails { outshine.Error } {
+priv fn Pair.round(mut p: Pair, tokens: [u32], kept: u64) needs { outshine.model.Lab } fails { outshine.Error } {
     let tree = outshine.model.chain(tokens)
     let _ = p.bench.m.verify(mut p.bench.all, [outshine.model.Drafts { sequence: 0, tree }])?
     p.bench.keep(outshine.model.first(kept))?
     p.draft.observe(mut p.context, p.bench.m, p.position(), 0, kept)?
 }
 
-fn greedy() -> outshine.sampling.Noise { outshine.sampling.Sampler.new(0.0, 1.0, 1, 1).noise() }
+priv fn greedy() -> outshine.sampling.Noise { outshine.sampling.Sampler.new(0.0, 1.0, 1, 1).noise() }
 
-fn numbers(count: u64) -> Vec<u32> { Vec.from_fn(count, { i => 1000 + i.to_u32() }) }
+priv fn numbers(count: u64) -> Vec<u32> { Vec.from_fn(count, { i => 1000 + i.to_u32() }) }
 
 /// Rows `first..end` of all keys and values of the context, which it then clears.
-fn Context.take_rows(c: Context, first: u64, end: u64) -> Vec<Vec<f32>>
+priv fn Context.take_rows(c: Context, first: u64, end: u64) -> Vec<Vec<f32>>
     needs { outshine.model.Lab } fails { outshine.Error }
 {
     let taken: Vec<Vec<f32>> = []
@@ -68,7 +68,7 @@ fn Context.take_rows(c: Context, first: u64, end: u64) -> Vec<Vec<f32>>
 }
 
 /// How far `actual` is from `expected`, as a share of its size.
-fn distance(expected: [f32], actual: [f32]) -> f32 {
+priv fn distance(expected: [f32], actual: [f32]) -> f32 {
     let (error, power): (f32, f32) = (0.0, 0.0)
     for i in 0..expected.len {
         let miss = expected[i] - actual[i]
@@ -78,7 +78,7 @@ fn distance(expected: [f32], actual: [f32]) -> f32 {
     std.f32.sqrt(error / power)
 }
 
-fn assert_close(expected: [Vec<f32>], actual: [Vec<f32>]) {
+priv fn assert_close(expected: [Vec<f32>], actual: [Vec<f32>]) {
     assert expected.len == actual.len
     for i in 0..expected.len { assert distance(expected[i], actual[i]) < 0.03 }
 }

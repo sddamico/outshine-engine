@@ -1,7 +1,7 @@
 namespace outshine.model
 
 @derive(Copy)
-struct Layer {
+priv struct Layer {
     q: Matrix
     k: Matrix
     v: Matrix
@@ -20,12 +20,12 @@ struct Layer {
 }
 
 @derive(Copy)
-struct GateUpScales {
+priv struct GateUpScales {
     up: outshine.gpu.NibbleScales
     gate: outshine.gpu.NibbleScales
 }
 
-fn Layer.load(
+pub fn Layer.load(
     mut ck: outshine.checkpoint.Checkpoint,
     gpu: outshine.gpu.Gpu,
     mut memory: outshine.gpu.Memory,
@@ -59,7 +59,7 @@ fn Layer.load(
 
 /// `gate_up` and `down` for more than `STAGED_MLP_ROWS` rows, which never writes what up and gate
 /// put out. Their buffers hold the encoded product instead.
-fn Layer.prefill_mlp(l: Layer, mut gpu: outshine.gpu.Gpu, a: Chunk, rows: u64)
+pub fn Layer.prefill_mlp(l: Layer, mut gpu: outshine.gpu.Gpu, a: Chunk, rows: u64)
     needs { outshine.gpu.Work } fails { outshine.Error }
 {
     let (up, gate, down) = (l.up, l.mlp_gate, l.down)
@@ -72,7 +72,7 @@ fn Layer.prefill_mlp(l: Layer, mut gpu: outshine.gpu.Gpu, a: Chunk, rows: u64)
     gpu.prefill_down(down.tiled()?, encoded, a.projected, down.rows, rows, down.cols)?
 }
 
-fn Layer.down(
+pub fn Layer.down(
     l: Layer,
     mut gpu: outshine.gpu.Gpu,
     gate: outshine.gpu.Buffer,
@@ -103,7 +103,7 @@ fn Layer.down(
     gpu.matmul4(m.tiled()?, encoded, out, m.rows, rows, m.cols)?
 }
 
-fn Layer.gate_up(
+pub fn Layer.gate_up(
     l: Layer,
     gpu: outshine.gpu.Gpu,
     x: outshine.gpu.Buffer,
@@ -141,25 +141,25 @@ fn Layer.gate_up(
     gpu.matmul4(l.mlp_gate.tiled()?, encoded, gate, m, rows, k)?
 }
 
-fn Matrix.packed(m: Matrix, out: outshine.gpu.Buffer) -> outshine.gpu.PackedProduct fails { outshine.Error } {
+priv fn Matrix.packed(m: Matrix, out: outshine.gpu.Buffer) -> outshine.gpu.PackedProduct fails { outshine.Error } {
     let .Some(scales) = m.packed_scales else { fail .Failed("the matrix has no packed scales") }
     outshine.gpu.PackedProduct { matrix: m.tiled()?, scales, out }
 }
 
 /// Copies of the up and gate weights where the layer has them, for a prefetch.
-fn Layer.gate_up_weights(l: Layer) -> outshine.gpu.RadixWeights {
+pub fn Layer.gate_up_weights(l: Layer) -> outshine.gpu.RadixWeights {
     l.gate_up_radix ?? outshine.gpu.RadixWeights { up: l.up.weight, gate: l.mlp_gate.weight }
 }
 
 /// The projections of attention, in the order that the kernels take them.
-fn Layer.attention_products(l: Layer, a: outshine.gpu.AttentionRows) -> Vec<outshine.gpu.Product>
+pub fn Layer.attention_products(l: Layer, a: outshine.gpu.AttentionRows) -> Vec<outshine.gpu.Product>
     fails { outshine.Error }
 {
     [l.q.product(a.q)?, l.gate.product(a.gate)?, l.k.product(a.k)?, l.v.product(a.v)?]
 }
 
 /// Queries, keys, values and gates of the `n` normalized rows of a pass.
-fn Layer.project_attention(l: Layer, gpu: outshine.gpu.Gpu, a: Chunk, n: u64)
+pub fn Layer.project_attention(l: Layer, gpu: outshine.gpu.Gpu, a: Chunk, n: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let packed = true
@@ -178,7 +178,7 @@ fn Layer.project_attention(l: Layer, gpu: outshine.gpu.Gpu, a: Chunk, n: u64)
 }
 
 /// The output projection of the `n` rows that attention left.
-fn Layer.project_output(l: Layer, gpu: outshine.gpu.Gpu, a: Chunk, n: u64)
+pub fn Layer.project_output(l: Layer, gpu: outshine.gpu.Gpu, a: Chunk, n: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     if l.o.multiplies_terms(n) {

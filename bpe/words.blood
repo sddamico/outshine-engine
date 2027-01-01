@@ -1,25 +1,25 @@
 namespace bpe
 
 /// The one pattern that `Tokenizer` can split text with. `word_end` matches it.
-const PATTERN: str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+priv const PATTERN: str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 
 /// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`
-const HEAD: u8 = 1
+priv const HEAD: u8 = 1
 /// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`
-const TAIL: u8 = 2
+priv const TAIL: u8 = 2
 /// `[^\r\n\p{L}\p{N}]`
-const LEAD: u8 = 4
+priv const LEAD: u8 = 4
 /// `[^\s\p{L}\p{N}]`
-const SIGN: u8 = 8
+priv const SIGN: u8 = 8
 /// `\p{N}`
-const DIGIT: u8 = 16
+priv const DIGIT: u8 = 16
 /// `\s`
-const SPACE: u8 = 32
+priv const SPACE: u8 = 32
 /// `[\r\n]`
-const BREAK: u8 = 64
+priv const BREAK: u8 = 64
 
 /// The sets above that each class of tools/classes.py is in.
-const SETS: [u8; 8] = [
+priv const SETS: [u8; 8] = [
     LEAD | SIGN,
     HEAD,
     TAIL,

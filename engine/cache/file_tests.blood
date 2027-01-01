@@ -1,16 +1,16 @@
 namespace outshine.cache
 
-fn setup(path: str, checkpoint: str, slots: u64) -> CacheFile needs { std.sys.Fs } fails { outshine.Error } {
+priv fn setup(path: str, checkpoint: str, slots: u64) -> CacheFile needs { std.sys.Fs } fails { outshine.Error } {
     CacheFile.new(path, [checkpoint.clone()], [(slots, 2)])?
 }
 
 /// Every byte of a page is the one that `bytes` has for it.
-layer Pages.Filled(move bytes: Vec<u8>): Pages {
+priv layer Pages.Filled(move bytes: Vec<u8>): Pages {
     fn load(page: u64, _at: u64, mut part: [u8]) { std.slice.fill(mut part, bytes[page]) }
 }
 
 /// The byte that each page consists of.
-fn CacheFile.bytes(f: CacheFile) -> Vec<u8> needs { std.sys.Fs } fails { outshine.Error } {
+priv fn CacheFile.bytes(f: CacheFile) -> Vec<u8> needs { std.sys.Fs } fails { outshine.Error } {
     let checksums = f.open()?.checksums
     let file = std.sys.Fs.open(f.path, .Read) catch { e => fail f.broken(e) }
     defer std.sys.Fs.close_quiet(move file)
@@ -28,7 +28,7 @@ fn CacheFile.bytes(f: CacheFile) -> Vec<u8> needs { std.sys.Fs } fails { outshin
     bytes
 }
 
-fn is_refused(f: CacheFile) -> bool needs { std.sys.Fs } { (try f.open()).is_err() }
+priv fn is_refused(f: CacheFile) -> bool needs { std.sys.Fs } { (try f.open()).is_err() }
 
 @timeout(ms: 60000)
 test "only an intact file of the same setup opens" {

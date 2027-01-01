@@ -1,19 +1,19 @@
 namespace outshine.gpu
 
 /// The values that a nibble and a scale of NVFP4 stand for.
-fn fp4(v: u8) -> f32 {
+priv fn fp4(v: u8) -> f32 {
     let magnitudes: Vec<f32> = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
     let a = magnitudes[(v & 7).to_u64()]
     if v & 8 != 0 { -a } else { a }
 }
 
-fn fp8(v: u8) -> f32 {
+priv fn fp8(v: u8) -> f32 {
     let exp = ((v >> 3) & 15).to_i32()
     let mant = (v & 7).to_f32()
     if exp == 0 { mant * std.f32.exp2(-9.0) } else { (1.0 + mant / 8.0) * std.f32.exp2((exp - 7).to_f32()) }
 }
 
-fn nibble(bytes: [u8], i: u64) -> f32 { fp4((bytes[i / 2] >> (4 * (i % 2)).to_u8()) & 15) }
+priv fn nibble(bytes: [u8], i: u64) -> f32 { fp4((bytes[i / 2] >> (4 * (i % 2)).to_u8()) & 15) }
 
 /// Compares two of the products that everything rests on with the same on the CPU.
 pub fn self_test() needs { Kernels, std.Log } fails { outshine.Error } {

@@ -2,7 +2,7 @@
 namespace outshine.gpu
 
 /// Rows and tokens of the keys or values that `draft_kv` writes for each row.
-const DRAFT_KV: u64 = 1024
+priv const DRAFT_KV: u64 = 1024
 
 /// Multiplies `n` BF16 rows by a W4A16 matrix of `m` x `k`.
 pub fn Gpu.gemm4(g: Gpu, p: Product, x: Buffer, m: u64, n: u64, k: u64)

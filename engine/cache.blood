@@ -7,23 +7,23 @@
 namespace outshine.cache
 
 /// Bytes of a host page, which holds a page of history codes or some rows of the rings.
-const PAGE: u64 = outshine.gpu.PAGE_BYTES
+priv const PAGE: u64 = outshine.gpu.PAGE_BYTES
 
 /// Tokens a restored conversation can step back, for a turn that the client sends back in other
 /// words.
-const MARGIN: u64 = 1024
+priv const MARGIN: u64 = 1024
 
 /// Things in a row from `start` up to `end`.
 @derive(Copy, Eq, Show)
-struct Span {
+priv struct Span {
     start: u64
     end: u64
 }
 
-fn Span.len(s: Span) -> u64 { s.end.saturating_sub(s.start) }
+priv fn Span.len(s: Span) -> u64 { s.end.saturating_sub(s.start) }
 
 @derive(Copy)
-enum Direction {
+priv enum Direction {
     /// To the host, before the next pass.
     Before
     /// To the host, next to the next pass.
@@ -32,7 +32,7 @@ enum Direction {
 }
 
 /// Copies `len` elements between the GPU and a page.
-fn transfer(
+priv fn transfer(
     mut gpu: outshine.gpu.Gpu,
     buffer: outshine.gpu.Buffer,
     at: u64,
@@ -50,20 +50,20 @@ fn transfer(
 
 /// The rows of the tokens `tokens` in all rings of a slot. Host pages hold them ring after ring, so
 /// that few copies move them.
-struct RingRows {
+priv struct RingRows {
     rings: Vec<outshine.model.Rows>
     tokens: Span
 }
 
 /// Pages that `tokens` tokens of `rings` take.
-fn ring_pages(rings: [outshine.model.Rows], tokens: u64) -> u64 {
+priv fn ring_pages(rings: [outshine.model.Rows], tokens: u64) -> u64 {
     let width: u64 = 0
     for r in rings { width += r.width }
     outshine.gpu.parts(tokens * width, PAGE / 2)
 }
 
 /// Copies the rows that `select` picks of the tokens in a ring of so many slots.
-fn RingRows.transfer(
+priv fn RingRows.transfer(
     r: RingRows,
     mut gpu: outshine.gpu.Gpu,
     pages: [outshine.gpu.Buffer],
@@ -95,7 +95,7 @@ fn RingRows.transfer(
 }
 
 /// Splits `tokens` of a ring into those whose slots the tokens `next` take over, and the others.
-fn split(tokens: Span, slots: u64, next: Span) -> (Vec<Span>, Vec<Span>) {
+priv fn split(tokens: Span, slots: u64, next: Span) -> (Vec<Span>, Vec<Span>) {
     let taken: Vec<Span> = []
     let kept: Vec<Span> = []
     let at = tokens.start
@@ -112,7 +112,7 @@ fn split(tokens: Span, slots: u64, next: Span) -> (Vec<Span>, Vec<Span>) {
 }
 
 @derive(std.Json)
-struct Conversation {
+priv struct Conversation {
     transcript: outshine.prompt.Transcript
     /// Numbers of the pages with the codes of the first `coded` tokens.
     global: Vec<u32>
@@ -128,14 +128,14 @@ struct Conversation {
     used: u64
 }
 
-fn Conversation.position(c: Conversation) -> u64 { c.transcript.ids.len() }
+priv fn Conversation.position(c: Conversation) -> u64 { c.transcript.ids.len() }
 
-fn Conversation.can_resume(c: Conversation, position: u64, window: u64) -> bool {
+priv fn Conversation.can_resume(c: Conversation, position: u64, window: u64) -> bool {
     (position + 1).saturating_sub(window) >= c.first
 }
 
 /// A conversation whose pages are partly still on the GPU only.
-struct Move {
+priv struct Move {
     conversation: Conversation
     /// Pages of codes to copy.
     codes: Vec<u64>
@@ -144,7 +144,7 @@ struct Move {
 }
 
 /// Pages in pinned memory. Conversations can hold the same page.
-linear struct Shelf {
+priv linear struct Shelf {
     memory: outshine.gpu.Memory
     pages: Vec<outshine.gpu.Buffer>
     /// How many lists of each page's number there are.
@@ -159,24 +159,24 @@ linear struct Shelf {
     size: u64
 }
 
-fn Shelf.hold(mut s: Shelf, pages: [u32]) {
+priv fn Shelf.hold(mut s: Shelf, pages: [u32]) {
     for page in pages { s.holders[page.to_u64()] += 1 }
 }
 
 /// Pages that nobody else holds become free.
-fn Shelf.recycle(mut s: Shelf, pages: [u32]) {
+priv fn Shelf.recycle(mut s: Shelf, pages: [u32]) {
     for page in pages {
         s.holders[page.to_u64()] -= 1
         if s.holders[page.to_u64()] == 0 { s.spare.push(page) }
     }
 }
 
-fn Shelf.buffers(s: Shelf, pages: [u32]) -> Vec<outshine.gpu.Buffer> {
+priv fn Shelf.buffers(s: Shelf, pages: [u32]) -> Vec<outshine.gpu.Buffer> {
     Vec.from_fn(pages.len(), { i => s.pages[pages[i].to_u64()] })
 }
 
 /// Adds a free page.
-fn Shelf.add(mut s: Shelf, page: outshine.gpu.Buffer) {
+priv fn Shelf.add(mut s: Shelf, page: outshine.gpu.Buffer) {
     s.spare.push(s.pages.len().to_u32())
     s.pages.push(page)
     s.holders.push(0)
@@ -184,7 +184,7 @@ fn Shelf.add(mut s: Shelf, page: outshine.gpu.Buffer) {
 }
 
 /// Adds `count` pages, or fewer if the host runs out of memory. Several threads clear them.
-fn Shelf.fill(mut s: Shelf, count: u64) needs { outshine.gpu.Kernels, std.tasks.Tasks } {
+priv fn Shelf.fill(mut s: Shelf, count: u64) needs { outshine.gpu.Kernels, std.tasks.Tasks } {
     let (threads, size) = (std.tasks.Tasks.width(), s.size)
     scope {
         let shares: Vec<std.tasks.Task<(outshine.gpu.Memory, Vec<outshine.gpu.Buffer>), std.tasks.NoError>> =
@@ -202,7 +202,7 @@ fn Shelf.fill(mut s: Shelf, count: u64) needs { outshine.gpu.Kernels, std.tasks.
 }
 
 /// Up to `count` buffers of `size` bytes, as far as the host has memory.
-fn pinned(count: u64, size: u64) -> (outshine.gpu.Memory, Vec<outshine.gpu.Buffer>) needs { outshine.gpu.Kernels } {
+priv fn pinned(count: u64, size: u64) -> (outshine.gpu.Memory, Vec<outshine.gpu.Buffer>) needs { outshine.gpu.Kernels } {
     let memory = outshine.gpu.Memory.new()
     let pages: Vec<outshine.gpu.Buffer> = []
     for _ in 0..count {
@@ -214,7 +214,7 @@ fn pinned(count: u64, size: u64) -> (outshine.gpu.Memory, Vec<outshine.gpu.Buffe
 
 /// Gives every page that is held a place in a file without others, its old one if it can. Returns
 /// the places whose pages the file does not have yet.
-fn arrange(mut places: Vec<Option<u32>>, holders: [u32]) -> Vec<u64> {
+priv fn arrange(mut places: Vec<Option<u32>>, holders: [u32]) -> Vec<u64> {
     let count: u64 = 0
     for n in holders { if n > 0 { count += 1 } }
     let is_taken: Vec<bool> = Vec.filled(count, false)
@@ -237,7 +237,7 @@ fn arrange(mut places: Vec<Option<u32>>, holders: [u32]) -> Vec<u64> {
 }
 
 /// The pages in memory, by their places in the file.
-layer Pages.InMemory(move pages: Vec<Option<outshine.gpu.Buffer>>): Pages needs { outshine.gpu.Kernels } {
+priv layer Pages.InMemory(move pages: Vec<Option<outshine.gpu.Buffer>>): Pages needs { outshine.gpu.Kernels } {
     fn load(page: u64, at: u64, mut part: [u8]) fails { outshine.Error } {
         let .Some(memory) = pages[page] else { fail .Failed("page $page is not in memory") }
         memory.peek(at, mut part)?
@@ -247,7 +247,7 @@ layer Pages.InMemory(move pages: Vec<Option<outshine.gpu.Buffer>>): Pages needs 
 /// For `time` nanoseconds, but at least once, adds a page while fewer than `count` are free and the
 /// limit allows it. The limit drops to what the host has if it runs out first. Returns whether more
 /// are to be added.
-fn Shelf.allocate(mut s: Shelf, count: u64, time: u64) -> bool
+priv fn Shelf.allocate(mut s: Shelf, count: u64, time: u64) -> bool
     needs { outshine.gpu.Kernels, std.sys.Clock, std.Log }
 {
     let began = std.sys.Clock.now()
@@ -273,7 +273,7 @@ pub linear struct HostCache {
 }
 
 /// Copies the pages of codes `pages` between a slot and `host`, which holds all of a conversation.
-fn copy_codes(
+priv fn copy_codes(
     mut gpu: outshine.gpu.Gpu,
     sequence: outshine.model.Sequence,
     pages: [u64],
@@ -286,7 +286,7 @@ fn copy_codes(
     }
 }
 
-fn numbers(start: u64, end: u64) -> Vec<u64> { Vec.from_fn(end.saturating_sub(start), { i => start + i }) }
+priv fn numbers(start: u64, end: u64) -> Vec<u64> { Vec.from_fn(end.saturating_sub(start), { i => start + i }) }
 
 pub fn HostCache.new(bytes: u64) -> HostCache {
     let shelf = Shelf { memory: .new(), pages: [], holders: [], spare: [], places: [], limit: bytes / PAGE, size: PAGE }
@@ -320,7 +320,7 @@ pub fn HostCache.find(c: HostCache, window: u64, prompt: outshine.prompt.Transcr
     best
 }
 
-fn HostCache.release(mut c: HostCache, index: u64) {
+priv fn HostCache.release(mut c: HostCache, index: u64) {
     let last = c.conversations.len() - 1
     c.conversations.swap(index, last)
     let .Some(gone) = c.conversations.try_pop() else { return }
@@ -330,7 +330,7 @@ fn HostCache.release(mut c: HostCache, index: u64) {
 
 /// Whole pages of codes of the saved conversation that shares the longest beginning with the first
 /// `coded` tokens of `transcript`.
-fn HostCache.shared_pages(c: HostCache, transcript: outshine.prompt.Transcript, coded: u64) -> Vec<u32> {
+priv fn HostCache.shared_pages(c: HostCache, transcript: outshine.prompt.Transcript, coded: u64) -> Vec<u32> {
     let best: u64 = 0
     let most: u64 = 0
     for i in 0..c.conversations.len() {
@@ -362,7 +362,7 @@ pub fn HostCache.prepare(
 }
 
 /// Pages that `tokens` tokens of a conversation take, unless they exceed the limit.
-fn HostCache.pages(c: HostCache, model: outshine.model.Model, slots: outshine.slot.Slots, slot: u64, tokens: u64)
+priv fn HostCache.pages(c: HostCache, model: outshine.model.Model, slots: outshine.slot.Slots, slot: u64, tokens: u64)
     -> Option<u64> needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let recent = std.num.min(tokens, model.config.sliding_window + MARGIN)
@@ -372,7 +372,7 @@ fn HostCache.pages(c: HostCache, model: outshine.model.Model, slots: outshine.sl
 }
 
 /// Free pages, displacing the least recently used conversations.
-fn HostCache.take(mut c: HostCache, count: u64) -> Vec<u32> fails { outshine.Error } {
+priv fn HostCache.take(mut c: HostCache, count: u64) -> Vec<u32> fails { outshine.Error } {
     while c.shelf.spare.len() < count {
         outshine.ensure(!c.conversations.is_empty()) { "host cache lost pages" }?
         let oldest: u64 = 0
@@ -407,7 +407,7 @@ pub fn HostCache.save_ahead(
     }
 }
 
-fn HostCache.copy_ahead(
+priv fn HostCache.copy_ahead(
     mut c: HostCache,
     mut model: outshine.model.Model,
     slots: outshine.slot.Slots,
@@ -490,7 +490,7 @@ pub fn HostCache.save(
 
 /// Copies what the next pass overwrites. Nothing is left to do for a conversation that is on the
 /// host or that has no room there.
-fn HostCache.start_save(
+pub fn HostCache.start_save(
     mut c: HostCache,
     mut model: outshine.model.Model,
     slots: outshine.slot.Slots,
@@ -586,7 +586,7 @@ fn HostCache.start_save(
 }
 
 /// The longest of the conversations `among` with up to `asked` tokens that can go on.
-fn HostCache.asked_from(c: HostCache, among: [u64], asked: u64, window: u64) -> Option<u64> {
+priv fn HostCache.asked_from(c: HostCache, among: [u64], asked: u64, window: u64) -> Option<u64> {
     let longest: Option<u64> = .None
     let most: u64 = 0
     for i in among {
@@ -600,7 +600,7 @@ fn HostCache.asked_from(c: HostCache, among: [u64], asked: u64, window: u64) -> 
 }
 
 /// Copies the rest next to the pass that follows.
-fn HostCache.finish_save(
+pub fn HostCache.finish_save(
     mut c: HostCache,
     mut gpu: outshine.gpu.Gpu,
     slots: outshine.slot.Slots,
@@ -626,7 +626,7 @@ fn HostCache.finish_save(
     c.conversations.push(move conversation)
 }
 
-fn HostCache.touch(mut c: HostCache, index: u64) {
+priv fn HostCache.touch(mut c: HostCache, index: u64) {
     c.clock += 1
     c.conversations[index].used = c.clock
 }
@@ -699,7 +699,7 @@ pub fn HostCache.store(
 }
 
 /// Replaces the numbers of pages by their places in the file.
-fn Shelf.place(s: Shelf, mut pages: Vec<u32>) { for page in mut pages { page = s.places[page.to_u64()] ?? page } }
+priv fn Shelf.place(s: Shelf, mut pages: Vec<u32>) { for page in mut pages { page = s.places[page.to_u64()] ?? page } }
 
 /// Fills the empty cache from `file` and returns the tool calls in it.
 pub fn HostCache.open(mut c: HostCache, mut file: CacheFile) -> outshine.messages.GeneratedCalls

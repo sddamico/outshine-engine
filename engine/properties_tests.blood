@@ -2,7 +2,7 @@ namespace outshine.properties
 
 /// Pretends the model answers with `ids`, whose last token stays out of
 /// the KV cache when it was not drafted.
-fn Session.turn(
+priv fn Session.turn(
     mut s: Session,
     p: outshine.prompt.Prompt,
     ids: [u32],
@@ -478,9 +478,9 @@ priv fn Talk.message(mut t: Talk, mut tape: std.Tape, mut open: Vec<u64>) -> str
     }
 }
 
-const IMAGE: str = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"YQ==\"}}"
+priv const IMAGE: str = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"YQ==\"}}"
 
-const PDF: str = "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"YQ==\"}}"
+priv const PDF: str = "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"YQ==\"}}"
 
 priv fn file(mut tape: std.Tape) -> str { if tape.bool() { IMAGE } else { PDF } }
 

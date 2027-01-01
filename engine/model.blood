@@ -28,28 +28,28 @@ pub struct TextConfig {
 }
 
 @derive(std.Json)
-struct Config { text_config: TextConfig }
+priv struct Config { pub text_config: TextConfig }
 
-fn TextConfig.softcap(c: TextConfig, logit: f32) -> f32 {
+pub fn TextConfig.softcap(c: TextConfig, logit: f32) -> f32 {
     c.final_logit_softcapping * std.f32.tanh(logit * c.output_multiplier / c.final_logit_softcapping)
 }
 
 /// The capped logit for the bits of every BF16 value.
-fn TextConfig.capped(c: TextConfig) -> Vec<f32> {
+priv fn TextConfig.capped(c: TextConfig) -> Vec<f32> {
     Vec.from_fn(1 << 16, { bits => c.softcap(outshine.gpu.from_bf16(bits.to_u16())) })
 }
 
-fn TextConfig.is_sliding(c: TextConfig, layer: u64) -> bool { c.layer_types[layer] == "sliding_attention" }
+pub fn TextConfig.is_sliding(c: TextConfig, layer: u64) -> bool { c.layer_types[layer] == "sliding_attention" }
 
-fn TextConfig.heads(c: TextConfig) -> outshine.gpu.Heads {
+priv fn TextConfig.heads(c: TextConfig) -> outshine.gpu.Heads {
     outshine.gpu.Heads { queries: c.num_attention_heads, keys: c.num_key_value_heads, dim: c.head_dim }
 }
 
-fn TextConfig.rotary(c: TextConfig, layer: u64) -> outshine.gpu.Rotary {
+priv fn TextConfig.rotary(c: TextConfig, layer: u64) -> outshine.gpu.Rotary {
     outshine.gpu.Rotary { eps: c.rms_norm_eps, theta: c.layer_rope_theta[layer], multiplier: c.qk_scale_factor }
 }
 
-fn TextConfig.check(c: TextConfig, max_context: u64) fails { outshine.Error } {
+priv fn TextConfig.check(c: TextConfig, max_context: u64) fails { outshine.Error } {
     outshine.ensure(max_context > 0 && max_context <= c.max_position_embeddings) {
         "a context of $max_context tokens is outside the model's limit of ${c.max_position_embeddings}"
     }?
@@ -63,10 +63,10 @@ fn TextConfig.check(c: TextConfig, max_context: u64) fails { outshine.Error } {
 
 /// The longest pass that multiplies with up and gate one by one. In longer ones
 /// `Layer.prefill_mlp` takes less energy, by 3 to 7%.
-const STAGED_MLP_ROWS: u64 = 1024
+priv const STAGED_MLP_ROWS: u64 = 1024
 
 /// Free VRAM that optional decode caches leave for lazy CUDA allocations after warmup.
-const DECODE_CACHE_HEADROOM: u64 = 1 << 30
+priv const DECODE_CACHE_HEADROOM: u64 = 1 << 30
 
 /// Free VRAM that the low-bit copies of the head and the layers of the vision encoder leave. The
 /// largest image takes 1.4 GiB of it, with the parts of the encoder that are always on the GPU.
@@ -111,7 +111,7 @@ pub fn Embeddings.push(mut e: Embeddings, row: u64, values: [u8]) {
     e.values.push_bytes(values)
 }
 
-fn Embeddings.write(e: Embeddings, x: outshine.gpu.Buffer, hidden: u64)
+priv fn Embeddings.write(e: Embeddings, x: outshine.gpu.Buffer, hidden: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let bytes = hidden * 2
@@ -121,7 +121,7 @@ fn Embeddings.write(e: Embeddings, x: outshine.gpu.Buffer, hidden: u64)
 }
 
 /// What a batched pass computes for one conversation.
-struct Part {
+priv struct Part {
     sequence: u64
     ids: Vec<u32>
     /// From `store_tree`, where the rows are not consecutive tokens.
@@ -221,7 +221,7 @@ pub fn Model.add_sequence(m: Model, mut all: Sequences) -> u64
     all.items.len() - 1
 }
 
-fn Model.chunk(m: Model) -> Chunk fails { outshine.Error } {
+pub fn Model.chunk(m: Model) -> Chunk fails { outshine.Error } {
     let .Some(chunk) = m.chunk else { fail .Failed("no batched passes") }
     chunk
 }
@@ -236,7 +236,7 @@ pub fn Model.step(mut m: Model, mut all: Sequences, sequence: u64, token: u32)
     m.forward_token(mut all, sequence, token, Embeddings.none())?
 }
 
-fn Model.forward_token(
+priv fn Model.forward_token(
     mut m: Model,
     mut all: Sequences,
     sequence: u64,
@@ -296,13 +296,13 @@ fn Model.forward_token(
 }
 
 /// Normalizes `n` outputs of the last layer for the head.
-fn Model.normalize_hidden(m: Model, x: outshine.gpu.Buffer, out: outshine.gpu.Buffer, n: u64)
+pub fn Model.normalize_hidden(m: Model, x: outshine.gpu.Buffer, out: outshine.gpu.Buffer, n: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     m.gpu.norm(x, .Some(m.final_norm), out, n, m.config.hidden_size, m.config.rms_norm_eps)?
 }
 
-fn Model.project_logits(m: Model) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+pub fn Model.project_logits(m: Model) needs { outshine.gpu.Kernels } fails { outshine.Error } {
     let a = m.a
     m.normalize_hidden(a.x, a.normalized, 1)?
     if m.compressed_head is .Some(scales) {
@@ -319,7 +319,7 @@ pub fn Model.step_logits(m: Model) -> Vec<f32> needs { outshine.gpu.Kernels } fa
 }
 
 /// A row of raw logits as the sampler takes them.
-fn Model.capped_logits(m: Model, raw: outshine.gpu.Buffer) -> Vec<f32>
+pub fn Model.capped_logits(m: Model, raw: outshine.gpu.Buffer) -> Vec<f32>
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let logits = raw.read(m.config.vocab_size * 2)?
@@ -382,7 +382,7 @@ pub fn Model.read(mut m: Model, mut all: Sequences, sequence: u64, ids: [u32], m
 }
 
 /// Leaves the output for the last of the `rows` prompt tokens of a pass where `step` does.
-fn Model.end_pass(m: Model, rows: u64) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+priv fn Model.end_pass(m: Model, rows: u64) needs { outshine.gpu.Kernels } fails { outshine.Error } {
     if m.chunk is .Some(c) {
         let hidden = m.config.hidden_size
         m.gpu.transfer(c.hidden()?, (rows - 1) * hidden, m.a.x, 0, hidden)?
@@ -405,7 +405,7 @@ pub fn Model.draw_after(m: Model, rows: u64, mut sampler: outshine.sampling.Samp
 
 /// Has the last layer keep the keys and values of `rows` rows for later passes. The rest of the
 /// layer only computes outputs.
-fn Model.store_kv(mut m: Model, s: Sequence, rows: u64) needs { outshine.gpu.Work } fails { outshine.Error } {
+priv fn Model.store_kv(mut m: Model, s: Sequence, rows: u64) needs { outshine.gpu.Work } fails { outshine.Error } {
     let i = m.layers.len() - 1
     let l = m.layers[i]
     let a = m.chunk()?
@@ -419,7 +419,7 @@ fn Model.store_kv(mut m: Model, s: Sequence, rows: u64) needs { outshine.gpu.Wor
 }
 
 /// Embeds the tokens of a pass and normalizes them for the first layer.
-fn Model.embed_pass(mut m: Model, a: Chunk, ids: [u32], media: Embeddings)
+priv fn Model.embed_pass(mut m: Model, a: Chunk, ids: [u32], media: Embeddings)
     needs { outshine.gpu.Work } fails { outshine.Error }
 {
     let (n, hidden, eps) = (ids.len(), m.config.hidden_size, m.config.rms_norm_eps)
@@ -439,7 +439,7 @@ fn Model.embed_pass(mut m: Model, a: Chunk, ids: [u32], media: Embeddings)
 }
 
 /// Attention of layer `i` over the rows of all parts.
-fn Model.attend(mut m: Model, all: Sequences, parts: [Part], a: Chunk, i: u64)
+priv fn Model.attend(mut m: Model, all: Sequences, parts: [Part], a: Chunk, i: u64)
     needs { outshine.gpu.Work } fails { outshine.Error }
 {
     let (heads, rotary) = (m.config.heads(), m.config.rotary(i))
@@ -462,7 +462,7 @@ fn Model.attend(mut m: Model, all: Sequences, parts: [Part], a: Chunk, i: u64)
 }
 
 /// One batched pass over the rows of all `parts`, one after the other.
-fn Model.forward(mut m: Model, mut all: Sequences, parts: [Part], media: Embeddings, next: Next)
+pub fn Model.forward(mut m: Model, mut all: Sequences, parts: [Part], media: Embeddings, next: Next)
     needs { outshine.gpu.Work } fails { outshine.Error }
 {
     let ids: Vec<u32> = []

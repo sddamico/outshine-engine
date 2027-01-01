@@ -1,9 +1,9 @@
 namespace outshine.draft
 
-fn quiet(_step: u64, _token: u32) -> f32 { 0.0 }
+priv fn quiet(_step: u64, _token: u32) -> f32 { 0.0 }
 
 /// A drafted block as the GPU leaves it.
-fn words(candidates: [u32], unary: [f32], transitions: [f32]) -> Vec<u8> {
+priv fn words(candidates: [u32], unary: [f32], transitions: [f32]) -> Vec<u8> {
     let words: std.bytes.Bytes = .new()
     for id in candidates { words.push_u32_le(id) }
     for score in unary { words.push_u32_le(score.to_bits()) }
@@ -11,11 +11,11 @@ fn words(candidates: [u32], unary: [f32], transitions: [f32]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move words)
 }
 
-struct Path { tokens: Vec<u32>, probability: f32 }
+priv struct Path { pub tokens: Vec<u32>, pub probability: f32 }
 
 /// Adds every path through the lattice after `path`, whose last token is candidate `previous` of
 /// the step before `step`.
-fn add_paths(l: Lattice, step: u64, previous: u64, path: Path, mut all: Vec<Path>) {
+priv fn add_paths(l: Lattice, step: u64, previous: u64, path: Path, mut all: Vec<Path>) {
     if step == l.steps { return }
     let (own, probabilities): (Vec<f32>, Vec<f32>) = ([], [])
     l.push_own(mut own, step, { s, t => quiet(s, t) })
@@ -30,7 +30,7 @@ fn add_paths(l: Lattice, step: u64, previous: u64, path: Path, mut all: Vec<Path
 }
 
 /// The tokens from the anchor to each draft.
-fn drafted(tree: outshine.speculative.Tree) -> Vec<Vec<u32>> {
+priv fn drafted(tree: outshine.speculative.Tree) -> Vec<Vec<u32>> {
     let paths: Vec<Vec<u32>> = [[]]
     for row in 1..tree.rows() {
         let path = paths[tree.parents()[row]].clone()
@@ -40,11 +40,11 @@ fn drafted(tree: outshine.speculative.Tree) -> Vec<Vec<u32>> {
     paths.slice(1, paths.len())
 }
 
-const TOP_K: u64 = 3
+priv const TOP_K: u64 = 3
 
-const BLOCK: u64 = 3
+priv const BLOCK: u64 = 3
 
-fn scores(mut t: std.Tape, count: u64) -> Vec<f32> {
+priv fn scores(mut t: std.Tape, count: u64) -> Vec<f32> {
     Vec.from_fn(count, { _ => t.pick(6000).to_f32() / 1000.0 - 3.0 })
 }
 

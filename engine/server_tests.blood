@@ -1,20 +1,20 @@
 namespace outshine.server
 
-const MS: u64 = 1_000_000
+priv const MS: u64 = 1_000_000
 
 /// Seconds have to pass for milliseconds here.
-const HASTY: Pace = Pace { ping: 20 * MS, patience: 150 * MS, silence: 200 * MS, farewell: 200 * MS }
+priv const HASTY: Pace = Pace { ping: 20 * MS, patience: 150 * MS, silence: 200 * MS, farewell: 200 * MS }
 
 /// Events of an engine, each after a pause in milliseconds, and the pause until it is done.
-struct Script {
+priv struct Script {
     events: Vec<(u64, outshine.messages.Event)>
     rest: u64 = 0
 }
 
-fn pause(ms: u64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+priv fn pause(ms: u64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
 
 /// Both ends of a connection, the client's first.
-fn sockets() -> (std.os.Fd, std.os.Fd) needs { Connected } fails { std.sys.IoError, std.Malformed } {
+priv fn sockets() -> (std.os.Fd, std.os.Fd) needs { Connected } fails { std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -24,19 +24,19 @@ fn sockets() -> (std.os.Fd, std.os.Fd) needs { Connected } fails { std.sys.IoErr
 }
 
 /// A client and the server's end of its connection.
-fn pair() -> (std.os.Fd, Peer) needs { Connected } fails { std.sys.IoError, std.Malformed } {
+priv fn pair() -> (std.os.Fd, Peer) needs { Connected } fails { std.sys.IoError, std.Malformed } {
     let (client, socket) = sockets()?
     (client, Peer.new(move socket, HASTY))
 }
 
-fn read_all(client: std.os.Fd) -> str needs { Connected } fails { std.sys.IoError } {
+priv fn read_all(client: std.os.Fd) -> str needs { Connected } fails { std.sys.IoError } {
     let all: std.bytes.Bytes = .new()
     while std.sys.Net.recv_upto(client, mut all, 1 << 16)? > 0 {}
     std.text.from_utf8_lossy(all)
 }
 
 /// All that a client receives until the connection ends.
-fn received(script: Script, serve: (mut Peer, Request, Answers) -> Result<(), Lost>) -> str
+priv fn received(script: Script, serve: (mut Peer, Request, Answers) -> Result<(), Lost>) -> str
     needs { Connected } fails { std.sys.IoError, std.Malformed }
 {
     let (client, peer) = pair()?
@@ -63,7 +63,7 @@ fn received(script: Script, serve: (mut Peer, Request, Answers) -> Result<(), Lo
 }
 
 /// The request that the server reads from these headers.
-fn sent(headers: str) -> Option<Request> needs { Connected } fails { std.sys.IoError, std.Malformed, Lost } {
+priv fn sent(headers: str) -> Option<Request> needs { Connected } fails { std.sys.IoError, std.Malformed, Lost } {
     let (client, peer) = pair()?
     defer std.sys.Net.close_quiet(move client)
     defer peer.close()
@@ -72,7 +72,7 @@ fn sent(headers: str) -> Option<Request> needs { Connected } fails { std.sys.IoE
 }
 
 /// Whether the body of a request with these headers counts as JSON.
-fn says_json(headers: str) -> bool needs { Connected } fails { std.sys.IoError, std.Malformed, Lost } {
+priv fn says_json(headers: str) -> bool needs { Connected } fails { std.sys.IoError, std.Malformed, Lost } {
     let .Some(request) = sent(headers)? else { return false }
     assert request.body.view_of() == b"{}"
     request.is_json
@@ -92,10 +92,10 @@ test "a client can ask for several features in beta" {
     }
 }
 
-fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+priv fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
 
 /// What ends a reply in chunks. Without it a client knows that the reply broke off.
-const END: str = "\r\n0\r\n\r\n"
+priv const END: str = "\r\n0\r\n\r\n"
 
 test "a stream shows signs of life until its end" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {
@@ -114,7 +114,7 @@ test "a stream shows signs of life until its end" {
 }
 
 /// What a client without a stream gets if the reply is there after `after` milliseconds.
-fn whole(after: u64, reply: Result<str, str>, api: outshine.followup.Api = .Messages) -> str
+priv fn whole(after: u64, reply: Result<str, str>, api: outshine.followup.Api = .Messages) -> str
     needs { Connected } fails { std.sys.IoError, std.Malformed }
 {
     received(Script { events: [], rest: after }, { mut peer, request, answers =>
@@ -210,7 +210,7 @@ test "a reply to HEAD has no body" {
 }
 
 /// An app without an engine.
-fn App.idle(jobs: std.sync.Channel<outshine.engine.Job>, move access: Access) -> App needs { std.sys.Env } {
+priv fn App.idle(jobs: std.sync.Channel<outshine.engine.Job>, move access: Access) -> App needs { std.sys.Env } {
     App {
         jobs: jobs.sink()
         library: outshine.media.Library.new()
@@ -223,19 +223,19 @@ fn App.idle(jobs: std.sync.Channel<outshine.engine.Job>, move access: Access) ->
 }
 
 /// A reply as the client reads it.
-struct Got {
+priv struct Got {
     /// The status and the headers.
     head: str
     body: std.json.Value
 }
 
-fn Got.status(g: Got) -> str { g.head["HTTP/1.1 ".len().."HTTP/1.1 200".len()].clone() }
+priv fn Got.status(g: Got) -> str { g.head["HTTP/1.1 ".len().."HTTP/1.1 200".len()].clone() }
 
-fn Got.at(g: Got, path: str) -> std.json.Value { outshine.json.at(g.body, path) }
+priv fn Got.at(g: Got, path: str) -> std.json.Value { outshine.json.at(g.body, path) }
 
 /// What a server with `key`, whose engine has stopped, replies to a request. `start` is its first
 /// line and `headers` are others than those of every request.
-fn ask(start: str, headers: str = "", body: str = "", move access: Access = .Open) -> Got
+priv fn ask(start: str, headers: str = "", body: str = "", move access: Access = .Open) -> Got
     needs { Connected, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound }
 {
     let jobs: std.sync.Channel<outshine.engine.Job> = .new(1)
@@ -263,7 +263,7 @@ fn ask(start: str, headers: str = "", body: str = "", move access: Access = .Ope
 }
 
 /// What a server at `address` starts with.
-fn settings(address: str, move key: Option<str>) -> Settings fails { std.Malformed } {
+priv fn settings(address: str, move key: Option<str>) -> Settings fails { std.Malformed } {
     Settings {
         engine: outshine.engine.Settings {
             root: "", context: 1000, conversations: 1, shared_context: 1000, prefill_chunk: 1536
@@ -276,7 +276,7 @@ fn settings(address: str, move key: Option<str>) -> Settings fails { std.Malform
     }
 }
 
-fn keyed(key: str) -> Access { .Keyed(std.Redacted.new(key.clone())) }
+priv fn keyed(key: str) -> Access { .Keyed(std.Redacted.new(key.clone())) }
 
 test "a website cannot use a server of this machine under its own name" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {

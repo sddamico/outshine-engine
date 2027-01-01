@@ -3,13 +3,13 @@
 namespace outshine.ranges
 
 /// Digits before the point. All numbers that long fit in 64 bits.
-const WHOLE_DIGITS: u64 = 19
+priv const WHOLE_DIGITS: u64 = 19
 
 /// Digits after the point, without which a number could go on forever.
-const PLACES: u64 = 15
+priv const PLACES: u64 = 15
 
 /// The digits after the point that an `Amount` keeps.
-const KEPT: u64 = 18
+priv const KEPT: u64 = 18
 
 /// A number without its sign. `part` counts in 10^-18.
 @derive(Copy, Eq, Ord, Show)
@@ -204,7 +204,7 @@ priv struct Exponent {
 }
 
 /// Digits of an exponent. With one more, a number could be too large for clients.
-const EXPONENT_DIGITS: u64 = 2
+priv const EXPONENT_DIGITS: u64 = 2
 
 /// None if JSON has no number that starts with `text`.
 priv fn Range.written(r: Range, text: str) -> Option<Written> {

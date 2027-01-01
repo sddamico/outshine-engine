@@ -22,22 +22,22 @@ test "a file is hashed as its kind and text in one piece" {
     }
 }
 
-fn of_bytes(media: Media, bytes: [u8]) -> (Media, str) { (media, std.enc.base64_str(bytes, .Standard)) }
+priv fn of_bytes(media: Media, bytes: [u8]) -> (Media, str) { (media, std.enc.base64_str(bytes, .Standard)) }
 
-fn file(media: Media, name: str) -> (Media, str)
+priv fn file(media: Media, name: str) -> (Media, str)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
     of_bytes(media, std.sys.Fs.read("engine/testdata/$name")?)
 }
 
 /// Features of `count` embeddings of two values.
-fn features(count: u64) -> std.sync.Shared<MediaFeatures> {
+priv fn features(count: u64) -> std.sync.Shared<MediaFeatures> {
     let embeddings: Vec<u8> = Vec.from_fn(count * 4, { i => i.to_u8() })
     std.sync.Shared.new(MediaFeatures { media: .Image, replacement: [], embeddings, width: 4 })
 }
 
 /// The next pair, as the encoder gets it.
-fn Decoded.pair(d: Decoded) -> outshine.vision.Patches fails { outshine.Error } {
+priv fn Decoded.pair(d: Decoded) -> outshine.vision.Patches fails { outshine.Error } {
     let next = d.pairs.recv() catch { _ => fail .Failed("no pair is left") }
     match move next? {
         .Twice(picture) => outshine.vision.Patches.of(picture, picture)?
@@ -45,7 +45,7 @@ fn Decoded.pair(d: Decoded) -> outshine.vision.Patches fails { outshine.Error } 
     }
 }
 
-fn Library.refuses(l: Library, files: [(Media, str)], max_tokens: u64) -> bool
+priv fn Library.refuses(l: Library, files: [(Media, str)], max_tokens: u64) -> bool
     needs { outshine.Ids, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process }
 {
     match move try l.open(files, max_tokens) {
@@ -59,12 +59,12 @@ fn Library.refuses(l: Library, files: [(Media, str)], max_tokens: u64) -> bool
 }
 
 /// Whether videos left nothing in the directory of this test.
-fn Library.is_clean(l: Library) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Library.is_clean(l: Library) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.list(l.temporary)?.is_empty()
 }
 
 /// Whether nothing of these is left to encode.
-fn Library.knows(l: Library, files: [(Media, str)]) -> bool
+priv fn Library.knows(l: Library, files: [(Media, str)]) -> bool
     needs { outshine.Ids, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
     let (attachments, readers) = l.open(files, 0)?
@@ -150,10 +150,10 @@ test "an image becomes one pair of frames" {
 }
 
 /// The first red value of a frame of the video `clip.mp4`, whose frames get lighter by 7 each.
-fn lightness(frame: u64) -> f32 { (frame * 7).to_f32() / 127.5 - 1.0 }
+priv fn lightness(frame: u64) -> f32 { (frame * 7).to_f32() / 127.5 - 1.0 }
 
 /// Takes the pairs of `clip.mp4` and `still.mp4`.
-fn Attachments.take_videos(mut a: Attachments) needs { std.test.Asserts } fails { outshine.Error } {
+priv fn Attachments.take_videos(mut a: Attachments) needs { std.test.Asserts } fails { outshine.Error } {
     let .Some((_, clip)) = move a.next() else { fail .Failed("no video") }
     defer clip.close()
     assert clip.tokens == 3 * 20
@@ -222,7 +222,7 @@ test "a PDF becomes its text and a picture of each page, and leaves nothing behi
 }
 
 /// Takes the pages of `pages.pdf`, and its second page alone.
-fn Attachments.take_pages(mut a: Attachments) needs { std.test.Asserts } fails { outshine.Error } {
+priv fn Attachments.take_pages(mut a: Attachments) needs { std.test.Asserts } fails { outshine.Error } {
     let .Some((_, whole)) = move a.next() else { fail .Failed("no PDF") }
     defer whole.close()
     let second: Vec<Piece> = [
@@ -247,7 +247,7 @@ fn Attachments.take_pages(mut a: Attachments) needs { std.test.Asserts } fails {
 }
 
 /// Takes one pair of the next video, and what features it makes of that.
-fn Attachments.cut_off(mut a: Attachments) -> MediaFeatures needs { std.test.Asserts } fails { outshine.Error } {
+priv fn Attachments.cut_off(mut a: Attachments) -> MediaFeatures needs { std.test.Asserts } fails { outshine.Error } {
     let .Some((_, clip)) = move a.next() else { fail .Failed("no video") }
     assert (try clip.pair()).is_ok()
     clip.into_features(4)?

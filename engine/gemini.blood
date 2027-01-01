@@ -400,7 +400,7 @@ priv fn Function.into_tool(move f: Function, is_strict: bool) -> outshine.messag
 }
 
 /// The fields of Google's schemas that have two words.
-const SCHEMA_FIELDS: [str; 10] = [
+priv const SCHEMA_FIELDS: [str; 10] = [
     "additionalProperties", "anyOf", "maxItems", "maxLength", "maxProperties"
     "minItems", "minLength", "minProperties", "prefixItems", "propertyOrdering"
 ]

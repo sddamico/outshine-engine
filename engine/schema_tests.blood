@@ -1,12 +1,12 @@
 namespace outshine.schema
 
 /// JSON with `'` for its quotes.
-fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text.replace("'", "\""))? }
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text.replace("'", "\""))? }
 
-fn grammar(schema: str) -> outshine.grammar.Grammar fails { outshine.Error, std.json.Bad } { compile(json(schema)?)? }
+priv fn grammar(schema: str) -> outshine.grammar.Grammar fails { outshine.Error, std.json.Bad } { compile(json(schema)?)? }
 
 /// Whether `text` can be written to its end, and then ends.
-fn takes(g: outshine.grammar.Grammar, text: str) -> bool {
+pub fn takes(g: outshine.grammar.Grammar, text: str) -> bool {
     let reading = g.start()
     for i in 0..text.len() {
         let .Some(next) = g.read(reading, std.bytes.of_str(text)[i..i + 1]) else { return false }
@@ -150,13 +150,13 @@ test "a strict call has its parameters" {
 }
 
 /// Whether `amount` is within what `schema` has in `least` and `most`.
-fn is_within(schema: std.json.Value, least: str, most: str, amount: f64) -> bool {
+priv fn is_within(schema: std.json.Value, least: str, most: str, amount: f64) -> bool {
     !(schema.get_view(least) is .Some(limit) && amount < (limit.as_f64() ?? 0.0))
         && !(schema.get_view(most) is .Some(limit) && amount > (limit.as_f64() ?? 0.0))
 }
 
 /// Whether `value` is one of `schema`, by the words of the standard.
-fn is_valid(schema: std.json.Value, value: std.json.Value) -> bool {
+pub fn is_valid(schema: std.json.Value, value: std.json.Value) -> bool {
     if schema.get_view("anyOf") is .Some(choices) { return items_of(choices).any({ choice => is_valid(choice, value) }) }
     if schema.get_view("enum") is .Some(all) { return items_of(all).contains(value) }
     if schema.get_view("type") is .Some(kinds) && kinds.is_array() {
@@ -177,7 +177,7 @@ fn is_valid(schema: std.json.Value, value: std.json.Value) -> bool {
     }
 }
 
-fn has_valid_fields(schema: std.json.Value, value: std.json.Value) -> bool {
+priv fn has_valid_fields(schema: std.json.Value, value: std.json.Value) -> bool {
     let .Some(.Object { keys, values }) = schema.get_view("properties") else { return false }
     let known: u64 = 0
     for i in 0..keys.len() {
@@ -192,7 +192,7 @@ fn has_valid_fields(schema: std.json.Value, value: std.json.Value) -> bool {
 }
 
 /// A schema of about `depth` levels.
-fn draw_schema(mut t: std.Tape, depth: u64) -> str {
+priv fn draw_schema(mut t: std.Tape, depth: u64) -> str {
     match t.pick(if depth == 0 { 5 } else { 8 }) {
         0 => "{\"type\":\"string\",\"minLength\":${t.pick(3)},\"maxLength\":${3 + t.pick(3)}}"
         1 => "{\"type\":\"integer\",\"minimum\":${t.pick(50)},\"maximum\":${50 + t.pick(500)}}"
@@ -217,7 +217,7 @@ fn draw_schema(mut t: std.Tape, depth: u64) -> str {
 
 /// Something that `g` takes from its start to its end, by the choices of `t`. Some of it comes in
 /// `pieces` of several bytes, as tokens do. None if there is a dead end.
-fn written(g: outshine.grammar.Grammar, mut t: std.Tape, pieces: [str]) -> Option<str> {
+priv fn written(g: outshine.grammar.Grammar, mut t: std.Tape, pieces: [str]) -> Option<str> {
     let reading = g.start()
     let text: Vec<u8> = []
     // Bytes that end what is open come more often than others, so that it ends.

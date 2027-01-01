@@ -2,31 +2,31 @@
 namespace outshine.pdf
 
 /// Pages of one PDF that a request can have.
-const MAX_PAGES: u64 = 100
+priv const MAX_PAGES: u64 = 100
 
 /// Pixels per inch of a page at most. Most pages have fewer, to fit `Media.max_tokens`.
-const MAX_RESOLUTION: f64 = 150.0
+priv const MAX_RESOLUTION: f64 = 150.0
 
 /// Points per inch, in which PDFs measure.
-const POINTS: f64 = 72.0
+priv const POINTS: f64 = 72.0
 
 /// In seconds, for all programs that read the PDFs of a request. A scanned page can take one.
-const TIME_LIMIT: u64 = 120
+priv const TIME_LIMIT: u64 = 120
 
 /// The same in nanoseconds.
-const ALL_TIME: u64 = TIME_LIMIT * 1_000_000_000
+pub const ALL_TIME: u64 = TIME_LIMIT * 1_000_000_000
 
 /// Bytes of memory that a program can use.
-const MEMORY: u64 = 2 << 30
+priv const MEMORY: u64 = 2 << 30
 
 /// Bytes that a program can write, which is more than the largest page and any text that fits a context.
-const OUTPUT: u64 = 16 << 20
+priv const OUTPUT: u64 = 16 << 20
 
 /// Pictures of pages in memory that wait for the encoder, 4 MiB each.
-const READ_AHEAD: u64 = 2
+priv const READ_AHEAD: u64 = 2
 
 /// The exit code of `prlimit` if there is no such program.
-const NO_PROGRAM: u8 = 127
+priv const NO_PROGRAM: u8 = 127
 
 /// Which pages of a PDF the model gets. They count from 1.
 @derive(Copy, Eq, Hash, Show, std.Json)
@@ -43,14 +43,14 @@ pub fn Pages.validate(p: Pages) fails { outshine.Error } {
 }
 
 /// The last page that has to be looked at, one more than a request can have.
-fn Pages.end(p: Pages) -> u64 {
+priv fn Pages.end(p: Pages) -> u64 {
     let most = p.first.saturating_add(MAX_PAGES)
     std.num.min(std.num.min(p.last ?? most, most), std.i32.MAX.to_u64())
 }
 
 /// A page, with the size in pixels that its picture gets.
 @derive(Copy, Eq, Show)
-struct Page {
+priv struct Page {
     number: u64
     height: u32
     width: u32
@@ -59,17 +59,17 @@ struct Page {
 }
 
 /// A PDF in a directory of its own, and the nanoseconds that are left to read it.
-linear struct Document {
+priv linear struct Document {
     workdir: outshine.programs.Workdir
     left: u64
 }
 
-fn Document.close(move d: Document) needs { std.Log, std.sys.Fs } {
+pub fn Document.close(move d: Document) needs { std.Log, std.sys.Fs } {
     let Document { workdir, .. } = d
     workdir.close()
 }
 
-fn Document.run(mut d: Document, program: str, move args: Vec<str>) -> Vec<u8>
+pub fn Document.run(mut d: Document, program: str, move args: Vec<str>) -> Vec<u8>
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
     let limited: Vec<str> = ["--as=$MEMORY", "--fsize=$OUTPUT", program.clone()]
@@ -94,7 +94,7 @@ fn Document.run(mut d: Document, program: str, move args: Vec<str>) -> Vec<u8>
     }
 }
 
-fn Document.pages(mut d: Document, pages: Pages) -> Vec<Page>
+pub fn Document.pages(mut d: Document, pages: Pages) -> Vec<Page>
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
     let output = d.run("pdfinfo", ["-enc", "UTF-8", "-f", "1", "-l", "${pages.end()}", d.workdir.input.clone()])?
@@ -103,7 +103,7 @@ fn Document.pages(mut d: Document, pages: Pages) -> Vec<Page>
 
 /// Those of `pages` that the PDF has, by what `pdfinfo` says about it. The lines on the pages come
 /// after all that the PDF itself can spell.
-fn chosen(info: str, pages: Pages) -> Vec<Page> fails { outshine.Error } {
+priv fn chosen(info: str, pages: Pages) -> Vec<Page> fails { outshine.Error } {
     let count: u64 = 0
     let sizes: Map<u64, (f64, f64)> = .new()
     let turned: Map<u64, bool> = .new()
@@ -138,13 +138,13 @@ fn chosen(info: str, pages: Pages) -> Vec<Page> fails { outshine.Error } {
 }
 
 /// The most pixels that a side of `points` gets. 0 for one that no page has.
-fn pixels(points: f64) -> u32 {
+priv fn pixels(points: f64) -> u32 {
     if !(points > 0.0 && points < 1e6) { return 0 }
     std.f64.ceil(points * MAX_RESOLUTION / POINTS).to_u32()
 }
 
 /// The text of each page.
-fn Document.texts(mut d: Document, pages: [Page]) -> Vec<str>
+pub fn Document.texts(mut d: Document, pages: [Page]) -> Vec<str>
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
     let (first, last) = (pages[0].number, pages[pages.len() - 1].number)
@@ -158,7 +158,7 @@ fn Document.texts(mut d: Document, pages: [Page]) -> Vec<str>
     [text.trim() for text in texts]
 }
 
-fn Document.picture(mut d: Document, page: Page) -> outshine.vision.Picture
+pub fn Document.picture(mut d: Document, page: Page) -> outshine.vision.Picture
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { outshine.Error }
 {
     let (x, y) = if page.is_turned { (page.height, page.width) } else { (page.width, page.height) }

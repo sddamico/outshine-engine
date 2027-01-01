@@ -10,7 +10,7 @@ pub enum Dtype {
     F8E8M0
 }
 
-fn Dtype.named(name: str) -> Option<Dtype> {
+priv fn Dtype.named(name: str) -> Option<Dtype> {
     match name {
         "F32" => .Some(.F32)
         "BF16" => .Some(.Bf16)
@@ -22,7 +22,7 @@ fn Dtype.named(name: str) -> Option<Dtype> {
     }
 }
 
-fn Dtype.bytes(d: Dtype) -> u64 {
+priv fn Dtype.bytes(d: Dtype) -> u64 {
     match d {
         .F32 => 4
         .Bf16 | .F16 => 2
@@ -39,7 +39,7 @@ pub struct TensorInfo {
     pub end: u64
 }
 
-struct Shard {
+priv struct Shard {
     path: str
     base: u64
     size: u64
@@ -48,8 +48,8 @@ struct Shard {
 
 /// Bytes of a tensor that a thread copies at a time, and those that it reads before it hands them to
 /// the GPU, few enough to stay in its cache.
-const SHARE: u64 = 4 << 20
-const PART: u64 = 256 << 10
+priv const SHARE: u64 = 4 << 20
+priv const PART: u64 = 256 << 10
 
 pub struct Checkpoint {
     priv shards: Map<str, Shard>
@@ -57,14 +57,14 @@ pub struct Checkpoint {
     priv index: Map<str, str>
 }
 
-fn numbers(v: std.json.Value) -> Option<Vec<u64>> {
+priv fn numbers(v: std.json.Value) -> Option<Vec<u64>> {
     let .List { items } = v else { return .None }
     let ns: Vec<u64> = Vec.with_capacity(items.len())
     for i in 0..items.len() { ns.push(items[i].as_u64()?) }
     .Some(ns)
 }
 
-fn tensor(key: str, t: std.json.Value) -> TensorInfo fails { outshine.Error } {
+priv fn tensor(key: str, t: std.json.Value) -> TensorInfo fails { outshine.Error } {
     let none: std.json.Value = .Null
     let .Some(name) = (t.get_view("dtype") ?? none).as_str_view() else { fail .Failed("no dtype in $key") }
     let .Some(dtype) = Dtype.named(name) else { fail .Failed("unsupported dtype $name in $key") }
@@ -99,7 +99,7 @@ pub fn tensors(header: [u8], size: u64) -> Map<str, TensorInfo> fails { outshine
     tensors
 }
 
-fn Shard.open(path: str) -> Shard needs { std.sys.Fs } fails { outshine.Error, std.sys.IoError } {
+priv fn Shard.open(path: str) -> Shard needs { std.sys.Fs } fails { outshine.Error, std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
@@ -145,15 +145,15 @@ pub fn Checkpoint.open(root: str) -> Checkpoint needs { std.sys.Fs } fails { out
 }
 
 @derive(std.Json)
-struct Index { weight_map: Map<str, str> }
+priv struct Index { pub weight_map: Map<str, str> }
 
-fn unusable(path: str, why: str) -> outshine.Error {
+priv fn unusable(path: str, why: str) -> outshine.Error {
     .Failed("cannot use $path, which may not be downloaded completely: $why")
 }
 
 pub fn Checkpoint.has(c: Checkpoint, name: str) -> bool { c.index.contains(name) }
 
-fn Checkpoint.shard_of(c: Checkpoint, name: str) -> view Shard fails { outshine.Error } {
+priv fn Checkpoint.shard_of(c: Checkpoint, name: str) -> view Shard fails { outshine.Error } {
     let .Some(file) = c.index.get_view(name) else { fail .Failed("missing tensor $name") }
     let .Some(shard) = c.shards.get_view(file) else { fail .Failed("missing shard $file") }
     shard
@@ -167,13 +167,13 @@ pub fn Checkpoint.info(c: Checkpoint, name: str) -> view TensorInfo fails { outs
 }
 
 /// Where a tensor is in the file of its shard.
-struct Place {
+priv struct Place {
     path: str
     start: u64
     length: u64
 }
 
-fn Checkpoint.place(c: Checkpoint, name: str) -> Place fails { outshine.Error } {
+priv fn Checkpoint.place(c: Checkpoint, name: str) -> Place fails { outshine.Error } {
     let t = c.info(name)?
     let shard = c.shard_of(name)?
     Place { path: shard.path.clone(), start: shard.base + t.start, length: t.end - t.start }
@@ -189,7 +189,7 @@ pub fn Checkpoint.read(c: Checkpoint, name: str) -> Vec<u8> needs { std.sys.Fs }
     } catch { std.sys.IoError { path: _, kind } => fail unreadable(name, kind) }
 }
 
-fn unreadable(name: str, kind: std.sys.IoKind) -> outshine.Error { .Failed("cannot read $name: ${kind.message()}") }
+priv fn unreadable(name: str, kind: std.sys.IoKind) -> outshine.Error { .Failed("cannot read $name: ${kind.message()}") }
 
 /// Copies a tensor to a buffer of its own. Several threads read it, as one alone reads slower than the
 /// GPU takes it.
@@ -212,7 +212,7 @@ pub fn Checkpoint.upload(
 }
 
 /// Copies the bytes from `from` up to `to` of the tensor that starts at `start`.
-fn copy(file: std.os.Fd, start: u64, buffer: outshine.gpu.Buffer, from: u64, to: u64)
+priv fn copy(file: std.os.Fd, start: u64, buffer: outshine.gpu.Buffer, from: u64, to: u64)
     needs { outshine.gpu.Kernels, std.sys.Fs } fails { outshine.Error }
 {
     let part: std.bytes.Bytes = .with_capacity(PART)

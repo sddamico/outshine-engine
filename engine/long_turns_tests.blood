@@ -6,10 +6,10 @@
 namespace outshine.turns
 
 /// Bytes of a tool result. Short ones make many messages, as in real sessions.
-const RESULT: u64 = 2 << 10
+priv const RESULT: u64 = 2 << 10
 
 /// One step of an agent: it thinks, says something, calls a tool and gets a result.
-struct Step {
+priv struct Step {
     id: str
     reasoning: str
     text: str
@@ -17,12 +17,12 @@ struct Step {
     result: str
 }
 
-fn string(text: str) -> std.json.Value { .Str(text.clone()) }
+priv fn string(text: str) -> std.json.Value { .Str(text.clone()) }
 
-fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value { outshine.json.object(move fields) }
+priv fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value { outshine.json.object(move fields) }
 
 /// Steps whose results are pieces of `text`, about `bytes` bytes in all.
-fn steps(text: str, bytes: u64) -> Vec<Step> {
+priv fn steps(text: str, bytes: u64) -> Vec<Step> {
     let lines = text.lines()
     let steps: Vec<Step> = []
     let (at, total): (u64, u64) = (0, 0)
@@ -50,10 +50,10 @@ fn steps(text: str, bytes: u64) -> Vec<Step> {
     steps
 }
 
-fn property(type: str) -> std.json.Value { object([("type", .Str(type.clone()))]) }
+priv fn property(type: str) -> std.json.Value { object([("type", .Str(type.clone()))]) }
 
 /// Twenty tools, whose schemas go in the field `schema`.
-fn tools(schema: str) -> Vec<std.json.Value> {
+priv fn tools(schema: str) -> Vec<std.json.Value> {
     let described: Vec<str> = Vec.filled(40, "Reads a part of a file. ")
     Vec.from_fn(20, { i => object([
         ("name", .Str(if i == 0 { "Read" } else { "Tool$i" }))
@@ -70,25 +70,25 @@ fn tools(schema: str) -> Vec<std.json.Value> {
     ]) })
 }
 
-fn system() -> std.json.Value {
+priv fn system() -> std.json.Value {
     .Str(std.text.join(Vec.filled(400, "You are a coding agent. Be brief and exact.\n"), ""))
 }
 
-fn base64(text: str) -> str {
+priv fn base64(text: str) -> str {
     let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(text.len(), .Standard), 0)
     let _ = std.enc.base64_encode_into(std.bytes.of_str(text), .Standard, mut out)
     std.text.from_utf8(out) ?? ""
 }
 
-fn signature(step: Step) -> str { "glimmer-reasoning.v1:${base64(step.reasoning)}" }
+priv fn signature(step: Step) -> str { "glimmer-reasoning.v1:${base64(step.reasoning)}" }
 
-fn said(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
+priv fn said(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
     object([("role", .Str(role.clone())), ("content", outshine.json.list(move content))])
 }
 
-const TASK: str = "Review this project."
+priv const TASK: str = "Review this project."
 
-fn messages_body(steps: [Step]) -> Vec<u8> {
+priv fn messages_body(steps: [Step]) -> Vec<u8> {
     let messages: Vec<std.json.Value> = [said("user", [object([("type", .Str("text")), ("text", .Str(TASK))])])]
     for step in steps {
         messages.push(said("assistant", [
@@ -111,7 +111,7 @@ fn messages_body(steps: [Step]) -> Vec<u8> {
     ]).encode())
 }
 
-fn responses_body(steps: [Step]) -> Vec<u8> {
+priv fn responses_body(steps: [Step]) -> Vec<u8> {
     let input: Vec<std.json.Value> = [object([("role", .Str("user")), ("content", .Str(TASK))])]
     for step in steps {
         input.push(object([
@@ -142,11 +142,11 @@ fn responses_body(steps: [Step]) -> Vec<u8> {
     ]).encode())
 }
 
-fn parts(role: str, move parts: Vec<std.json.Value>) -> std.json.Value {
+priv fn parts(role: str, move parts: Vec<std.json.Value>) -> std.json.Value {
     object([("role", .Str(role.clone())), ("parts", outshine.json.list(move parts))])
 }
 
-fn gemini_body(steps: [Step]) -> Vec<u8> {
+priv fn gemini_body(steps: [Step]) -> Vec<u8> {
     let contents: Vec<std.json.Value> = [parts("user", [object([("text", .Str(TASK))])])]
     for step in steps {
         contents.push(parts("model", [
@@ -168,12 +168,12 @@ fn gemini_body(steps: [Step]) -> Vec<u8> {
     ]).encode())
 }
 
-fn report(name: str, ns: u64) needs { std.sys.Stdio } {
+priv fn report(name: str, ns: u64) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("$name: ${ns / 1000} us")
 }
 
 /// Runs `run` seven times and reports the median.
-fn time<T>(name: str, run: () -> T fails E) -> T needs { std.sys.Clock, std.sys.Stdio } fails E {
+priv fn time<T>(name: str, run: () -> T fails E) -> T needs { std.sys.Clock, std.sys.Stdio } fails E {
     let times: Vec<u64> = []
     let started = std.sys.Clock.now()
     let last = run()?
@@ -188,7 +188,7 @@ fn time<T>(name: str, run: () -> T fails E) -> T needs { std.sys.Clock, std.sys.
     last
 }
 
-fn prepare(body: [u8]) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
+priv fn prepare(body: [u8]) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
     outshine.messages.Request.parse(body)?.prepare(.{ temperature: 0.0 })?.0
 }
 

@@ -2,8 +2,8 @@ namespace bpe
 
 /// How the text is split before the merges, the only way that `Tokenizer.encode` knows.
 /// `%` stands for the pattern.
-const PRE_TOKENIZER: str = r#"{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":%},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]}"#
-const DECODER: str = r#"{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}"#
+priv const PRE_TOKENIZER: str = r#"{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":%},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]}"#
+priv const DECODER: str = r#"{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}"#
 
 /// Reads a `tokenizer.json`. It refuses settings that `Tokenizer` doesn't follow.
 pub fn Tokenizer.parse(json: [u8]) -> Tokenizer fails { Error } {

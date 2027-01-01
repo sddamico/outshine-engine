@@ -3,11 +3,11 @@
 namespace outshine.properties
 
 /// The field of a request with its messages.
-fn list(api: outshine.followup.Api) -> str {
+priv fn list(api: outshine.followup.Api) -> str {
     match api { .Messages | .Completions => "messages", .Responses => "input", .Gemini => "contents" }
 }
 
-fn prepared(
+priv fn prepared(
     api: outshine.followup.Api,
     body: [u8],
     move begun: Option<outshine.messages.Begun> = .None,
@@ -22,14 +22,14 @@ fn prepared(
 }
 
 /// A request with its prompt.
-struct Asking {
+priv struct Asking {
     prepared: outshine.messages.Prepared
     text: str
     /// Whether only the rest of an earlier one was read.
     is_followup: bool = false
 }
 
-fn asking(
+priv fn asking(
     p: outshine.prompt.Prompt,
     api: outshine.followup.Api,
     body: [u8],
@@ -42,7 +42,7 @@ fn asking(
 }
 
 /// The same, read from where one of the `earlier` requests ends that `body` repeats.
-fn asking_after(
+priv fn asking_after(
     p: outshine.prompt.Prompt,
     mut earlier: outshine.followup.Earlier,
     api: outshine.followup.Api,
@@ -63,7 +63,7 @@ fn asking_after(
 
 /// Whatever came before, a request is refused with the same words or means the same. It also has
 /// the same calls forgotten first.
-fn same_after(
+priv fn same_after(
     p: outshine.prompt.Prompt,
     mut earlier: outshine.followup.Earlier,
     api: outshine.followup.Api,
@@ -93,7 +93,7 @@ fn same_after(
 }
 
 /// The control tokens among `ids`.
-fn control(p: outshine.prompt.Prompt, ids: [u32]) -> Vec<str> fails { outshine.Error } {
+priv fn control(p: outshine.prompt.Prompt, ids: [u32]) -> Vec<str> fails { outshine.Error } {
     let first = p.token("<|begin_of_text|>")?
     [p.decode([id]) for id in ids if id >= first]
 }
@@ -144,7 +144,7 @@ pub fn request(
 }
 
 /// The request whose tokens Gemini's `countTokens` counts for `body` between two texts.
-fn counted(before: str, body: [u8], after: str) -> std.bytes.Bytes {
+priv fn counted(before: str, body: [u8], after: str) -> std.bytes.Bytes {
     let bytes: std.bytes.Bytes = .new()
     bytes.push_str(before)
     bytes.push_bytes(body)
@@ -155,7 +155,7 @@ fn counted(before: str, body: [u8], after: str) -> std.bytes.Bytes {
 /// Tokens as a model could sample them. The tokenizer encodes `text` in pieces that end at
 /// each `\u{1}`, and control tokens can be spelled out. Bytes that are no UTF-8 become the
 /// tokens of single bytes.
-fn sampled(
+priv fn sampled(
     p: outshine.prompt.Prompt,
     text: [u8],
 ) -> Vec<u32> needs { std.tasks.Tasks } fails { outshine.Error } {
@@ -179,7 +179,7 @@ fn sampled(
 
 /// GPT-2's alphabet has a letter for each byte. Those that no UTF-8 starts with, or only
 /// goes on with, are Latin letters or follow them.
-fn byte_token(p: outshine.prompt.Prompt, byte: u8) -> u32 fails { outshine.Error } {
+priv fn byte_token(p: outshine.prompt.Prompt, byte: u8) -> u32 fails { outshine.Error } {
     let code = byte.to_u32()
     let letter = ""
     letter.push_scalar(if code == 0xad { 0x143 } else if code <= 0xa0 { code - 0x7f + 0x121 } else { code })
@@ -188,13 +188,13 @@ fn byte_token(p: outshine.prompt.Prompt, byte: u8) -> u32 fails { outshine.Error
 
 /// Assembles the blocks of a Messages stream, as Claude Code does.
 @derive(Default)
-struct Blocks {
+priv struct Blocks {
     blocks: Vec<outshine.messages.Block>
     is_open: bool
     arguments: str
 }
 
-fn Blocks.receive(mut c: Blocks, event: outshine.messages.Event) fails { outshine.Error } {
+priv fn Blocks.receive(mut c: Blocks, event: outshine.messages.Event) fails { outshine.Error } {
     match event {
         .ContentBlockStart { index, content_block } => {
             outshine.ensure(!c.is_open && index == c.blocks.len()) { "$event in another block" }?
@@ -236,7 +236,7 @@ fn Blocks.receive(mut c: Blocks, event: outshine.messages.Event) fails { outshin
 }
 
 /// How the client got a reply.
-struct Received {
+priv struct Received {
     output: outshine.messages.Output
     events: Vec<outshine.messages.Event>
     /// The error that ended the reply, if any.
@@ -244,7 +244,7 @@ struct Received {
 }
 
 /// The reply `ids` as the engine hands it on.
-fn receive(
+priv fn receive(
     p: outshine.prompt.Prompt,
     ids: [u32],
     generation: outshine.messages.Generation,
@@ -328,7 +328,7 @@ pub fn reply(
     outshine.ensure(control(p, next.ids)? == control(p, cold.ids)?) { "the reply brings control tokens" }?
 }
 
-fn without_id(block: outshine.messages.Block) -> outshine.messages.Block {
+priv fn without_id(block: outshine.messages.Block) -> outshine.messages.Block {
     if block is .ToolUse { name, input, .. } {
         return .ToolUse { id: "", name: name.clone(), input: input.clone() }
     }
@@ -336,7 +336,7 @@ fn without_id(block: outshine.messages.Block) -> outshine.messages.Block {
 }
 
 /// A client and a server without the model: `live` holds what its KV cache would.
-struct Session {
+priv struct Session {
     api: outshine.followup.Api
     /// The fields of a request but for its conversation, which are JSON without braces.
     settings: str
@@ -348,7 +348,7 @@ struct Session {
 
 /// `reasoning` is what a Messages client asks to see of it. The others ask for a
 /// summary or for nothing, except that Chat Completions always has it.
-fn Session.new(api: outshine.followup.Api, reasoning: str) -> Session {
+pub fn Session.new(api: outshine.followup.Api, reasoning: str) -> Session {
     let shown = reasoning == "summarized"
     let summary = if shown { "\"auto\"" } else { "null" }
     let edit = """
@@ -398,11 +398,11 @@ fn Session.new(api: outshine.followup.Api, reasoning: str) -> Session {
 }
 
 /// The client's next request.
-fn Session.request(s: Session) -> str {
+pub fn Session.request(s: Session) -> str {
     "{\"${list(s.api)}\":${std.json.encode(s.conversation)},${s.settings}}"
 }
 
-fn Session.next_prompt(
+pub fn Session.next_prompt(
     mut s: Session,
     p: outshine.prompt.Prompt,
 ) -> (outshine.prompt.Transcript, outshine.messages.Generation) needs {
@@ -415,7 +415,7 @@ fn Session.next_prompt(
 }
 
 /// Adds a streamed reply to the conversation, and what the client says next.
-fn Session.receive(
+pub fn Session.receive(
     mut s: Session,
     p: outshine.prompt.Prompt,
     received: Received,
@@ -435,7 +435,7 @@ fn Session.receive(
 }
 
 /// What Codex sends after a reply: its items and the results of its calls.
-fn Session.codex(
+priv fn Session.codex(
     s: Session,
     events: [outshine.messages.Event],
 ) -> Vec<std.json.Value> needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
@@ -471,7 +471,7 @@ fn Session.codex(
 }
 
 /// What opencode sends after a reply: the assistant message and the results of its calls.
-fn Session.opencode(
+priv fn Session.opencode(
     s: Session,
     events: [outshine.messages.Event],
 ) -> Vec<std.json.Value> needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error } {
@@ -521,7 +521,7 @@ fn Session.opencode(
 }
 
 /// The events of a whole reply with those of its content.
-fn stream(content: [outshine.messages.Event]) -> Vec<outshine.messages.Event> {
+priv fn stream(content: [outshine.messages.Event]) -> Vec<outshine.messages.Event> {
     let usage = outshine.messages.Usage { input_tokens: 1, output_tokens: 0 }
     let events: Vec<outshine.messages.Event> = [
         .MessageStart { message: outshine.messages.Opening { id: "msg_1", usage } }
@@ -537,7 +537,7 @@ fn stream(content: [outshine.messages.Event]) -> Vec<outshine.messages.Event> {
 
 /// What Claude Code 2.1.355 sends after a reply: the assistant message and the results of
 /// its calls.
-fn claude_code(events: [outshine.messages.Event]) -> Vec<std.json.Value> fails { outshine.Error } {
+priv fn claude_code(events: [outshine.messages.Event]) -> Vec<std.json.Value> fails { outshine.Error } {
     let client: Blocks = std.Default.default()
     for event in events { client.receive(event)? }
     let blocks: Vec<std.json.Value> = []
@@ -570,7 +570,7 @@ fn claude_code(events: [outshine.messages.Event]) -> Vec<std.json.Value> fails {
 }
 
 /// The part of each chunk of a Gemini stream.
-fn gemini_parts(events: [outshine.messages.Event]) -> Vec<std.json.Value> {
+priv fn gemini_parts(events: [outshine.messages.Event]) -> Vec<std.json.Value> {
     let translator = outshine.gemini.Translator.new()
     let parts: Vec<std.json.Value> = []
     for event in events {
@@ -582,7 +582,7 @@ fn gemini_parts(events: [outshine.messages.Event]) -> Vec<std.json.Value> {
 }
 
 /// The parts of a Gemini reply that is not streamed.
-fn gemini_whole(blocks: [outshine.messages.Block]) -> std.json.Value {
+priv fn gemini_whole(blocks: [outshine.messages.Block]) -> std.json.Value {
     let reply = outshine.gemini.whole(.Result { message: outshine.messages.Reply {
         id: "msg_1"
         content: blocks.to_vec()
@@ -594,7 +594,7 @@ fn gemini_whole(blocks: [outshine.messages.Block]) -> std.json.Value {
 }
 
 /// What Gemini parts say, however their text is cut.
-fn wording(parts: std.json.Value) -> str {
+priv fn wording(parts: std.json.Value) -> str {
     let all = ""
     let last = ""
     for i in 0..parts.len() {
@@ -612,7 +612,7 @@ fn wording(parts: std.json.Value) -> str {
 }
 
 /// What Antigravity's CLI sends after a reply.
-fn antigravity(events: [outshine.messages.Event]) -> Vec<std.json.Value> {
+priv fn antigravity(events: [outshine.messages.Event]) -> Vec<std.json.Value> {
     let parts: Vec<std.json.Value> = []
     let results: Vec<std.json.Value> = []
     for part in move gemini_parts(events) {
@@ -638,12 +638,12 @@ fn antigravity(events: [outshine.messages.Event]) -> Vec<std.json.Value> {
     [message("model", "parts", parts), message("user", "parts", results)]
 }
 
-fn message(role: str, field: str, move items: Vec<std.json.Value>) -> std.json.Value {
+priv fn message(role: str, field: str, move items: Vec<std.json.Value>) -> std.json.Value {
     outshine.json.object([("role", .Str(role.clone())), (field.clone(), outshine.json.list(items))])
 }
 
 /// The arguments of a call as clients change them, which also fill in what the model left out.
-fn sent_back(name: str, arguments: std.json.Value) -> std.json.Value {
+priv fn sent_back(name: str, arguments: std.json.Value) -> std.json.Value {
     let written = reprinted(arguments)
     if name != "Edit" { return written }
     let .Object { keys, values } = written else { return written }
@@ -653,7 +653,7 @@ fn sent_back(name: str, arguments: std.json.Value) -> std.json.Value {
 }
 
 /// JavaScript and JSON in Go have one number type.
-fn reprinted(value: std.json.Value) -> std.json.Value {
+priv fn reprinted(value: std.json.Value) -> std.json.Value {
     match value {
         .Number => {
             let n = value.as_f64() ?? 0.0

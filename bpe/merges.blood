@@ -1,19 +1,19 @@
 namespace bpe
 
 /// Bits of an id, and of a rank, in a slot of `Merges`.
-const BITS: u64 = 21
+priv const BITS: u64 = 21
 /// More tokens or merges than this don't fit in a slot.
-const MOST: u64 = (1 << BITS) - 1
-const NO_SLOT: u64 = std.u64.MAX
+priv const MOST: u64 = (1 << BITS) - 1
+priv const NO_SLOT: u64 = std.u64.MAX
 /// The rank of tokens that don't merge.
-const NEVER: u32 = std.u32.MAX
+priv const NEVER: u32 = std.u32.MAX
 /// Instead of a place in a word.
-const NONE: u32 = std.u32.MAX
+priv const NONE: u32 = std.u32.MAX
 /// Tokens of a word up to which it's faster to look at all of them for the next merge.
-const FEW: u64 = 64
+priv const FEW: u64 = 64
 
 /// Which two tokens merge to one. The lowest rank goes first.
-struct Merges {
+priv struct Merges {
     /// The token of each byte.
     bytes: [u32; 256]
     /// Open addressing by a pair of tokens: the left one, the right one, and their rank.
@@ -26,7 +26,7 @@ struct Merges {
 
 /// `pairs` and what they make, in the order of their ranks. Of a pair that comes twice, the
 /// last one counts.
-fn Merges.from_pairs(bytes: [u32; 256], pairs: [u64], move made: Vec<u32>) -> Merges {
+pub fn Merges.from_pairs(bytes: [u32; 256], pairs: [u64], move made: Vec<u32>) -> Merges {
     let slots: Vec<u64> = Vec.filled(slots_for(pairs.len()), NO_SLOT)
     let mask = slots.len() - 1
     for rank in 0..pairs.len() {
@@ -43,7 +43,7 @@ fn Merges.from_pairs(bytes: [u32; 256], pairs: [u64], move made: Vec<u32>) -> Me
 }
 
 @inline
-fn pair_of(left: u32, right: u32) -> u64 { left.to_u64() << BITS | right.to_u64() }
+priv fn pair_of(left: u32, right: u32) -> u64 { left.to_u64() << BITS | right.to_u64() }
 
 @inline
 priv fn Merges.rank(m: Merges, left: u32, right: u32) -> u32 {
@@ -60,7 +60,7 @@ priv fn Merges.rank(m: Merges, left: u32, right: u32) -> u32 {
 }
 
 /// Memory to merge in, which words use one after the other.
-struct Merging {
+priv struct Merging {
     ids: Vec<u32>
     /// The rank of each token with the next one.
     ranks: Vec<u32>
@@ -70,18 +70,18 @@ struct Merging {
     next: std.BinaryHeap<std.Reverse<u64>>
 }
 
-fn Merging.new() -> Merging {
+pub fn Merging.new() -> Merging {
     Merging { ids: [], ranks: [], before: [], after: [], next: .new() }
 }
 
 /// Adds the tokens of `word`.
-fn Merges.push_ids(m: Merges, word: [u8], mut merging: Merging, mut ids: Vec<u32>) {
+pub fn Merges.push_ids(m: Merges, word: [u8], mut merging: Merging, mut ids: Vec<u32>) {
     m.start(word, mut merging)
     if word.len() <= FEW { m.merge_few(mut merging) } else { m.merge_many(mut merging) }
     ids.append_copy(merging.ids)
 }
 
-fn Merges.start(m: Merges, word: [u8], mut merging: Merging) {
+pub fn Merges.start(m: Merges, word: [u8], mut merging: Merging) {
     merging.ids.clear()
     merging.ranks.clear()
     for i in 0..word.len() {
@@ -90,7 +90,7 @@ fn Merges.start(m: Merges, word: [u8], mut merging: Merging) {
     }
 }
 
-fn Merges.merge_few(m: Merges, mut merging: Merging) {
+pub fn Merges.merge_few(m: Merges, mut merging: Merging) {
     let count = merging.ids.len()
     while true {
         let ids = merging.ids.view_of_mut()
@@ -118,7 +118,7 @@ fn Merges.merge_few(m: Merges, mut merging: Merging) {
 
 /// Merges in a time that grows little faster than the word. A list links the tokens that are
 /// left, and a heap has the merges by rank and place, also those that no longer hold.
-fn Merges.merge_many(m: Merges, mut merging: Merging) {
+pub fn Merges.merge_many(m: Merges, mut merging: Merging) {
     let count = merging.ids.len()
     merging.before.clear()
     merging.after.clear()

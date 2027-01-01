@@ -3,10 +3,10 @@
 // thresholds are Strata's, as Infernix has them, on tokens instead of words.
 namespace outshine.reasoning
 
-const CHECK: u64 = 512
-const WINDOW: u64 = 2048
-const HISTORY: u64 = 8192
-const PASSAGE: u64 = 16
+priv const CHECK: u64 = 512
+priv const WINDOW: u64 = 2048
+priv const HISTORY: u64 = 8192
+priv const PASSAGE: u64 = 16
 
 /// Whether at least a quarter of the last `WINDOW` tokens are in passages that `tokens` has
 /// three times or more.

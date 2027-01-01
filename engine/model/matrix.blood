@@ -27,7 +27,7 @@ pub struct Scratch {
     pub scales: outshine.gpu.Buffer
 }
 
-fn Scratch.encoded(s: Scratch) -> outshine.gpu.Encoded {
+pub fn Scratch.encoded(s: Scratch) -> outshine.gpu.Encoded {
     outshine.gpu.Encoded { packed: s.packed, scales: s.scales }
 }
 
@@ -111,13 +111,13 @@ pub fn Matrix.swizzled(m: Matrix) -> outshine.gpu.Buffer fails { outshine.Error 
     swizzled
 }
 
-fn Matrix.input_scale(m: Matrix) -> f32 fails { outshine.Error } {
+pub fn Matrix.input_scale(m: Matrix) -> f32 fails { outshine.Error } {
     let .Some(scale) = m.input_scale else { fail .Failed("expected an NVFP4 matrix with an activation scale") }
     scale
 }
 
 /// Its product with activations that its input scale encoded.
-fn Matrix.tiled(m: Matrix) -> outshine.gpu.TiledMatrix fails { outshine.Error } {
+pub fn Matrix.tiled(m: Matrix) -> outshine.gpu.TiledMatrix fails { outshine.Error } {
     outshine.gpu.TiledMatrix {
         weight: m.weight,
         swizzled: m.swizzled()?,
@@ -126,7 +126,7 @@ fn Matrix.tiled(m: Matrix) -> outshine.gpu.TiledMatrix fails { outshine.Error } 
 }
 
 /// Its product with BF16 activations.
-fn Matrix.product(m: Matrix, out: outshine.gpu.Buffer) -> outshine.gpu.Product fails { outshine.Error } {
+pub fn Matrix.product(m: Matrix, out: outshine.gpu.Buffer) -> outshine.gpu.Product fails { outshine.Error } {
     outshine.gpu.Product { weight: m.weight, scales: m.scales()?, global: m.global, out }
 }
 
@@ -151,7 +151,7 @@ pub fn Matrix.forward(
 
 /// Multiplies `n` activation rows. W4A16 matrices are expanded into `dense` with the same BF16
 /// rounding as the decode GEMV, then multiplied in one BF16 GEMM.
-fn Matrix.forward_rows(
+pub fn Matrix.forward_rows(
     m: Matrix,
     gpu: outshine.gpu.Gpu,
     x: outshine.gpu.Buffer,
@@ -189,15 +189,15 @@ pub fn Matrix.with_swizzled_scales(m: Matrix, gpu: outshine.gpu.Gpu, mut memory:
     Matrix { swizzled: .Some(swizzled), ..m }
 }
 
-fn Matrix.multiplies_terms(m: Matrix, n: u64) -> bool {
+pub fn Matrix.multiplies_terms(m: Matrix, n: u64) -> bool {
     n > 16 && m.input_scale.is_none() && m.swizzled.is_some()
 }
 
-fn Matrix.multiplies_packed(m: Matrix, n: u64) -> bool {
+pub fn Matrix.multiplies_packed(m: Matrix, n: u64) -> bool {
     n <= 16 && m.input_scale.is_none() && m.format == .Nvfp4
 }
 
-fn Matrix.dense_into(m: Matrix, gpu: outshine.gpu.Gpu, out: outshine.gpu.Buffer)
+priv fn Matrix.dense_into(m: Matrix, gpu: outshine.gpu.Gpu, out: outshine.gpu.Buffer)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     m.expand(gpu, m.weight, m.scales()?, out)?
@@ -217,7 +217,7 @@ pub fn Matrix.dense_through(m: Matrix, gpu: outshine.gpu.Gpu, staging: Scratch, 
     m.expand(gpu, staging.packed, staging.scales, out)?
 }
 
-fn Matrix.expand(
+priv fn Matrix.expand(
     m: Matrix,
     gpu: outshine.gpu.Gpu,
     weight: outshine.gpu.Buffer,

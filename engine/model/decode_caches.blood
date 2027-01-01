@@ -23,22 +23,22 @@ pub fn Model.release_decode_caches(mut m: Model) needs { outshine.gpu.Kernels } 
     outshine.gpu.Memory.close(move caches)
 }
 
-fn Model.has_room(m: Model, bytes: u64) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
+priv fn Model.has_room(m: Model, bytes: u64) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
     m.gpu.free_bytes()? >= bytes + DECODE_CACHE_HEADROOM
 }
 
 /// A flag that the packers set on the GPU when weights do not fit their format.
-fn unset(mut memory: outshine.gpu.Memory) -> outshine.gpu.Buffer
+priv fn unset(mut memory: outshine.gpu.Memory) -> outshine.gpu.Buffer
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     memory.upload([0, 0, 0, 0])?
 }
 
-fn is_unset(flag: outshine.gpu.Buffer) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
+priv fn is_unset(flag: outshine.gpu.Buffer) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
     std.bytes.load_u32_le(flag.read(4)?, 0) == 0
 }
 
-fn Model.cache_down_weights(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+priv fn Model.cache_down_weights(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
     let bytes: u64 = 0
     for l in m.layers {
         if l.down.rows != 6656 || l.down.cols != 19968 || l.down.packed_scales.is_none() { return }
@@ -56,7 +56,7 @@ fn Model.cache_down_weights(mut m: Model) needs { outshine.gpu.Work } fails { ou
 }
 
 /// Whether the down weights have the form that this needs.
-fn Model.cache_radix_down(mut m: Model) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
+priv fn Model.cache_radix_down(mut m: Model) -> bool needs { outshine.gpu.Kernels } fails { outshine.Error } {
     let memory = outshine.gpu.Memory.new()
     errdefer outshine.gpu.Memory.close(move memory)
     let invalid = unset(mut memory)?
@@ -71,7 +71,7 @@ fn Model.cache_radix_down(mut m: Model) -> bool needs { outshine.gpu.Kernels } f
     true
 }
 
-fn Model.cache_gate_up_scales(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+priv fn Model.cache_gate_up_scales(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
     let bytes: u64 = 0
     for l in m.layers {
         for x in [l.up, l.mlp_gate] {
@@ -89,7 +89,7 @@ fn Model.cache_gate_up_scales(mut m: Model) needs { outshine.gpu.Work } fails { 
     std.Log.info("cached nibble gate/up scales", [.Uint("bytes", bytes)])
 }
 
-fn Model.cache_gate_up_weights(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+priv fn Model.cache_gate_up_weights(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
     let bytes = m.layers.len() * outshine.gpu.RADIX_PAIR_BYTES
     if m.layers.any({ l => l.gate_up_nibble.is_none() }) || !m.has_room(bytes)? { return }
     let memory = outshine.gpu.Memory.new()
@@ -110,7 +110,7 @@ fn Model.cache_gate_up_weights(mut m: Model) needs { outshine.gpu.Work } fails {
     std.Log.info("cached radix-15 gate/up weights", [.Uint("bytes", bytes)])
 }
 
-fn Model.cache_head_scales(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
+pub fn Model.cache_head_scales(mut m: Model) needs { outshine.gpu.Work } fails { outshine.Error } {
     let head = m.head
     if head.input_scale.is_some() || head.format != .Nvfp4 || head.cols != outshine.gpu.HEAD_COLS
         || head.rows < outshine.gpu.HEAD_MIN_ROWS

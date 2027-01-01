@@ -4,16 +4,16 @@ namespace outshine.draft
 /// How sharply lattice scores are read as the probabilities of a step's candidates, and how much
 /// of the noise of the target's draw for that step counts with them. Fitted to the drafts
 /// accepted in recorded coding sessions.
-const SHARPNESS: f32 = 0.7
+priv const SHARPNESS: f32 = 0.7
 
-const COUPLING: f32 = 0.5
+priv const COUPLING: f32 = 0.5
 
 /// One drafted block as the GPU leaves it, in words of four bytes. Step `s` proposes `top_k`
 /// candidates for the token `s` places after the anchor's successor. A candidate's logit is its
 /// head score and what the selector adds after the candidate before it. Before step 0 there is only
 /// the anchor, as candidate 0.
 @derive(Copy)
-struct Lattice {
+priv struct Lattice {
     /// Candidates and then their scores, both `[block, top_k]`, and the transitions
     /// `[block, previous top_k, top_k]`.
     words: view [u8]
@@ -23,19 +23,19 @@ struct Lattice {
     top_k: u64
 }
 
-fn Lattice.candidate(l: Lattice, step: u64, i: u64) -> u32 {
+pub fn Lattice.candidate(l: Lattice, step: u64, i: u64) -> u32 {
     std.bytes.load_u32_le(l.words, 4 * (step * l.top_k + i))
 }
 
 /// Float `at` of those after the candidates.
 @inline
-fn Lattice.score(l: Lattice, at: u64) -> f32 {
+priv fn Lattice.score(l: Lattice, at: u64) -> f32 {
     std.f32.from_bits(std.bytes.load_u32_le(l.words, 4 * (l.block * l.top_k + at)))
 }
 
 /// Adds the part of the logits of `step`'s candidates that no predecessor changes, scaled for
 /// `push_paths`; `noise` is what the target's draw for it adds to a token's logit.
-fn Lattice.push_own(l: Lattice, mut own: Vec<f32>, step: u64, noise: (u64, u32) -> f32) {
+pub fn Lattice.push_own(l: Lattice, mut own: Vec<f32>, step: u64, noise: (u64, u32) -> f32) {
     for i in 0..l.top_k {
         own.push(SHARPNESS * l.score(step * l.top_k + i) + COUPLING * noise(step, l.candidate(step, i)))
     }
@@ -43,7 +43,7 @@ fn Lattice.push_own(l: Lattice, mut own: Vec<f32>, step: u64, noise: (u64, u32) 
 
 /// Adds the probability of each path through `step` that goes on from candidate `previous` of the
 /// step before, whose own path has the probability `path`. `own` is what `push_own` adds.
-fn Lattice.push_paths(l: Lattice, mut paths: Vec<f32>, own: [f32], step: u64, previous: u64, path: f32) {
+pub fn Lattice.push_paths(l: Lattice, mut paths: Vec<f32>, own: [f32], step: u64, previous: u64, path: f32) {
     let transitions = (l.block + step * l.top_k + previous) * l.top_k
     let first = paths.len()
     let top = std.f32.NEG_INFINITY
@@ -61,10 +61,10 @@ fn Lattice.push_paths(l: Lattice, mut paths: Vec<f32>, own: [f32], step: u64, pr
 }
 
 /// Stands for a path that joined the tree or leaves the block.
-const CLOSED: f32 = -1.0
+priv const CLOSED: f32 = -1.0
 
 /// The likeliest open path, of equals the first.
-fn likeliest(paths: [f32]) -> Option<u64> {
+priv fn likeliest(paths: [f32]) -> Option<u64> {
     // Without a way out of the loop it runs on vectors.
     let most = rank(CLOSED)
     for p in paths { most = std.num.max(most, rank(p)) }
@@ -74,12 +74,12 @@ fn likeliest(paths: [f32]) -> Option<u64> {
 
 /// Has the order of the floats: only positive ones and `CLOSED`.
 @inline
-fn rank(path: f32) -> u32 { path.to_bits() ^ 0x8000_0000 }
+priv fn rank(path: f32) -> u32 { path.to_bits() ^ 0x8000_0000 }
 
 /// The tree of at most `rows` rows whose drafts have the likeliest paths from `anchor`. A draft's
 /// path is likelier than those of its descendants, so the likeliest draft still open always joins
 /// next. `noise(step, token)` is what the target's draw for `step` adds to the logit of `token`.
-fn Lattice.grow(l: Lattice, anchor: u32, rows: u64, noise: (u64, u32) -> f32) -> outshine.speculative.Tree {
+pub fn Lattice.grow(l: Lattice, anchor: u32, rows: u64, noise: (u64, u32) -> f32) -> outshine.speculative.Tree {
     let tree = outshine.speculative.Tree.new(anchor)
     // For each row of the tree, the step after it and the paths through that.
     let steps: Vec<u64> = Vec.with_capacity(rows)

@@ -7,14 +7,14 @@ pub fn fits_nvfp4(w: Buffer, scales: Buffer, n: u64) fails { outshine.Error } {
 
 /// Whether NVFP4 rows with swizzled scales, padded as cuBLASLt reads them, are an operand of
 /// `rows` x `k`.
-fn fits_product(w: Buffer, scales: Buffer, rows: u64, k: u64) fails { outshine.Error } {
+priv fn fits_product(w: Buffer, scales: Buffer, rows: u64, k: u64) fails { outshine.Error } {
     outshine.ensure(w.bytes >= rows * k / 2 && scales.bytes >= swizzled_bytes(rows, k)) {
         "invalid NVFP4 operand of $rows x $k"
     }?
 }
 
 /// Second terms start at a multiple of 128 rows, where a block of scales does.
-fn fits_terms(packed: Buffer, scales: Buffer, n: u64, k: u64) fails { outshine.Error } {
+priv fn fits_terms(packed: Buffer, scales: Buffer, n: u64, k: u64) fails { outshine.Error } {
     let rows = padded(n, 128) + n
     outshine.ensure(packed.bytes >= rows * k / 2 && scales.bytes >= swizzled_bytes(rows, k)) {
         "activation term buffers too small"
@@ -41,9 +41,9 @@ pub struct PackedScales {
     pub bases: Buffer
 }
 
-fn PackedScales.data_bytes(rows: u64, k: u64) -> u64 { (rows / 8) * (k / 64) * 20 }
+priv fn PackedScales.data_bytes(rows: u64, k: u64) -> u64 { (rows / 8) * (k / 64) * 20 }
 
-fn PackedScales.holds(s: PackedScales, rows: u64, k: u64) -> bool {
+pub fn PackedScales.holds(s: PackedScales, rows: u64, k: u64) -> bool {
     s.data.bytes >= PackedScales.data_bytes(rows, k) && s.bases.bytes >= rows
 }
 
@@ -72,9 +72,9 @@ pub struct NibbleScales {
 /// Columns of a gate or up matrix.
 pub const MLP_COLS: u64 = 6656
 
-fn NibbleScales.body_bytes(rows: u64) -> u64 { rows * (MLP_COLS / 64) * 2 }
+priv fn NibbleScales.body_bytes(rows: u64) -> u64 { rows * (MLP_COLS / 64) * 2 }
 
-fn NibbleScales.side_bytes(rows: u64) -> u64 { rows / 8 * 64 }
+priv fn NibbleScales.side_bytes(rows: u64) -> u64 { rows / 8 * 64 }
 
 pub fn NibbleScales.bytes(rows: u64) -> u64 {
     NibbleScales.body_bytes(rows) + NibbleScales.side_bytes(rows)
@@ -92,12 +92,12 @@ pub fn Gpu.pack_nibble_scales(g: Gpu, mut memory: Memory, swizzled: Buffer, rows
 }
 
 /// Rows of a gate or up matrix, and columns of a down matrix.
-const MLP_ROWS: u64 = 19968
+priv const MLP_ROWS: u64 = 19968
 
 /// Bytes of an MLP matrix as the checkpoint has it, and in the radix-15 layout.
-const RAW_BYTES: u64 = MLP_ROWS * MLP_COLS / 2
+priv const RAW_BYTES: u64 = MLP_ROWS * MLP_COLS / 2
 
-const RADIX_BYTES: u64 = RAW_BYTES / 64 * 63
+priv const RADIX_BYTES: u64 = RAW_BYTES / 64 * 63
 
 /// The two single-token MLP weight streams. An encoded pair always has the fixed shape consumed
 /// by the radix-15 kernel.
@@ -110,7 +110,7 @@ pub struct RadixWeights {
 pub const RADIX_PAIR_BYTES: u64 = 2 * RADIX_BYTES
 
 /// Whether an MLP matrix of so many bytes can be prefetched.
-fn is_mlp_matrix(b: Buffer) -> bool { b.bytes == RAW_BYTES || b.bytes == RADIX_BYTES }
+priv fn is_mlp_matrix(b: Buffer) -> bool { b.bytes == RAW_BYTES || b.bytes == RADIX_BYTES }
 
 /// `invalid` is a flag of four bytes that the GPU sets if a weight has no radix-15 code.
 pub fn Gpu.pack_radix15(g: Gpu, mut memory: Memory, up: Buffer, gate: Buffer, invalid: Buffer) -> RadixWeights
@@ -136,7 +136,7 @@ pub fn TiledDown.weights(d: TiledDown) -> Buffer {
     }
 }
 
-fn TiledDown.validate(d: TiledDown) fails { outshine.Error } {
+pub fn TiledDown.validate(d: TiledDown) fails { outshine.Error } {
     let sound = match d {
         .Plain(w) => w.bytes == RAW_BYTES
         .Radix15(w) => w.bytes == RADIX_BYTES
@@ -177,9 +177,9 @@ pub const HEAD_COLS: u64 = 6656
 /// `gemv4` takes the two-row warp kernel that this layout reproduces from here up.
 pub const HEAD_MIN_ROWS: u64 = 32768
 
-const EXCEPTION_BYTES: u64 = 16
+priv const EXCEPTION_BYTES: u64 = 16
 
-fn CompressedHeadScales.word_bytes(rows: u64) -> u64 { rows * 32 * 8 }
+priv fn CompressedHeadScales.word_bytes(rows: u64) -> u64 { rows * 32 * 8 }
 
 /// Peak bytes while packing, before the exception table.
 pub fn CompressedHeadScales.packing_bytes(rows: u64) -> u64 {

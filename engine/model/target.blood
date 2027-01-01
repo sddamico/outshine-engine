@@ -15,12 +15,12 @@ pub const VERIFY_ROWS: u64 = 128
 /// Code width of the copy that ranks the target's tokens, and the most by which its scores miss a
 /// logit, as a share of the length of the hidden state. The largest miss in 5.4 billion scores of
 /// recorded replies is 0.075.
-const HEAD_BITS: i32 = 3
+priv const HEAD_BITS: i32 = 3
 
-const HEAD_ERROR: f32 = 0.08
+priv const HEAD_ERROR: f32 = 0.08
 
 @derive(Copy)
-struct Target {
+priv struct Target {
     /// `[chunk rows, TAPS, hidden]` from the last batched forward pass.
     features: outshine.gpu.Buffer
     /// Rows of the last batched forward pass.
@@ -31,14 +31,14 @@ struct Target {
 
 /// Ranks tokens by a copy of the head.
 @derive(Copy)
-struct Screen {
+priv struct Screen {
     copy: outshine.lowbit.Lowbit
     workspace: outshine.gpu.Buffer
 }
 
 /// The rows of one conversation in a verify pass.
 @derive(Copy)
-struct Pending {
+priv struct Pending {
     /// Position of the first row in its conversation, and its place in the pass.
     start: u64
     first_row: u64
@@ -52,14 +52,14 @@ pub struct Drafts {
 }
 
 /// What the target makes of the rows of a verify pass.
-enum Scores {
+priv enum Scores {
     /// The 64 logits of each row, their tokens and then the limit of each row, as the GPU leaves
     /// them.
     Screened { host: Vec<u32>, rows: u64 }
     Exact(Vec<outshine.sampling.Ranked>)
 }
 
-fn Target.capture(d: Target, gpu: outshine.gpu.Gpu, layer: u64, x: outshine.gpu.Buffer, n: u64, hidden: u64)
+pub fn Target.capture(d: Target, gpu: outshine.gpu.Gpu, layer: u64, x: outshine.gpu.Buffer, n: u64, hidden: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     for tap in 0..TAPS {
@@ -107,7 +107,7 @@ pub fn Model.enable_dflash(mut m: Model) needs { outshine.gpu.Kernels } fails { 
     })
 }
 
-fn Model.target(m: Model) -> Target fails { outshine.Error } {
+pub fn Model.target(m: Model) -> Target fails { outshine.Error } {
     let .Some(target) = m.target else { fail .Failed("DFlash not enabled") }
     target
 }
@@ -139,7 +139,7 @@ pub fn Model.screen_head(mut m: Model) -> bool needs { outshine.gpu.Work } fails
 
 /// Runs every row of the trees up to the head in one pass and returns how many there are. `keep`
 /// then leaves only the walked path of each in its sequence.
-fn Model.verify_hidden(mut m: Model, mut all: Sequences, drafts: [Drafts]) -> u64
+pub fn Model.verify_hidden(mut m: Model, mut all: Sequences, drafts: [Drafts]) -> u64
     needs { outshine.gpu.Work } fails { outshine.Error }
 {
     let _ = m.target()?
@@ -170,7 +170,7 @@ fn Model.verify_hidden(mut m: Model, mut all: Sequences, drafts: [Drafts]) -> u6
 }
 
 /// Logits of `n` rows of the last pass from row `first` on.
-fn Model.verify_logits(m: Model, first: u64, n: u64) needs { outshine.gpu.Kernels } fails { outshine.Error } {
+priv fn Model.verify_logits(m: Model, first: u64, n: u64) needs { outshine.gpu.Kernels } fails { outshine.Error } {
     let head = m.head.product(m.target()?.logits)?
     m.gpu.head_rows(head, m.chunk()?.normalized, m.config.vocab_size, m.config.hidden_size, first, n)?
 }
@@ -185,7 +185,7 @@ pub fn Model.verify(mut m: Model, mut all: Sequences, drafts: [Drafts]) -> Score
 }
 
 /// Part `part` of the last verify pass, which `keep` has not settled.
-fn Model.verified(m: Model, part: u64) -> Pending fails { outshine.Error } {
+priv fn Model.verified(m: Model, part: u64) -> Pending fails { outshine.Error } {
     if part < m.pending.len() && m.pending[part] is .Some(p) { return p }
     fail .Failed("no verified rows")
 }
@@ -212,7 +212,7 @@ pub fn Model.walk(
 
 /// The likeliest next tokens after `n` rows of the last pass from row `first` on, with their
 /// capped logits.
-fn Model.ranked(m: Model, first: u64, n: u64) -> Vec<outshine.sampling.Ranked>
+pub fn Model.ranked(m: Model, first: u64, n: u64) -> Vec<outshine.sampling.Ranked>
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     m.verify_logits(first, n)?
@@ -220,7 +220,7 @@ fn Model.ranked(m: Model, first: u64, n: u64) -> Vec<outshine.sampling.Ranked>
 }
 
 /// The likeliest tokens of each of `n` rows of logits, which it caps.
-fn Model.rank(m: Model, logits: outshine.gpu.Buffer, n: u64) -> Vec<outshine.sampling.Ranked>
+pub fn Model.rank(m: Model, logits: outshine.gpu.Buffer, n: u64) -> Vec<outshine.sampling.Ranked>
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let likeliest = m.gpu.top64(logits, m.config.vocab_size, n)?
@@ -233,10 +233,10 @@ fn Model.rank(m: Model, logits: outshine.gpu.Buffer, n: u64) -> Vec<outshine.sam
 }
 
 /// Rows of the pass that the kernel takes at a time.
-const SCREENED_ROWS: u64 = 64
+priv const SCREENED_ROWS: u64 = 64
 
 /// Ranks tokens after the first `n` rows of the last pass by the head's copy.
-fn Model.screened(m: Model, screen: Screen, n: u64) -> Scores
+pub fn Model.screened(m: Model, screen: Screen, n: u64) -> Scores
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     outshine.ensure(n <= VERIFY_ROWS) { "more rows than a verify pass has" }?
@@ -252,7 +252,7 @@ fn Model.screened(m: Model, screen: Screen, n: u64) -> Scores
 }
 
 /// Row `row` with its logits capped.
-fn Scores.row(s: Scores, row: u64, c: TextConfig) -> outshine.sampling.Ranked fails { outshine.Error } {
+pub fn Scores.row(s: Scores, row: u64, c: TextConfig) -> outshine.sampling.Ranked fails { outshine.Error } {
     let top64 = outshine.gpu.TOP
     match s {
         .Exact(ranked) => ranked[row].clone()
@@ -266,7 +266,7 @@ fn Scores.row(s: Scores, row: u64, c: TextConfig) -> outshine.sampling.Ranked fa
     }
 }
 
-fn capped(bits: u32, c: TextConfig) -> f32 fails { outshine.Error } {
+priv fn capped(bits: u32, c: TextConfig) -> f32 fails { outshine.Error } {
     let logit = std.f32.from_bits(bits)
     if !logit.is_finite() { fail .Failed("invalid verification logits") }
     c.softcap(logit)

@@ -1,6 +1,6 @@
 namespace outshine.replies
 
-fn guarded(p: outshine.prompt.Prompt, calls: outshine.messages.Calls, temperature: f32) -> outshine.sampling.Sampler {
+priv fn guarded(p: outshine.prompt.Prompt, calls: outshine.messages.Calls, temperature: f32) -> outshine.sampling.Sampler {
     let sampler = outshine.sampling.Sampler.new(temperature, 1.0, 64, 7)
     sampler.reply_guard = .Some(ReplyGuard.new(p, calls))
     sampler
@@ -8,7 +8,7 @@ fn guarded(p: outshine.prompt.Prompt, calls: outshine.messages.Calls, temperatur
 
 /// The reply of a model that ranks the tokens after token `i` as `rank` has them and gives any
 /// other token the logit that `score` has for it. It ends with the turn or after `limit` tokens.
-fn reply(
+priv fn reply(
     p: outshine.prompt.Prompt,
     mut sampler: outshine.sampling.Sampler,
     limit: u64,
@@ -25,7 +25,7 @@ fn reply(
 }
 
 /// What the sampler draws from `ranked`, the tokens with the best logits, and what `score` tells.
-fn draw(mut sampler: outshine.sampling.Sampler, ranked: [outshine.gpu.Candidate], score: u32 -> f32) -> u32
+priv fn draw(mut sampler: outshine.sampling.Sampler, ranked: [outshine.gpu.Candidate], score: u32 -> f32) -> u32
     needs { std.Log } fails { outshine.Error }
 {
     let row = outshine.sampling.Ranked.exact(ranked.to_vec())
@@ -35,19 +35,19 @@ fn draw(mut sampler: outshine.sampling.Sampler, ranked: [outshine.gpu.Candidate]
 }
 
 /// The ranked tokens of a model that is sure of `id`.
-fn sure(id: u32) -> Vec<outshine.gpu.Candidate> {
+priv fn sure(id: u32) -> Vec<outshine.gpu.Candidate> {
     Vec.from_fn(outshine.gpu.TOP) { i =>
         if i == 0 { outshine.gpu.Candidate { logit: 100.0, id } } else { outshine.gpu.Candidate { logit: -100.0, id: 1000 + i.to_u32() } }
     }
 }
 
-fn call_of(name: str) -> str { "$name<|message|><atem:function_calls>\n<atem:invoke name=\"$name\">\n" }
+priv fn call_of(name: str) -> str { "$name<|message|><atem:function_calls>\n<atem:invoke name=\"$name\">\n" }
 
-const START: str = "<|start|>assistant to="
+priv const START: str = "<|start|>assistant to="
 
 /// Whether `reply` keeps to `calls`: all recipients are permitted, calls start as they should, and
 /// the turn does not end before a call that is due.
-fn keeps_to(calls: outshine.messages.Calls, reply: str) -> bool {
+priv fn keeps_to(calls: outshine.messages.Calls, reply: str) -> bool {
     let is_due = calls.required
     let (reasoned, commented) = (false, false)
     let is_over = reply.ends_with("<|eot|>") || reply.ends_with("<|end_of_text|>")
@@ -72,7 +72,7 @@ fn keeps_to(calls: outshine.messages.Calls, reply: str) -> bool {
     !(is_due && is_over)
 }
 
-const NAMES: [str; 6] = ["get", "get_weather", "get.weather", "mcp__fff__grep", "9a", "self_test"]
+priv const NAMES: [str; 6] = ["get", "get_weather", "get.weather", "mcp__fff__grep", "9a", "self_test"]
 
 test "a reply calls only its tools, and one that is due unless the tokens run out, whatever the logits are" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {

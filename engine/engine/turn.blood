@@ -1,7 +1,7 @@
 /// A request from its acceptance to the end of its reply.
 namespace outshine.engine
 
-linear struct Turn {
+priv linear struct Turn {
     id: str
     client: Client
     request: outshine.messages.Generation
@@ -28,7 +28,7 @@ linear struct Turn {
 }
 
 /// A request that waits for a slot.
-fn Turn.new(
+pub fn Turn.new(
     move client: Client,
     move request: outshine.messages.Generation,
     move prompt: outshine.prompt.Transcript,
@@ -59,25 +59,25 @@ fn Turn.new(
 }
 
 /// Ends the connection to the client.
-fn Turn.close(move t: Turn) {
+pub fn Turn.close(move t: Turn) {
     let Turn { client, features, .. } = t
     outshine.media.Features.close(move features)
     client.close()
 }
 
 /// Tells the client that its reply begins.
-fn Turn.open(t: Turn) fails { outshine.Error } {
+pub fn Turn.open(t: Turn) fails { outshine.Error } {
     let usage = outshine.messages.Usage { input_tokens: t.prompt.ids.len(), output_tokens: 0 }
     t.emit(.MessageStart { message: outshine.messages.Opening { id: t.id.clone(), usage } })?
 }
 
-fn Turn.emit(t: Turn, move event: outshine.messages.Event) fails { outshine.Error } {
+priv fn Turn.emit(t: Turn, move event: outshine.messages.Event) fails { outshine.Error } {
     t.client.send(.Event(event))?
 }
 
-fn Turn.is_abandoned(t: Turn) -> bool { t.client.is_gone() }
+pub fn Turn.is_abandoned(t: Turn) -> bool { t.client.is_gone() }
 
-fn Turn.fail_with(t: Turn, error: outshine.Error) needs { std.Log } {
+pub fn Turn.fail_with(t: Turn, error: outshine.Error) needs { std.Log } {
     std.Log.warn("inference request failed", [.Str("error", error.text())])
     let failure = outshine.messages.Failure { type: .ApiError, message: error.text() }
     // The client may be gone, which is one reason to fail.
@@ -85,7 +85,7 @@ fn Turn.fail_with(t: Turn, error: outshine.Error) needs { std.Log } {
 }
 
 /// Which of its media has embedding `n` of the prompt, and which one of these it is.
-fn Turn.place_of(t: Turn, n: u64) -> Option<(u64, u64)> {
+pub fn Turn.place_of(t: Turn, n: u64) -> Option<(u64, u64)> {
     let before: u64 = 0
     for i in 0..t.features.len() {
         if n < before + t.features.count(i) { return .Some((i, n - before)) }
@@ -95,7 +95,7 @@ fn Turn.place_of(t: Turn, n: u64) -> Option<(u64, u64)> {
 }
 
 /// Starts the reply with the token after the prompt, which `text` holds.
-fn Turn.begin_reply(mut t: Turn, p: outshine.prompt.Prompt, move text: outshine.copy.Text, token: u32)
+pub fn Turn.begin_reply(mut t: Turn, p: outshine.prompt.Prompt, move text: outshine.copy.Text, token: u32)
     -> Option<outshine.speculative.End> needs { outshine.Ids, std.sys.Clock } fails { outshine.Error }
 {
     t.replied = std.sys.Clock.now()
@@ -104,14 +104,14 @@ fn Turn.begin_reply(mut t: Turn, p: outshine.prompt.Prompt, move text: outshine.
 }
 
 /// Hands a token to the client. Returns whether the reply ends with it.
-fn Turn.feed(mut t: Turn, p: outshine.prompt.Prompt, token: u32) -> bool
+priv fn Turn.feed(mut t: Turn, p: outshine.prompt.Prompt, token: u32) -> bool
     needs { outshine.Ids } fails { outshine.Error }
 {
     let client: view Client = t.client
     t.output.feed(token, p, t.request.tools, t.request.stop_sequences, { event => client.send(.Event(event.clone()))? })?
 }
 
-fn Turn.emit_token(mut t: Turn, p: outshine.prompt.Prompt, token: u32) -> Option<outshine.speculative.End>
+pub fn Turn.emit_token(mut t: Turn, p: outshine.prompt.Prompt, token: u32) -> Option<outshine.speculative.End>
     needs { outshine.Ids } fails { outshine.Error }
 {
     let .Some(reply) = std.mem.replace(mut t.reply, .None) else { fail .Failed("the prompt is not read") }
@@ -120,7 +120,7 @@ fn Turn.emit_token(mut t: Turn, p: outshine.prompt.Prompt, token: u32) -> Option
     end?
 }
 
-fn Turn.advance(mut t: Turn, p: outshine.prompt.Prompt, verified: outshine.speculative.Verified)
+pub fn Turn.advance(mut t: Turn, p: outshine.prompt.Prompt, verified: outshine.speculative.Verified)
     -> Option<outshine.speculative.End> needs { outshine.Ids } fails { outshine.Error }
 {
     let .Some(reply) = std.mem.replace(mut t.reply, .None) else { fail .Failed("the prompt is not read") }
@@ -130,7 +130,7 @@ fn Turn.advance(mut t: Turn, p: outshine.prompt.Prompt, verified: outshine.specu
 }
 
 /// Sends the end of the reply.
-fn Turn.finish(mut t: Turn, end: outshine.speculative.End, mut calls: outshine.messages.GeneratedCalls)
+pub fn Turn.finish(mut t: Turn, end: outshine.speculative.End, mut calls: outshine.messages.GeneratedCalls)
     needs { std.sys.Clock, std.Log } fails { outshine.Error }
 {
     let client: view Client = t.client
@@ -181,16 +181,16 @@ fn Turn.finish(mut t: Turn, end: outshine.speculative.End, mut calls: outshine.m
 }
 
 /// From one time to another, both in nanoseconds.
-fn seconds(from: u64, to: u64) -> f64 { std.time.nanos(to.saturating_sub(from)).to_seconds_f64() }
+priv fn seconds(from: u64, to: u64) -> f64 { std.time.nanos(to.saturating_sub(from)).to_seconds_f64() }
 
-fn Turn.output_tokens(t: Turn) -> u64 { if t.reply is .Some(reply) { reply.tokens } else { 0 } }
+pub fn Turn.output_tokens(t: Turn) -> u64 { if t.reply is .Some(reply) { reply.tokens } else { 0 } }
 
-fn Turn.stats(t: Turn) -> outshine.speculative.Stats {
+pub fn Turn.stats(t: Turn) -> outshine.speculative.Stats {
     if t.reply is .Some(reply) { reply.stats } else { std.Default.default() }
 }
 
 /// Adds the reply to `live`, which holds the prompt.
-fn Turn.append_reply(t: Turn, p: outshine.prompt.Prompt, mut live: outshine.prompt.Transcript)
+pub fn Turn.append_reply(t: Turn, p: outshine.prompt.Prompt, mut live: outshine.prompt.Transcript)
     needs { std.tasks.Tasks } fails { outshine.Error }
 {
     let finished = t.output.finished(p)?

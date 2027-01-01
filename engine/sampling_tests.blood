@@ -1,6 +1,6 @@
 namespace outshine.sampling
 
-fn sorted(logits: [f32]) -> Vec<outshine.gpu.Candidate> {
+priv fn sorted(logits: [f32]) -> Vec<outshine.gpu.Candidate> {
     let all: Vec<outshine.gpu.Candidate> = Vec.from_fn(logits.len()) { id =>
         outshine.gpu.Candidate { logit: logits[id], id: id.to_u32() }
     }
@@ -43,7 +43,7 @@ test "a walk draws once per emitted token whatever was drafted" {
     }
 }
 
-fn random(i: u64, salt: u64) -> f32 { (noise_bits(salt, 0, i.to_u32()).to_f64() / 18446744073709551615.0).to_f32() }
+priv fn random(i: u64, salt: u64) -> f32 { (noise_bits(salt, 0, i.to_u32()).to_f64() / 18446744073709551615.0).to_f32() }
 
 test "a draw settled without all logits is the draw from all" {
     provide { std.Log.Null } {
@@ -110,7 +110,7 @@ test "a draw among fitting tokens is the draw from all of them" {
 }
 
 /// Fails if `count` of `draws` is too far from the share `p`.
-fn near(count: u64, draws: u64, p: f64) -> bool {
+priv fn near(count: u64, draws: u64, p: f64) -> bool {
     let expected = draws.to_f64() * p
     (count.to_f64() - expected).abs() <= 4.5 * std.f64.sqrt(expected * (1.0 - p))
 }

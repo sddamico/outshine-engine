@@ -10,14 +10,14 @@ pub enum Access {
 
 /// Positions that attention encodes together, and the bytes of their keys or values for one KV
 /// head.
-const TILE: u64 = 128
+priv const TILE: u64 = 128
 
-const TILE_BYTES: u64 = 128 * 128 + 128 * 4
+priv const TILE_BYTES: u64 = 128 * 128 + 128 * 4
 
 /// Tiles of keys and of values, for each of two KV heads.
-const KINDS: u64 = 4
+priv const KINDS: u64 = 4
 
-const PAGE_TILES: u64 = 16
+priv const PAGE_TILES: u64 = 16
 
 /// Positions in a page.
 pub const PAGE_TOKENS: u64 = PAGE_TILES * TILE
@@ -28,7 +28,7 @@ pub const PAGE_LAYERS: u64 = 13
 pub const PAGE_BYTES: u64 = PAGE_LAYERS * KINDS * PAGE_TILES * TILE_BYTES
 
 /// Pages of a conversation that the kernels can address.
-const MOST_PAGES: u64 = 512
+priv const MOST_PAGES: u64 = 512
 
 /// GPU memory for the codes of the global layers, which conversations share.
 pub linear struct PagePool {
@@ -62,15 +62,15 @@ pub fn PagePool.free(p: PagePool) -> u64 { p.free.len() }
 /// All pages, free or not.
 pub fn PagePool.size(p: PagePool) -> u64 { p.holders.len() }
 
-fn PagePool.take(mut p: PagePool) -> u16 fails { outshine.Error } {
+priv fn PagePool.take(mut p: PagePool) -> u16 fails { outshine.Error } {
     let .Some(page) = p.free.try_pop() else { fail .Failed("no free page for the KV cache") }
     p.holders[page.to_u64()] = 1
     page
 }
 
-fn PagePool.hold(mut p: PagePool, page: u16) { p.holders[page.to_u64()] += 1 }
+priv fn PagePool.hold(mut p: PagePool, page: u16) { p.holders[page.to_u64()] += 1 }
 
-fn PagePool.give_back(mut p: PagePool, page: u16) {
+priv fn PagePool.give_back(mut p: PagePool, page: u16) {
     p.holders[page.to_u64()] -= 1
     if p.holders[page.to_u64()] == 0 { p.free.push(page) }
 }
@@ -96,7 +96,7 @@ pub fn Pages.new(pool: PagePool, table: Buffer, max_context: u64) -> Pages fails
     Pages { tiles: pool.tiles, held: [], table }
 }
 
-fn Pages.set(p: Pages, i: u64, page: u16) needs { Kernels } fails { outshine.Error } {
+priv fn Pages.set(p: Pages, i: u64, page: u16) needs { Kernels } fails { outshine.Error } {
     let entry: std.bytes.Bytes = .new()
     entry.push_u16_le(page)
     p.table.poke(i * 2, entry)?
@@ -104,7 +104,7 @@ fn Pages.set(p: Pages, i: u64, page: u16) needs { Kernels } fails { outshine.Err
 
 /// Those of its pages up to position `tokens` that others hold too and that a pass which writes
 /// from position `first` on would change.
-fn Pages.shared(p: Pages, pool: PagePool, first: u64, tokens: u64) -> Vec<u64> {
+priv fn Pages.shared(p: Pages, pool: PagePool, first: u64, tokens: u64) -> Vec<u64> {
     let end = std.num.min(p.held.len(), parts(tokens, PAGE_TOKENS))
     let shared: Vec<u64> = []
     for i in first / PAGE_TOKENS..end {
@@ -181,19 +181,19 @@ pub struct Ring {
     pub window: u64
 }
 
-fn Ring.valid(r: Ring) -> bool { r.window > 0 && r.window <= r.slots }
+pub fn Ring.valid(r: Ring) -> bool { r.window > 0 && r.window <= r.slots }
 
 /// The codes of a layer, `HistoryCodes` in `kernels/chunk_attention.cuh`, lie in host memory. C
 /// moves their ends when it encodes, and `KvCache.buffers` when somebody overwrites positions.
 pub const CODES_BYTES: u64 = 40
 
-const CODES_FIRST: u64 = 24
+priv const CODES_FIRST: u64 = 24
 
-const CODES_END: u64 = 28
+priv const CODES_END: u64 = 28
 
 /// A position as the kernels count. Codes end long before those that no `int` holds, so the last
 /// one stands for them.
-fn position(tokens: u64) -> u32 { std.num.min(tokens, MOST_COUNTED).to_u32() }
+priv fn position(tokens: u64) -> u32 { std.num.min(tokens, MOST_COUNTED).to_u32() }
 
 /// Nothing outside of this file can write to the buffers without saying where, and the codes end
 /// there.
@@ -250,7 +250,7 @@ pub fn KvCache.is_paged(c: KvCache) -> bool { c.listed.is_some() }
 
 /// A pass over `rows` tokens from `pos` on finds all that it reads, and the page table, of which
 /// C reads the pages up to its last row, goes that far.
-fn KvCache.holds(c: KvCache, pos: u64, rows: u64) -> bool {
+pub fn KvCache.holds(c: KvCache, pos: u64, rows: u64) -> bool {
     let end = pos + rows
     let (read, listed) = match c.listed {
         .Some(most) => (TILE, end <= most)

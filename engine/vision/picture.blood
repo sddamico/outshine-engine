@@ -2,7 +2,7 @@ namespace outshine.vision
 
 /// Memory that the samples of an image can take. `pkg/image` takes no more than 256 MiB of RGBA
 /// pixels either way.
-const MAX_SAMPLES: u64 = 512 << 20
+priv const MAX_SAMPLES: u64 = 512 << 20
 
 /// RGB pixels, a byte for each channel, row by row.
 pub struct Picture {
@@ -38,7 +38,7 @@ pub fn decode(bytes: [u8]) -> Picture fails { outshine.Error } {
 }
 
 /// The colors without the alpha channel, whatever it hides.
-fn opaque(source: image.Image) -> Picture {
+priv fn opaque(source: image.Image) -> Picture {
     let count = source.w.to_u64() * source.h.to_u64()
     let pixels: Vec<u8> = Vec.with_capacity(3 * count)
     for i in 0..count { pixels.push_bytes(source.pixels[4 * i..4 * i + 3]) }
@@ -46,7 +46,7 @@ fn opaque(source: image.Image) -> Picture {
 }
 
 @derive(Copy)
-struct Area {
+priv struct Area {
     top: u64
     left: u64
     height: u64
@@ -54,7 +54,7 @@ struct Area {
 }
 
 /// Where the first frame of a GIF file goes that was decoded, so that its blocks are sound.
-fn first_frame(gif: [u8]) -> Area {
+priv fn first_frame(gif: [u8]) -> Area {
     let flags = gif[10]
     let at: u64 = 13
     if flags & 0x80 != 0 { at += 3 * (2 << (flags & 7).to_u64()) }
@@ -71,10 +71,10 @@ fn first_frame(gif: [u8]) -> Area {
     }
 }
 
-fn word(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
+priv fn word(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
 
 /// Blackens what lies outside of `area`.
-fn Picture.clear_around(mut p: Picture, area: Area) {
+priv fn Picture.clear_around(mut p: Picture, area: Area) {
     let width = p.width.to_u64()
     for i in 0..p.pixels.len() / 3 {
         let (y, x) = (i / width, i % width)
@@ -85,16 +85,16 @@ fn Picture.clear_around(mut p: Picture, area: Area) {
 
 /// Every how many rows and columns of a PNG file one of its passes has a pixel, and from where on.
 @derive(Copy)
-struct PngPass {
+priv struct PngPass {
     top: u64
     left: u64
     down: u64
     right: u64
 }
 
-const WHOLE: [PngPass; 1] = [PngPass { top: 0, left: 0, down: 1, right: 1 }]
+priv const WHOLE: [PngPass; 1] = [PngPass { top: 0, left: 0, down: 1, right: 1 }]
 
-const ADAM7: [PngPass; 7] = [
+priv const ADAM7: [PngPass; 7] = [
     PngPass { top: 0, left: 0, down: 8, right: 8 }
     PngPass { top: 0, left: 4, down: 8, right: 8 }
     PngPass { top: 4, left: 0, down: 8, right: 4 }
@@ -106,7 +106,7 @@ const ADAM7: [PngPass; 7] = [
 
 /// Decodes a PNG file with 16 bits for each sample and rounds these to 8, which `image.decode`
 /// cuts off. ffmpeg writes such frames for videos of 10 bits.
-fn wide_png(bytes: [u8], header: image.Header) -> Picture fails { image.Error } {
+priv fn wide_png(bytes: [u8], header: image.Header) -> Picture fails { image.Error } {
     let (height, width, channels) = (header.h.to_u64(), header.w.to_u64(), header.channels.to_u64())
     let passes: [PngPass] = if bytes[28] == 0 { WHOLE } else { ADAM7 }
     let size: u64 = 0
@@ -141,13 +141,13 @@ fn wide_png(bytes: [u8], header: image.Header) -> Picture fails { image.Error } 
 }
 
 /// Rows and columns of an image of this size that are in the pass.
-fn PngPass.shape(p: PngPass, height: u64, width: u64) -> (u64, u64) {
+priv fn PngPass.shape(p: PngPass, height: u64, width: u64) -> (u64, u64) {
     let rows = outshine.gpu.parts(height.saturating_sub(p.top), p.down)
     (rows, outshine.gpu.parts(width.saturating_sub(p.left), p.right))
 }
 
 /// The compressed samples of a PNG file.
-fn png_data(png: [u8]) -> Vec<u8> fails { image.Error } {
+priv fn png_data(png: [u8]) -> Vec<u8> fails { image.Error } {
     let data: Vec<u8> = []
     let at: u64 = 8
     while at < png.len() {
@@ -164,7 +164,7 @@ fn png_data(png: [u8]) -> Vec<u8> fails { image.Error } {
 }
 
 /// Where a PNG file ends, as some programs leave more behind it.
-fn png_end(png: [u8]) -> u64 fails { image.Error } {
+priv fn png_end(png: [u8]) -> u64 fails { image.Error } {
     let at: u64 = 8
     loop {
         let end = chunk_end(png, at)?
@@ -173,7 +173,7 @@ fn png_end(png: [u8]) -> u64 fails { image.Error } {
     }
 }
 
-fn chunk_end(png: [u8], at: u64) -> u64 fails { image.Error } {
+priv fn chunk_end(png: [u8], at: u64) -> u64 fails { image.Error } {
     if at + 12 > png.len() { fail .Malformed }
     let end = at + 12 + std.bytes.load_u32_be(png, at).to_u64()
     if end > png.len() { fail .Malformed }
@@ -182,7 +182,7 @@ fn chunk_end(png: [u8], at: u64) -> u64 fails { image.Error } {
 
 /// Undoes the filter of the `row` bytes from `start` on, which the byte before them names. The row
 /// before is right in front of that, if there is one. `pixel` is the size of a pixel.
-fn unfilter(mut samples: [u8], start: u64, row: u64, pixel: u64, follows: bool) fails { image.Error } {
+priv fn unfilter(mut samples: [u8], start: u64, row: u64, pixel: u64, follows: bool) fails { image.Error } {
     let filter = samples[start - 1]
     if filter > 4 { fail .Malformed }
     for i in 0..row {
@@ -201,7 +201,7 @@ fn unfilter(mut samples: [u8], start: u64, row: u64, pixel: u64, follows: bool) 
     }
 }
 
-fn paeth(left: i32, up: i32, corner: i32) -> i32 {
+priv fn paeth(left: i32, up: i32, corner: i32) -> i32 {
     let estimate = left + up - corner
     let (a, b, c) = ((estimate - left).abs(), (estimate - up).abs(), (estimate - corner).abs())
     if a <= b && a <= c { left } else if b <= c { up } else { corner }

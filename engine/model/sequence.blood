@@ -1,7 +1,7 @@
 namespace outshine.model
 
 /// The most of `tokens` that fill pages.
-fn whole_pages(tokens: u64) -> u64 { tokens / outshine.gpu.PAGE_TOKENS * outshine.gpu.PAGE_TOKENS }
+priv fn whole_pages(tokens: u64) -> u64 { tokens / outshine.gpu.PAGE_TOKENS * outshine.gpu.PAGE_TOKENS }
 
 /// A KV buffer whose slots are reused in turn, `width` elements each.
 @derive(Copy)
@@ -29,7 +29,7 @@ pub linear struct Sequence {
 }
 
 /// For passes of up to `rows` rows, with `slots` positions in every ring.
-fn Sequence.new(c: TextConfig, pool: outshine.gpu.PagePool, max_context: u64, slots: u64, rows: u64) -> Sequence
+pub fn Sequence.new(c: TextConfig, pool: outshine.gpu.PagePool, max_context: u64, slots: u64, rows: u64) -> Sequence
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let memory = outshine.gpu.Memory.new()
@@ -77,7 +77,7 @@ pub fn Sequence.close(move s: Sequence, mut pool: outshine.gpu.PagePool) needs {
     outshine.gpu.Memory.close(move memory)
 }
 
-fn Sequence.advance(mut s: Sequence, rows: u64) {
+pub fn Sequence.advance(mut s: Sequence, rows: u64) {
     if s.position == 0 { s.evicted = 0 }
     s.position += rows
     s.evicted = std.num.max(s.evicted, s.position.saturating_sub(s.caches[0].ring.slots))

@@ -9,24 +9,24 @@ priv struct Range {
     last: u32
 }
 
-const LAST: u32 = 0x10_ffff
+priv const LAST: u32 = 0x10_ffff
 
 /// Copies of a part that `{n,m}` stands for, and steps of a whole expression, at most.
-const MOST_COPIES: u64 = 1000
+priv const MOST_COPIES: u64 = 1000
 
-const MOST_STEPS: u64 = 5000
+priv const MOST_STEPS: u64 = 5000
 
 /// Steps that follow others and parts, all together, that an expression is built from at most.
-const MOST_WORK: u64 = 300_000
+priv const MOST_WORK: u64 = 300_000
 
 /// Groups inside each other at most.
-const MOST_DEPTH: u64 = 100
+priv const MOST_DEPTH: u64 = 100
 
 /// Lengths that are tried for all steps that follow others at most.
-const MOST_LENGTHS: u64 = 50_000_000
+priv const MOST_LENGTHS: u64 = 50_000_000
 
 /// What stands in a set of steps where a text can end.
-const END: u32 = std.u32.MAX
+priv const END: u32 = std.u32.MAX
 
 /// An expression as the characters that can follow each other. A text goes through sets of steps,
 /// each of which takes one character.

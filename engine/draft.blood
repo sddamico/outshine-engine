@@ -14,7 +14,7 @@
 namespace outshine.draft
 
 @derive(std.Json)
-struct Config {
+priv struct Config {
     hidden_size: u64
     intermediate_size: u64
     num_hidden_layers: u64
@@ -31,10 +31,10 @@ struct Config {
 }
 
 @derive(Copy, std.Json)
-struct RopeConfig { rope_theta: f32 }
+priv struct RopeConfig { pub rope_theta: f32 }
 
 @derive(std.Json)
-struct DFlashConfig {
+priv struct DFlashConfig {
     block_size: u64
     mask_token_id: u32
     target_layer_ids: Vec<u64>
@@ -47,18 +47,18 @@ struct DFlashConfig {
 /// Code widths of the copies that stand in for the drafter's matrices. On recorded replies 4 bits
 /// everywhere draft as far as the originals, and 3 bits in the MLP lose 0.6% of the accepted
 /// drafts for a quarter less to read.
-const HEAD_BITS: i32 = 1
+priv const HEAD_BITS: i32 = 1
 
-const MLP_BITS: i32 = 3
+priv const MLP_BITS: i32 = 3
 
-const PROJECTION_BITS: i32 = 4
+priv const PROJECTION_BITS: i32 = 4
 
 /// Draft blocks that one pass fills in, all the rows that a low-bit product takes for one reading
 /// of the weights.
-const PASS_BLOCKS: u64 = 4
+priv const PASS_BLOCKS: u64 = 4
 
 /// Only the shapes that the kernels are written for, and that fit the target.
-fn Config.check(c: Config, target: outshine.model.TextConfig) fails { outshine.Error } {
+priv fn Config.check(c: Config, target: outshine.model.TextConfig) fails { outshine.Error } {
     let d = c.dflash_config
     let taps: Vec<u64> = Vec.from_fn(outshine.model.TAPS, { tap => outshine.model.tap_layer(tap) })
     outshine.ensure(
@@ -76,29 +76,29 @@ fn Config.check(c: Config, target: outshine.model.TextConfig) fails { outshine.E
     }?
 }
 
-fn Config.heads(c: Config) -> outshine.gpu.Heads {
+priv fn Config.heads(c: Config) -> outshine.gpu.Heads {
     outshine.gpu.Heads { queries: c.num_attention_heads, keys: c.num_key_value_heads, dim: c.head_dim }
 }
 
-fn Config.convolution(c: Config) -> outshine.gpu.Convolution {
+priv fn Config.convolution(c: Config) -> outshine.gpu.Convolution {
     let d = c.dflash_config
     outshine.gpu.Convolution { width: c.hidden_size, taps: d.conv_kernel_size, group: d.conv_group_size }
 }
 
 /// Rows of the matrix that projects the deltas of a convolution.
-fn Config.deltas(c: Config) -> u64 {
+priv fn Config.deltas(c: Config) -> u64 {
     2 * c.dflash_config.conv_kernel_size * (c.hidden_size / c.dflash_config.conv_group_size)
 }
 
 /// Grouped dynamic convolution. `projection` yields the deltas of its rows to `base`.
 @derive(Copy)
-struct Conv {
+priv struct Conv {
     base: outshine.gpu.Buffer
     projection: outshine.lowbit.Lowbit
 }
 
 @derive(Copy)
-struct Layer {
+priv struct Layer {
     input_norm: outshine.gpu.Buffer
     post_attn_norm: outshine.gpu.Buffer
     attn_conv: Conv
@@ -118,7 +118,7 @@ struct Layer {
 
 /// Activations of a pass over up to `PASS_BLOCKS` draft blocks.
 @derive(Copy)
-struct Block {
+priv struct Block {
     tokens: outshine.gpu.Buffer
     x: outshine.gpu.Buffer
     normalized: outshine.gpu.Buffer
@@ -148,13 +148,13 @@ struct Block {
 
 /// Keys and values of one layer.
 @derive(Copy)
-struct Kv {
+priv struct Kv {
     keys: outshine.gpu.Buffer
     values: outshine.gpu.Buffer
 }
 
 /// Activations of the context rows that a verify pass kept.
-struct ContextRows {
+priv struct ContextRows {
     hidden: outshine.gpu.Buffer
     kv: Vec<Kv>
 }
@@ -238,9 +238,9 @@ pub fn Context.resume_from(mut c: Context, position: u64, first: u64) {
 }
 
 /// Loads tensors of the drafter's checkpoint.
-struct Loader { ck: outshine.checkpoint.Checkpoint }
+priv struct Loader { pub ck: outshine.checkpoint.Checkpoint }
 
-fn Loader.vector(mut l: Loader, mut memory: outshine.gpu.Memory, name: str, shape: [u64], storage: outshine.gpu.Storage = .Device)
+priv fn Loader.vector(mut l: Loader, mut memory: outshine.gpu.Memory, name: str, shape: [u64], storage: outshine.gpu.Storage = .Device)
     -> outshine.gpu.Buffer needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
 {
     let info = l.ck.info(name)?
@@ -250,7 +250,7 @@ fn Loader.vector(mut l: Loader, mut memory: outshine.gpu.Memory, name: str, shap
     l.ck.upload(mut memory, name, storage)?
 }
 
-fn Loader.matrix(
+priv fn Loader.matrix(
     mut l: Loader,
     gpu: outshine.gpu.Gpu,
     mut memory: outshine.gpu.Memory,
@@ -267,7 +267,7 @@ fn Loader.matrix(
 }
 
 /// A low-bit copy of a matrix, without the matrix.
-fn Loader.copy_of(
+priv fn Loader.copy_of(
     mut l: Loader,
     gpu: outshine.gpu.Gpu,
     mut memory: outshine.gpu.Memory,
@@ -283,7 +283,7 @@ fn Loader.copy_of(
     outshine.lowbit.Lowbit.fit(mut memory, m, bits)?
 }
 
-fn Loader.conv(mut l: Loader, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory, c: Config, name: str) -> Conv
+priv fn Loader.conv(mut l: Loader, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory, c: Config, name: str) -> Conv
     needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
 {
     let shape: Vec<u64> = [2, c.dflash_config.conv_kernel_size, c.hidden_size]
@@ -295,7 +295,7 @@ fn Loader.conv(mut l: Loader, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Me
     }
 }
 
-fn Loader.layer(mut l: Loader, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory, c: Config, i: u64) -> Layer
+priv fn Loader.layer(mut l: Loader, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory, c: Config, i: u64) -> Layer
     needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
 {
     let (qh, kvh, dim) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim)
@@ -323,7 +323,7 @@ fn Loader.layer(mut l: Loader, gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.M
 }
 
 /// `head_rows` is what the target's head has.
-fn Block.new(c: Config, mut memory: outshine.gpu.Memory, head_rows: u64) -> Block
+pub fn Block.new(c: Config, mut memory: outshine.gpu.Memory, head_rows: u64) -> Block
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let heads = c.heads()
@@ -357,7 +357,7 @@ fn Block.new(c: Config, mut memory: outshine.gpu.Memory, head_rows: u64) -> Bloc
 }
 
 /// Words that a block takes in `Block.lattices`.
-fn lattice_words(top_k: u64) -> u64 { outshine.speculative.BLOCK * top_k * (2 + top_k) }
+priv fn lattice_words(top_k: u64) -> u64 { outshine.speculative.BLOCK * top_k * (2 + top_k) }
 
 pub fn Draft.load(root: str, model: outshine.model.Model) -> Draft
     needs { outshine.gpu.Work, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
@@ -495,14 +495,14 @@ pub fn Draft.observe(
     context.observed = start + rows
 }
 
-fn Draft.normalize_features(d: Draft, gpu: outshine.gpu.Gpu, x: outshine.gpu.Buffer, rows: u64)
+priv fn Draft.normalize_features(d: Draft, gpu: outshine.gpu.Gpu, x: outshine.gpu.Buffer, rows: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     gpu.norm(x, .Some(d.hidden_norm), x, rows, d.config.hidden_size, d.config.rms_norm_eps)?
 }
 
 /// Appends `rows` rows of layer `i` from position `start` on to the rings of `context`.
-fn Draft.store(d: Draft, gpu: outshine.gpu.Gpu, context: Context, i: u64, kv: Kv, start: u64, rows: u64)
+priv fn Draft.store(d: Draft, gpu: outshine.gpu.Gpu, context: Context, i: u64, kv: Kv, start: u64, rows: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let c = d.config
@@ -563,7 +563,7 @@ pub fn Draft.propose(d: Draft, model: outshine.model.Model, anchors: [Anchor]) -
 
 /// One pass over the blocks of up to `PASS_BLOCKS` anchors, whose lattices go to `lattices` from
 /// number `first` on.
-fn Draft.fill_blocks(d: Draft, model: outshine.model.Model, anchors: [Anchor], first: u64)
+priv fn Draft.fill_blocks(d: Draft, model: outshine.model.Model, anchors: [Anchor], first: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let c = d.config
@@ -604,7 +604,7 @@ fn Draft.fill_blocks(d: Draft, model: outshine.model.Model, anchors: [Anchor], f
 }
 
 /// Attention of the block of `anchor`, whose rows start at `row`, in layer `i`.
-fn Draft.attend(d: Draft, gpu: outshine.gpu.Gpu, row: u64, anchor: Anchor, i: u64)
+priv fn Draft.attend(d: Draft, gpu: outshine.gpu.Gpu, row: u64, anchor: Anchor, i: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let c = d.config
@@ -629,7 +629,7 @@ fn Draft.attend(d: Draft, gpu: outshine.gpu.Gpu, row: u64, anchor: Anchor, i: u6
 }
 
 /// Lists the candidates for every row and scores each after each of the step before.
-fn Draft.select(d: Draft, model: outshine.model.Model, anchors: [Anchor], first: u64)
+priv fn Draft.select(d: Draft, model: outshine.model.Model, anchors: [Anchor], first: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let g = model.gpu
@@ -660,7 +660,7 @@ fn Draft.select(d: Draft, model: outshine.model.Model, anchors: [Anchor], first:
 }
 
 /// Products of `n` BF16 rows at `x` with copies of one width and code size.
-fn multiply(
+priv fn multiply(
     copies: [(outshine.lowbit.Lowbit, outshine.gpu.Buffer)],
     x: outshine.gpu.Buffer,
     operands: outshine.gpu.Buffer,
@@ -673,7 +673,7 @@ fn multiply(
 
 /// Projects the convolution's deltas from `x` and convolves it into `block.convolved`; the deltas
 /// stay in `block.deltas` for `conv_out`.
-fn Draft.conv_in(d: Draft, gpu: outshine.gpu.Gpu, conv: Conv, x: outshine.gpu.Buffer, rows: u64)
+priv fn Draft.conv_in(d: Draft, gpu: outshine.gpu.Gpu, conv: Conv, x: outshine.gpu.Buffer, rows: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let b = d.block
@@ -681,7 +681,7 @@ fn Draft.conv_in(d: Draft, gpu: outshine.gpu.Gpu, conv: Conv, x: outshine.gpu.Bu
     gpu.convolve(x, b.deltas, conv.base, b.convolved, rows, d.config.convolution(), .In)?
 }
 
-fn Draft.conv_out(d: Draft, gpu: outshine.gpu.Gpu, conv: Conv, x: outshine.gpu.Buffer, rows: u64)
+priv fn Draft.conv_out(d: Draft, gpu: outshine.gpu.Gpu, conv: Conv, x: outshine.gpu.Buffer, rows: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let b = d.block

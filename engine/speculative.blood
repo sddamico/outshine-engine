@@ -57,7 +57,7 @@ pub fn Tree.tokens(t: Tree) -> [u32] { t.tokens.view_of() }
 pub fn Tree.parents(t: Tree) -> [u64] { t.parents.view_of() }
 
 /// Whether the first `rows` rows are one chain.
-fn Tree.starts_with_a_chain(t: Tree, rows: u64) -> bool {
+priv fn Tree.starts_with_a_chain(t: Tree, rows: u64) -> bool {
     if t.rows() < rows { return false }
     for row in 1..rows {
         if t.parents[row] != row - 1 { return false }
@@ -67,7 +67,7 @@ fn Tree.starts_with_a_chain(t: Tree, rows: u64) -> bool {
 
 pub fn Tree.is_chain(t: Tree) -> bool { t.starts_with_a_chain(t.rows()) }
 
-fn Tree.truncate(mut t: Tree, rows: u64) {
+pub fn Tree.truncate(mut t: Tree, rows: u64) {
     t.tokens.truncate(rows)
     t.parents.truncate(rows)
 }

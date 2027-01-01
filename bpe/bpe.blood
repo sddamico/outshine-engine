@@ -131,7 +131,7 @@ priv fn Tokenizer.encode_plain(t: Tokenizer, text: [u8], from: u64, to: u64, mut
 
 /// Adds the bytes that the letters of a token stand for. Printable bytes of Latin-1 stand for
 /// themselves, and the others follow it in order. False if a letter stands for none.
-fn push_bytes_of(mut bytes: std.bytes.Bytes, letters: [u8]) -> bool {
+priv fn push_bytes_of(mut bytes: std.bytes.Bytes, letters: [u8]) -> bool {
     let at: u64 = 0
     while at < letters.len() {
         let first = letters[at]

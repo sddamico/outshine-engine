@@ -2,14 +2,14 @@
 /// code that they reach.
 namespace fuzz
 
-extern service Fuzzer {
+priv extern service Fuzzer {
     /// Reports the last input as fine and waits for the next, of which this returns the size.
     fn next(mut out: [u8]) -> u64 = "fuzz_next"
     /// Ends the program and saves the last input.
     fn fail(why: [u8]) = "fuzz_fail"
 }
 
-const APIS: [outshine.followup.Api; 4] = [.Messages, .Responses, .Gemini, .Completions]
+priv const APIS: [outshine.followup.Api; 4] = [.Messages, .Responses, .Gemini, .Completions]
 
 /// `FUZZ_TARGET` names the target, and the arguments are those of libFuzzer.
 pub fn main() needs { std.sys.Host } fails { outshine.Error, std.os.Errno } {
@@ -25,7 +25,7 @@ pub fn main() needs { std.sys.Host } fails { outshine.Error, std.os.Errno } {
     }
 }
 
-fn check(prompt: outshine.prompt.Prompt, target: str, input: [u8])
+priv fn check(prompt: outshine.prompt.Prompt, target: str, input: [u8])
     needs { outshine.Ids, std.sys.Clock, std.tasks.Tasks } fails { outshine.Error }
 {
     match target {

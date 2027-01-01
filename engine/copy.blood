@@ -4,28 +4,28 @@
 namespace outshine.copy
 
 /// Tokens two places share before one counts as an occurrence of the other.
-const MATCH: u64 = 8
+priv const MATCH: u64 = 8
 
 /// Latest occurrences compared for the one that shares most.
-const OCCURRENCES: u64 = 8
+priv const OCCURRENCES: u64 = 8
 
 /// Tokens compared between occurrences.
-const SHARED: u64 = 64
+priv const SHARED: u64 = 64
 
 /// The drafts a copy adds to a round. With a whole block they fill the 32 rows of every other
 /// pass, and fewer than half are accepted.
-const EXTENSION: u64 = 16
+priv const EXTENSION: u64 = 16
 
 /// The drafts it adds once `SHARED` tokens agree, as in a file written anew: most are accepted,
 /// and 64 rows take 2 ms more than 32.
 pub const LONG_EXTENSION: u64 = 48
 
 /// An odd number whose bits have no pattern, by which hashes of runs are multiplied.
-const MIXER: u64 = 0x9e37_79b9_7f4a_7c15
+priv const MIXER: u64 = 0x9e37_79b9_7f4a_7c15
 
 /// Occurrences are known by the number of tokens up to their end. No run ends at 0, which
 /// stands for none.
-const NONE: u32 = 0
+priv const NONE: u32 = 0
 
 /// The tokens of a request, prompt and reply, and where every run of `MATCH` of them occurs.
 pub struct Text {
@@ -38,7 +38,7 @@ pub struct Text {
 }
 
 @overflow(wrap)
-fn hash_of(run: [u32]) -> u64 {
+priv fn hash_of(run: [u32]) -> u64 {
     let hash: u64 = 0
     for i in 0..MATCH / 2 {
         let mixed = (hash ^ run[2 * i].to_u64() ^ (run[2 * i + 1].to_u64() << 32)) * MIXER
@@ -63,7 +63,7 @@ pub fn Text.resume(mut t: Text, ids: [u32]) {
 
 pub fn Text.push(mut t: Text, token: u32) { t.append([token]) }
 
-fn Text.append(mut t: Text, tokens: [u32]) {
+priv fn Text.append(mut t: Text, tokens: [u32]) {
     let first = t.tokens.len() + 1
     t.tokens.reserve(tokens.len())
     for token in tokens { t.tokens.push(token) }
@@ -83,9 +83,9 @@ fn Text.append(mut t: Text, tokens: [u32]) {
 }
 
 /// Where `latest` has runs with the hash of `run`. The number of places is a power of two.
-fn Text.place(t: Text, run: [u32]) -> u64 { hash_of(run) & (t.latest.len() - 1) }
+priv fn Text.place(t: Text, run: [u32]) -> u64 { hash_of(run) & (t.latest.len() - 1) }
 
-fn Text.pop(mut t: Text) {
+priv fn Text.pop(mut t: Text) {
     let end = t.tokens.len()
     if end >= MATCH { t.latest[t.place(t.tokens[end - MATCH..end])] = t.earlier[end - 1] }
     let _ = t.tokens.try_pop()
@@ -93,7 +93,7 @@ fn Text.pop(mut t: Text) {
 }
 
 /// How many tokens `a` and `b` share at their ends.
-fn shared_at_end(a: [u32], b: [u32]) -> u64 {
+priv fn shared_at_end(a: [u32], b: [u32]) -> u64 {
     let most = std.num.min(a.len(), b.len())
     let n: u64 = 0
     while n < most && a[a.len() - 1 - n] == b[b.len() - 1 - n] { n += 1 }

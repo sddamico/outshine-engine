@@ -1,6 +1,6 @@
 namespace outshine.cache
 
-fn slots_of(parts: [Span]) -> Vec<u64> {
+priv fn slots_of(parts: [Span]) -> Vec<u64> {
     let all: Vec<u64> = []
     for part in parts { all.append_move(numbers(part.start, part.end)) }
     all
@@ -28,12 +28,12 @@ test "a save first copies the slots that the next pass takes" {
     }
 }
 
-const HOST: u64 = 4 << 30
-const BATCH: u64 = 512
-const CODE_TILE: u64 = 128
+priv const HOST: u64 = 4 << 30
+priv const BATCH: u64 = 512
+priv const CODE_TILE: u64 = 128
 
 /// A model with its drafter and one slot, without the engine around them.
-linear struct Rig {
+priv linear struct Rig {
     model: outshine.model.Model
     draft: outshine.draft.Draft
     slots: outshine.slot.Slots
@@ -42,7 +42,7 @@ linear struct Rig {
 
 pub bundle Lab = { outshine.gpu.Work, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
 
-fn Rig.load(batch: u64) -> Rig needs { Lab } fails { outshine.Error } {
+priv fn Rig.load(batch: u64) -> Rig needs { Lab } fails { outshine.Error } {
     let root = std.sys.Env.var("OUTSHINE_MODEL") ?? "models/Muse-Glimmer-1.5-30B-NVFP4"
     let model = outshine.model.Model.load(root, 32768, batch)?
     errdefer outshine.model.Model.close(move model)
@@ -56,7 +56,7 @@ fn Rig.load(batch: u64) -> Rig needs { Lab } fails { outshine.Error } {
     Rig { model, draft, slots, prompt }
 }
 
-fn Rig.close(move r: Rig) needs { outshine.gpu.Kernels } {
+priv fn Rig.close(move r: Rig) needs { outshine.gpu.Kernels } {
     let Rig { model, draft, slots, .. } = r
     outshine.slot.Slots.close(move slots)
     outshine.draft.Draft.close(move draft)
@@ -64,7 +64,7 @@ fn Rig.close(move r: Rig) needs { outshine.gpu.Kernels } {
 }
 
 /// This repository's own source, starting at line `skip`.
-fn Rig.text(r: Rig, skip: u64, tokens: u64) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
+priv fn Rig.text(r: Rig, skip: u64, tokens: u64) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
     let source = std.sys.Fs.read_text("kernels/engine.cu") catch { _ => fail .Failed("run this in the root of the repository") }
     let lines = "$source$source".lines()
     let t = r.prompt.transcribe(std.text.join(lines.slice(skip, lines.len()), "\n"), .new())
@@ -73,7 +73,7 @@ fn Rig.text(r: Rig, skip: u64, tokens: u64) -> outshine.prompt.Transcript needs 
     t
 }
 
-fn read(
+priv fn read(
     mut model: outshine.model.Model,
     mut all: outshine.model.Sequences,
     draft: outshine.draft.Draft,
@@ -87,7 +87,7 @@ fn read(
 }
 
 /// Runs the model up to the end of `t` and returns the logits and drafts there.
-fn Rig.run(mut r: Rig, t: outshine.prompt.Transcript) -> (Vec<f32>, outshine.speculative.Tree)
+priv fn Rig.run(mut r: Rig, t: outshine.prompt.Transcript) -> (Vec<f32>, outshine.speculative.Tree)
     needs { Lab } fails { outshine.Error }
 {
     r.slots.items[0].live = t.clone()
@@ -105,25 +105,25 @@ fn Rig.run(mut r: Rig, t: outshine.prompt.Transcript) -> (Vec<f32>, outshine.spe
 }
 
 /// Goes back without telling the drafter.
-fn Rig.go_to(mut r: Rig, position: u64) { r.slots.sequences.items[0].position = position }
+priv fn Rig.go_to(mut r: Rig, position: u64) { r.slots.sequences.items[0].position = position }
 
-fn Rig.keep(mut r: Rig, mut cache: HostCache, t: outshine.prompt.Transcript, shared: bool = false, asked: u64 = 0)
+priv fn Rig.keep(mut r: Rig, mut cache: HostCache, t: outshine.prompt.Transcript, shared: bool = false, asked: u64 = 0)
     needs { Lab }
 {
     cache.save(mut r.model, r.slots, 0, t.clone(), shared, asked, 0)
 }
 
-fn Rig.find(r: Rig, cache: HostCache, t: outshine.prompt.Transcript) -> Option<(u64, u64)> {
+priv fn Rig.find(r: Rig, cache: HostCache, t: outshine.prompt.Transcript) -> Option<(u64, u64)> {
     cache.find(r.model.config.sliding_window, t)
 }
 
-fn Rig.restore(mut r: Rig, mut cache: HostCache, index: u64, tokens: u64) needs { Lab } fails { outshine.Error } {
+priv fn Rig.restore(mut r: Rig, mut cache: HostCache, index: u64, tokens: u64) needs { Lab } fails { outshine.Error } {
     cache.restore(mut r.model, mut r.slots, 0, index, tokens)?
 }
 
 /// Taps of a pass that reads codes in every layer. It leaves rows behind that the next pass has to
 /// overwrite.
-fn Rig.probe(mut r: Rig) -> Vec<u8> needs { Lab } fails { outshine.Error } {
+priv fn Rig.probe(mut r: Rig) -> Vec<u8> needs { Lab } fails { outshine.Error } {
     let drafts: Vec<u32> = Vec.from_fn(31, { i => 1000 + i.to_u32() })
     let tree = outshine.speculative.Tree.chain(999, drafts)
     let _ = r.model.verify(mut r.slots.sequences, [outshine.model.Drafts { sequence: 0, tree }])?
@@ -134,7 +134,7 @@ fn Rig.probe(mut r: Rig) -> Vec<u8> needs { Lab } fails { outshine.Error } {
 }
 
 /// Whether the kept codes are those that the KV cache would give now.
-fn Rig.codes_are_fresh(mut r: Rig) -> bool needs { Lab } fails { outshine.Error } {
+priv fn Rig.codes_are_fresh(mut r: Rig) -> bool needs { Lab } fails { outshine.Error } {
     let kept = r.probe()?
     let (position, oldest) = (r.slots.position(0), r.slots.sequences.items[0].oldest_ring_token())
     r.slots.sequences.items[0].resume_from(position, oldest, 0)?
@@ -292,7 +292,7 @@ test "conversations continue after rewinds and displacement" {
 }
 
 /// Copies whole pages ahead, two at a time. Returns how often that was.
-fn Rig.copy_ahead(mut r: Rig, mut cache: HostCache) -> u64 needs { Lab } {
+priv fn Rig.copy_ahead(mut r: Rig, mut cache: HostCache) -> u64 needs { Lab } {
     let times: u64 = 0
     while cache.save_ahead(mut r.model, r.slots, 0, 2) { times += 1 }
     times
@@ -338,7 +338,7 @@ test "pages copied ahead serve only the text they came from" {
 }
 
 /// `opening` and a thousand tokens from `first` on.
-fn branch(opening: outshine.prompt.Transcript, first: u32) -> outshine.prompt.Transcript {
+priv fn branch(opening: outshine.prompt.Transcript, first: u32) -> outshine.prompt.Transcript {
     let t = opening.clone()
     for id in first..first + 1000 { t.ids.push(id) }
     t
@@ -380,7 +380,7 @@ test "the host cache shares beginnings and drops the oldest" {
 }
 
 /// `t` and so many more tokens from `first` on.
-fn longer(t: outshine.prompt.Transcript, first: u32, tokens: u32) -> outshine.prompt.Transcript {
+priv fn longer(t: outshine.prompt.Transcript, first: u32, tokens: u32) -> outshine.prompt.Transcript {
     let longer = t.clone()
     for id in first..first + tokens { longer.ids.push(id) }
     longer
@@ -418,7 +418,7 @@ test "a conversation can go back to before its last request" {
 }
 
 /// Runs and saves `t`. Returns whether all of it can come back.
-fn Rig.save(mut r: Rig, mut cache: HostCache, t: outshine.prompt.Transcript) -> bool
+priv fn Rig.save(mut r: Rig, mut cache: HostCache, t: outshine.prompt.Transcript) -> bool
     needs { Lab } fails { outshine.Error }
 {
     r.go_to(0)

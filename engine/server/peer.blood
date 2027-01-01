@@ -1,15 +1,15 @@
 /// The connection to a client: reads its requests, writes the replies and notices when it hangs up.
 namespace outshine.server
 
-const MAX_BODY: u64 = 64 << 20
+priv const MAX_BODY: u64 = 64 << 20
 
-const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 64 << 10, max_headers: 100, max_body: MAX_BODY }
+priv const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 64 << 10, max_headers: 100, max_body: MAX_BODY }
 
 /// The client is gone, or the server stops. Nothing more can be said to it.
 @derive(Copy)
-struct Lost {}
+priv struct Lost {}
 
-struct Request {
+priv struct Request {
     method: http.Method
     /// Decoded, and without the query.
     path: str
@@ -28,7 +28,7 @@ struct Request {
     minor: u8
 }
 
-linear struct Peer {
+priv linear struct Peer {
     socket: std.os.Fd
     slot: std.sync.IoSlot
     /// Ready when the client sent something or hung up.
@@ -38,11 +38,11 @@ linear struct Peer {
     pace: Pace
 }
 
-fn Peer.new(move socket: std.os.Fd, pace: Pace) -> Peer {
+pub fn Peer.new(move socket: std.os.Fd, pace: Pace) -> Peer {
     Peer { socket, slot: .new(), readable: .none(), received: .new(), dates: .new(), pace }
 }
 
-fn Peer.close(move p: Peer) needs { std.Log, std.sys.Net, std.sys.Poll } {
+pub fn Peer.close(move p: Peer) needs { std.Log, std.sys.Net, std.sys.Poll } {
     let Peer { socket, slot, .. } = p
     if (try std.sync.IoSlot.close(move slot)) is .Err(error) {
         std.Log.warn("connection not closed", [.Str("error", error.kind.message())])
@@ -52,7 +52,7 @@ fn Peer.close(move p: Peer) needs { std.Log, std.sys.Net, std.sys.Poll } {
 
 /// The next request, or none if the client has no more. One that breaks the rules of HTTP, or has no
 /// access, is answered here.
-fn Peer.request(mut p: Peer, access: Access) -> Option<Request>
+pub fn Peer.request(mut p: Peer, access: Access) -> Option<Request>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
 {
     let scanned: u64 = 0
@@ -107,12 +107,12 @@ fn Peer.request(mut p: Peer, access: Access) -> Option<Request>
 }
 
 /// Whether a `Content-Type` is `application/json`, or a type that is written in JSON.
-fn names_json(content_type: str) -> bool {
+priv fn names_json(content_type: str) -> bool {
     let type = std.text.ascii_lower_str(content_type.split(";")[0].trim())
     type == "application/json" || (type.starts_with("application/") && type.ends_with("+json"))
 }
 
-fn Access.denies(a: Access, wire: http.WireRequest, received: [u8], query: str) -> Option<Refusal> {
+priv fn Access.denies(a: Access, wire: http.WireRequest, received: [u8], query: str) -> Option<Refusal> {
     match a {
         .Keyed(key) => if carries(key, wire, received, query) { .None } else { .Some(unauthorized()) }
         .Local => match http.request_header(wire, received, "host") {
@@ -124,7 +124,7 @@ fn Access.denies(a: Access, wire: http.WireRequest, received: [u8], query: str) 
 }
 
 /// Whether a `Host` is an address or `localhost`, which no website can have as its name.
-fn is_local(host: str) -> bool {
+priv fn is_local(host: str) -> bool {
     let after_bracket: Option<str> = try host.strip_prefix("[")
     let name = match after_bracket {
         .Some(rest) => rest.split("]")[0].clone()
@@ -134,7 +134,7 @@ fn is_local(host: str) -> bool {
 }
 
 /// Whether a request has `key` where the SDKs of Anthropic, OpenAI or Google put theirs.
-fn carries(key: std.Redacted<str>, wire: http.WireRequest, received: [u8], query: str) -> bool {
+priv fn carries(key: std.Redacted<str>, wire: http.WireRequest, received: [u8], query: str) -> bool {
     let sent: [Option<str>; 4] = [
         http.request_header(wire, received, "x-api-key")
         http.bearer_token(wire, received)
@@ -145,7 +145,7 @@ fn carries(key: std.Redacted<str>, wire: http.WireRequest, received: [u8], query
 }
 
 /// A body that comes in chunks.
-fn Peer.chunks(mut p: Peer) -> Result<std.bytes.Bytes, Refusal> needs { std.sys.Net, std.sys.Poll } fails { Lost } {
+priv fn Peer.chunks(mut p: Peer) -> Result<std.bytes.Bytes, Refusal> needs { std.sys.Net, std.sys.Poll } fails { Lost } {
     let decoder = http.ChunkedDecoder.new()
     let body: std.bytes.Bytes = .new()
     loop {
@@ -159,11 +159,11 @@ fn Peer.chunks(mut p: Peer) -> Result<std.bytes.Bytes, Refusal> needs { std.sys.
     }
 }
 
-fn too_large() -> Refusal { Refusal { status: 413, message: "a request can have ${MAX_BODY >> 20} MiB" } }
+priv fn too_large() -> Refusal { Refusal { status: 413, message: "a request can have ${MAX_BODY >> 20} MiB" } }
 
 /// Refuses a request that is not read to its end, after which there is no other. If the connection
 /// closed while the client still sends, it might never see why.
-fn Peer.reject(mut p: Peer, move request: Request, refusal: Refusal) -> Option<Request>
+priv fn Peer.reject(mut p: Peer, move request: Request, refusal: Refusal) -> Option<Request>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
 {
     request.keep_alive = false
@@ -177,11 +177,11 @@ fn Peer.reject(mut p: Peer, move request: Request, refusal: Refusal) -> Option<R
 }
 
 /// Waits for more of a request. False once the client sends no more.
-fn Peer.fill(mut p: Peer) -> bool needs { std.sys.Net, std.sys.Poll } fails { Lost } {
+priv fn Peer.fill(mut p: Peer) -> bool needs { std.sys.Net, std.sys.Poll } fails { Lost } {
     p.fill_until(std.sync.wait_clock_ns() + p.pace.silence)?
 }
 
-fn Peer.fill_until(mut p: Peer, until: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { Lost } {
+priv fn Peer.fill_until(mut p: Peer, until: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { Lost } {
     p.watch()?
     let ready = std.sync.wait_any(mut p.slot, [p.readable], .Some(until)) catch { _ => fail Lost {} }
     if ready.is_none() { fail Lost {} }
@@ -189,23 +189,23 @@ fn Peer.fill_until(mut p: Peer, until: u64) -> bool needs { std.sys.Net, std.sys
 }
 
 /// Has `readable` tell when the client sent something.
-fn Peer.watch(mut p: Peer) needs { std.sys.Poll } fails { Lost } {
+priv fn Peer.watch(mut p: Peer) needs { std.sys.Poll } fails { Lost } {
     if p.readable.is_valid() { return }
     p.readable = p.slot.io(p.socket.borrow(), .of(.Readable)) catch { _ => fail Lost {} }
 }
 
 /// Takes what the client sent. False if it hung up.
-fn Peer.receive(mut p: Peer) -> bool needs { std.sys.Net } fails { Lost } {
+priv fn Peer.receive(mut p: Peer) -> bool needs { std.sys.Net } fails { Lost } {
     let read = std.sys.Net.recv_upto(p.socket, mut p.received, 1 << 20) catch { _ => fail Lost {} }
     read > 0
 }
 
-fn Peer.send(p: Peer, bytes: [u8]) needs { std.sys.Net } fails { Lost } {
+priv fn Peer.send(p: Peer, bytes: [u8]) needs { std.sys.Net } fails { Lost } {
     std.sys.Net.send(p.socket, bytes) catch { _ => fail Lost {} }
 }
 
 /// Sends a whole reply, or only its head if the client asked for no more.
-fn Peer.reply(mut p: Peer, request: Request, move response: http.Response)
+pub fn Peer.reply(mut p: Peer, request: Request, move response: http.Response)
     needs { std.sys.Net, std.sys.Clock } fails { Lost }
 {
     let out: std.bytes.Bytes = .new()
@@ -217,7 +217,7 @@ fn Peer.reply(mut p: Peer, request: Request, move response: http.Response)
 
 /// Begins a reply that comes in parts. Breaking it off closes the connection, so that no client
 /// takes what it got for the whole.
-fn Peer.begin(mut p: Peer, request: Request, type: str) -> http.ChunkWriter
+pub fn Peer.begin(mut p: Peer, request: Request, type: str) -> http.ChunkWriter
     needs { std.sys.Net, std.sys.Clock } fails { Lost }
 {
     let out: std.bytes.Bytes = .new()
@@ -232,14 +232,14 @@ fn Peer.begin(mut p: Peer, request: Request, type: str) -> http.ChunkWriter
     chunks
 }
 
-fn Peer.part(p: Peer, chunks: http.ChunkWriter, bytes: [u8]) needs { std.sys.Net } fails { Lost } {
+pub fn Peer.part(p: Peer, chunks: http.ChunkWriter, bytes: [u8]) needs { std.sys.Net } fails { Lost } {
     let out: std.bytes.Bytes = .with_capacity(bytes.len() + 32)
     chunks.write(mut out, bytes)
     p.send(out)?
 }
 
 /// Ends a reply that comes in parts, or breaks it off if `sent` failed.
-fn Peer.end(p: Peer, move chunks: http.ChunkWriter, sent: Result<(), Lost>) needs { std.sys.Net } fails { Lost } {
+pub fn Peer.end(p: Peer, move chunks: http.ChunkWriter, sent: Result<(), Lost>) needs { std.sys.Net } fails { Lost } {
     if sent.is_err() {
         http.ChunkWriter.abort(move chunks)
         fail Lost {}
@@ -250,26 +250,26 @@ fn Peer.end(p: Peer, move chunks: http.ChunkWriter, sent: Result<(), Lost>) need
 }
 
 /// The engine's answers to one request.
-linear struct Answers {
+priv linear struct Answers {
     channel: std.sync.Channel<outshine.engine.Answer>
     source: std.sync.ChanSource<outshine.engine.Answer>
 }
 
-fn Peer.answers(mut p: Peer) -> Answers {
+pub fn Peer.answers(mut p: Peer) -> Answers {
     let channel: std.sync.Channel<outshine.engine.Answer> = .new(0)
     let source = channel.with_receiver { r => p.slot.chan(r) }
     Answers { channel, source }
 }
 
 /// Tells the engine to stop, if it has not come to the end.
-fn Peer.drop(mut p: Peer, move answers: Answers) {
+pub fn Peer.drop(mut p: Peer, move answers: Answers) {
     let Answers { channel, source } = answers
     std.sync.Channel.close(channel)
     let _ = p.slot.remove_chan(move source)
     std.sync.Channel.release(move channel)
 }
 
-enum Heard {
+priv enum Heard {
     Answer(outshine.engine.Answer)
     /// Nothing came until the time was up.
     Quiet
@@ -278,7 +278,7 @@ enum Heard {
 }
 
 /// What the engine says next, up to `until` on the clock of `std.sync.wait_clock_ns`.
-fn Peer.hear(mut p: Peer, answers: Answers, until: u64) -> Heard
+pub fn Peer.hear(mut p: Peer, answers: Answers, until: u64) -> Heard
     needs { std.sys.Net, std.sys.Poll } fails { Lost }
 {
     loop {

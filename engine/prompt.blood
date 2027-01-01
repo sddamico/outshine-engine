@@ -89,12 +89,12 @@ pub enum Escapes {
 }
 
 /// Messages that one thread renders at a time.
-const PART: u64 = 48
+priv const PART: u64 = 48
 /// The part of the template that `Escapes.ControlTokens` replaces.
-const TEMPLATE_ESCAPES: str = "| replace('<|', '< |')\n        | replace('<image>', '< image>')\n        | replace('<video>', '< video>')"
+priv const TEMPLATE_ESCAPES: str = "| replace('<|', '< |')\n        | replace('<image>', '< image>')\n        | replace('<video>', '< video>')"
 
 /// The filters and functions of the template that Jinja doesn't have, or not as in Python.
-layer jinja.Host.Chat(tokenizer: view bpe.Tokenizer): jinja.Host {
+pub layer jinja.Host.Chat(tokenizer: view bpe.Tokenizer): jinja.Host {
     fn knows(name: str) -> bool {
         name == "tojson" || name == "string" || name == "raise_exception" || name == "break_control_tokens"
     }
@@ -191,7 +191,7 @@ priv struct Cut {
     token: u64
 }
 
-const BLOCK: u64 = 512
+priv const BLOCK: u64 = 512
 
 /// Length of the beginning that two lists share. Whole blocks are compared at once, as a
 /// conversation can have a million tokens.
@@ -229,8 +229,8 @@ priv fn pieces(text: str) -> Vec<view str> {
     pieces
 }
 
-const CUTS: [str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
-const ASSISTANT: str = "assistant"
+priv const CUTS: [str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+priv const ASSISTANT: str = "assistant"
 
 /// A message the model finished.
 pub struct Generated {
@@ -332,7 +332,7 @@ pub fn Prompt.escape(p: Prompt, text: str) -> str {
 }
 
 /// What errors call the template.
-const TEMPLATE: str = "chat"
+priv const TEMPLATE: str = "chat"
 
 priv fn read_tokenizer(path: str) -> bpe.Tokenizer needs { std.sys.Fs } fails { outshine.Error } {
     let json = std.sys.Fs.read(path) catch { e => fail .Invalid("${e.kind}") }

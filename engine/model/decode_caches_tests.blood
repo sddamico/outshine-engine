@@ -1,11 +1,11 @@
 namespace outshine.model
 
-fn Model.head_logits(m: Model) -> Vec<u8> needs { Lab } fails { outshine.Error } {
+priv fn Model.head_logits(m: Model) -> Vec<u8> needs { Lab } fails { outshine.Error } {
     m.project_logits()?
     m.a.logits.read(m.config.vocab_size * 2)?
 }
 
-fn Model.hidden_state(m: Model) -> Vec<u8> needs { Lab } fails { outshine.Error } {
+priv fn Model.hidden_state(m: Model) -> Vec<u8> needs { Lab } fails { outshine.Error } {
     m.a.x.read(m.config.hidden_size * 2)?
 }
 
@@ -35,7 +35,7 @@ test "compressed head scales reproduce the raw logits" {
 }
 
 /// The hidden state after each token and the logits after the last one.
-fn Bench.replay(mut b: Bench, tokens: [u32]) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
+priv fn Bench.replay(mut b: Bench, tokens: [u32]) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
     b.all.items[0].position = 0
     let states: Vec<Vec<u8>> = []
     for token in tokens {

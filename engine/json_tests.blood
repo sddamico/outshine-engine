@@ -1,6 +1,6 @@
 namespace outshine.json
 
-fn plained(text: str) -> str {
+priv fn plained(text: str) -> str {
     match try std.json.decode<Plain>(text) {
         .Ok(plain) => std.json.encode(plain)
         .Err(bad) => bad.format()
@@ -22,20 +22,20 @@ test "numbers have one spelling and keys one value" {
 }
 
 @derive(std.Json)
-struct Tale {
+priv struct Tale {
     title: str
     lines: Vec<Line> = []
 }
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
-enum Line {
+priv enum Line {
     Prose { words: u64 }
     Verse { meter: Meter }
 }
 
 @derive(std.Json)
-struct Meter {
+priv struct Meter {
     feet: Plain
 }
 

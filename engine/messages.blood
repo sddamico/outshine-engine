@@ -129,7 +129,7 @@ priv fn Thinking.reasoning(t: Thinking) -> Reasoning {
     }
 }
 
-const SIGNATURE: str = "glimmer-reasoning.v1:"
+priv const SIGNATURE: str = "glimmer-reasoning.v1:"
 
 priv fn sign(reasoning: str) -> str {
     "$SIGNATURE${std.enc.base64_str(reasoning, .Standard)}"
@@ -349,7 +349,7 @@ pub enum DocumentPart {
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub struct Citations { enabled: Option<bool> }
+priv struct Citations { pub enabled: Option<bool> }
 
 /// The document in a file that a client of another API sends as base64.
 pub fn Document.of_file(
@@ -551,7 +551,7 @@ pub fn validate_temperature(t: f32) -> f32 fails { outshine.Error } {
     t
 }
 
-fn is_valid_name(name: str) -> bool {
+pub fn is_valid_name(name: str) -> bool {
     if name.is_empty() || name.len() > 128 { return false }
     for i in 0..name.len() {
         let b = name.byte(i)
@@ -767,7 +767,7 @@ pub struct GeneratedCalls {
 }
 
 /// A million tokens of a coding session have some 2,000 calls.
-const CALLS: u64 = 32768
+priv const CALLS: u64 = 32768
 
 pub fn GeneratedCalls.remember(mut c: GeneratedCalls, blocks: [Block]) {
     for block in blocks {
@@ -794,7 +794,7 @@ pub fn GeneratedCalls.restore(mut c: GeneratedCalls, mut p: Prepared) {
 
 /// Returns the id of the call that `message` is, if the model made it. One whose arguments the
 /// client changed stays as it is.
-fn GeneratedCalls.restore_call(mut c: GeneratedCalls, mut message: std.json.Value) -> Option<str> {
+pub fn GeneratedCalls.restore_call(mut c: GeneratedCalls, mut message: std.json.Value) -> Option<str> {
     let .Some((id, name, arguments)) = called(message) else { return .None }
     let .Some(written) = c.inputs.remove(id) else { return .None }
     let id = id.to_owned()
@@ -878,7 +878,7 @@ priv fn called(message: std.json.Value) -> Option<(view str, view str, view std.
 
 /// Claude Code opens its system prompt with accounting for Anthropic. It holds
 /// a hash that differs in every conversation, so none could share a prefix.
-const BILLING_HEADER: str = "x-anthropic-billing-header:"
+priv const BILLING_HEADER: str = "x-anthropic-billing-header:"
 
 /// `blocks` without that header.
 priv fn without_billing(move blocks: Vec<Block>) -> Vec<Block> {
@@ -1231,7 +1231,7 @@ priv struct Types {
 }
 
 /// References that lead to each other at most. More of them go in circles.
-const REFERENCES: u64 = 16
+priv const REFERENCES: u64 = 16
 
 /// Those of the parameter `name` of a tool.
 priv fn Types.of(input_schema: std.json.Value, name: str) -> Types {
@@ -1320,7 +1320,7 @@ priv fn atem_parameter(types: Types, move raw: str) -> std.json.Value fails { st
     }
 }
 
-const PARAMETER: str = "<atem:parameter name=\""
+priv const PARAMETER: str = "<atem:parameter name=\""
 
 /// The text of `body` from `at` to the next `mark`, and where that mark ends.
 priv fn until(body: str, at: u64, mark: str, missing: str) -> (view str, u64) from { body } fails { outshine.Error } {
@@ -1512,7 +1512,7 @@ pub struct Output {
 }
 
 /// The client hears of hidden reasoning each time it has grown by this many tokens.
-const COUNTED_AT_ONCE: u64 = 32
+priv const COUNTED_AT_ONCE: u64 = 32
 
 pub fn Output.new(generation: Generation) -> Output {
     let Generation { stream, reasoning, calls, counts_reasoning, counts_tokens, .. } = generation

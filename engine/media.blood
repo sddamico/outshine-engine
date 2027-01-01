@@ -47,7 +47,7 @@ pub fn Media.max_tokens(m: Media) -> u64 {
 }
 
 /// Patches along each side of the square that is averaged before patches are merged.
-fn Media.pool(m: Media) -> u64 {
+pub fn Media.pool(m: Media) -> u64 {
     match m {
         .Image | .Pdf(_) => 1
         .Video => 2
@@ -55,16 +55,16 @@ fn Media.pool(m: Media) -> u64 {
 }
 
 /// Pixels along each side of the square that one embedding covers.
-fn Media.token_side(m: Media) -> u64 { outshine.vision.PATCH * outshine.vision.MERGE * m.pool() }
+pub fn Media.token_side(m: Media) -> u64 { outshine.vision.PATCH * outshine.vision.MERGE * m.pool() }
 
 /// Embeddings of an image or a page of this size, or of a pair of frames.
-fn Media.tokens(m: Media, height: u32, width: u32) -> u64 {
+pub fn Media.tokens(m: Media, height: u32, width: u32) -> u64 {
     let side = m.token_side()
     (height.to_u64() / side) * (width.to_u64() / side)
 }
 
 /// How long the encoder waits for the frames of a file before it lets replies go on.
-const PATIENCE_NS: u64 = 10_000_000
+priv const PATIENCE_NS: u64 = 10_000_000
 
 /// A piece of what stands for a file in a prompt.
 @derive(Eq, Show)
@@ -75,7 +75,7 @@ pub enum Piece {
     Quoted(str)
 }
 
-struct MediaFeatures {
+priv struct MediaFeatures {
     media: Media
     /// What stands for it in the prompt, with a placeholder for each embedding.
     replacement: Vec<Piece>
@@ -85,39 +85,39 @@ struct MediaFeatures {
     width: u64
 }
 
-fn MediaFeatures.count(m: MediaFeatures) -> u64 { m.embeddings.len() / m.width }
+priv fn MediaFeatures.count(m: MediaFeatures) -> u64 { m.embeddings.len() / m.width }
 
 /// Encoded features, with the hash of their file.
-linear struct Held {
+priv linear struct Held {
     hash: u64
     features: std.sync.Shared<MediaFeatures>
 }
 
-fn Held.share(h: Held) -> Held { Held { hash: h.hash, features: h.features.share() } }
+priv fn Held.share(h: Held) -> Held { Held { hash: h.hash, features: h.features.share() } }
 
-fn Held.release(move h: Held) {
+pub fn Held.release(move h: Held) {
     let Held { features, .. } = h
     features.release()
 }
 
 /// The features that somebody holds, as clients send every image again with each turn.
-struct Shelf { held: std.sync.Shared<std.sync.Mutex<Vec<Held>>> }
+priv struct Shelf { pub held: std.sync.Shared<std.sync.Mutex<Vec<Held>>> }
 
-fn Shelf.new() -> Shelf { Shelf { held: std.sync.Shared.new_mutex(Vec.new_linear<Held>()) } }
+pub fn Shelf.new() -> Shelf { Shelf { held: std.sync.Shared.new_mutex(Vec.new_linear<Held>()) } }
 
-fn Shelf.share(s: Shelf) -> Shelf { Shelf { held: s.held.share() } }
+pub fn Shelf.share(s: Shelf) -> Shelf { Shelf { held: s.held.share() } }
 
-fn Shelf.find(s: Shelf, hash: u64) -> Option<Held> {
+priv fn Shelf.find(s: Shelf, hash: u64) -> Option<Held> {
     s.held.with_mutex({ mut held =>
         let found = held.view_linear().find_index({ h => h.hash == hash })
         if found is .Some(i) { .Some(held[i].share()) } else { .None }
     })
 }
 
-fn Shelf.add(s: Shelf, h: Held) { s.held.with_mutex({ mut held => held.push_linear(h.share()) }) }
+pub fn Shelf.add(s: Shelf, h: Held) { s.held.with_mutex({ mut held => held.push_linear(h.share()) }) }
 
 /// Lets go of what nobody else holds.
-fn Shelf.sweep(s: Shelf) {
+priv fn Shelf.sweep(s: Shelf) {
     let unused = s.held.with_mutex({ mut held =>
         let (used, unused) = (Vec.new_linear<Held>(), Vec.new_linear<Held>())
         while (try held.pop_linear()) is .Ok(h) {
@@ -130,7 +130,7 @@ fn Shelf.sweep(s: Shelf) {
     unused.drain_with({ move h => h.release() })
 }
 
-fn Shelf.close(move s: Shelf) {
+pub fn Shelf.close(move s: Shelf) {
     let Shelf { held } = s
     held.release_mutex_with({ move held => held.drain_with({ move h => h.release() }) })
 }
@@ -199,7 +199,7 @@ pub fn Library.open(l: Library, media: [(Media, str)], max_tokens: u64) -> (Atta
 
 /// The same for the same file. Conversations on disk refer to it: it is the SipHash-1-3 with the key 0
 /// of the kind of file as eight bytes, of the first and last page of a PDF alike, the text and a byte 255.
-fn hash_of(media: Media, text: str) -> u64 {
+priv fn hash_of(media: Media, text: str) -> u64 {
     let start: Vec<u64> = match media {
         .Image => [0]
         .Video => [1]
@@ -223,7 +223,7 @@ fn hash_of(media: Media, text: str) -> u64 {
 /// A SipHash-1-3 with the key 0. `std.crypto.siphash13` takes all bytes at once, which would need a
 /// copy of a text of megabytes to put the kind in front.
 @derive(Copy)
-struct Sip {
+priv struct Sip {
     a: u64 = 0x736f_6d65_7073_6575
     b: u64 = 0x646f_7261_6e64_6f6d
     c: u64 = 0x6c79_6765_6e65_7261
@@ -232,7 +232,7 @@ struct Sip {
 
 @inline
 @overflow(wrap)
-fn Sip.round(mut s: Sip) {
+priv fn Sip.round(mut s: Sip) {
     s.a += s.b
     s.c += s.d
     s.b = std.u64.rotate_left(s.b, 13) ^ s.a
@@ -246,25 +246,25 @@ fn Sip.round(mut s: Sip) {
 }
 
 @inline
-fn Sip.add(mut s: Sip, word: u64) {
+priv fn Sip.add(mut s: Sip, word: u64) {
     s.d ^= word
     s.round()
     s.a ^= word
 }
 
-fn Sip.finish(mut s: Sip) -> u64 {
+priv fn Sip.finish(mut s: Sip) -> u64 {
     s.c ^= 255
     for _ in 0..3 { s.round() }
     s.a ^ s.b ^ s.c ^ s.d
 }
 
 /// Reads a file ahead of the encoder.
-linear enum Reader {
+priv linear enum Reader {
     Video(outshine.video.Reader)
     Pdf(outshine.pdf.Reader)
 }
 
-fn Reader.close(move r: Reader) needs { std.Log, std.sys.Fs } {
+priv fn Reader.close(move r: Reader) needs { std.Log, std.sys.Fs } {
     match move r {
         .Video(video) => video.close()
         .Pdf(pdf) => pdf.close()
@@ -274,7 +274,7 @@ fn Reader.close(move r: Reader) needs { std.Log, std.sys.Fs } {
 /// Reads the videos and PDFs of a request ahead of the encoder, in a task of the request.
 pub struct Readers { priv waiting: std.sync.Channel<Reader> }
 
-fn Readers.add(r: Readers, move reader: Reader) needs { std.Log, std.sys.Fs } {
+priv fn Readers.add(r: Readers, move reader: Reader) needs { std.Log, std.sys.Fs } {
     match r.waiting.send(move reader) {
         .Ok(_) => ()
         .Err(.Closed { item } | .Full { item }) => item.close()
@@ -325,7 +325,7 @@ pub fn image_markup(tokens: u64) -> str {
     markup
 }
 
-fn Decoded.image(bytes: [u8]) -> Decoded fails { outshine.Error } {
+pub fn Decoded.image(bytes: [u8]) -> Decoded fails { outshine.Error } {
     let media = Media.Image
     let picture = outshine.vision.fit(outshine.vision.decode(bytes)?, media)?
     let tokens = media.tokens(picture.height, picture.width)
@@ -337,7 +337,7 @@ fn Decoded.image(bytes: [u8]) -> Decoded fails { outshine.Error } {
 }
 
 /// Starts, continues or finishes the pass of a pair of frames. False if none is left.
-fn Decoded.encode(
+pub fn Decoded.encode(
     mut d: Decoded,
     mut pass: Option<outshine.vision.Pass>,
     mut vision: outshine.vision.Vision,
@@ -368,7 +368,7 @@ fn Decoded.encode(
 }
 
 /// Adds the embeddings of a pair of frames.
-fn Decoded.take(mut d: Decoded, move embeddings: Vec<u8>, width: u64) {
+pub fn Decoded.take(mut d: Decoded, move embeddings: Vec<u8>, width: u64) {
     if embeddings.len() == d.tokens * width {
         d.embeddings = embeddings
         return
@@ -378,7 +378,7 @@ fn Decoded.take(mut d: Decoded, move embeddings: Vec<u8>, width: u64) {
 }
 
 /// The features, once all pairs are encoded. An embedding has `width` bytes.
-fn Decoded.into_features(move d: Decoded, width: u64) -> MediaFeatures fails { outshine.Error } {
+pub fn Decoded.into_features(move d: Decoded, width: u64) -> MediaFeatures fails { outshine.Error } {
     let Decoded { media, replacement, tokens, embeddings, pairs } = d
     pairs.release()
     // A reader can stop early when its request ends, and others must not get to see the result.
@@ -386,18 +386,18 @@ fn Decoded.into_features(move d: Decoded, width: u64) -> MediaFeatures fails { o
     MediaFeatures { media, replacement, embeddings, width }
 }
 
-fn Decoded.close(move d: Decoded) {
+pub fn Decoded.close(move d: Decoded) {
     let Decoded { pairs, .. } = d
     pairs.release()
 }
 
-linear enum Waiting {
+priv linear enum Waiting {
     Encoded(Held)
     /// With the hash of its file.
     Decoded(u64, Decoded)
 }
 
-fn Waiting.close(move w: Waiting) {
+pub fn Waiting.close(move w: Waiting) {
     match move w {
         .Encoded(held) => held.release()
         .Decoded(_, decoded) => decoded.close()
@@ -424,7 +424,7 @@ pub fn Attachments.close(move a: Attachments) {
 pub fn Attachments.is_encoded(a: Attachments) -> bool { a.waiting.is_empty_linear() }
 
 /// Takes over those that are encoded already, up to the next one that is not.
-fn Attachments.next(mut a: Attachments) -> Option<(u64, Decoded)> {
+pub fn Attachments.next(mut a: Attachments) -> Option<(u64, Decoded)> {
     while (try a.waiting.pop_linear()) is .Ok(next) {
         match move next {
             .Encoded(held) => a.encoded.push_linear(held)
@@ -434,7 +434,7 @@ fn Attachments.next(mut a: Attachments) -> Option<(u64, Decoded)> {
     .None
 }
 
-fn Attachments.wait_for(mut a: Attachments, hash: u64, move decoded: Decoded) {
+priv fn Attachments.wait_for(mut a: Attachments, hash: u64, move decoded: Decoded) {
     a.waiting.push_linear(.Decoded(hash, decoded))
 }
 

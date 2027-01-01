@@ -1,14 +1,14 @@
 namespace outshine.copy
 
-fn text(ids: [u32]) -> Text {
+priv fn text(ids: [u32]) -> Text {
     let text = Text.new()
     text.resume(ids)
     text
 }
 
-fn upto(first: u32, end: u32) -> Vec<u32> { Vec.from_fn((end - first).to_u64()) { i => first + i.to_u32() } }
+priv fn upto(first: u32, end: u32) -> Vec<u32> { Vec.from_fn((end - first).to_u64()) { i => first + i.to_u32() } }
 
-fn joined(parts: [Vec<u32>]) -> Vec<u32> {
+priv fn joined(parts: [Vec<u32>]) -> Vec<u32> {
     let all: Vec<u32> = []
     for part in parts { all.append_copy(part) }
     all
@@ -45,7 +45,7 @@ test "drafts count as text but are never copied" {
 }
 
 /// Tokens of few kinds, so that runs recur.
-fn tokens(mut t: std.Tape, most: u64) -> Vec<u32> { t.vec(most, { mut t => t.pick(2).to_u32() }) }
+priv fn tokens(mut t: std.Tape, most: u64) -> Vec<u32> { t.vec(most, { mut t => t.pick(2).to_u32() }) }
 
 test "a text resumed from any other is the text read at once" {
     verify.property(seed: 1, trials: 300) { mut t =>

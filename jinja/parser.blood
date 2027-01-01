@@ -92,7 +92,7 @@ priv fn Parser.intern(mut p: Parser, text: str) -> u32 {
     place
 }
 
-const KEYWORDS: [str; 7] = ["and", "else", "if", "in", "is", "not", "or"]
+priv const KEYWORDS: [str; 7] = ["and", "else", "if", "in", "is", "not", "or"]
 
 priv fn Parser.name(mut p: Parser) -> u32 fails { Error } {
     if p.kind() != .Name || KEYWORDS.any({ word => p.sees(word) }) { fail p.unexpected("a name") }

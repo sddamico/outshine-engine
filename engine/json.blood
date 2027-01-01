@@ -46,7 +46,7 @@ pub fn read<T: std.Json>(body: [u8]) -> T fails { outshine.Error } {
 }
 
 /// Bytes of a body that one thread reads as fast as several.
-const SHORT: u64 = 64 << 10
+priv const SHORT: u64 = 64 << 10
 
 /// Reads the same as `read`. Threads share the items of the list in `field` unless the body is
 /// shorter than `short`, and `put` adds them to what the rest of the body makes.
@@ -87,7 +87,7 @@ priv fn read_apart<T: std.Json + std.Storable, I: std.Json + std.Portable + std.
 
 /// Items that threads share at most. A body can have millions, each of which would take memory
 /// before the first is refused.
-const MOST_PLACES: u64 = 65_536
+priv const MOST_PLACES: u64 = 65_536
 
 /// Where the items of the list in `field` start, and where the last one ends. None of them if
 /// there are more than `MOST_PLACES`.

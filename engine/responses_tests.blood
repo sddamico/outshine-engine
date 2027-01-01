@@ -9,7 +9,7 @@ priv fn translated(
 
 priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
 
-const AGENTS: str = """
+priv const AGENTS: str = """
     [{"type":"function","name":"exec","description":"Run","strict":false,"parameters":{"type":"object","properties":{}}},
      {"type":"namespace","name":"agents","description":"Other agents","tools":[
         {"type":"function","name":"spawn","description":"Start","parameters":{"type":"object","properties":{}}},

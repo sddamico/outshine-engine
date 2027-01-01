@@ -28,7 +28,7 @@ priv struct Token {
 }
 
 /// Longer ones first. The parser refuses those that it has no use for.
-const SIGNS: [str; 26] = [
+priv const SIGNS: [str; 26] = [
     "==", "!=", "<=", ">=", "//", "**", ".", ",", ":", "=", "<", ">", "+", "-", "*", "/", "%", "~",
     "|", "(", ")", "[", "]", "{", "}", "!",
 ]

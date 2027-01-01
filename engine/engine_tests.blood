@@ -1,16 +1,16 @@
 /// Tests that need both checkpoints and the whole GPU: `blood test --release --tag gpu`.
 namespace outshine.engine
 
-const CHUNK: u64 = 256
-const CONTEXT: u64 = 32768
-const HOST_CACHE: u64 = 4 << 30
+priv const CHUNK: u64 = 256
+priv const CONTEXT: u64 = 32768
+priv const HOST_CACHE: u64 = 4 << 30
 
 pub bundle Lab = { Services, std.sys.Env, std.sys.Process }
 
 /// An engine for one conversation at a time.
-fn engine(host_cache: u64) -> Engine needs { Lab } fails { outshine.Error } { engine_for(1, CONTEXT, host_cache)? }
+priv fn engine(host_cache: u64) -> Engine needs { Lab } fails { outshine.Error } { engine_for(1, CONTEXT, host_cache)? }
 
-fn engine_for(conversations: u64, shared_context: u64, host_cache: u64) -> Engine
+priv fn engine_for(conversations: u64, shared_context: u64, host_cache: u64) -> Engine
     needs { Lab } fails { outshine.Error }
 {
     let root = std.sys.Env.var("OUTSHINE_MODEL") ?? "models/Muse-Glimmer-1.5-30B-NVFP4"
@@ -33,7 +33,7 @@ fn engine_for(conversations: u64, shared_context: u64, host_cache: u64) -> Engin
 }
 
 /// Lines of this repository's own source.
-fn source(skip: u64, lines: u64) -> str needs { std.sys.Fs } fails { outshine.Error } {
+priv fn source(skip: u64, lines: u64) -> str needs { std.sys.Fs } fails { outshine.Error } {
     let text = std.sys.Fs.read_text("kernels/engine.cu") catch { _ => fail .Failed("run this in the root of the repository") }
     let all = text.lines()
     std.text.join(all.slice(std.num.min(skip, all.len()), std.num.min(skip + lines, all.len())), "\n")
@@ -41,20 +41,20 @@ fn source(skip: u64, lines: u64) -> str needs { std.sys.Fs } fails { outshine.Er
 
 /// Lines of it from the first definition on that starts after line `skip`. A model that has to copy
 /// the end of one can take that for all there is.
-fn definitions(skip: u64, lines: u64) -> str needs { std.sys.Fs } fails { outshine.Error } {
+priv fn definitions(skip: u64, lines: u64) -> str needs { std.sys.Fs } fails { outshine.Error } {
     let rest = source(skip, std.u32.MAX.to_u64())?.lines()
     let .Some(end) = rest.view_of().find_index({ line => line == "}" }) else { fail .Failed("no definition ends") }
     std.text.join(rest.slice(end + 1, std.num.min(end + 1 + lines, rest.len())), "\n")
 }
 
-fn block(text: str) -> std.json.Value { outshine.json.object([("type", .Str("text")), ("text", .Str(text.clone()))]) }
+priv fn block(text: str) -> std.json.Value { outshine.json.object([("type", .Str("text")), ("text", .Str(text.clone()))]) }
 
-fn message(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
+priv fn message(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
     outshine.json.object([("role", .Str(role.clone())), ("content", outshine.json.list(move content))])
 }
 
 /// A request as clients write it.
-struct Question {
+priv struct Question {
     system: str
     /// The messages before the question.
     history: Vec<std.json.Value> = []
@@ -66,13 +66,13 @@ struct Question {
     stream: bool = false
 }
 
-fn Question.message(q: Question) -> std.json.Value {
+priv fn Question.message(q: Question) -> std.json.Value {
     let content: Vec<std.json.Value> = [block(q.text)]
     for b in q.blocks { content.push(b.clone()) }
     message("user", move content)
 }
 
-fn Question.prepare(q: Question) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
+priv fn Question.prepare(q: Question) -> outshine.messages.Prepared needs { std.tasks.Tasks } fails { outshine.Error } {
     let messages = q.history.clone()
     messages.push(q.message())
     let body = outshine.json.object([
@@ -87,23 +87,23 @@ fn Question.prepare(q: Question) -> outshine.messages.Prepared needs { std.tasks
     outshine.messages.Request.parse(std.bytes.of_str(body.encode()))?.prepare(.{ temperature: 0.0 })?.0
 }
 
-fn other() -> Question needs { std.sys.Fs } fails { outshine.Error } {
+priv fn other() -> Question needs { std.sys.Fs } fails { outshine.Error } {
     Question { system: source(700, 200)?, text: source(900, 200)? }
 }
 
 /// A client that reads its answers when a test asks for them.
-linear struct Caller { answers: std.sync.Channel<Answer> }
+priv linear struct Caller { pub answers: std.sync.Channel<Answer> }
 
-fn Caller.new() -> Caller { Caller { answers: .new(0) } }
+priv fn Caller.new() -> Caller { Caller { answers: .new(0) } }
 
-fn Caller.hang_up(move c: Caller) {
+priv fn Caller.hang_up(move c: Caller) {
     let Caller { answers } = c
     std.sync.Channel.close(answers)
     std.sync.Channel.release(move answers)
 }
 
 /// What came since the last call.
-fn Caller.receive(c: Caller) -> Vec<Answer> {
+priv fn Caller.receive(c: Caller) -> Vec<Answer> {
     let all: Vec<Answer> = []
     loop {
         match c.answers.try_recv() {
@@ -113,20 +113,20 @@ fn Caller.receive(c: Caller) -> Vec<Answer> {
     }
 }
 
-fn Caller.events(c: Caller) -> Vec<outshine.messages.Event> {
+priv fn Caller.events(c: Caller) -> Vec<outshine.messages.Event> {
     let events: Vec<outshine.messages.Event> = []
     for answer in c.receive() { if answer is .Event(event) { events.push(event.clone()) } }
     events
 }
 
 /// The whole reply, which has to be there.
-fn Caller.reply(c: Caller) -> outshine.messages.Reply fails { outshine.Error } {
+priv fn Caller.reply(c: Caller) -> outshine.messages.Reply fails { outshine.Error } {
     let events = c.events()
     for event in events { if event is .Result { message } { return message.clone() } }
     fail .Failed("no reply in $events")
 }
 
-fn job(q: Question, caller: Caller, room: u64 = EVENTS) -> Job needs { Lab } fails { outshine.Error } {
+priv fn job(q: Question, caller: Caller, room: u64 = EVENTS) -> Job needs { Lab } fails { outshine.Error } {
     let prepared = q.prepare()?
     let library = outshine.media.Library.new()
     defer outshine.media.Library.close(move library)
@@ -135,9 +135,9 @@ fn job(q: Question, caller: Caller, room: u64 = EVENTS) -> Job needs { Lab } fai
     Job.new(prepared, move attachments, std.sys.Clock.now(), false, Client.of(caller.answers, room))
 }
 
-fn greedy() -> outshine.sampling.Sampler { .new(0.0, 1.0, 1, 0) }
+priv fn greedy() -> outshine.sampling.Sampler { .new(0.0, 1.0, 1, 0) }
 
-struct Read {
+priv struct Read {
     seat: u64
     /// Tokens that were already computed.
     reused: u64
@@ -145,20 +145,20 @@ struct Read {
     logits: Vec<f32>
 }
 
-struct Results {
+priv struct Results {
     reused: u64
     logits: Vec<f32>
     /// For a token after the prompt.
     drafts: outshine.speculative.Tree
 }
 
-fn Engine.encode_all(mut e: Engine, mut arrival: Arrival) needs { Lab } fails { outshine.Error } {
+priv fn Engine.encode_all(mut e: Engine, mut arrival: Arrival) needs { Lab } fails { outshine.Error } {
     while !arrival.job.attachments.is_encoded() { let _ = e.encode(mut arrival)? }
 }
 
 /// Answers a request without a model. Returns the prompt it goes on from and the number of its
 /// messages.
-fn Job.answer(move job: Job, settled: str) -> (str, u64) {
+pub fn Job.answer(move job: Job, settled: str) -> (str, u64) {
     let Job { prepared, attachments, client, .. } = job
     outshine.media.Attachments.close(move attachments)
     client.tell(.Accepted(outshine.messages.Settled { text: settled.clone() }))
@@ -166,7 +166,7 @@ fn Job.answer(move job: Job, settled: str) -> (str, u64) {
     (prepared.before.text, prepared.messages.len())
 }
 
-fn Engine.prompt_for(mut e: Engine, q: Question) -> outshine.prompt.Transcript
+priv fn Engine.prompt_for(mut e: Engine, q: Question) -> outshine.prompt.Transcript
     needs { Lab } fails { outshine.Error }
 {
     let caller = Caller.new()
@@ -189,17 +189,17 @@ fn Engine.prompt_for(mut e: Engine, q: Question) -> outshine.prompt.Transcript
 }
 
 /// Has the engine accept the request. The caller gets the events that answer it.
-fn Engine.submit(mut e: Engine, q: Question, room: u64 = EVENTS) -> Caller needs { Lab } fails { outshine.Error } {
+priv fn Engine.submit(mut e: Engine, q: Question, room: u64 = EVENTS) -> Caller needs { Lab } fails { outshine.Error } {
     let caller = Caller.new()
     errdefer caller.hang_up()
     e.accept(job(q, caller, room)?)
     caller
 }
 
-fn Engine.finish(mut e: Engine) needs { Lab } { while !e.is_idle() { e.step() } }
+priv fn Engine.finish(mut e: Engine) needs { Lab } { while !e.is_idle() { e.step() } }
 
 /// Puts a request for `prompt` on a seat, which has yet to read it.
-fn Engine.seat_for(mut e: Engine, prompt: outshine.prompt.Transcript, speculative: bool) -> u64
+priv fn Engine.seat_for(mut e: Engine, prompt: outshine.prompt.Transcript, speculative: bool) -> u64
     needs { Lab } fails { outshine.Error }
 {
     let request = other()?.prepare()?.generation
@@ -220,7 +220,7 @@ fn Engine.seat_for(mut e: Engine, prompt: outshine.prompt.Transcript, speculativ
     seat
 }
 
-fn Engine.read_all(mut e: Engine, prompt: outshine.prompt.Transcript, speculative: bool = true) -> Read
+priv fn Engine.read_all(mut e: Engine, prompt: outshine.prompt.Transcript, speculative: bool = true) -> Read
     needs { Lab } fails { outshine.Error }
 {
     let seat = e.seat_for(prompt, speculative)?
@@ -233,7 +233,7 @@ fn Engine.read_all(mut e: Engine, prompt: outshine.prompt.Transcript, speculativ
     Read { seat, reused, logits }
 }
 
-fn Engine.results(mut e: Engine, prompt: outshine.prompt.Transcript) -> Results needs { Lab } fails { outshine.Error } {
+priv fn Engine.results(mut e: Engine, prompt: outshine.prompt.Transcript) -> Results needs { Lab } fails { outshine.Error } {
     let Read { seat, reused, logits } = e.read_all(prompt)?
     let .Some(context) = e.slots.items[seat].context.clone() else { fail .Failed("no context") }
     let anchor = outshine.draft.Anchor { context, position: e.slots.position(seat), token: 42, noise: greedy().noise() }
@@ -245,21 +245,21 @@ fn Engine.results(mut e: Engine, prompt: outshine.prompt.Transcript) -> Results 
 }
 
 /// The next request finds nothing on the GPU.
-fn Engine.forget(mut e: Engine) needs { Lab } fails { outshine.Error } {
+priv fn Engine.forget(mut e: Engine) needs { Lab } fails { outshine.Error } {
     for i in 0..e.seats.len_linear() { e.slots.clear(mut e.model.gpu, i)? }
 }
 
-fn Engine.replace_host_cache(mut e: Engine, bytes: u64) needs { Lab } {
+priv fn Engine.replace_host_cache(mut e: Engine, bytes: u64) needs { Lab } {
     let old = std.mem.replace(mut e.host_cache, .new(bytes))
     old.close()
 }
 
-fn Engine.use_file(mut e: Engine, path: str) needs { Lab } fails { outshine.Error } {
+priv fn Engine.use_file(mut e: Engine, path: str) needs { Lab } fails { outshine.Error } {
     e.cache_file = .Some(outshine.cache.file(path, [e.root.clone()], e.slots)?)
 }
 
 /// Keeps only what the cache file holds, and fills the GPU with another conversation.
-fn Engine.restart(mut e: Engine) needs { Lab } fails { outshine.Error, std.sys.IoError } {
+priv fn Engine.restart(mut e: Engine) needs { Lab } fails { outshine.Error, std.sys.IoError } {
     let folder = std.r#test.TempDir.with_prefix("outshine-restart")?
     defer { let _ = try folder.close() }
     e.use_file(folder.join("cache")?)?
@@ -273,7 +273,7 @@ fn Engine.restart(mut e: Engine) needs { Lab } fails { outshine.Error, std.sys.I
 
 /// Pads the question until its last token starts a chunk. A server that resumes there repeats the
 /// arithmetic of a cold run, so the results must be equal to the bit.
-fn Engine.align(mut e: Engine, mut q: Question) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
+priv fn Engine.align(mut e: Engine, mut q: Question) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
     let prompt = e.prompt_for(q)?
     // Only an opening that is worth saving is read on its own.
     let opening = e.prompt.first_message(prompt.ids)
@@ -286,10 +286,10 @@ fn Engine.align(mut e: Engine, mut q: Question) -> outshine.prompt.Transcript ne
 }
 
 /// The conversation on `seat`.
-fn Engine.live(e: Engine, seat: u64) -> outshine.prompt.Transcript { e.slots.items[seat].live.clone() }
+priv fn Engine.live(e: Engine, seat: u64) -> outshine.prompt.Transcript { e.slots.items[seat].live.clone() }
 
 /// Rows of the model's rings, then of the drafter's, for tokens before they wrap.
-fn Engine.kv(e: Engine, from: u64, to: u64) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
+priv fn Engine.kv(e: Engine, from: u64, to: u64) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
     let rows: Vec<Vec<u8>> = []
     for r in e.slots.rings(0, .Read)? {
         let bytes = r.buffer.read(to * r.width * 2)?
@@ -299,7 +299,7 @@ fn Engine.kv(e: Engine, from: u64, to: u64) -> Vec<Vec<u8>> needs { Lab } fails 
 }
 
 /// The full pages of codes for the first `tokens` tokens on `seat`.
-fn Engine.codes(e: Engine, seat: u64, tokens: u64) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
+priv fn Engine.codes(e: Engine, seat: u64, tokens: u64) -> Vec<Vec<u8>> needs { Lab } fails { outshine.Error } {
     let codes: Vec<Vec<u8>> = []
     for i in 0..tokens / outshine.gpu.PAGE_TOKENS {
         let (buffer, start) = e.slots.sequences.items[seat].page(i)
@@ -308,27 +308,27 @@ fn Engine.codes(e: Engine, seat: u64, tokens: u64) -> Vec<Vec<u8>> needs { Lab }
     codes
 }
 
-fn Engine.any_replies(e: Engine) -> bool {
+priv fn Engine.any_replies(e: Engine) -> bool {
     for seat in e.seats { if seat.replies() { return true } }
     false
 }
 
 /// Requests on seats.
-fn Engine.running(e: Engine) -> u64 {
+priv fn Engine.running(e: Engine) -> u64 {
     let running: u64 = 0
     for seat in e.seats { if seat.turn.is_some() { running += 1 } }
     running
 }
 
 /// Tokens of all replies that are running.
-fn Engine.replied(e: Engine) -> u64 {
+priv fn Engine.replied(e: Engine) -> u64 {
     let tokens: u64 = 0
     for seat in e.seats { if seat.turn is .Some(turn) { tokens += turn.output_tokens() } }
     tokens
 }
 
 /// Pages that two seats hold together.
-fn Engine.shared_by(e: Engine, a: u64, b: u64) -> u64 {
+priv fn Engine.shared_by(e: Engine, a: u64, b: u64) -> u64 {
     let of_b = e.slots.sequences.items[b].pages().to_vec()
     let shared: u64 = 0
     for page in e.slots.sequences.items[a].pages() { if of_b.contains(page) { shared += 1 } }
@@ -493,7 +493,7 @@ test "a cancelled prompt goes on in its seat" {
 }
 
 /// A picture as a block of a message. Each `shade` gives another one.
-fn picture(shade: u8) -> std.json.Value fails { outshine.Error } {
+priv fn picture(shade: u8) -> std.json.Value fails { outshine.Error } {
     let ppm: std.bytes.Bytes = .new()
     ppm.push_str("P6\n224 112\n255\n")
     for y in 0u8..112 { for x in 0u8..224 { ppm.push_bytes([x, y, shade]) } }
@@ -537,7 +537,7 @@ test "images return from host memory" {
 }
 
 /// A conversation whose latest tokens lie where the rings begin.
-fn wrapped(mut e: Engine) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
+priv fn wrapped(mut e: Engine) -> outshine.prompt.Transcript needs { Lab } fails { outshine.Error } {
     let full = e.model.ring_slots + 1024
     let lines: u64 = 1000
     loop {
@@ -603,7 +603,7 @@ test "a conversation continues after a restart" {
 
 /// Runs `prompt`, if any, between reading and writing the cache file. Returns the number of the
 /// file, as every write makes another one.
-fn Engine.run_with_file(mut e: Engine, path: str, prompt: Option<outshine.prompt.Transcript>) -> u64
+priv fn Engine.run_with_file(mut e: Engine, path: str, prompt: Option<outshine.prompt.Transcript>) -> u64
     needs { Lab } fails { outshine.Error, std.sys.IoError }
 {
     e.use_file(path)?
@@ -633,12 +633,12 @@ test "only a server that was used writes the cache file" {
     }
 }
 
-fn floats(bytes: [u8]) -> Vec<f32> {
+priv fn floats(bytes: [u8]) -> Vec<f32> {
     Vec.from_fn(bytes.len() / 2, { i => outshine.gpu.from_bf16(std.bytes.load_u16_le(bytes, 2 * i)) })
 }
 
 /// How far `a` is from `b`, as a share of `b`.
-fn distance(a: [f32], b: [f32]) -> f32 {
+priv fn distance(a: [f32], b: [f32]) -> f32 {
     let (error, size) = (0.0f32, 0.0f32)
     for i in 0..std.num.min(a.len(), b.len()) {
         error += (a[i] - b[i]) * (a[i] - b[i])
@@ -726,7 +726,7 @@ test "a malformed call keeps the conversation" {
 }
 
 /// Questions about different parts of this repository's source, of different length.
-fn questions(system: str) -> Vec<Question> needs { std.sys.Fs } fails { outshine.Error } {
+priv fn questions(system: str) -> Vec<Question> needs { std.sys.Fs } fails { outshine.Error } {
     let questions: Vec<Question> = []
     for (skip, lines) in [(100u64, 60u64), (400, 300), (900, 20), (1200, 150)] {
         questions.push(Question { system: system.clone(), text: "${source(skip, lines)?}\n\nWhat is this code for?" })
@@ -734,7 +734,7 @@ fn questions(system: str) -> Vec<Question> needs { std.sys.Fs } fails { outshine
     questions
 }
 
-fn hang_up_all(move callers: Vec<Caller>) { callers.drain_with { move c => c.hang_up() } }
+priv fn hang_up_all(move callers: Vec<Caller>) { callers.drain_with { move c => c.hang_up() } }
 
 @tag("gpu")
 @timeout(ms: 600000)
@@ -784,7 +784,7 @@ test "conversations side by side keep to their own text" {
 }
 
 /// The tokens of each prompt with its reply, once all of them are answered.
-fn Engine.answered(mut e: Engine, questions: [Question]) -> Vec<outshine.prompt.Transcript>
+priv fn Engine.answered(mut e: Engine, questions: [Question]) -> Vec<outshine.prompt.Transcript>
     needs { Lab } fails { outshine.Error }
 {
     let callers: Vec<Caller> = Vec.new_linear()
@@ -883,7 +883,7 @@ test "parallel requests read a shared system prompt once" {
 }
 
 /// `prompt` up to token `end`, then other text of two chunks and a token.
-fn branch(prompt: outshine.prompt.Transcript, end: u64, first: u32) -> outshine.prompt.Transcript {
+priv fn branch(prompt: outshine.prompt.Transcript, end: u64, first: u32) -> outshine.prompt.Transcript {
     let branch = prompt.clone()
     branch.truncate(end)
     for id in first..first + 2 * CHUNK.to_u32() + 1 { branch.ids.push(id) }
@@ -985,7 +985,7 @@ test "an opening from the host goes on with the pages of a slot" {
 }
 
 /// Starts a long reply and runs it until it has its first token.
-fn Engine.start_reply(mut e: Engine) -> Caller needs { Lab } fails { outshine.Error } {
+priv fn Engine.start_reply(mut e: Engine) -> Caller needs { Lab } fails { outshine.Error } {
     let caller = e.submit(Question { max_tokens: 4000, ..questions("Review code.")?[0].clone() })?
     while !e.any_replies() { e.step() }
     caller
@@ -1040,7 +1040,7 @@ test "a reply goes on while another prompt is read" {
 
 /// Tokens that the next step reads of the prompt on `seat`, if passes are as slow as after a million
 /// tokens.
-fn Engine.next_chunk(mut e: Engine, seat: u64) -> u64 needs { Lab } {
+priv fn Engine.next_chunk(mut e: Engine, seat: u64) -> u64 needs { Lab } {
     e.pace.learn(CHUNK, 0, 0.2)
     let before = e.unread(seat) ?? 0
     e.step()
@@ -1156,11 +1156,11 @@ test "a claimed page stays with its reply" {
     }
 }
 
-const CLIENTS: u64 = 6
+priv const CLIENTS: u64 = 6
 
 /// What clients do to the engine.
 @derive(Copy, Show)
-enum Act {
+priv enum Act {
     /// The client of a conversation asks about some lines of code, after the messages it keeps. If
     /// its last request still runs, it hangs up first.
     Ask { client: u64, kept: u64, skip: u64, lines: u64, max_tokens: u64 }
@@ -1173,7 +1173,7 @@ enum Act {
     Restart
 }
 
-fn act(mut t: std.Tape) -> Act {
+priv fn act(mut t: std.Tape) -> Act {
     let kind = t.pick(18)
     if kind < 6 {
         return .Ask {
@@ -1191,12 +1191,12 @@ fn act(mut t: std.Tape) -> Act {
 }
 
 /// One of the clients of the property test.
-linear struct Chatter {
+priv linear struct Chatter {
     messages: Vec<std.json.Value>
     caller: Option<Caller>
 }
 
-fn Chatter.hang_up(mut c: Chatter) {
+priv fn Chatter.hang_up(mut c: Chatter) {
     match std.mem.replace(mut c.caller, .None) {
         .Some(caller) => caller.hang_up()
         .None => {}
@@ -1204,7 +1204,7 @@ fn Chatter.hang_up(mut c: Chatter) {
 }
 
 /// Takes the reply if it is complete.
-fn Chatter.receive(mut c: Chatter) fails { outshine.Error } {
+priv fn Chatter.receive(mut c: Chatter) fails { outshine.Error } {
     let .Some(caller) = c.caller else { return }
     let reply: Option<std.json.Value> = .None
     for event in caller.events() {
@@ -1226,7 +1226,7 @@ fn Chatter.receive(mut c: Chatter) fails { outshine.Error } {
     }
 }
 
-fn close_chatters(move chatters: Vec<Chatter>) {
+priv fn close_chatters(move chatters: Vec<Chatter>) {
     chatters.drain_with { move c =>
         c.hang_up()
         let Chatter { caller, .. } = c
@@ -1239,7 +1239,7 @@ fn close_chatters(move chatters: Vec<Chatter>) {
 
 /// What the first layers hold of a conversation. Their numbers depend on little more than the token
 /// and its position, so rounding hardly moves them, and a wrong token does.
-struct Held {
+priv struct Held {
     conversation: outshine.prompt.Transcript
     /// The token of the first of `rows`, which hold its key and value in the first layer.
     oldest: u64
@@ -1248,7 +1248,7 @@ struct Held {
     tiles: Vec<Vec<f32>>
 }
 
-fn Engine.held(e: Engine, seat: u64) -> Held needs { Lab } fails { outshine.Error } {
+priv fn Engine.held(e: Engine, seat: u64) -> Held needs { Lab } fails { outshine.Error } {
     let tokens = e.slots.position(seat)
     let conversation = e.live(seat)
     assert conversation.ids.len() == tokens
@@ -1280,7 +1280,7 @@ fn Engine.held(e: Engine, seat: u64) -> Held needs { Lab } fails { outshine.Erro
 }
 
 /// The largest differences of a row and of a tile.
-fn Held.distances(h: Held, other: Held) -> (f32, f32) {
+priv fn Held.distances(h: Held, other: Held) -> (f32, f32) {
     let first = std.num.max(h.oldest, other.oldest)
     let (row, tile) = (0.0f32, 0.0f32)
     for token in first..std.num.min(h.oldest + h.rows.len(), other.oldest + other.rows.len()) {
@@ -1292,7 +1292,7 @@ fn Held.distances(h: Held, other: Held) -> (f32, f32) {
     (row, tile)
 }
 
-fn Engine.act(mut e: Engine, mut chatters: Vec<Chatter>, act: Act, path: str)
+priv fn Engine.act(mut e: Engine, mut chatters: Vec<Chatter>, act: Act, path: str)
     needs { Lab } fails { outshine.Error, std.sys.IoError }
 {
     match act {
@@ -1351,7 +1351,7 @@ fn Engine.act(mut e: Engine, mut chatters: Vec<Chatter>, act: Act, path: str)
 
 /// Plays `acts` on an engine that holds nothing, then compares what each slot holds with what the
 /// same conversation computes to when it is read at once.
-fn Engine.play(mut e: Engine, acts: [Act], path: str) needs { Lab } fails { outshine.Error, std.sys.IoError } {
+priv fn Engine.play(mut e: Engine, acts: [Act], path: str) needs { Lab } fails { outshine.Error, std.sys.IoError } {
     // The last run may have failed anywhere.
     while !e.waiting.is_empty_linear() { e.drop_waiting(0) }
     for i in 0..e.seats.len_linear() {

@@ -5,34 +5,34 @@
 namespace outshine.engine
 
 /// How long a chunk of a prompt can hold up the replies and prompts of others, in seconds.
-const CHUNK_SHARE: f64 = 0.1
+priv const CHUNK_SHARE: f64 = 0.1
 
 /// Chunks that shorter prompts get before the oldest one has its next.
-const OVERTAKING: u64 = 3
+priv const OVERTAKING: u64 = 3
 
 /// Shorter chunks are a multiple of the 128 positions whose codes are computed together.
-const STEP: u64 = 128
+priv const STEP: u64 = 128
 
 /// Seconds that a pass takes for any number of tokens.
-const PASS: f64 = 0.01
+priv const PASS: f64 = 0.01
 
 /// Tokens of history that take as long as all else that a token needs.
-const HISTORY: f64 = 100000.0
+priv const HISTORY: f64 = 100000.0
 
 /// How fast the GPU reads prompts, by the last chunk that it was timed for.
 @derive(Copy)
-struct Pace {
+priv struct Pace {
     /// Seconds for a token without history.
     token: f64
 }
 
-fn Pace.new() -> Pace { Pace { token: 0.00004 } }
+pub fn Pace.new() -> Pace { Pace { token: 0.00004 } }
 
-fn slowdown(history: u64) -> f64 { 1.0 + history.to_f64() / HISTORY }
+priv fn slowdown(history: u64) -> f64 { 1.0 + history.to_f64() / HISTORY }
 
 /// Takes note of a chunk of `tokens` tokens after `history` others, which took so many seconds. A
 /// short one says little about longer ones.
-fn Pace.learn(mut p: Pace, tokens: u64, history: u64, took: f64) {
+pub fn Pace.learn(mut p: Pace, tokens: u64, history: u64, took: f64) {
     if tokens >= STEP {
         p.token = std.num.max(took - PASS, 0.0) / tokens.to_f64() / slowdown(history)
     }
@@ -40,7 +40,7 @@ fn Pace.learn(mut p: Pace, tokens: u64, history: u64, took: f64) {
 
 /// The most tokens after `history` others that a pass reads within `CHUNK_SHARE`, but at least a
 /// few and at most `most`.
-fn Pace.tokens(p: Pace, history: u64, most: u64) -> u64 {
+pub fn Pace.tokens(p: Pace, history: u64, most: u64) -> u64 {
     let time = CHUNK_SHARE - PASS
     let step = p.token * slowdown(history) * STEP.to_f64()
     let steps: u64 = 0
@@ -51,7 +51,7 @@ fn Pace.tokens(p: Pace, history: u64, most: u64) -> u64 {
 
 /// A prompt that is not read to its end.
 @derive(Copy)
-struct Unread {
+priv struct Unread {
     seat: u64
     tokens: u64
     /// Grows from one request to the next.
@@ -61,13 +61,13 @@ struct Unread {
 /// Has the prompt with the least left read first, so that a short one does not wait minutes for a
 /// long one. The oldest still gets every fourth chunk.
 @derive(Copy, std.Default)
-struct Readers {
+priv struct Readers {
     /// Chunks of others since the oldest prompt had its last.
     overtaken: u64
 }
 
 /// The seat whose prompt has its next chunk read.
-fn Readers.next(mut r: Readers, prompts: [Unread]) -> Option<u64> {
+pub fn Readers.next(mut r: Readers, prompts: [Unread]) -> Option<u64> {
     if prompts.is_empty() { return .None }
     let oldest = prompts[0]
     let shortest = prompts[0]

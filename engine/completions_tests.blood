@@ -16,8 +16,8 @@ priv fn wrong(fields: str) -> str needs { outshine.Ids, std.sys.Clock, std.tasks
 
 priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
 
-const ASK: str = "\"messages\":[{\"role\":\"user\",\"content\":\"Go\"}]"
-const TOOLS: str = """
+priv const ASK: str = "\"messages\":[{\"role\":\"user\",\"content\":\"Go\"}]"
+priv const TOOLS: str = """
     "tools":[{"type":"function","function":{"name":"ls","description":"List","strict":false,"parameters":{"type":"object","properties":{"n":{"type":"number"}}}}},
              {"type":"function","function":{"name":"pwd"}}]
     """
@@ -170,7 +170,7 @@ test "what is wrong with a request is named" {
 }
 
 /// The usage of a reply of 7 tokens to a prompt of 10, of which 6 were cached.
-const USAGE: str = """
+priv const USAGE: str = """
     {"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"prompt_tokens_details":{"cached_tokens":6}}
     """
 

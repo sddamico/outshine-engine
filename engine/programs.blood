@@ -2,10 +2,10 @@
 namespace outshine.programs
 
 /// Only this user can open it.
-const PRIVATE: u32 = 0o700
+priv const PRIVATE: u32 = 0o700
 
 /// Bytes of an error output that are read, as a broken file can fill megabytes with it.
-const MOST_SAID: u64 = 1000
+priv const MOST_SAID: u64 = 1000
 
 /// A directory for one file of a client and what programs make of it.
 pub linear struct Workdir {

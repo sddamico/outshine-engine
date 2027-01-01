@@ -17,7 +17,7 @@ priv fn coding_request(messages: str, more: str) -> str {
     """
 }
 
-const CODING: str = """
+priv const CODING: str = """
     "system":[{"type":"text","text":"Review code."}],"thinking":{"type":"adaptive","display":"updates"},"output_config":{"effort":"high"},
     """
 

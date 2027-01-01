@@ -5,13 +5,13 @@
 namespace outshine.schema
 
 /// Keywords that allow and forbid nothing.
-const NOTES: [str; 16] = [
+priv const NOTES: [str; 16] = [
     "title", "description", "default", "examples", "example", "deprecated", "readOnly", "writeOnly"
     "$$schema", "$$id", "$$comment", "$$defs", "definitions", "discriminator", "contentMediaType", "contentEncoding"
 ]
 
 /// The others that are read.
-const KEYWORDS: [str; 28] = [
+priv const KEYWORDS: [str; 28] = [
     "$$ref", "allOf", "anyOf", "oneOf", "type", "nullable", "enum", "const"
     "properties", "required", "additionalProperties", "propertyOrdering"
     "items", "prefixItems", "additionalItems", "minItems", "maxItems"
@@ -20,13 +20,13 @@ const KEYWORDS: [str; 28] = [
 ]
 
 /// Schemas inside each other at most. One that contains itself without a reference has no end.
-const MOST_DEPTH: u64 = 100
+priv const MOST_DEPTH: u64 = 100
 
 /// Nodes of a grammar at most.
-const MOST_NODES: u64 = 20_000
+priv const MOST_NODES: u64 = 20_000
 
 /// Bytes of schemas that are put together at most. References can make a small schema endless.
-const MOST_WORK: u64 = 64 << 20
+priv const MOST_WORK: u64 = 64 << 20
 
 /// The grammar of a value.
 pub fn compile(schema: std.json.Value) -> outshine.grammar.Grammar fails { outshine.Error } {

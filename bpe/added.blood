@@ -1,7 +1,7 @@
 namespace bpe
 
 /// Tokens that are found in a text before anything else.
-struct Added {
+priv struct Added {
     texts: Vec<str>
     /// Their numbers, sorted by text.
     order: Vec<u32>
@@ -9,7 +9,7 @@ struct Added {
     opening: str
 }
 
-fn Added.from_texts(move texts: Vec<str>) -> Added {
+pub fn Added.from_texts(move texts: Vec<str>) -> Added {
     let order: Vec<u32> = Vec.from_fn(texts.len(), { i => i.to_u32() })
     order.sort_by { a, b => std.bytes.cmp(texts[a], texts[b]) }
     let opening: str = ""
@@ -22,7 +22,7 @@ fn Added.from_texts(move texts: Vec<str>) -> Added {
 }
 
 /// The number of the longest token that `text` has at `at`.
-fn Added.longest(a: Added, text: [u8], at: u64) -> Option<u64> {
+pub fn Added.longest(a: Added, text: [u8], at: u64) -> Option<u64> {
     let found: Option<u64> = .None
     // Those that have the first `same` bytes of the text.
     let low: u64 = 0

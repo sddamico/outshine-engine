@@ -1,7 +1,7 @@
 namespace outshine.engine
 
 /// Tokens, history and milliseconds of passes on an RTX 5090.
-const TIMES: [(u64, u64, f64); 6] = [
+priv const TIMES: [(u64, u64, f64); 6] = [
     (400, 131072, 46.6),
     (1024, 131072, 107.6),
     (400, 524288, 105.4),

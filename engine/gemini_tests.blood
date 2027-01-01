@@ -18,7 +18,7 @@ priv fn prepared(contents: str) -> outshine.messages.Prepared needs { std.tasks.
 }
 
 /// The usage of a reply of 7 tokens to a prompt of 10, of which 6 were cached.
-const USAGE: str = """
+priv const USAGE: str = """
     {"promptTokenCount":10,"cachedContentTokenCount":6,"candidatesTokenCount":7,"totalTokenCount":17}
     """
 

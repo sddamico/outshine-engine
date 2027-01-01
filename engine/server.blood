@@ -10,11 +10,11 @@ pub struct Settings {
 }
 
 /// Requests whose images and videos are decoded at the same time.
-const DECODERS: u64 = 4
+priv const DECODERS: u64 = 4
 
 /// How a client is kept waiting, in nanoseconds.
 @derive(Copy)
-struct Pace {
+priv struct Pace {
     /// Time between signs of life. The engine sends no events while it reads a prompt, which can
     /// take minutes, or reasons in private.
     ping: u64 = 15_000_000_000
@@ -28,7 +28,7 @@ struct Pace {
 }
 
 /// What the tasks of all connections share.
-struct App {
+priv struct App {
     jobs: std.sync.Sink<outshine.engine.Job>
     library: outshine.media.Library
     decoders: std.sync.Semaphore
@@ -38,7 +38,7 @@ struct App {
     access: Access
 }
 
-fn App.close(move a: App) {
+pub fn App.close(move a: App) {
     let App { jobs, library, earlier, .. } = a
     let _ = std.sync.Mutex.into_inner(move earlier)
     std.sync.Sink.release(move jobs)
@@ -46,7 +46,7 @@ fn App.close(move a: App) {
 }
 
 /// Who is served.
-enum Access {
+priv enum Access {
     /// Those who send the key.
     Keyed(std.Redacted<str>)
     /// Programs on this machine. A website can have its own name lead here and then ask from the
@@ -56,13 +56,13 @@ enum Access {
     Open
 }
 
-fn Access.of(settings: Settings) -> Access {
+priv fn Access.of(settings: Settings) -> Access {
     if settings.key is .Some(key) { return .Keyed(key.clone()) }
     if is_loopback(settings.address.ip()) { .Local } else { .Open }
 }
 
 /// What a connection needs.
-bundle Connected = {
+priv bundle Connected = {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.Log, outshine.Ids
 }
 
@@ -70,7 +70,7 @@ bundle Connected = {
 pub bundle Host = { outshine.engine.Services, Connected, std.sys.Env, std.sys.Signals }
 
 /// Why a request got no reply, which each API reports in its own form.
-struct Refusal {
+priv struct Refusal {
     status: u16
     message: str
     /// Lines that go with the status.
@@ -79,17 +79,17 @@ struct Refusal {
     excess: Option<outshine.Excess> = .None
 }
 
-fn invalid(error: outshine.Error) -> Refusal { Refusal { status: 400, message: error.text() } }
+priv fn invalid(error: outshine.Error) -> Refusal { Refusal { status: 400, message: error.text() } }
 
-fn refused(error: outshine.Error) -> Refusal needs { std.Log } {
+priv fn refused(error: outshine.Error) -> Refusal needs { std.Log } {
     let status: u16 = if error is .Failed(_) { 500 } else { 400 }
     std.Log.warn("request refused", [.Uint("status", status.to_u64()), .Str("error", error.text())])
     Refusal { status, message: error.text(), excess: if error is .TooLong(excess) { .Some(excess) } else { .None } }
 }
 
-fn unavailable() -> Refusal { Refusal { status: 500, message: "inference worker unavailable" } }
+priv fn unavailable() -> Refusal { Refusal { status: 500, message: "inference worker unavailable" } }
 
-fn unauthorized() -> Refusal {
+priv fn unauthorized() -> Refusal {
     Refusal {
         status: 401
         message: "send the API key of this server in `x-api-key`, `Authorization: Bearer` or `x-goog-api-key`"
@@ -97,7 +97,7 @@ fn unauthorized() -> Refusal {
     }
 }
 
-fn foreign(host: str) -> Refusal {
+priv fn foreign(host: str) -> Refusal {
     Refusal {
         status: 403
         message: "$host is not a name of this machine; use localhost, or set OUTSHINE_API_KEY to serve other names"
@@ -105,7 +105,7 @@ fn foreign(host: str) -> Refusal {
 }
 
 /// Answers the requests of one client until it hangs up.
-fn App.connection(app: App, move socket: std.os.Fd) needs { Connected } {
+pub fn App.connection(app: App, move socket: std.os.Fd) needs { Connected } {
     let peer = Peer.new(move socket, Pace {})
     loop {
         match move try peer.request(app.access) {
@@ -121,7 +121,7 @@ fn App.connection(app: App, move socket: std.os.Fd) needs { Connected } {
 
 /// The API that a path belongs to or looks like, whose clients read an error in its form. The paths
 /// that Anthropic and OpenAI share have the Messages form, in which OpenAI's clients find the message.
-fn api_of(path: str, is_google: bool) -> outshine.followup.Api {
+priv fn api_of(path: str, is_google: bool) -> outshine.followup.Api {
     if path.starts_with("/v1beta/") || is_google && path.starts_with("/v1/") { return .Gemini }
     if path.starts_with("/v1/responses") { return .Responses }
     if path.starts_with("/v1/chat/") { return .Completions }
@@ -129,7 +129,7 @@ fn api_of(path: str, is_google: bool) -> outshine.followup.Api {
 }
 
 /// What a path stands for.
-enum Route {
+priv enum Route {
     /// Tells everyone whether the server is up.
     Health
     Messages
@@ -143,7 +143,7 @@ enum Route {
     Gemini(str, outshine.gemini.Method)
 }
 
-fn Route.of(request: Request) -> Option<Route> {
+pub fn Route.of(request: Request) -> Option<Route> {
     if request.api == .Gemini { return Route.of_gemini(request.path) }
     let listed: Option<str> = try request.path.strip_prefix("/v1/models/")
     if listed is .Some(id) { return .Some(.Model(id)) }
@@ -159,7 +159,7 @@ fn Route.of(request: Request) -> Option<Route> {
 }
 
 /// Google's clients use `/v1/` as well as `/v1beta/`.
-fn Route.of_gemini(path: str) -> Option<Route> {
+priv fn Route.of_gemini(path: str) -> Option<Route> {
     let within = path[path.find_from("/", 1) catch { NotFound { .. } => return .None }..]
     if within == "/models" { return .Some(.GeminiModels) }
     let .Some(id): Option<str> = try within.strip_prefix("/models/") else { return .None }
@@ -169,14 +169,14 @@ fn Route.of_gemini(path: str) -> Option<Route> {
 }
 
 /// The method that it takes. HEAD goes wherever GET does.
-fn Route.method(r: Route) -> http.Method {
+priv fn Route.method(r: Route) -> http.Method {
     match r {
         .Health | .Models | .Model(_) | .GeminiModels | .GeminiModel(_) => .Get
         .Messages | .CountTokens | .Responses | .Completions | .Gemini(_, _) => .Post
     }
 }
 
-fn App.answer(app: App, mut peer: Peer, mut request: Request) needs { Connected } fails { Lost } {
+priv fn App.answer(app: App, mut peer: Peer, mut request: Request) needs { Connected } fails { Lost } {
     let api = request.api
     let .Some(route) = Route.of(request) else {
         return peer.refuse(request, api, Refusal { status: 404, message: "${request.path} is not served" })?
@@ -208,13 +208,13 @@ fn App.answer(app: App, mut peer: Peer, mut request: Request) needs { Connected 
 }
 
 @derive(std.Json)
-struct Health {
+priv struct Health {
     status: str
     model: str
 }
 
 /// Answers with `model` if that is what `id` names.
-fn App.model(app: App, mut peer: Peer, request: Request, id: str, model: std.json.Value)
+priv fn App.model(app: App, mut peer: Peer, request: Request, id: str, model: std.json.Value)
     needs { Connected } fails { Lost }
 {
     match try app.options.ensure_served(id) {
@@ -224,10 +224,10 @@ fn App.model(app: App, mut peer: Peer, request: Request, id: str, model: std.jso
 }
 
 /// When the checkpoint came out, in seconds since 1970.
-const RELEASED: u64 = 1_796_860_800
+priv const RELEASED: u64 = 1_796_860_800
 
 /// The model as both Anthropic's and OpenAI's clients read it. Its replies are part of the context.
-fn model(context: u64, options: outshine.messages.Options) -> std.json.Value {
+priv fn model(context: u64, options: outshine.messages.Options) -> std.json.Value {
     let released = std.time.Timestamp { ns: RELEASED.to_i64() * 1_000_000_000 }
     let aliases: Vec<std.json.Value> = if options.alias is .Some(alias) { [.Str(alias.clone())] } else { [] }
     outshine.json.object([
@@ -244,7 +244,7 @@ fn model(context: u64, options: outshine.messages.Options) -> std.json.Value {
     ])
 }
 
-fn models(context: u64, options: outshine.messages.Options) -> std.json.Value {
+priv fn models(context: u64, options: outshine.messages.Options) -> std.json.Value {
     outshine.json.object([
         ("object", .Str("list"))
         ("data", outshine.json.list([model(context, options)]))
@@ -254,18 +254,18 @@ fn models(context: u64, options: outshine.messages.Options) -> std.json.Value {
     ])
 }
 
-fn json_response(status: u16, move body: str, headers: str = "") -> http.Response {
+priv fn json_response(status: u16, move body: str, headers: str = "") -> http.Response {
     http.Response { status, content_type: "application/json", headers: headers.clone(), body: .Text(body) }
 }
 
-fn Peer.reply_json(mut p: Peer, request: Request, status: u16, move body: str)
+pub fn Peer.reply_json(mut p: Peer, request: Request, status: u16, move body: str)
     needs { std.sys.Net, std.sys.Clock } fails { Lost }
 {
     p.reply(request, json_response(status, body))?
 }
 
 /// A refusal in the form of `api`.
-fn Refusal.body(r: Refusal, api: outshine.followup.Api) -> str {
+pub fn Refusal.body(r: Refusal, api: outshine.followup.Api) -> str {
     match api {
         .Messages => failure(r)
         .Responses | .Completions => {
@@ -275,14 +275,14 @@ fn Refusal.body(r: Refusal, api: outshine.followup.Api) -> str {
     }
 }
 
-fn Peer.refuse(mut p: Peer, request: Request, api: outshine.followup.Api, refusal: Refusal)
+pub fn Peer.refuse(mut p: Peer, request: Request, api: outshine.followup.Api, refusal: Refusal)
     needs { std.sys.Net, std.sys.Clock } fails { Lost }
 {
     p.reply(request, json_response(refusal.status, refusal.body(api), refusal.headers))?
 }
 
 /// A refusal in the form of the Messages API.
-fn failure(refusal: Refusal) -> str {
+priv fn failure(refusal: Refusal) -> str {
     let type: outshine.messages.FailureType = match refusal.status {
         401 => .AuthenticationError
         403 => .PermissionError
@@ -298,7 +298,7 @@ fn failure(refusal: Refusal) -> str {
 }
 
 /// Hands the request to the engine. Returns its answers once it has accepted the request.
-fn App.enqueue(
+priv fn App.enqueue(
     app: App,
     mut peer: Peer,
     move prepared: outshine.messages.Prepared,
@@ -352,7 +352,7 @@ fn App.enqueue(
 }
 
 /// Decodes the images and videos of a request.
-fn App.open(app: App, prepared: outshine.messages.Prepared)
+priv fn App.open(app: App, prepared: outshine.messages.Prepared)
     -> Result<(outshine.media.Attachments, outshine.media.Readers), outshine.Error> needs { Connected }
 {
     if prepared.media.is_empty() { return try app.library.open([], app.context) }
@@ -368,7 +368,7 @@ fn App.open(app: App, prepared: outshine.messages.Prepared)
 
 /// Sends events as they come, with a `ping` among them every now and then. `frames` has the names
 /// and data of what the client gets for an event.
-fn Peer.stream(
+pub fn Peer.stream(
     mut p: Peer,
     request: Request,
     answers: Answers,
@@ -379,7 +379,7 @@ fn Peer.stream(
     p.end(move chunks, sent)?
 }
 
-fn Peer.stream_parts(
+priv fn Peer.stream_parts(
     mut p: Peer,
     chunks: http.ChunkWriter,
     answers: Answers,
@@ -405,7 +405,7 @@ fn Peer.stream_parts(
 
 /// Waits for a reply that is sent in one piece, which `reply` makes of all events. One that takes
 /// long begins with white space, which JSON allows, and can then only fail by breaking off.
-fn Peer.in_one_piece(
+pub fn Peer.in_one_piece(
     mut p: Peer,
     request: Request,
     api: outshine.followup.Api,
@@ -426,7 +426,7 @@ fn Peer.in_one_piece(
     p.end(move chunks, sent)?
 }
 
-fn Peer.late_parts(
+priv fn Peer.late_parts(
     mut p: Peer,
     chunks: http.ChunkWriter,
     answers: Answers,
@@ -447,7 +447,7 @@ fn Peer.late_parts(
 }
 
 /// Whether the engine came to the end before `until`.
-fn Peer.collect(mut p: Peer, answers: Answers, mut events: Vec<outshine.messages.Event>, until: u64) -> bool
+priv fn Peer.collect(mut p: Peer, answers: Answers, mut events: Vec<outshine.messages.Event>, until: u64) -> bool
     needs { Connected } fails { Lost }
 {
     loop {
@@ -461,7 +461,7 @@ fn Peer.collect(mut p: Peer, answers: Answers, mut events: Vec<outshine.messages
 }
 
 /// The body that `write` makes of the event with the whole reply or the count.
-fn outcome(
+priv fn outcome(
     events: [outshine.messages.Event],
     write: outshine.messages.Event -> Option<str>,
 ) -> Result<str, str> {
@@ -474,7 +474,7 @@ fn outcome(
 }
 
 /// The body of a Messages reply or of a count.
-fn message_of(event: outshine.messages.Event) -> Option<str> {
+priv fn message_of(event: outshine.messages.Event) -> Option<str> {
     match event {
         .Result { message } => .Some(std.json.encode(message))
         .Count { message } => .Some(std.json.encode(message))
@@ -483,9 +483,9 @@ fn message_of(event: outshine.messages.Event) -> Option<str> {
 }
 
 /// With this Anthropic's API tells how much the model has thought so far.
-const COUNTS_REASONING: str = "thinking-token-count-2026-05-13"
+priv const COUNTS_REASONING: str = "thinking-token-count-2026-05-13"
 
-fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: bool)
+pub fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: bool)
     needs { Connected } fails { Lost }
 {
     let parsed = try app.prepare(mut request, count_only)
@@ -509,17 +509,17 @@ fn App.messages(app: App, mut peer: Peer, mut request: Request, count_only: bool
 }
 
 /// Whether the client asks for this feature in beta.
-fn Request.has_beta(r: Request, name: str) -> bool { r.betas.split(",").any { beta => beta.trim() == name } }
+pub fn Request.has_beta(r: Request, name: str) -> bool { r.betas.split(",").any { beta => beta.trim() == name } }
 
 /// Takes the body, whose memory can go before the reply is done. Websites can have a browser send
 /// any body here, but not one that says it is JSON.
-fn Request.take_json(mut r: Request) -> std.bytes.Bytes fails { outshine.Error } {
+priv fn Request.take_json(mut r: Request) -> std.bytes.Bytes fails { outshine.Error } {
     outshine.ensure(r.is_json) { "Expected request with `Content-Type: application/json`" }?
     std.mem.replace(mut r.body, .new())
 }
 
 /// Reads the body of a request, or what it adds to an earlier one.
-fn App.read<T>(
+priv fn App.read<T>(
     app: App,
     api: outshine.followup.Api,
     mut request: Request,
@@ -538,7 +538,7 @@ fn App.read<T>(
     (made, reading)
 }
 
-fn App.prepare(app: App, mut request: Request, count_only: bool)
+priv fn App.prepare(app: App, mut request: Request, count_only: bool)
     -> (outshine.messages.Prepared, outshine.followup.Reading) needs { Connected } fails { outshine.Error }
 {
     app.read(.Messages, mut request) { body, move begun =>
@@ -554,7 +554,7 @@ fn App.prepare(app: App, mut request: Request, count_only: bool)
 }
 
 /// The type of an event, which names it in the stream too.
-fn name(event: outshine.messages.Event) -> str {
+priv fn name(event: outshine.messages.Event) -> str {
     match event {
         .MessageStart => "message_start"
         .ContentBlockStart => "content_block_start"
@@ -570,7 +570,7 @@ fn name(event: outshine.messages.Event) -> str {
     }
 }
 
-fn App.responses(app: App, mut peer: Peer, mut request: Request) needs { Connected } fails { Lost } {
+priv fn App.responses(app: App, mut peer: Peer, mut request: Request) needs { Connected } fails { Lost } {
     let translated = try app.translate(mut request)
     let ((prepared, translator, stream), reading) = match move translated {
         .Ok(translated) => translated
@@ -602,7 +602,7 @@ fn App.responses(app: App, mut peer: Peer, mut request: Request) needs { Connect
     sent?
 }
 
-fn App.translate(app: App, mut request: Request)
+priv fn App.translate(app: App, mut request: Request)
     -> ((outshine.messages.Prepared, outshine.responses.Translator, bool), outshine.followup.Reading)
     needs { Connected } fails { outshine.Error }
 {
@@ -617,7 +617,7 @@ fn App.translate(app: App, mut request: Request)
     }?
 }
 
-fn App.completions(app: App, mut peer: Peer, mut request: Request) needs { Connected } fails { Lost } {
+priv fn App.completions(app: App, mut peer: Peer, mut request: Request) needs { Connected } fails { Lost } {
     let translated = try app.translate_completion(mut request)
     let ((prepared, translator), reading) = match move translated {
         .Ok(translated) => translated
@@ -641,7 +641,7 @@ fn App.completions(app: App, mut peer: Peer, mut request: Request) needs { Conne
     sent?
 }
 
-fn App.translate_completion(app: App, mut request: Request)
+priv fn App.translate_completion(app: App, mut request: Request)
     -> ((outshine.messages.Prepared, outshine.completions.Translator), outshine.followup.Reading)
     needs { Connected } fails { outshine.Error }
 {
@@ -655,7 +655,7 @@ fn App.translate_completion(app: App, mut request: Request)
     }?
 }
 
-fn App.gemini(app: App, mut peer: Peer, mut request: Request, model: str, method: outshine.gemini.Method)
+priv fn App.gemini(app: App, mut peer: Peer, mut request: Request, model: str, method: outshine.gemini.Method)
     needs { Connected } fails { Lost }
 {
     let parsed = try app.prepare_gemini(mut request, model, method)
@@ -684,7 +684,7 @@ fn App.gemini(app: App, mut peer: Peer, mut request: Request, model: str, method
     sent?
 }
 
-fn App.prepare_gemini(app: App, mut request: Request, model: str, method: outshine.gemini.Method)
+priv fn App.prepare_gemini(app: App, mut request: Request, model: str, method: outshine.gemini.Method)
     -> (outshine.messages.Prepared, outshine.followup.Reading) needs { Connected } fails { outshine.Error }
 {
     let stream = method == .StreamGenerateContent
@@ -704,7 +704,7 @@ fn App.prepare_gemini(app: App, mut request: Request, model: str, method: outshi
     }?
 }
 
-fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { outshine.Error } {
+priv fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { outshine.Error } {
     std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 }) catch {
         error => fail .Failed("cannot listen on ${address.text()}: ${error.kind.message()}")
     }
@@ -748,7 +748,7 @@ pub fn serve(move settings: Settings)
     ended?
 }
 
-fn log_ready(settings: Settings) needs { std.Log } {
+priv fn log_ready(settings: Settings) needs { std.Log } {
     let engine: view outshine.engine.Settings = settings.engine
     let memory_mode = "${engine.memory_mode}"
     let escapes = "${engine.escapes}"
@@ -775,20 +775,20 @@ fn log_ready(settings: Settings) needs { std.Log } {
 }
 
 /// Whether only programs on this machine reach the address.
-fn is_loopback(ip: std.sys.IpAddr) -> bool {
+priv fn is_loopback(ip: std.sys.IpAddr) -> bool {
     match ip {
         .V4(v4) => v4.octets()[0] == 127
         .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST
     }
 }
 
-fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { outshine.Error } {
+priv fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { outshine.Error } {
     std.sys.Signals.open([.Int, .Term]) catch { e => fail .Failed("cannot watch signals: ${e.kind.message()}") }
 }
 
 /// Serves clients until a signal comes or the scope is cancelled. Then all connections end, and with
 /// them the work of the engine, which doesn't wait for the last of them to save its conversations.
-fn App.until_stopped(app: App, listener: std.os.Fd, jobs: std.sync.Channel<outshine.engine.Job>)
+priv fn App.until_stopped(app: App, listener: std.os.Fd, jobs: std.sync.Channel<outshine.engine.Job>)
     needs { Connected, std.sys.Signals }
 {
     scope {
@@ -804,7 +804,7 @@ fn App.until_stopped(app: App, listener: std.os.Fd, jobs: std.sync.Channel<outsh
 }
 
 /// Returns once a signal came or the scope is cancelled.
-fn wait_for_signal() needs { std.sys.Signals, std.sys.Poll } fails { outshine.Error } {
+priv fn wait_for_signal() needs { std.sys.Signals, std.sys.Poll } fails { outshine.Error } {
     let signals = watch_signals()?
     defer { let _ = try std.sys.Signals.close(move signals) }
     let slot = std.sync.IoSlot.new()
@@ -818,7 +818,7 @@ fn wait_for_signal() needs { std.sys.Signals, std.sys.Poll } fails { outshine.Er
 }
 
 /// Serves one client after another until the scope is cancelled.
-fn App.accept(app: App, listener: std.os.Fd) needs { Connected } {
+priv fn App.accept(app: App, listener: std.os.Fd) needs { Connected } {
     while !std.tasks.scope_cancelled() {
         match try std.sys.Net.accept(listener) {
             .Ok(socket) => app.connection(move socket)

@@ -9,12 +9,12 @@ pub struct Product {
     pub out: Buffer
 }
 
-fn Product.projection(p: Product) -> Projection {
+pub fn Product.projection(p: Product) -> Projection {
     Projection { weight: p.weight.p(), scales: p.scales.p(), out: p.out.p(), global: p.global }
 }
 
 /// Q and gate (4096 x 6656), K and V (256 x 6656) of one layer over `n` rows.
-fn attention_projections(x: Buffer, products: [Product], n: u64) -> Vec<Projection>
+priv fn attention_projections(x: Buffer, products: [Product], n: u64) -> Vec<Projection>
     fails { outshine.Error }
 {
     outshine.ensure(products.len() == 4) { "attention has four projections" }?
@@ -148,7 +148,7 @@ pub struct Encoded {
     pub scales: Buffer
 }
 
-fn Encoded.holds(e: Encoded, n: u64, k: u64) fails { outshine.Error } {
+priv fn Encoded.holds(e: Encoded, n: u64, k: u64) fails { outshine.Error } {
     outshine.ensure(e.packed.bytes >= n * k / 2 && e.scales.bytes >= swizzled_bytes(n, k)) {
         "activation buffers too small"
     }?
@@ -219,7 +219,7 @@ pub struct Terms {
     pub inverse: Buffer
 }
 
-fn Terms.holds(t: Terms, n: u64, k: u64) fails { outshine.Error } {
+priv fn Terms.holds(t: Terms, n: u64, k: u64) fails { outshine.Error } {
     outshine.ensure(t.inverse.bytes >= n * 4) { "missing term scales" }?
     fits_terms(t.packed, t.scales, n, k)?
 }
@@ -337,7 +337,7 @@ pub fn Gpu.matmul4(g: Gpu, w: TiledMatrix, x: Encoded, out: Buffer, m: u64, n: u
     ))?
 }
 
-fn packed_mlp(w: TiledMatrix, scales: PackedScales, out: Buffer) -> PackedMlp {
+priv fn packed_mlp(w: TiledMatrix, scales: PackedScales, out: Buffer) -> PackedMlp {
     PackedMlp {
         weight: w.weight.p(),
         packed_scales: scales.data.p(),
@@ -457,7 +457,7 @@ pub struct NibbleProduct {
     pub out: Buffer
 }
 
-fn NibbleProduct.with_weight(p: NibbleProduct, weight: Buffer) -> NibbleMlp {
+priv fn NibbleProduct.with_weight(p: NibbleProduct, weight: Buffer) -> NibbleMlp {
     NibbleMlp {
         weight: weight.p(),
         body: p.scales.body.p(),

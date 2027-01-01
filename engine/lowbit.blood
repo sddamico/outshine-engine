@@ -10,7 +10,7 @@ pub struct Lowbit {
     priv cols: u64
 }
 
-fn Lowbit.bytes(m: outshine.model.Matrix, bits: i32) -> u64
+priv fn Lowbit.bytes(m: outshine.model.Matrix, bits: i32) -> u64
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     outshine.gpu.Kernels.dr_lowbit_bytes(bits, outshine.gpu.int(m.rows)?, outshine.gpu.int(m.cols)?)
@@ -93,7 +93,7 @@ pub fn fit_head(gpu: outshine.gpu.Gpu, mut memory: outshine.gpu.Memory, head: ou
 }
 
 /// Columns of the heads that the kernels multiply.
-const HEAD_COLS: u64 = 6656
+priv const HEAD_COLS: u64 = 6656
 
 /// The head of a W4A16 checkpoint for tokens below `vocab`, and the copy that lists the rows
 /// worth an exact logit. Without one the head lists them itself.

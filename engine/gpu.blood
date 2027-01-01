@@ -7,7 +7,7 @@ pub fn int(n: u64) -> i32 fails { outshine.Error } {
     n.to_i32()
 }
 
-const MOST_COUNTED: u64 = 0x7fff_ffff
+priv const MOST_COUNTED: u64 = 0x7fff_ffff
 
 /// The first position of a pass and its rows. Kernels take positions modulo the slots of
 /// a ring, so one that wrapped would lie before the buffer.
@@ -32,7 +32,7 @@ pub fn swizzled_bytes(rows: u64, k: u64) -> u64 { padded(rows, 128) * padded(k /
 
 /// What the last kernel that failed reported.
 @cold
-fn failure() -> outshine.Error needs { Kernels } {
+priv fn failure() -> outshine.Error needs { Kernels } {
     .Failed(Kernels.error().to_str() ?? "the kernels failed without a reason")
 }
 
@@ -42,7 +42,7 @@ pub fn check(code: i32) needs { Kernels } fails { outshine.Error } {
 }
 
 /// What a kernel that returned `code` made. It leaves null when it fails.
-fn made(code: i32, place: Option<Address>) -> Address needs { Kernels } fails { outshine.Error } {
+priv fn made(code: i32, place: Option<Address>) -> Address needs { Kernels } fails { outshine.Error } {
     check(code)?
     let .Some(address) = place else { fail failure() }
     address
@@ -147,7 +147,7 @@ pub fn Memory.close(move m: Memory) needs { Kernels } {
 pub fn Buffer.p(b: Buffer) -> Address { b.start }
 
 /// Where an operand is that may be missing.
-fn place(b: Option<Buffer>) -> Option<Address> {
+priv fn place(b: Option<Buffer>) -> Option<Address> {
     let .Some(present) = b else { return .None }
     .Some(present.start)
 }
@@ -224,7 +224,7 @@ pub fn Buffer.poke(b: Buffer, offset: u64, data: [u8]) needs { Kernels } fails {
 
 /// Copies on the second stream.
 @derive(Copy, Eq)
-enum Aside {
+priv enum Aside {
     Done
     /// They may run next to one pass.
     Queued
@@ -233,7 +233,7 @@ enum Aside {
 }
 
 /// The time that the operations of each name took.
-struct Profile {
+priv struct Profile {
     last: u64
     nanoseconds: Map<str, u64>
 }

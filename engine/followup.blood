@@ -8,9 +8,9 @@ pub struct Earlier {
 }
 
 /// Bytes to keep, more than the bodies and prompts of ten conversations of a million tokens have.
-const MOST: u64 = 128 << 20
+priv const MOST: u64 = 128 << 20
 /// Each is compared with every request.
-const MOST_KEPT: u64 = 32
+priv const MOST_KEPT: u64 = 32
 
 /// The APIs that a client can speak.
 @derive(Copy, Eq, Show)
@@ -51,12 +51,12 @@ pub fn Earlier.keep(mut e: Earlier, move reading: Reading, move settled: outshin
 
 /// A body that is read.
 pub struct Reading {
-    api: Api
-    body: std.bytes.Bytes
+    pub api: Api
+    pub body: std.bytes.Bytes
     /// The body without the items that are known, if it is read like that.
-    rest: Option<std.bytes.Bytes> = .None
+    pub rest: Option<std.bytes.Bytes> = .None
     /// What the next request can go on from.
-    next: Option<outshine.messages.Begun> = .None
+    pub next: Option<outshine.messages.Begun> = .None
 }
 
 /// Bytes that were read of the body.

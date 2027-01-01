@@ -1,15 +1,15 @@
 namespace outshine.pdf
 
 /// What `pdfinfo` says about a PDF with these lines on its pages.
-fn info(count: u64, lines: str) -> str { "Title:           A\nPages:           $count\n${lines}File size:       9 bytes\n" }
+priv fn info(count: u64, lines: str) -> str { "Title:           A\nPages:           $count\n${lines}File size:       9 bytes\n" }
 
-fn letters(count: u64) -> str {
+priv fn letters(count: u64) -> str {
     std.text.join(["Page ${i + 1} size:  612 x 792 pts (letter)\nPage ${i + 1} rot:   0\n" for i in 0..count], "")
 }
 
-fn refusal(info: str, pages: Pages) -> str { try { chosen(info, pages)?; "" } catch { e => e.text() } }
+priv fn refusal(info: str, pages: Pages) -> str { try { chosen(info, pages)?; "" } catch { e => e.text() } }
 
-fn numbers(count: u64, pages: Pages) -> Vec<u64> fails { outshine.Error } {
+priv fn numbers(count: u64, pages: Pages) -> Vec<u64> fails { outshine.Error } {
     let found = chosen(info(count, letters(count)), pages)?
     [page.number for page in found]
 }
@@ -96,7 +96,7 @@ test "pages are read as they are shown" {
     }
 }
 
-fn outshine.vision.Picture.color(p: outshine.vision.Picture, y: u64, x: u64) -> (u8, u8, u8) {
+pub fn outshine.vision.Picture.color(p: outshine.vision.Picture, y: u64, x: u64) -> (u8, u8, u8) {
     let at = 3 * (y * p.width.to_u64() + x)
     (p.pixels[at], p.pixels[at + 1], p.pixels[at + 2])
 }

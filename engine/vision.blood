@@ -4,7 +4,7 @@ namespace outshine.vision
 
 /// Patches whose attention is scored at a time. All 16,384 of the largest image at once
 /// would take 1.5 GiB.
-const ATTENTION_ROWS: u64 = 4096
+priv const ATTENTION_ROWS: u64 = 4096
 
 /// Pixels along each side of a patch.
 pub const PATCH: u64 = 14
@@ -13,23 +13,23 @@ pub const PATCH: u64 = 14
 pub const MERGE: u64 = 2
 
 /// Bytes of the BF16 values of a patch in both frames.
-const PATCH_BYTES: u64 = 2 * 3 * PATCH * PATCH * 2
+priv const PATCH_BYTES: u64 = 2 * 3 * PATCH * PATCH * 2
 
 /// Entries along each side of the learned position table.
-const SIDE: u64 = 32
+priv const SIDE: u64 = 32
 
 /// Values of a row between the layers of the adapter.
-const ADAPTER: u64 = 4096
+priv const ADAPTER: u64 = 4096
 
-const EPSILON: f32 = 1e-5
+priv const EPSILON: f32 = 1e-5
 
-const TOWER: str = "model.vision_tower"
-
-@derive(std.Json)
-struct Checkpointed { vision_config: Config }
+priv const TOWER: str = "model.vision_tower"
 
 @derive(std.Json)
-struct Config {
+priv struct Checkpointed { pub vision_config: Config }
+
+@derive(std.Json)
+priv struct Config {
     hidden_size: u64
     num_attention_heads: u64
     intermediate_size: u64
@@ -42,7 +42,7 @@ struct Config {
     layer_types: Vec<str>
 }
 
-fn Config.is_supported(c: Config) -> bool {
+priv fn Config.is_supported(c: Config) -> bool {
     let pool = outshine.media.Media.Video.pool()
     c.hidden_size == 1536 && c.num_attention_heads == 16 && c.patch_size == PATCH
         && c.merge_size == MERGE && c.pos_emb_height == SIDE && c.pos_emb_width == SIDE
@@ -50,15 +50,15 @@ fn Config.is_supported(c: Config) -> bool {
 }
 
 /// Loads tensors of the encoder.
-struct Loader { ck: outshine.checkpoint.Checkpoint }
+priv struct Loader { pub ck: outshine.checkpoint.Checkpoint }
 
 @derive(Copy)
-struct Linear {
+priv struct Linear {
     matrix: outshine.model.Matrix
     bias: Option<outshine.gpu.Buffer>
 }
 
-fn Loader.linear(
+priv fn Loader.linear(
     mut l: Loader,
     gpu: outshine.gpu.Gpu,
     mut memory: outshine.gpu.Memory,
@@ -73,7 +73,7 @@ fn Loader.linear(
 }
 
 /// Multiplies `tokens` rows of `x`.
-fn Linear.forward(
+priv fn Linear.forward(
     l: Linear,
     gpu: outshine.gpu.Gpu,
     x: outshine.gpu.Buffer,
@@ -96,12 +96,12 @@ fn Linear.forward(
 }
 
 @derive(Copy)
-struct Norm {
+priv struct Norm {
     gain: outshine.gpu.Buffer
     offset: outshine.gpu.Buffer
 }
 
-fn Loader.norm(mut l: Loader, mut memory: outshine.gpu.Memory, name: str) -> Norm
+priv fn Loader.norm(mut l: Loader, mut memory: outshine.gpu.Memory, name: str) -> Norm
     needs { outshine.gpu.Kernels, std.sys.Fs, std.tasks.Tasks } fails { outshine.Error }
 {
     Norm {
@@ -110,7 +110,7 @@ fn Loader.norm(mut l: Loader, mut memory: outshine.gpu.Memory, name: str) -> Nor
     }
 }
 
-fn Norm.forward(
+priv fn Norm.forward(
     n: Norm,
     gpu: outshine.gpu.Gpu,
     x: outshine.gpu.Buffer,
@@ -123,14 +123,14 @@ fn Norm.forward(
 
 /// Room for the matrix that is multiplied with.
 @derive(Copy)
-struct Weights {
+priv struct Weights {
     /// For one that comes from host memory.
     staging: outshine.model.Scratch
     dense: outshine.gpu.Buffer
 }
 
 /// For matrices of up to `values` weights.
-fn Weights.new(mut memory: outshine.gpu.Memory, values: u64) -> Weights
+pub fn Weights.new(mut memory: outshine.gpu.Memory, values: u64) -> Weights
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     Weights {
@@ -143,7 +143,7 @@ fn Weights.new(mut memory: outshine.gpu.Memory, values: u64) -> Weights
 }
 
 @derive(Copy)
-struct Layer {
+priv struct Layer {
     q: Linear
     k: Linear
     v: Linear
@@ -154,7 +154,7 @@ struct Layer {
     mlp_norm: Norm
 }
 
-fn Loader.layer(
+priv fn Loader.layer(
     mut l: Loader,
     gpu: outshine.gpu.Gpu,
     mut memory: outshine.gpu.Memory,
@@ -195,7 +195,7 @@ pub linear struct Vision {
 
 /// Activations of a pass.
 @derive(Copy)
-struct Activations {
+priv struct Activations {
     x: outshine.gpu.Buffer
     normal: outshine.gpu.Buffer
     q: outshine.gpu.Buffer
@@ -225,11 +225,11 @@ pub fn Pass.close(move p: Pass) needs { outshine.gpu.Kernels } {
     outshine.gpu.Memory.close(move memory)
 }
 
-fn Pass.tokens(p: Pass) -> u64 { p.rows * p.columns }
+priv fn Pass.tokens(p: Pass) -> u64 { p.rows * p.columns }
 
 /// Where the weights of another layer go: to the GPU if that leaves room for the largest
 /// image, else to host memory, from where each pass reads them.
-fn Pass.storage_of_layer(p: Pass, gpu: outshine.gpu.Gpu) -> outshine.gpu.Storage
+priv fn Pass.storage_of_layer(p: Pass, gpu: outshine.gpu.Gpu) -> outshine.gpu.Storage
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     // 30 MiB of weights, and what CUDA adds.
@@ -399,7 +399,7 @@ pub fn Vision.finish(v: Vision, gpu: outshine.gpu.Gpu, pass: Pass) -> Vec<u8>
 }
 
 /// The BF16 values that `bytes` holds.
-fn floats(bytes: [u8]) -> Vec<f32> {
+pub fn floats(bytes: [u8]) -> Vec<f32> {
     Vec.from_fn(bytes.len() / 2, { i => outshine.gpu.from_bf16(std.bytes.load_u16_le(bytes, 2 * i)) })
 }
 
@@ -419,7 +419,7 @@ pub enum Frames {
 }
 
 /// Rows and columns of patches.
-fn Frames.size(f: Frames) -> (u64, u64) fails { outshine.Error } {
+priv fn Frames.size(f: Frames) -> (u64, u64) fails { outshine.Error } {
     match f {
         .Twice(picture) => picture.size()?
         .Pair(patches) => (patches.rows, patches.columns)
@@ -447,21 +447,21 @@ pub fn Patches.of(first: Picture, second: Picture) -> Patches fails { outshine.E
 }
 
 /// Rows and columns of its patches.
-fn Picture.size(p: Picture) -> (u64, u64) fails { outshine.Error } {
+pub fn Picture.size(p: Picture) -> (u64, u64) fails { outshine.Error } {
     let (height, width) = (p.height.to_u64(), p.width.to_u64())
     outshine.ensure(height % PATCH == 0 && width % PATCH == 0) { "a frame does not consist of patches" }?
     (height / PATCH, width / PATCH)
 }
 
 /// The value of each byte for the encoder.
-fn normalized() -> [u16; 256] {
+priv fn normalized() -> [u16; 256] {
     let values: [u16; 256] = [0; 256]
     for byte in 0..256 { values[byte] = outshine.gpu.bf16(byte.to_f32() / 127.5 - 1.0) }
     values
 }
 
 /// Adds row `y` of the patches of two frames, which are the same without a second one.
-fn push_patches(mut out: std.bytes.Bytes, values: [u16; 256], first: Picture, second: Option<view Picture>, y: u64) {
+priv fn push_patches(mut out: std.bytes.Bytes, values: [u16; 256], first: Picture, second: Option<view Picture>, y: u64) {
     for x in 0..first.width.to_u64() / PATCH {
         let patch = first.patch(values, y, x)
         out.push_bytes(patch)
@@ -471,7 +471,7 @@ fn push_patches(mut out: std.bytes.Bytes, values: [u16; 256], first: Picture, se
 }
 
 /// Patch `x` of row `y`, which takes half of `PATCH_BYTES`.
-fn Picture.patch(p: Picture, values: [u16; 256], y: u64, x: u64) -> [u8; 1176] {
+priv fn Picture.patch(p: Picture, values: [u16; 256], y: u64, x: u64) -> [u8; 1176] {
     let patch: [u8; 1176] = [0; 1176]
     for row in 0..PATCH {
         let start = 3 * ((y * PATCH + row) * p.width.to_u64() + x * PATCH)
@@ -489,7 +489,7 @@ fn Picture.patch(p: Picture, values: [u16; 256], y: u64, x: u64) -> [u8; 1176] {
 /// Adds a row of the learned position table, resized to the patches of an image, as BF16 values.
 /// `down` and `across` are the entries for this row and for each column. Beyond its edges the table is
 /// zero.
-fn push_positions(mut out: std.bytes.Bytes, table: [f32], down: [Neighbour], across: [Vec<Neighbour>], dim: u64) {
+priv fn push_positions(mut out: std.bytes.Bytes, table: [f32], down: [Neighbour], across: [Vec<Neighbour>], dim: u64) {
     let sums: Vec<f32> = Vec.filled(dim, 0.0)
     let codes: Vec<u16> = Vec.filled(dim, 0)
     for column in across {
@@ -508,7 +508,7 @@ fn push_positions(mut out: std.bytes.Bytes, table: [f32], down: [Neighbour], acr
 }
 
 /// Adds BF16 values as the GPU stores them.
-fn push_codes(mut out: std.bytes.Bytes, codes: [u16]) {
+priv fn push_codes(mut out: std.bytes.Bytes, codes: [u16]) {
     let bytes: [u8; 32] = [0; 32]
     let i: u64 = 0
     while i + 16 <= codes.len() {
@@ -521,13 +521,13 @@ fn push_codes(mut out: std.bytes.Bytes, codes: [u16]) {
 
 /// A row or a column of the position table, and what it counts.
 @derive(Copy)
-struct Neighbour {
+priv struct Neighbour {
     entry: u64
     weight: f32
 }
 
 /// The entries of the position table on both sides of patch `i` of `patches`.
-fn neighbours(i: u64, patches: u64) -> Vec<Neighbour> {
+priv fn neighbours(i: u64, patches: u64) -> Vec<Neighbour> {
     let at = (i.to_f32() + 0.5) * SIDE.to_f32() / patches.to_f32() - 0.5
     let low = std.f32.floor(at)
     let neighbours: Vec<Neighbour> = Vec.with_capacity(2)
@@ -541,7 +541,7 @@ fn neighbours(i: u64, patches: u64) -> Vec<Neighbour> {
 /// Averages squares of `pool` by `pool` patches, then puts the channels of each square of
 /// `MERGE` by `MERGE` next to each other. Takes the BF16 values of `MERGE * pool` rows of patches and
 /// adds the row that they become.
-fn push_merged(mut out: std.bytes.Bytes, patches: [u8], columns: u64, dim: u64, pool: u64) {
+priv fn push_merged(mut out: std.bytes.Bytes, patches: [u8], columns: u64, dim: u64, pool: u64) {
     let side = MERGE * pool
     let sums: Vec<f32> = Vec.filled(dim, 0.0)
     // Of each patch in a square, after pooling.
@@ -568,12 +568,12 @@ fn push_merged(mut out: std.bytes.Bytes, patches: [u8], columns: u64, dim: u64, 
     }
 }
 
-fn to_codes(mut codes: [u16], values: [f32]) {
+priv fn to_codes(mut codes: [u16], values: [f32]) {
     let n = std.num.min(codes.len(), values.len())
     for i in 0..n { codes[i] = outshine.gpu.bf16(values[i]) }
 }
 
-fn add_codes(mut sums: [f32], codes: [u8]) {
+priv fn add_codes(mut sums: [f32], codes: [u8]) {
     for i in 0..sums.len() { sums[i] += outshine.gpu.from_bf16(std.bytes.load_u16_le(codes, 2 * i)) }
 }
 
@@ -612,7 +612,7 @@ pub fn smart_resize(h: u32, w: u32, media: outshine.media.Media) -> (u32, u32) f
 }
 
 /// Whether a size in tokens stays within `max_tokens` and is not empty.
-fn fits(size: (u32, u32), max_tokens: u32) -> bool {
+priv fn fits(size: (u32, u32), max_tokens: u32) -> bool {
     let (y, x) = size
     y > 0 && x > 0 && y.to_u64() * x.to_u64() <= max_tokens.to_u64()
 }

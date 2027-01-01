@@ -2,7 +2,7 @@ namespace outshine.model
 
 /// The buffers of single-token passes.
 @derive(Copy)
-struct Activations {
+priv struct Activations {
     x: outshine.gpu.Buffer
     normalized: outshine.gpu.Buffer
     attention: outshine.gpu.AttentionRows
@@ -14,7 +14,7 @@ struct Activations {
     scratch: Scratch
 }
 
-fn attention_rows(c: TextConfig, mut memory: outshine.gpu.Memory, rows: u64) -> outshine.gpu.AttentionRows
+priv fn attention_rows(c: TextConfig, mut memory: outshine.gpu.Memory, rows: u64) -> outshine.gpu.AttentionRows
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let queries = rows * c.num_attention_heads * c.head_dim
@@ -28,7 +28,7 @@ fn attention_rows(c: TextConfig, mut memory: outshine.gpu.Memory, rows: u64) -> 
     }
 }
 
-fn Activations.new(c: TextConfig, mut memory: outshine.gpu.Memory) -> Activations
+pub fn Activations.new(c: TextConfig, mut memory: outshine.gpu.Memory) -> Activations
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let (hidden, inter) = (c.hidden_size, c.intermediate_size)
@@ -57,7 +57,7 @@ pub enum Next {
 
 /// Activations for a chunk of prompt rows processed together.
 @derive(Copy)
-struct Chunk {
+priv struct Chunk {
     rows: u64
     tokens: outshine.gpu.Buffer
     x: outshine.gpu.Buffer
@@ -75,7 +75,7 @@ struct Chunk {
     inverse: outshine.gpu.Buffer
 }
 
-fn Chunk.new(c: TextConfig, mut memory: outshine.gpu.Memory, rows: u64, dense: u64) -> Chunk
+pub fn Chunk.new(c: TextConfig, mut memory: outshine.gpu.Memory, rows: u64, dense: u64) -> Chunk
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let padded = outshine.gpu.padded(rows, 16)
@@ -102,13 +102,13 @@ fn Chunk.new(c: TextConfig, mut memory: outshine.gpu.Memory, rows: u64, dense: u
 }
 
 /// Outputs of the last layer for the rows of the last pass.
-fn Chunk.hidden(a: Chunk) -> outshine.gpu.Buffer fails { outshine.Error } {
+pub fn Chunk.hidden(a: Chunk) -> outshine.gpu.Buffer fails { outshine.Error } {
     outshine.ensure(a.next == .Logits) { "the pass skipped its outputs" }?
     a.x
 }
 
 /// Multiplies `n` normalized rows with W4A16 matrices of their width.
-fn Chunk.project(a: Chunk, gpu: outshine.gpu.Gpu, products: [Product], n: u64)
+pub fn Chunk.project(a: Chunk, gpu: outshine.gpu.Gpu, products: [Product], n: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let in_terms = true
@@ -121,7 +121,7 @@ fn Chunk.project(a: Chunk, gpu: outshine.gpu.Gpu, products: [Product], n: u64)
 }
 
 /// Multiplies `n` BF16 rows with W4A16 matrices of the same width, as two NVFP4 terms.
-fn Chunk.multiply_terms(a: Chunk, gpu: outshine.gpu.Gpu, products: [Product], x: outshine.gpu.Buffer, n: u64)
+pub fn Chunk.multiply_terms(a: Chunk, gpu: outshine.gpu.Gpu, products: [Product], x: outshine.gpu.Buffer, n: u64)
     needs { outshine.gpu.Kernels } fails { outshine.Error }
 {
     let terms = outshine.gpu.Terms { packed: a.scratch.packed, scales: a.scratch.scales, inverse: a.inverse }

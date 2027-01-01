@@ -69,7 +69,7 @@ pub struct Field {
 pub const PARAMETER_END: str = "</atem:parameter>"
 
 /// What ends the last parameter and the call.
-const CALL_END: str = "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+priv const CALL_END: str = "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
 
 /// Field of an object of JSON.
 pub fn Field.quoted(move name: str, node: u64, is_required: bool) -> Field {
@@ -157,7 +157,7 @@ priv enum Part {
 }
 
 /// Spaces that indent a line at most, so that no reply goes on with them forever.
-const INDENT: u64 = 64
+priv const INDENT: u64 = 64
 
 pub fn Grammar.start(g: Grammar) -> Reading {
     let way = if g.is_call(g.root) {
@@ -495,7 +495,7 @@ priv fn Text.after(t: Text, said: Said, c: u32) -> Option<(Said, Part)> {
     .Some((Said { count: said.count + 1, steps }, .None))
 }
 
-const LAST: u32 = 0x10_ffff
+priv const LAST: u32 = 0x10_ffff
 
 /// Takes a byte of UTF-8.
 priv fn Text.step(t: Text, move said: Said, part: Part, b: u8) -> Option<(Said, Part)> {

@@ -1,6 +1,6 @@
 namespace outshine.programs
 
-const SECOND: u64 = 1_000_000_000
+priv const SECOND: u64 = 1_000_000_000
 
 test "a program ends with the scope" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, outshine.Ids.Live } {

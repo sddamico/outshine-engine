@@ -1,7 +1,7 @@
 namespace outshine.regex
 
 /// Whether all of `text` matches. None if a part of it already cannot.
-fn matches(r: Regex, text: str) -> Option<bool> {
+priv fn matches(r: Regex, text: str) -> Option<bool> {
     let steps = r.start().to_vec()
     let count: u64 = 0
     for c in text.chars() {
